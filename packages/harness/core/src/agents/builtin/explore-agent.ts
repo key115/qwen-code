@@ -14,6 +14,20 @@
  * a whitelist.
  *
  * See docs/design/subagent-tool-allocation.md for the full rationale.
+ *
+ * 日本語
+ * Explore エージェント — 高速で読み取り専用のコードベース検索スペシャリスト。
+ *
+ * 設計: ブラックリスト方式のみ（toolConfig なし）。親のツールをすべて継承し、
+ * disallowedTools で書き込み系・制御系・検索以外のツールを取り除く。こうすることで、
+ * MCP ツールや将来追加されるツールが、ホワイトリストを更新しなくても自動的に使えるようになる。
+ *
+ * 詳しい理由は docs/design/subagent-tool-allocation.md を参照。
+ *
+ * 【補足】このファイルの役割: 組み込みサブエージェント「Explore」の定義（LocalAgentDefinition）を返す
+ * ファクトリ ExploreAgent を提供する。src/agents/registry/agentRegistry.ts で組み込みエージェントとして
+ * 登録される（PlanAgent が `Agent(explore)` で参照するため、PlanAgent より先に登録される）。
+ * システムプロンプトは、実際に使えるツール（Glob/Grep/Read/シェル）に応じて動的に組み立てる。
  */
 
 import type { LocalAgentDefinition } from '../types.js';
@@ -35,7 +49,9 @@ import {
 
 export const EXPLORE_AGENT_NAME = 'Explore';
 
-/** Search tools, with the shell command to recommend when one is unavailable. */
+/** Search tools, with the shell command to recommend when one is unavailable. （検索ツールの一覧。そのツールが使えないときに代わりに勧めるシェルコマンドも併記する。） */
+// 【補足】`as const` を付けると配列・プロパティがすべて readonly のリテラル型になり、
+// 下の `(typeof SEARCH_TOOLS)[number]` で要素型を取り出せる（Java には無い型レベルの機能）。
 const SEARCH_TOOLS = [
   {
     tool: GLOB_TOOL_NAME,
@@ -61,6 +77,16 @@ const SEARCH_TOOLS = [
  *
  * None of these appear in READ_ONLY_SUBAGENT_DISALLOWED_TOOLS, so Explore's
  * blacklist can never strip them.
+ *
+ * 日本語
+ * ローカルのコードベースから独立して証拠を集められるツール群。
+ *
+ * 子レジストリが空でないだけでは不十分である。Skill や WriteTodos のような調整用ツールでは
+ * Explore はコードを調べられない。このリストは意図的に小さく、能力（capability）ベースに保つ。
+ * 他の検索実装を加えたい場合は、これら正規のツール ID のいずれかとしてレジストリに公開すれば対象になる。
+ *
+ * これらはいずれも READ_ONLY_SUBAGENT_DISALLOWED_TOOLS に含まれないので、
+ * Explore のブラックリストで取り除かれることはない。
  */
 const EXPLORE_CAPABILITY_TOOL_NAMES = [
   GLOB_TOOL_NAME,
@@ -74,6 +100,11 @@ const EXPLORE_CAPABILITY_TOOL_NAMES = [
  * Whether Explore can retain at least one caller-visible tool that can inspect
  * the local codebase. The exact child registry is checked again during setup;
  * this predicate also supports preflight availability listings.
+ *
+ * 日本語
+ * Explore が、呼び出し元から見えるツールのうち、ローカルのコードベースを調べられるものを
+ * 少なくとも 1 つ保持できるかどうか。正確な子レジストリはセットアップ時（agent-setup.ts）に
+ * 改めて確認されるが、この判定は事前（preflight）の利用可否一覧の作成にも使われる。
  */
 export function hasExploreToolCapability(
   toolRegistry: Pick<ToolRegistry, 'hasToolEnabled'>,
@@ -91,6 +122,14 @@ export function hasExploreToolCapability(
  * Installed as the definition's `checkAvailability`, so availability listings,
  * Agent-tool dispatch and `agent-setup` all read the same wording without any
  * of them naming Explore.
+ *
+ * 日本語
+ * 組み込み Explore の呼び出しを拒否しなければならない唯一の理由: 呼び出し元がコードベースを
+ * 調べられるツールを 1 つも残していないため、モデルを呼んでも当て推量しかできない。
+ *
+ * 定義の `checkAvailability` として設定されるので、利用可否一覧・Agent ツールの振り分け・
+ * `agent-setup` のいずれも、Explore という名前を直接扱わずに同じ文言を読める。
+ * 【補足】戻り値が undefined なら「利用可能」、文字列なら「拒否理由」。
  */
 function checkExploreAvailability(context: {
   toolRegistry: Pick<ToolRegistry, 'hasToolEnabled'>;
@@ -100,6 +139,12 @@ function checkExploreAvailability(context: {
     : `Agent type '${EXPLORE_AGENT_NAME}' is unavailable because no usable exploration tools are available to it.`;
 }
 
+// 【補足】Explore のシステムプロンプトを組み立てる。toolRegistry が渡されない（静的フォールバック）場合は
+// 全ツールが使える前提（hasTool が true）で文面を作る。処理の流れ:
+//   1. 調査用ツールが 1 つも無ければ「探索できない」と報告させる短いプロンプトを返す
+//   2. シェルは Bash を優先し、無ければ PowerShell を使う前提でコマンド例を選ぶ
+//   3. Glob/Grep が無いときは find/grep（または Get-ChildItem/Select-String）をシェル経由で使うよう案内する
+//   4. 読み取り専用モードの禁止事項（read-only-agent-prompt.ts）と各種ガイドラインを結合する
 function buildExploreSystemPrompt(toolRegistry?: ToolRegistry): string {
   if (toolRegistry && !hasExploreToolCapability(toolRegistry)) {
     return `You are the ${EXPLORE_AGENT_NAME} agent for ${BRAND_NAME}, but no usable exploration tools are available in this invocation. Do not claim to have searched the codebase. Report that exploration cannot proceed because the caller did not provide any usable tools.`;
@@ -117,6 +162,8 @@ function buildExploreSystemPrompt(toolRegistry?: ToolRegistry): string {
 
   // A search tool that fell back to the shell must also be permitted by the
   // read-only command list, otherwise the prompt contradicts itself.
+  // シェルにフォールバックした検索ツールのコマンドは、読み取り専用コマンドの許可リストにも
+  // 含めなければならない。そうしないとプロンプトが自己矛盾する。
   const shellFallbacks = hasShell
     ? SEARCH_TOOLS.filter((entry) => !hasTool(entry.tool)).map(searchCommand)
     : [];
@@ -161,6 +208,10 @@ NOTE: You are meant to be a fast agent that returns output as quickly as possibl
 Complete the user's search request efficiently and report your findings clearly.`;
 }
 
+// 【補足】Explore エージェント定義を返すファクトリ。`_config` は未使用（先頭の `_` は未使用引数の慣例）。
+// 主な設定: model 'inherit'（親と同じモデル）、omitAgentsMd / omitGitStatus（AGENTS.md や git 状態を
+// コンテキストに含めず軽量化）、READ_ONLY_SUBAGENT_DISALLOWED_TOOLS による読み取り専用化。
+// description はモデルに見せる用途説明で、descriptionLean は簡潔版（Lean バンドル用）。
 export const ExploreAgent = (_config: Config): LocalAgentDefinition => ({
   kind: 'local',
   name: EXPLORE_AGENT_NAME,
@@ -190,6 +241,7 @@ export const ExploreAgent = (_config: Config): LocalAgentDefinition => ({
   disallowedTools: [...READ_ONLY_SUBAGENT_DISALLOWED_TOOLS],
   promptConfig: {
     // Static fallback for callers that do not support dynamic agent prompts.
+    // 動的なエージェントプロンプトに対応していない呼び出し元向けの静的フォールバック。
     systemPrompt: buildExploreSystemPrompt(),
   },
   getSystemPrompt: ({ toolRegistry }) => buildExploreSystemPrompt(toolRegistry),

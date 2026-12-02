@@ -8642,6 +8642,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】コミット側の後方互換テスト: 閉包が永続化済みの旧形式バンドルに到達しても、未アップロードの
+  // contributions 子で失敗せず、バンドルは含めて子だけを除外してコミットできることを検証。
   it('commits a closure reaching a persisted legacy bundle whose contributions child was never staged (R6-1)', async () => {
     // The commit-side counterpart of the read-side tolerance: a later commit
     // whose closure reaches a legacy bundle must not abort on the bundle's
@@ -8718,6 +8720,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】contributions マニフェストが未アップロードの part を参照する旧形式スナップショットも検査でき、
+  // part を読むと不在エラーになるがマニフェストは読めることを検証。
   it('inspects a snapshot whose contributions manifest names an unstaged part (R7-1)', async () => {
     // Entrance 1: pre-edge snapshots hold the contributions manifest but never
     // its part rows. The inspection walk must degrade the absent part, not
@@ -8836,6 +8840,7 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ステージ済み（未コミット）の旧形式バンドルについても、欠けた子を除外してコミットできることを検証。
   it('commits a staged legacy bundle whose contributions child was never uploaded (R7-1)', async () => {
     // Entrance 2: hosted-extension-session re-publishes the active bundle on
     // every apply, so the bundle is STAGED while its legacy contributions child
@@ -8877,6 +8882,12 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】config_install レコードの閉包に関する総合テスト:
+  // 1. 永続化済みレコードに対する commitResources() が、レコードが参照するバンドル・ルートスナップショット・
+  //    stage ack まで閉包に含めること。
+  // 2. 修正前の形（コミットの resources にレコード本体しか無く、子リソースが欠けている）のスナップショットでも
+  //    読み取り専用スナップショットとして読め、欠けた子は「missing」として報告されること。
+  // 3. ネイティブ・スナップショット経由で別ライターがジャーナルを復元すると、通常の読み取りと同じ結果になること。
   it('keeps pre-fix config_install snapshots readable and commits a persisted record closure', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -8954,6 +8965,8 @@ describe('HTTP Managed Session store', () => {
 
       // After the domain commit releases its staged rows, this call exercises
       // the persisted arm gated by isReferenceContainer.
+      // ドメインコミットがステージ済みの行を解放した後なので、この呼び出しは isReferenceContainer で
+      // 制御される「永続化済み」側の分岐を実行する。
       interface CommittingResourceStore {
         commitResources(
           refs: readonly ManagedSessionDurableRef[],
@@ -8961,6 +8974,8 @@ describe('HTTP Managed Session store', () => {
       }
       // The public fixture type exposes publish/read only; this test pins the
       // store's private commit walk through its checked-in contract.
+      // 公開されているフィクスチャ型は publish / read しか見せないので、このテストはストアの非公開の
+      // コミット走査を、リポジトリに置かれた契約（インターフェース）を通して固定する。
       const committingStore =
         stores.resourceStore as unknown as CommittingResourceStore;
       const census = await committingStore.commitResources([receipt.recordRef]);
@@ -8975,6 +8990,8 @@ describe('HTTP Managed Session store', () => {
 
       // A later transaction directly carries one child, proving a child first
       // committed after the record's revision does not condemn the old edge.
+      // 後のトランザクションが子の 1 つを直接運ぶ。レコードのリビジョンより後に初めてコミットされた子が、
+      // 古い辺を不正と判定させないことを証明する。
       const outcomeRef = await session.resources.publish(
         'managed-tool-outcome',
         Buffer.from('{}', 'utf8'),
@@ -9117,6 +9134,12 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】偽サーバーの先頭 coverage 件のトランザクションから「ネイティブ・ジャーナル・スナップショット」
+  // （ページごとに前ページのダイジェストで連鎖したハッシュチェーン＋マニフェスト）を組み立て、
+  // それを返す fetch を作るヘルパー。/restore?includeNativeSnapshot=true にスナップショット記述子を付け、
+  // /journal-snapshots/{id}/pages でページを 1 件ずつ返す。スナップショットが覆う範囲のトランザクションを
+  // 通常ルートで読もうとしたら例外にして、クライアントが本当にスナップショットを使ったことを保証する。
+  // rewritePage() は特定ページを書き換え、後続ページのダイジェスト連鎖を張り直す（改ざんテスト用）。
   function nativeSnapshotFixture(
     server: FakeManagedSessionStore,
     coverage: number,
@@ -9257,6 +9280,9 @@ describe('HTTP Managed Session store', () => {
     [1, 'snapshot-a'],
     [2, 'snapshot-a'],
     [2, 'cafe\u0301'],
+    // 【補足】ネイティブ・スナップショットで先頭部分を、残り（連続した末尾）を通常のトランザクション読み取りで
+    // 復元し、従来の読み取りと同じ結果になることを検証。最初の /restore だけが includeNativeSnapshot を要求する。
+    // 'café'（結合文字を含む ID）は URL エンコードが正しく行われるかの確認。
   ] as const)(
     'restores a native prefix of %s revisions using snapshot %s and the contiguous tail',
     async (coverage, snapshotId) => {

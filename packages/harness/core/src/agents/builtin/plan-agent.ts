@@ -13,6 +13,19 @@
  * MCP tools and future additions are automatically available.
  *
  * See docs/design/subagent-tool-allocation.md for the full rationale.
+ *
+ * 日本語
+ * Plan エージェント — 実装計画を設計するソフトウェアアーキテクト役のサブエージェント。
+ *
+ * 設計: Explore と同じくブラックリスト方式のみ（toolConfig なし）。
+ * 親のツールをすべて継承し、書き込み系・制御系・検索以外のツールを取り除く。
+ * MCP ツールや将来追加されるツールは自動的に使える。
+ *
+ * 詳しい理由は docs/design/subagent-tool-allocation.md を参照。
+ *
+ * 【補足】このファイルの役割: 組み込みサブエージェント「Plan」の定義を返すファクトリ PlanAgent を提供する。
+ * src/agents/registry/agentRegistry.ts で登録される。読み取り専用の禁止事項は read-only-agent-prompt.ts と共有。
+ * 出力の最後に「実装上重要なファイル 3〜5 個」を列挙させるのが特徴。
  */
 
 import type { LocalAgentDefinition } from '../types.js';
@@ -32,6 +45,9 @@ import {
 
 export const PLAN_AGENT_NAME = 'Plan';
 
+// 【補足】Plan エージェント定義を返すファクトリ。buildPlanSystemPrompt はこの下で宣言されているが、
+// `function` 宣言は巻き上げ（hoisting）されるため、ここで参照できる。
+// systemPrompt は静的フォールバック、getSystemPrompt は実際のツール構成に合わせた動的版。
 export const PlanAgent = (_config: Config): LocalAgentDefinition => ({
   kind: 'local',
   name: PLAN_AGENT_NAME,
@@ -52,6 +68,8 @@ export const PlanAgent = (_config: Config): LocalAgentDefinition => ({
   getSystemPrompt: ({ toolRegistry }) => buildPlanSystemPrompt(toolRegistry),
 });
 
+// 【補足】Plan のシステムプロンプトを組み立てる。シェルの使用ルールだけは、有効なシェル
+// （Bash/PowerShell）に応じて renderShellRules で動的に差し込む。
 function buildPlanSystemPrompt(toolRegistry?: ToolRegistry): string {
   const shellRules = renderShellRules([], toolRegistry)
     .map((rule) => `   - ${rule}`)

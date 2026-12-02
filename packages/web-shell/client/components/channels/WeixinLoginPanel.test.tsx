@@ -178,9 +178,11 @@ describe('WeixinLoginPanel', () => {
     expect(container.querySelector('pre')?.textContent).toBe('▄▀▄▀');
     expect(container.textContent).toContain('Scan the QR code with WeChat.');
     // While the QR is live the login action is replaced by the QR itself.
+    // QR が有効な間は、ログインボタンの代わりに QR そのものが表示される。
     expect(buttonByText('Log in with QR code')).toBeUndefined();
   });
 
+  // 【補足】qrText が無い（デーモン側で QR を文字化できなかった）場合は、ログイン URL のリンクで代替すること。
   it('falls back to the raw link when the QR could not be rendered', async () => {
     await renderPanel({
       start: vi.fn().mockResolvedValue({
@@ -200,6 +202,8 @@ describe('WeixinLoginPanel', () => {
     expect(link?.textContent).toContain('Open the login URL');
   });
 
+  // 【補足】ポーリングで waiting → scanned（スマホで確認待ち）→ ready（接続完了）と遷移し、ready で
+  // アカウント状態を再取得して「Logged in」になり、その後はポーリングが止まること。
   it('polls through scanned to ready and then stops', async () => {
     const poll = vi
       .fn()
@@ -227,12 +231,15 @@ describe('WeixinLoginPanel', () => {
     expect(poll).toHaveBeenCalledTimes(2);
 
     // Terminal status must stop the loop, not keep spending requests.
+    // 終了状態になったらループを止めなければならず、リクエストを使い続けてはならない。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });
     expect(poll).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】QR が期限切れ（expired / qr_expired）になったら QR を消して「Refresh QR code」を出し、
+  // 押すと新しいフローを開始して新しい QR を表示すること。
   it('offers a refresh after the QR expires', async () => {
     const start = vi
       .fn()
@@ -287,11 +294,14 @@ describe('WeixinLoginPanel', () => {
 
     // The retry and relogin branches must not both render: two buttons doing
     // the same thing is the defect this pins.
+    // 再試行の分岐と再ログインの分岐を両方描画してはならない: 同じことをするボタンが 2 つ出るのが、
+    // このテストが固定している不具合。
     expect(buttonByText('Refresh QR code')).toBeDefined();
     expect(buttonByText('Log in again')).toBeUndefined();
     expect(container.textContent).toContain('WeChat login failed. Try again.');
   });
 
+  // 【補足】ログアウト（revoke）後に状態を再取得し、未ログイン表示とログインボタンに戻ること。
   it('logs out and returns to the logged-out state', async () => {
     const revoke = vi.fn().mockResolvedValue(undefined);
     const status = vi
@@ -313,6 +323,11 @@ describe('WeixinLoginPanel', () => {
     // The `ready` poll fires an account refresh without awaiting it. If that
     // GET read the credential before the logout, it can resolve afterwards
     // and paint "Logged in" over an account that has just been revoked.
+    // `ready` のポーリングは、アカウント状態の再取得を await せずに発行する。その GET がログアウト前に
+    // 資格情報を読んでいた場合、ログアウト後に解決して、取り消したばかりのアカウントの上に
+    // 「Logged in」を描画してしまうことがある。
+    // 【補足】実装側は世代番号で古い読み取りを捨てる。ここでは stale の Promise を手動で後から解決し、
+    // 応答の到着順が逆転する状況を再現している。
     let resolveStale: (value: DaemonWeixinAccountStatus) => void = () =>
       undefined;
     const stale = new Promise<DaemonWeixinAccountStatus>((resolve) => {
@@ -320,9 +335,9 @@ describe('WeixinLoginPanel', () => {
     });
     const status = vi
       .fn()
-      .mockResolvedValueOnce(LOGGED_IN) // mount
-      .mockReturnValueOnce(stale) // the ready-triggered refresh, held open
-      .mockResolvedValue(LOGGED_OUT); // the logout's own refresh
+      .mockResolvedValueOnce(LOGGED_IN) // mount （マウント時）
+      .mockReturnValueOnce(stale) // the ready-triggered refresh, held open （ready が発行する再取得。解決を保留したまま）
+      .mockResolvedValue(LOGGED_OUT); // the logout's own refresh （ログアウト自身の再取得）
     await renderPanel({
       status,
       poll: vi.fn().mockResolvedValue({ id: 'flow-1', status: 'ready' }),
@@ -341,6 +356,7 @@ describe('WeixinLoginPanel', () => {
     expect(container.textContent).toContain('Not logged in');
 
     // The superseded read lands last. It must not resurrect the account.
+    // 置き換えられた古い読み取りが最後に届く。それでアカウントを復活させてはならない。
     await act(async () => {
       resolveStale(LOGGED_IN);
       await Promise.resolve();
@@ -354,6 +370,8 @@ describe('WeixinLoginPanel', () => {
   it('keeps Log out available when a relogin fails', async () => {
     // The credential is still installed, so the one control that can revoke
     // it must survive a relogin that ends in error.
+    // 資格情報はまだインストールされたままなので、それを取り消せる唯一の操作（ログアウト）は、
+    // エラーで終わった再ログインの後も残っていなければならない。
     const revoke = vi.fn().mockResolvedValue(undefined);
     await renderPanel({
       status: vi.fn().mockResolvedValue(LOGGED_IN),
@@ -371,6 +389,7 @@ describe('WeixinLoginPanel', () => {
     expect(container.textContent).toContain('Logged in');
     expect(buttonByText('Refresh QR code')).toBeDefined();
     // Exactly one retry action in this state.
+    // この状態での再試行ボタンはちょうど 1 つ。
     expect(buttonByText('Log in again')).toBeUndefined();
     const logout = buttonByText('Log out');
     expect(logout).toBeDefined();
@@ -380,6 +399,8 @@ describe('WeixinLoginPanel', () => {
     expect(revoke).toHaveBeenCalledOnce();
   });
 
+  // 【補足】ポーリングの一時的なエラーを表示した後、デーモンがフロー消失（undefined）を返したら
+  // エラー表示を消してアカウント表示に戻ること。
   it('clears a poll error once the daemon reports the flow gone', async () => {
     const poll = vi
       .fn()
@@ -402,6 +423,7 @@ describe('WeixinLoginPanel', () => {
     expect(container.textContent).not.toContain('Failed to fetch');
   });
 
+  // 【補足】ログアウト後の状態再取得が失敗しても、「Logged in」やユーザー ID を残さず、エラーを表示すること。
   it('does not keep showing Logged in when the post-logout read fails', async () => {
     const status = vi
       .fn()
@@ -422,6 +444,10 @@ describe('WeixinLoginPanel', () => {
     // The copy tells the operator to fix the directory and retry, so the
     // action has to exist. The flow is terminal and occupies no slot, so a
     // retry cannot displace anything.
+    // 文言はオペレーターに「ディレクトリを直して再試行せよ」と伝えるので、その操作が存在しなければならない。
+    // フローは終了済みで枠を占有していないため、再試行が何かを押しのけることはない。
+    // 【補足】credentials_error = デーモンが資格情報ファイルを保存できなかったエラー。QR の再生成ではなく
+    // ログインのやり直しボタンを出すことを検証する。
     const { start } = await renderPanel({
       poll: vi.fn().mockResolvedValue({
         id: 'flow-1',
@@ -451,6 +477,9 @@ describe('WeixinLoginPanel', () => {
     // After an expiry the daemon publishes a live view with neither QR field.
     // A scan prompt there names something that is not on screen, and the
     // action row must not be empty while it is up.
+    // 期限切れの後、デーモンは QR フィールドをどちらも持たない有効なビューを公開する。そこで「スキャンして」と
+    // 促すと画面に無いものを指すことになり、またその間の操作ボタン行が空であってはならない。
+    // 【補足】この「再発行（re-mint）中」の状態では「Preparing a new QR code」と Refresh ボタンを出す。
     await renderPanel({
       poll: vi.fn().mockResolvedValue({ id: 'flow-1', status: 'waiting' }),
     });
@@ -469,6 +498,8 @@ describe('WeixinLoginPanel', () => {
     expect(buttonByText('Refresh QR code')).toBeDefined();
   });
 
+  // 【補足】再発行中に Refresh を押したら、置き換えられる古いフロー（flow-1）をキャンセルすること
+  // （デーモンのフロー枠を無駄に占有しないため）。
   it('drops the flow it replaces when retrying from the re-mint window', async () => {
     const { cancel } = await renderPanel({
       start: vi
@@ -494,6 +525,8 @@ describe('WeixinLoginPanel', () => {
   it('keeps the account visible when the revoke itself fails', async () => {
     // The credential is still installed server-side, so the optimistic
     // logged-out paint must stay after the await, not move above it.
+    // サーバー側では資格情報がまだインストールされたままなので、楽観的な「ログアウト済み」表示は await の
+    // 後に置かなければならず、その前に移してはならない。
     await renderPanel({
       status: vi.fn().mockResolvedValue(LOGGED_IN),
       revoke: vi.fn().mockRejectedValue(new Error('revoke unavailable')),

@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ACP（Agent Client Protocol）クライアント（Zed などの IDE/エディタ）へ返す
+// エラーメッセージを整形する小さなユーティリティ。
+// acpServer.ts（JSON-RPC の RequestError(500, ...) 生成時）と acpSessionHost.ts（プロンプト処理失敗時）から呼ばれる。
+// `getErrorMessage as getCoreErrorMessage` は import 時の別名付け（同名関数との衝突回避・意味の明確化）。
 import { getErrorMessage as getCoreErrorMessage } from '@qwen-code/core';
 
 /**
@@ -20,6 +24,11 @@ export function getAcpErrorMessage(error: unknown): string {
   return extractRecursiveMessage(coreMessage);
 }
 
+// 【補足】文字列が JSON っぽければパースし、error.message / [0].error.message / message の順に
+// 内側のメッセージを取り出して再帰する。例:
+//   '{"error":{"message":"{\"error\":{\"message\":\"Quota exceeded\"}}"}}' → 'Quota exceeded'
+// 停止条件: JSON でない、パース失敗、取り出したメッセージが文字列でない、または入力と同一（無限再帰の防止）。
+// `parsed?.error?.message` のオプショナルチェーン（?.）は途中が null/undefined なら例外を投げずに undefined を返す。
 function extractRecursiveMessage(input: string): string {
   const trimmed = input.trim();
 

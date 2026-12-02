@@ -11,6 +11,13 @@ import type {
 } from '@qwen-code/core';
 import type { SlashCommand } from '../ui/commands/types.js';
 
+// 【補足】このファイルの役割: アプリプラグイン（AppPlugin）とその提供物の型定義。
+// core の BuiltinPlugin（スキル・フック・エージェント・ツール等を提供する組み込みプラグイン）を
+// 継承し、CLI 固有の拡張点（ルートオプション、スラッシュコマンド、端末コマンド、
+// 次アクション提案プロンプト）を追加する。メソッド名の後ろの `?` は「実装しなくてよい」
+// 任意メソッドを表す（Java の default メソッドとは違い、呼び出し側で `?.()` を使って存在確認する）。
+// 利用箇所: app-plugins/registry.ts、app-plugins/commands.ts、framework/*AppFramework.ts。
+
 /**
  * Trusted product plugin owned by AppFramework across application entry modes.
  * Application contributions extend the Core lifecycle on the same instance.
@@ -69,6 +76,16 @@ export interface BuiltinRootOptionContribution {
    * 参数非法时抛错；返回 false 时仅让出当前动作，其他动作仍须校验。
    * 返回 true、不返回值或省略 validate 时，当前动作参与选择。
    * 不初始化插件或创建会话，不修改运行状态。
+   *
+   * 日本語
+   * このアクション用の引数が明示的に指定されたとき、ルートコマンドの解析完了後に呼ばれる。
+   * サブコマンドに一致した場合は呼ばれない。
+   * 一覧表示・削除・プラグインのアクションを選ぶ前に検査し、action が実行されない場合の検査漏れを防ぐ。
+   * options はパーサーの値を保ち、環境由来の既定値を補ったもので、位置引数から生成したプロンプトは含まない。
+   * 共通引数を整理した後の設定は action に渡し、派生値をユーザーの元の入力として検査しないようにする。
+   * 引数が不正なら例外を投げる。false を返すと現在のアクションだけを辞退し、他のアクションは引き続き検査される。
+   * true を返す・何も返さない・validate を省略した場合、現在のアクションは選択の候補になる。
+   * プラグインの初期化やセッション作成は行わず、実行状態も変更しない。
    */
   readonly validate?: (
     options: Readonly<Record<string, unknown>>,
@@ -91,6 +108,9 @@ export interface AppPromptSuggestionContribution {
 
 /** Result returned to the CLI terminal adapter. */
 // CLI の端末アダプターに返す結果。
+// 【補足】ユニオン型（`A | B`）: 文字列だけ返せば stdout に出して終了コード 0、
+// オブジェクトなら標準出力・標準エラー・ヘルプ表示・終了コードを個別に指定できる。
+// app-plugins/commands.ts の runTerminalCommand() / writeTerminalResult() が解釈する。
 export type AppTerminalCommandResult =
   | string
   | {
@@ -101,6 +121,7 @@ export type AppTerminalCommandResult =
     };
 
 /** 产品提供的命令及其启动方式，静态声明和动态解析共用。 */
+// 製品が提供するコマンドとその起動方法。静的な宣言と動的な解決の両方で共通に使う。
 export interface AppTerminalCommandContribution {
   readonly command: CommandUnknownOpts;
   readonly hidden?: boolean;
@@ -109,6 +130,10 @@ export interface AppTerminalCommandContribution {
   readonly startup?: 'local';
 }
 
+// 【補足】resolveTerminalCommands() に渡す文脈。rawArgv は生のコマンドライン引数、
+// reservedCommandNames は既に使用中のコマンド名・別名、explicitHeadless は
+// 非対話（headless）モードが明示されたか、valueOptionFlags は値を取るオプションのフラグ一覧
+// （rawArgv からサブコマンド名を探すとき、オプションの値を誤ってコマンド名と見なさないため）。
 export interface AppTerminalCommandResolutionContext {
   readonly rawArgv: readonly string[];
   readonly reservedCommandNames: ReadonlySet<string>;

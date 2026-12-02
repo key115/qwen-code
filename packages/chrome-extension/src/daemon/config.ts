@@ -17,7 +17,7 @@
 // `qwen serve` デーモンと直接通信する。ループバック（127.0.0.1 等）への bind は認証不要なので
 // `token` は省略可能で、両フィールドとも `chrome.storage.local` で上書きできる。
 // 主な呼び出し元: packages/chrome-extension/src/background/service-worker.ts の
-// connectDaemon() / ensureDaemonReachable() / キープアライブ用アラームハンドラ。
+// connect() / start() / キープアライブ用アラーム（chrome.alarms.onAlarm）のリスナー。
 
 // 【補足】TypeScript の interface は Java の interface と違い、実行時には存在しない
 // 「オブジェクトの形」の型定義。`token?:` の `?` は省略可能（undefined になりうる）プロパティを表す。

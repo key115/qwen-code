@@ -151,22 +151,37 @@ export function isPageOriginDaemon(baseUrl: string | undefined): boolean {
   }
 }
 
+// 【補足】トークンのメモリ内キャッシュ。キーは daemonTokenStorageKey() の結果
+// （ページ自身のオリジンなら 'qwen-daemon-token'、別オリジンなら 'qwen-daemon-token:<origin>'）。
+// Java でいう static なモジュールスコープの Map で、ページを再読み込みすると消える。
 const cachedDaemonTokens = new Map<string, string>();
+// 【補足】ブラウザ拡張（親フレーム）から postMessage で送られる認証メッセージの type 値。
 const DAEMON_AUTH_MESSAGE_TYPE = 'qwen-daemon-auth';
 const DEFAULT_TOKEN_MESSAGE_TIMEOUT_MS = 2500;
 const DAEMON_TOKEN_STORAGE_KEY = 'qwen-daemon-token';
 
+// 【補足】daemon のオリジンごとにトークン保存キーを分ける。これにより複数 daemon の
+// トークンが混ざらない（別オリジンのトークンをページ自身の daemon に送ってしまう事故を防ぐ）。
 function daemonTokenStorageKey(baseUrl?: string): string {
   // Total by contract: callers include the boot path, and the module must
   // degrade rather than throw. An opaque-origin document (file://, srcdoc,
   // about:blank) has origin 'null' and window.location.href is not a usable
   // base; a window-less caller has no location at all. Both fall back to the
   // single (page-origin) key, which is the pre-persistence behavior.
+  //
+  // 日本語
+  // 契約上「全域関数（total）」であり例外を投げない: 呼び出し元には起動処理も含まれるので、
+  // このモジュールは例外ではなく縮退で対処しなければならない。不透明オリジン（opaque origin）の
+  // ドキュメント（file://、srcdoc、about:blank）はオリジンが 'null' で、window.location.href は
+  // 基準 URL として使えない。window の無い呼び出し元にはそもそも location が無い。どちらも単一の
+  // （ページオリジン用の）キーにフォールバックする。これは永続化導入前と同じ挙動。
   if (typeof window === 'undefined') return DAEMON_TOKEN_STORAGE_KEY;
   try {
     const pageOrigin = new URL(window.location.href).origin;
     // baseUrl / getDaemonBaseUrl() are absolute origins by construction (see
     // getAllowedDaemonOrigin), so no base argument is needed here.
+    // 日本語: baseUrl / getDaemonBaseUrl() は構築上必ず絶対オリジン（getAllowedDaemonOrigin を参照）
+    // なので、ここで基準 URL 引数は不要。
     const daemonOrigin = new URL(baseUrl || getDaemonBaseUrl() || pageOrigin)
       .origin;
     return daemonOrigin === pageOrigin
@@ -180,6 +195,10 @@ function daemonTokenStorageKey(baseUrl?: string): string {
 // sessionStorage access can throw (privacy modes, storage-disabled
 // embeds); the token flow must degrade to the pre-persistence behavior
 // rather than break page load.
+//
+// 日本語
+// sessionStorage へのアクセスは例外を投げることがある（プライバシーモード、ストレージが無効な
+// 埋め込みなど）。トークン処理はページ読み込みを壊すのではなく、永続化導入前の挙動へ縮退すべき。
 function readStoredDaemonToken(key: string): string | undefined {
   try {
     return window.sessionStorage.getItem(key) || undefined;
@@ -188,6 +207,9 @@ function readStoredDaemonToken(key: string): string | undefined {
   }
 }
 
+// 【補足】トークンをメモリキャッシュと sessionStorage の両方に保存する。空文字を渡すと削除
+// （ログアウト・トークン無効化に相当）。呼び出し元: client/config/pairing.ts の
+// exchangePairingCode()、本ファイルの navigateToDaemon() / getDaemonToken() など。
 export function persistDaemonToken(token: string, baseUrl?: string): void {
   const key = daemonTokenStorageKey(baseUrl);
   if (!token) {
@@ -196,6 +218,7 @@ export function persistDaemonToken(token: string, baseUrl?: string): void {
       window.sessionStorage.removeItem(key);
     } catch {
       // Storage unavailable; the in-memory copy is already cleared.
+      // 日本語: ストレージが使えない。メモリ内のコピーはすでに消去済み。
     }
     return;
   }
@@ -205,6 +228,8 @@ export function persistDaemonToken(token: string, baseUrl?: string): void {
   } catch {
     // Storage unavailable — the token still works for this load via the
     // in-memory cache; a refresh will lose it, matching the old behavior.
+    // 日本語: ストレージが使えない — この読み込みの間はメモリキャッシュ経由でトークンは
+    // 有効だが、再読み込みすると失われる（以前の挙動と同じ）。
   }
 }
 
@@ -216,6 +241,14 @@ export function persistDaemonToken(token: string, baseUrl?: string): void {
  * `getDaemonToken()` (which caches and persists the result) and
  * `hasReloadSurvivableDaemonToken()` (which must not touch the cache), so the
  * accepted spellings can never drift apart.
+ *
+ * 日本語
+ * URL 上のトークン表記を解析する唯一の場所: `#token=`（推奨 — クエリパラメータと違いフラグメントは
+ * サーバーに送信されないので、アクセスログや Referer ヘッダーに残らない。`qwen serve --open` が
+ * 使うのはこちら）を優先し、`?token=` はレガシーなフォールバック（開発用ランチャーや手で組み立てた
+ * URL 向け）。`getDaemonToken()`（結果をキャッシュ・永続化する）と
+ * `hasReloadSurvivableDaemonToken()`（キャッシュに触れてはならない）の両方が共有するので、
+ * 受け付ける表記が両者で食い違うことはない。
  */
 function readTokenFromLocation(): string | undefined {
   if (typeof window === 'undefined') return undefined;
@@ -236,6 +269,13 @@ function readTokenFromLocation(): string | undefined {
  * this module's memory (URL stripped at boot, persist threw), a reload
  * strands the shell unauthenticated. Must not consult `getDaemonToken()`:
  * its in-memory cache always reports a token after boot.
+ *
+ * 日本語
+ * このページを新たに読み込み直しても認証できるかどうか: URL 内のトークン、またはタブ単位で永続化
+ * されたコピーは再読み込み後も残る。ページを再読み込みする「再試行」系の UI は、まずこれを確認
+ * しなければならない — トークンがこのモジュールのメモリにしか無い場合（起動時に URL から除去済みで、
+ * 永続化が例外で失敗した場合）、再読み込みするとシェルは未認証のまま取り残される。
+ * `getDaemonToken()` を参照してはならない: そのメモリキャッシュは起動後なら常にトークンありと答えるため。
  */
 export function hasReloadSurvivableDaemonToken(): boolean {
   if (typeof window === 'undefined') return false;
@@ -245,6 +285,9 @@ export function hasReloadSurvivableDaemonToken(): boolean {
   );
 }
 
+// 【補足】指定 daemon（省略時は現在の接続先）のトークンを取得する。探索順は
+// 1. メモリキャッシュ → 2. URL（`#token=` / `?token=`。現在の接続先のキーと一致する場合のみ）
+// → 3. sessionStorage。URL のトークンは別オリジン用のキーには流用しない（他 daemon への漏洩防止）。
 export function getDaemonToken(baseUrl?: string): string | undefined {
   if (typeof window === 'undefined') {
     return undefined;
@@ -258,11 +301,18 @@ export function getDaemonToken(baseUrl?: string): string | undefined {
     // Persist per-tab so the token survives navigations that do not carry it.
     // sessionStorage (not localStorage) keeps the token scoped to this tab and
     // cleared when the tab closes.
+    //
+    // 日本語
+    // トークンを運ばないページ遷移の後でも残るよう、タブ単位で永続化する。
+    // localStorage ではなく sessionStorage を使うことで、トークンはこのタブに閉じ、
+    // タブを閉じると消える。
     persistDaemonToken(fromUrl, baseUrl);
     return fromUrl;
   }
   // Refresh path: the URL was already cleaned on the first load — fall
   // back to the per-tab persisted copy.
+  // 日本語: 再読み込み時の経路: URL は初回読み込み時にすでに掃除されている — タブ単位で
+  // 永続化したコピーにフォールバックする。
   const stored = readStoredDaemonToken(key);
   if (stored) cachedDaemonTokens.set(key, stored);
   return stored;

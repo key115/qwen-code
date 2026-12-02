@@ -357,12 +357,20 @@ describe('the a1 exec layer', () => {
   // The seam substitutes the a1 SPAWN (not the parsers), pinning the error
   // contract — parsed shape over exit code, ENOENT mapping, version floor —
   // without vi.mock('node:child_process').
+  // 差し替え口が置き換えるのは a1 の起動（SPAWN）であってパーサーではない。これにより
+  // vi.mock('node:child_process') を使わずに、エラー契約（終了コードより解析結果の形を優先する、
+  // ENOENT の写像、バージョン下限）を固定（pin）する。
+  // 【補足】setA1ExecForTest() を引数なしで呼ぶと本物の exec に戻り、「バージョン確認済み」フラグも
+  // リセットされる。テスト間で状態が漏れないよう afterEach で毎回戻す。
   afterEach(() => {
     setA1ExecForTest();
   });
 
+  // 【補足】下限を十分に満たすバージョン出力。各テストの偽 exec は `--version` 引数ならこれを返す。
   const HEALTHY_VERSION = { stdout: 'a1 version 9.9.9' };
 
+  // 【補足】a1 は終了コード 0 でも、stdout に schemaVersion 'a1.error/v1' のエラーオブジェクトを返すことがある。
+  // その場合も成功扱いせず、message を持つ AoneCommandError にする。
   it('treats an exit-0 a1.error/v1 body as a command error', async () => {
     setA1ExecForTest(async (args) =>
       args.includes('--version')
@@ -380,6 +388,8 @@ describe('the a1 exec layer', () => {
     await expect(attempt).rejects.toThrow('repo not found');
   });
 
+  // 【補足】終了コード 1 で exec が reject した場合でも、エラーに付いた stdout の構造化エラーを読み、
+  // 汎用の「exited with code 1」ではなく具体的な原因メッセージを伝える。
   it('reads the structured cause off an exit-1 stdout', async () => {
     setA1ExecForTest(async (args) => {
       if (args.includes('--version')) return HEALTHY_VERSION;
@@ -396,6 +406,7 @@ describe('the a1 exec layer', () => {
     ).rejects.toThrow('structured cause');
   });
 
+  // 【補足】未ログイン時にログインページの HTML が返るなど、JSON でない出力はコマンドエラーとして扱う。
   it('refuses non-JSON stdout as a command error', async () => {
     setA1ExecForTest(async (args) =>
       args.includes('--version')
@@ -408,6 +419,8 @@ describe('the a1 exec layer', () => {
     );
   });
 
+  // 【補足】a1 が未インストール（spawn が ENOENT）なら、バージョン確認の段階で AoneCliUnavailableError。
+  // 次のテストは、バージョン確認は通ったが実際の読み取り時に ENOENT になった場合も同じ扱いになることを確認する。
   it('maps a missing a1 binary onto the unavailable error', async () => {
     setA1ExecForTest(async () => {
       throw Object.assign(new Error('spawn a1 ENOENT'), { code: 'ENOENT' });
@@ -429,6 +442,8 @@ describe('the a1 exec layer', () => {
     );
   });
 
+  // 【補足】a1 のバージョンが下限（A1_MIN_VERSION）未満なら、mr list を一度も実行せずに
+  // AoneCliUnavailableError で止まる（exec の呼び出しが `--version` の 1 回だけであることで確認）。
   it('rejects a below-floor a1 before any mr read', async () => {
     const calls: string[][] = [];
     setA1ExecForTest(async (args) => {
@@ -450,6 +465,10 @@ describe('the a1 exec layer', () => {
     // without a daemon restart). Swapping `assertA1Version` below the
     // `a1AvailabilityVerified = true` assignment would make the second read
     // skip the probe and resolve [] — this must stay red for that mutant.
+    // 下限未満という判定結果はメモ化してはならない: 読み取りのたびに再プローブし、対処方法を示す
+    // 下限エラーを出し続ける（そしてアップグレードがデーモン再起動なしで反映される）。
+    // もし `assertA1Version` を `a1AvailabilityVerified = true` の代入より後ろへ移すと、2 回目の読み取りは
+    // プローブを飛ばして [] で解決してしまう — そのような変異（mutant）に対してこのテストは失敗し続けねばならない。
     let probes = 0;
     setA1ExecForTest(async (args) => {
       if (args.includes('--version')) {
@@ -472,6 +491,9 @@ describe('the a1 exec layer', () => {
     // The refresh sweep's first a1 call of a daemon's lifetime is a VIEW
     // (no list call at all), so the floor must guard view as well — else a
     // downgraded a1 fails obscurely with no "upgrade" remedy named.
+    // 更新スイープ（session-pr-refresh）がデーモンの生存期間で最初に行う a1 呼び出しは VIEW である
+    // （list はまったく呼ばれない）。よって下限チェックは view も守らねばならない — さもないと、
+    // ダウングレードされた a1 が「アップグレードせよ」という対処法を示さないまま分かりにくく失敗する。
     const calls: string[][] = [];
     setA1ExecForTest(async (args) => {
       calls.push([...args]);
@@ -493,6 +515,8 @@ describe('the a1 exec layer', () => {
     expect(calls).toEqual([['--version']]);
   });
 
+  // 【補足】バージョン確認自体が失敗（タイムアウト等）した場合はフェイルオープン（読み取りは続行）だが、
+  // 「確認済み」とは記録しない。次回は再プローブし、今度は下限未満が判明してエラーになる。
   it('re-probes the version after a failed probe instead of memoizing it', async () => {
     let probes = 0;
     setA1ExecForTest(async (args) => {
@@ -509,16 +533,20 @@ describe('the a1 exec layer', () => {
     });
 
     // First read: the probe fails and the read fails open.
+    // 1 回目の読み取り: プローブは失敗し、読み取りはフェイルオープン（エラーにせず続行）する。
     await expect(
       listAoneMergeRequests('g/p', { state: 'opened', pages: 1 }),
     ).resolves.toEqual([]);
     // Second read: the re-probe succeeds and the below-floor version rules.
+    // 2 回目の読み取り: 再プローブが成功し、下限未満のバージョンであることが判定に効く。
     await expect(
       listAoneMergeRequests('g/p', { state: 'opened', pages: 1 }),
     ).rejects.toThrow(AoneCliUnavailableError);
     expect(probes).toBe(2);
   });
 
+  // 【補足】pages: 3 を指定しても、1 ページ目の件数がサーバー固定のページサイズ（20）未満なら
+  // それが最終ページなので、以降のページは取りに行かない（無駄な a1 起動を避ける）。
   it('stops paging at a short page', async () => {
     const listCalls: string[][] = [];
     setA1ExecForTest(async (args) => {
@@ -542,9 +570,12 @@ describe('the a1 exec layer', () => {
       { number: 2, headRefName: 'b-2', state: 'open' },
     ]);
     // 2 entries < the server-fixed page size of 20: no further page.
+    // 2 件 < サーバー固定のページサイズ 20 なので、次のページは無い。
     expect(listCalls).toHaveLength(1);
   });
 
+  // 【補足】a1 に渡す引数列（argv）を完全一致で固定する。a1 側の CLI 仕様と食い違うと実運用で
+  // 失敗するため、引数の順序・綴りの変更を検知する目的。次のテストは view 側の argv と解析結果を確認する。
   it('pins the list argv for a merged-state page', async () => {
     const listCalls: string[][] = [];
     setA1ExecForTest(async (args) => {
@@ -612,6 +643,9 @@ describe('the a1 exec layer', () => {
     ]);
   });
 
+  // 【補足】すべての a1 起動にタイムアウト（と出力サイズ上限 maxBuffer）が付くこと。
+  // デーモンのイベントループ上で外部コマンドが無期限にぶら下がる・巨大出力でメモリを食うのを防ぐ。
+  // `--version` は短いタイムアウトのみ、list は A1_TIMEOUT_MS と A1_MAX_BUFFER。
   it('passes the bounded exec options to every a1 spawn', async () => {
     const seen: Array<{ args: readonly string[]; options: unknown }> = [];
     setA1ExecForTest(async (args, options) => {

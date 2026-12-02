@@ -13,6 +13,18 @@ import {
 } from '@qwen-code/core';
 import type { Part } from '@google/genai';
 
+// 【補足】このファイルの役割: Gemini SDK 形式の Part 配列（@google/genai。CLI 内部のメッセージ表現）を、
+// Core のモデル入力用コンテンツブロック（ModelInputContentBlock: text / image）に変換する。
+// acpSessionHost.ts / acpPromptContent.ts で、ACP クライアントから届いたプロンプトをモデルへ送る形に整える際に使われる。
+
+// 【補足】変換規則:
+//   1. text を持つ Part → text ブロック
+//   2. inlineData（base64 のバイナリ）を持つ Part:
+//      - モデルが対応する画像形式 → image ブロック（MIME タイプは正規化）
+//      - 非対応の画像形式 → 「非対応画像」のプレースホルダー文字列（text ブロック）
+//      - 画像以外のバイナリ → 警告文の text ブロック（モデルに「表現できなかった」ことを伝える）
+//   3. それ以外の Part（functionCall 等）は無視して捨てる
+// `??` は左辺が null/undefined のときだけ右辺を使う演算子（Null 合体演算子。`||` と違い空文字は置き換えない）。
 export function partsToContentBlocks(parts: Part[]): ModelInputContentBlock[] {
   const contentBlocks: ModelInputContentBlock[] = [];
 

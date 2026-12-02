@@ -1086,12 +1086,16 @@ describe('fetch-pr report assembly', () => {
     );
     // The fetch itself exits 0 (tag shape), but no `origin/v1.0` tracking
     // ref exists afterwards.
+    // fetch 自体は終了コード 0（タグの形）だが、その後 `origin/v1.0` の追跡 ref は存在しない。
     producerMocks.gitOpt.mockImplementation((...args: string[]) =>
       args[0] === 'fetch' ? '' : null,
     );
     producerMocks.refExists.mockReturnValue(false);
     // Drive the seam the way the real resolveMergeBase does: the probe the
     // command passes must report the fetch as FAILED for the tag shape.
+    // 本物の resolveMergeBase と同じように継ぎ目（seam）を動かす: コマンドが渡すプローブは、
+    // タグの形の fetch を「失敗」と報告しなければならない。
+    // 【補足】args[3] は fetch-pr.ts が resolveMergeBase に渡すプローブオブジェクト（fetch 関数を持つ）。
     producerMocks.resolveMergeBase.mockImplementation((...args: unknown[]) => {
       const probe = args[3] as { fetch: (r: string, b: string) => boolean };
       const ok = probe.fetch('origin', 'v1.0');
@@ -1108,6 +1112,13 @@ describe('fetch-pr report assembly', () => {
     // carrying it auto-carries it into refs/tags/ at plain clone time. The
     // probe must check `refs/remotes/origin/<ref>` so the shadow cannot
     // satisfy it and silently move the base.
+    //
+    // 日本語
+    // ローカルに文字どおり `origin/v1.0` という名前のタグやブランチ（スラッシュを含む ref 名は正当）があると、
+    // 追跡 ref が無くても修飾なしの refExists を満たしてしまう。しかもそのようなタグはサーバーが制御できる:
+    // それを持つリモートからは、通常の clone 時に refs/tags/ へ自動的に持ち込まれる。
+    // プローブは `refs/remotes/origin/<ref>` を確認し、この偽物（shadow）で条件が満たされて
+    // base が黙って変わることを防がなければならない。
     producerMocks.gh.mockReturnValue(
       JSON.stringify({
         headRefName: 'feat/x',
@@ -1143,6 +1154,12 @@ describe('fetch-pr report assembly', () => {
     // state passing the freshness guard it never refreshed. The probe fetch
     // must name the branch source and the qualified tracking-ref
     // destination explicitly.
+    //
+    // 日本語
+    // タグ名と同じ名前でもある base を素の名前で fetch すると、git の推測（dwim）でタグの方が選ばれる:
+    // 終了コード 0、FETCH_HEAD のみ更新、追跡 ref は手つかず。つまり一度も更新していない鮮度チェックを
+    // 古い base のまま通過してしまう。プローブの fetch は、取得元のブランチと完全修飾の追跡 ref の
+    // 宛先を明示しなければならない（期待値: `+refs/heads/v1.0:refs/remotes/origin/v1.0`）。
     producerMocks.gh.mockReturnValue(
       JSON.stringify({
         headRefName: 'feat/x',
@@ -1178,6 +1195,8 @@ describe('fetch-pr report assembly', () => {
   it('refuses a non-positive pr_number before any side effect', async () => {
     // `/^\d+$/` once admitted '0'; the guard promises a POSITIVE integer
     // and must reject before detection, auth, and the worktree lease.
+    // かつて `/^\d+$/` は '0' を受け入れていた。ガードは「正の整数」を約束しており、
+    // 検出・認証・ワークツリーのリースより前に拒否しなければならない。
     await expect(reportFor({ pr_number: '0' })).rejects.toThrow(
       /pr_number must be a positive integer, got "0"/,
     );
@@ -1190,6 +1209,15 @@ describe('fetch-pr report assembly', () => {
     // it into a real diff instead: a resolvable merge base and a raw diff
     // buffer. A handler that forgot the deadline read — or the capture-time
     // tier call — would keep every budget unit test green and this one red.
+    //
+    // 日本語
+    // plan-diff と capture-local はそれぞれのハンドラでこの配線を固定しているが、fetch-pr 側には
+    // 検証がなかった。このテスト環境は最も軽い経路（merge base なし → 差分なし）へ誘導するからである。
+    // そこで 2 つのモック（解決可能な merge base と、生の差分バッファ）を上書きし、本物の差分へ誘導する。
+    // 締め切りの読み取りや、取得時の段階（tier）判定呼び出しを忘れたハンドラは、予算関連の単体テストを
+    // すべて緑のままにしつつ、このテストだけを赤にする。
+    // 【補足】huge（巨大）段階の差分では、時計（明示的な締め切り）が無ければ逆監査（reverse audit）ラウンドは 5、
+    // 締め切りがあれば 3 に減ることを検証する。
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: 'beef0000',
       baseFetchFailed: false,
@@ -1208,6 +1236,8 @@ describe('fetch-pr report assembly', () => {
 
       // The default wall rides along, and is why the tier still reads 5: a
       // default is not an explicit clock.
+      // 既定の締め切り時間（wall）も一緒に記録される。それでも段階が 5 のままなのは、
+      // 既定値は明示的な時計ではないからである。
       expect(noClock.deadlineSeconds).toBe(DEFAULT_DEADLINE_SECONDS.huge);
       expect(noClock.deadlineSource).toBe('default');
 
@@ -1231,6 +1261,9 @@ describe('fetch-pr report assembly', () => {
     // Isolate the reserve / compose-floor overrides too: the shell-priced
     // leg reads them from the ambient environment, and this repository's
     // own review job exports a reserve.
+    // 予備時間（reserve）/ 最終組み立て下限（compose floor）の上書きも隔離する。シェルで価格付けされる
+    // 判定（shell-priced leg）はそれらを周囲の環境変数から読み、このリポジトリ自身のレビュージョブは
+    // reserve を export しているからである。
     const before = process.env[DEADLINE_ENV];
     const beforeReserve = process.env[RESERVE_ENV];
     const beforeFloor = process.env[COMPOSE_FLOOR_ENV];
@@ -1243,6 +1276,7 @@ describe('fetch-pr report assembly', () => {
       expect(flagged.deadlineSeconds).toBe(7200);
       expect(flagged.deadlineSource).toBe('flag');
       // The flag is an explicit clock: it flips the huge tier like the env.
+      // フラグは明示的な時計: 環境変数と同様に huge 段階を切り替える（120 分 → 7200 秒）。
       expect(flagged.budget.reverseAuditRounds).toBe(3);
 
       producerMocks.writeFileSync.mockClear();
@@ -1265,6 +1299,8 @@ describe('fetch-pr report assembly', () => {
     );
     // All three legs the production comment names: detection/auth (gh),
     // git, and the worktree lease — the destructive one (#9205).
+    // 本番側のコメントが挙げる 3 つすべて: 検出/認証（gh）、git、そして破壊的な操作である
+    // ワークツリーのリース（#9205）。
     expect(producerMocks.gh).not.toHaveBeenCalled();
     expect(producerMocks.git).not.toHaveBeenCalled();
     expect(vi.mocked(createReviewWorktreeLease)).not.toHaveBeenCalled();
@@ -1277,6 +1313,13 @@ describe('fetch-pr report assembly', () => {
     // The shell bar is skipped under an env epoch, and this repository's
     // own review job exports one — isolate it, or the case passes vacuously
     // there and fails here.
+    //
+    // 日本語
+    // シェルで価格付けされる下限は、同じ早期チェックの後半である: 環境変数に依存しない規則では
+    // 受け入れられる時間（120 > 90）でも、このシェルの reserve 上書きで届かなくなるなら、ここで失敗しなければ
+    // ならない。検出・認証・リース・fetch が済んだ後の plan 書き込み時点で失敗してはいけない。
+    // シェルの下限は環境変数のエポック（DEADLINE_ENV）があるとスキップされ、このリポジトリ自身の
+    // レビュージョブはそれを export している。隔離しないと、あちらでは空疎に通り、こちらでは失敗する。
     const before = process.env[RESERVE_ENV];
     const beforeEpoch = process.env[DEADLINE_ENV];
     try {
@@ -1299,6 +1342,13 @@ describe('fetch-pr report assembly', () => {
   // The lease is also a lock (#9205): a concurrent same-PR fetch-pr used to
   // stale-clean the holder's worktree before failing on, destroying it. The
   // refusal must precede every destructive step, including the lease write.
+  // リースはロックでもある（#9205）: 同じ PR に対して並行して走った fetch-pr が、失敗する前に保持者の
+  // ワークツリーを「古いもの」として掃除し、破壊していた。拒否はリースの書き込みを含む
+  // すべての破壊的な手順より前に行わなければならない。
+  // 【注意: 実装との差異】このコメントはリースロックについてのものだが、直後にあるのは prebuild の
+  // describe で、リースロックのテストはその後ろの describe('lease lock') にある（配置のずれ）。
+  // 【補足】prebuild の describe: QWEN_REVIEW_PREBUILD=1 のとき、plan を書いた後にワークツリーで
+  // 依存のインストールとビルドを先に済ませ（prebuildWorktree）、結果を plan の dependencies に記録する配線を検証する。
   describe('prebuild (issue #10108)', () => {
     const OUT = '/tmp/fetch-report.json';
     const DEPS = {
@@ -1317,6 +1367,8 @@ describe('fetch-pr report assembly', () => {
       // Same reason as the defaults above: clearAllMocks keeps a
       // mockReturnValue the skip test below sets, so re-assert the
       // covered default every test starts from.
+      // 上の既定値と同じ理由: clearAllMocks は下のスキップテストが設定する mockReturnValue を残すので、
+      // すべてのテストの出発点である「カバーあり」の既定値を設定し直す。
       producerMocks.prebuildCovered.mockReturnValue(true);
     });
 
@@ -1328,7 +1380,7 @@ describe('fetch-pr report assembly', () => {
       }
     });
 
-    /** Every write of the plan, in order, parsed. */
+    /** Every write of the plan, in order, parsed. （plan へのすべての書き込みを順番どおりに解析したもの） */
     function planWrites(): Array<Record<string, unknown>> {
       return producerMocks.writeFileSync.mock.calls
         .filter(([path]: unknown[]) => path === OUT)
@@ -1340,6 +1392,8 @@ describe('fetch-pr report assembly', () => {
       expect(report.dependencies).toEqual(DEPS);
       // Agent 7's build-test reads the plan this command wrote, builds in
       // the worktree this command created, and writes beside the plan.
+      // Agent 7 の build-test はこのコマンドが書いた plan を読み、このコマンドが作ったワークツリーで
+      // ビルドし、plan の隣に結果を書く。
       expect(producerMocks.prebuildWorktree).toHaveBeenCalledTimes(1);
       expect(producerMocks.prebuildWorktree).toHaveBeenCalledWith({
         plan: OUT,

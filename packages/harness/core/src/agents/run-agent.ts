@@ -603,6 +603,9 @@ function getToolActivityDescription(
   }
 }
 
+// 【補足】assistant イベントに tool_use が含まれていれば進捗状態を更新し true を返す（SDK へ
+// task_progress を送るべきかの判定に使う）。ツール使用回数・トークン数・最後のツール名と説明を更新する。
+// `(block): block is ...` はユーザー定義型ガード。filter 後の配列要素の型を tool_use ブロックに絞り込む。
 function updateTaskProgressState(
   progress: TaskProgressState,
   event: QueryEvent,
@@ -634,13 +637,17 @@ function updateTaskProgressState(
   return true;
 }
 
+// 【補足】サブエージェントへ渡す入力。タスク本文（prompt）と、その前に置く補助的な文脈メッセージを分けて持つ。
 interface SubagentRequest {
-  /** Unmodified task supplied by the launching agent. */
+  /** Unmodified task supplied by the launching agent. （起動元エージェントから渡された、加工していないタスク本文。） */
   prompt: ModelStreamUserContent;
-  /** Synthetic context kept separate from the launching agent's task. */
+  /** Synthetic context kept separate from the launching agent's task. （起動元のタスクとは分けて保持する、合成された文脈。） */
   contextMessages: Message[];
 }
 
+// 【補足】エージェントチーム機能でチームメイトとして動く場合に、システムプロンプト末尾へ追加する指示文。
+// 「テキストで応答しても他のメンバーには見えないので、SendMessage ツールで連絡せよ」という内容。
+// （プロンプト文字列なので本文は変更しない。）
 const TEAMMATE_SYSTEM_PROMPT_ADDENDUM = `
 # Agent Teammate Communication
 
@@ -651,6 +658,8 @@ Just writing a response in text is not visible to others on your team - you MUST
 The user interacts primarily with the team lead. Your work is coordinated through the task system and teammate messaging.
 `;
 
+// 【補足】チームメイトの最初のターンに注入する <system-reminder>。自分の名前、チーム設定ファイルのパス、
+// タスク一覧ディレクトリ、リーダー名（team-lead）と、メッセージの送り方を伝える。
 function buildTeammateContextReminder(params: {
   teammateName: string;
   teamName: string;
@@ -684,6 +693,13 @@ Read the team config to discover your teammates' names. Check the task list peri
 </system-reminder>`;
 }
 
+// 【補足】サブエージェントの最初の入力を組み立てる。contextMessages に順に積むもの:
+//   1. （omitAgentsMd でなければ）システム指示メモリ（AGENTS.md 等）とセッションメモリ
+//   2. worktree 隔離時は <worktree_context>、作業ディレクトリ上書き時は <working_directory>
+//   3. 定義で指定された事前ロードスキル（skills）の本文
+// prompt には呼び出し元が渡した query（無ければ既定文字列）をそのまま入れる。
+// スキル準備は Promise.all で並列実行するが、注入は元の順序を保つ。途中で中断（signal）されたら
+// throwIfAborted() で例外を投げて止め、catch で全スキル呼び出しを失敗として記録してから再送出する。
 async function buildSubagentRequest(params: {
   definition: LocalAgentDefinition;
   context: AgentLoopContext;
@@ -708,11 +724,14 @@ async function buildSubagentRequest(params: {
     typeof inputQuery === 'string' ? inputQuery : DEFAULT_QUERY_STRING;
   const contextMessages: Message[] = [];
   // Every synthetic message is meta so it never counts as the delegated task.
+  // 合成メッセージはすべて meta 扱いにし、委譲されたタスク本文として数えられないようにする。
   const pushMeta = (text: string) =>
     contextMessages.push(createUserMessage(text, { isMeta: true }));
 
   // Built-in read-only agents omit project/session instructions to keep their
   // narrow search and planning contexts small.
+  // 組み込みの読み取り専用エージェントは、検索や計画用の狭いコンテキストを小さく保つため、
+  // プロジェクト／セッションの指示を省く。
   if (!definition.omitAgentsMd) {
     const systemMemory = context.config.getSystemInstructionMemory();
     if (systemMemory) {
@@ -763,12 +782,14 @@ Changes made here will not affect the main working tree until explicitly merged.
     );
     try {
       // 每个预加载 Skill 独立留痕，但仍按原顺序把正文注入子代理。
+      // 事前ロードする各スキルは個別に記録（痕跡）を残すが、本文は元の順序どおりにサブエージェントへ注入する。
       const skillBodies = await Promise.all(
         skillEntries.map(async (_entry, index) => {
           const call = calls[index];
           signal.throwIfAborted();
           await call.pre();
           // Hook 在取消后也可能正常返回；此时不能再准备正文或继续启动子代理。
+          // フックはキャンセル後でも正常に戻ることがある。その場合は本文の準備やサブエージェントの起動を続けてはならない。
           signal.throwIfAborted();
 
           const skill = skillManager.getSkill(String(call.input['skill']));
@@ -818,6 +839,14 @@ Changes made here will not affect the main working tree until explicitly merged.
   return { prompt: callerQuery, contextMessages };
 }
 
+// 【補足】サブエージェント実行のエントリポイント。処理の全体像:
+//   1. 準備: 終了理由などの状態変数を初期化し、ヘルパー（結果通知・起動段階ログ・SDK 通知）を定義
+//   2. worktree 隔離が要求されていれば git worktree（またはフック）で隔離ディレクトリを作る
+//   3. git ブランチの観測、トランスクリプト書き込み器とメタデータの準備
+//   4. ツールレジストリ・システムプロンプト・初期入力を構築し、task_started を送出
+//   5. タイムアウト付きで runSubagent() / runForkedAgent() を実行し、イベントを進捗や SDK に中継
+//   6. 終了理由を決定し、結果テキストとツール結果を作る（finally で後始末: worktree 削除・フック解除など）
+// fork パスでは maxTurns を 200 に固定し、通常パスは定義の runConfig.maxTurns か既定値を使う。
 export async function runAgent(
   params: RunAgentParams,
 ): Promise<RunAgentResult> {
@@ -908,6 +937,8 @@ export async function runAgent(
     transcriptPath = undefined;
     // `outputPath` is a symlink to the transcript. Once persistence degrades,
     // make the in-memory registry the lossless source for an expanded viewer.
+    // `outputPath` はトランスクリプトへのシンボリックリンク。永続化が劣化（失敗）したら、
+    // 展開表示ビューアにとってメモリ上のレジストリを欠落のない情報源にする。
     context.taskRegistry?.update(registryTaskId, { outputPath: undefined });
   };
   let registries:
@@ -923,6 +954,8 @@ export async function runAgent(
   };
   let emittedTaskNotification = false;
 
+  // 【補足】拡張機能向けの完了記録を onExtensionResult に渡す。失敗した段階（stage）からエラーコードを決め、
+  // 終了理由から status（abort/timeout/error/success）を決める。Object.freeze で読み取り専用にして渡す。
   const captureExtensionResult = (error?: unknown): void => {
     const executionError = error ?? terminal?.error;
     const stage = executionError instanceof Error && executionError.message.toLowerCase().includes('mcp')
@@ -957,10 +990,14 @@ export async function runAgent(
       }));
     } catch {
       // Completion observers must never change runner results or cleanup.
+      // 完了オブザーバーが実行結果や後始末に影響を与えてはならない（例外は握りつぶす）。
     }
   };
   // Paired stage logs locate an unresolved startup await even when no
   // transcript exists yet. Never include prompt or hook output here.
+  // 開始・終了の対になった段階ログにより、トランスクリプトがまだ無い段階でも、終わらない起動時の
+  // await がどこかを特定できる。ここにプロンプトやフック出力を含めてはならない（機密情報の漏洩防止）。
+  // 【補足】`async <T>(...)` はジェネリックなアロー関数。operation の戻り値型をそのまま返す。
   const runStartupStage = async <T>(
     stage: string,
     operation: () => Promise<T>,
@@ -982,6 +1019,8 @@ export async function runAgent(
     }
   };
 
+  // 【補足】SDK へ task_notification（終了通知）を 1 回だけ送る。SDK イベント無効、親 tool_use_id なし、
+  // 送信済みのいずれかなら何もしない。
   const emitTaskNotification = (
     status: 'completed' | 'failed' | 'stopped',
   ): void => {
@@ -994,6 +1033,7 @@ export async function runAgent(
       return;
     }
     // stopTask 已向宿主交付取消终态，执行退出时不再次通知。
+    // stopTask が既にホストへ取り消しの終了状態を伝えているので、実行終了時に再度通知はしない。
     if (
       status === 'stopped' &&
       context.taskRegistry?.get(registryTaskId)?.notified
@@ -1034,6 +1074,11 @@ export async function runAgent(
     // discovery / disallowedTools blacklist) in SDKTaskStartedMessage.tools.
     // SDK clients use that field for deterministic verification of
     // AgentDefinition.tools / disallowedTools enforcement.
+    // task_started は下の buildSubagentRegistries の「後」に送出する。そうすることで
+    // サブエージェントの実効ツール一覧（ツールのホワイトリスト／MCP 検出／disallowedTools
+    // ブラックリスト適用後）を SDKTaskStartedMessage.tools に含められる。
+    // SDK クライアントはこのフィールドで AgentDefinition.tools / disallowedTools が
+    // 確実に適用されたことを検証する。
 
     if (effectiveIsolation === 'worktree') {
       runLogger.log(
@@ -1048,6 +1093,9 @@ export async function runAgent(
       // rooted at the canonical main checkout; otherwise spawning a child
       // while the parent is already inside a worktree creates a nested
       // `.qwen/worktrees` hierarchy under the linked checkout.
+      // フックは VCS やパスの意味付けを自分で持つ。組み込みの Git worktree は正規のメイン
+      // チェックアウトを根にしなければならない。さもないと、親が既に worktree 内にいるときに子を起動すると、
+      // リンクされたチェックアウトの下に入れ子の `.qwen/worktrees` 階層ができてしまう。
       const usesCreateHook = hookSystem
         ? hasWorktreeCreateHook({
             getRegistry: () => hookSystem.getRegistry(),
@@ -1059,6 +1107,7 @@ export async function runAgent(
       );
 
       // Best-effort stale worktree cleanup before creating a new one
+      // 新しい worktree を作る前に、古い（24 時間以上前の）worktree をベストエフォートで掃除する。
       try {
         await cleanupStaleAgentWorktrees(
           new Date(Date.now() - 24 * 60 * 60 * 1000),
@@ -1066,11 +1115,13 @@ export async function runAgent(
         );
       } catch {
         // Stale cleanup is best-effort; don't block agent execution.
+        // 古い worktree の掃除はベストエフォート。エージェントの実行を妨げない。
       }
 
       const agentSlug = buildAgentWorktreeSlug(definition.name, agentId);
 
       // Try hook-based creation first, fall back to git worktree
+      // まずフック（WorktreeCreate）での作成を試み、無ければ git worktree にフォールバックする。
       const hookAdapter = hookSystem
         ? {
             hasWorktreeCreateHook: () => usesCreateHook,
@@ -1084,6 +1135,9 @@ export async function runAgent(
           const hookResult =
             await hookAdapter.executeWorktreeCreateHook(agentSlug);
           // Hook 管理创建过程，但返回目录仍不能绕过会话 owner 和切换事务。
+          // 作成処理はフックが管理するが、返されたディレクトリでもセッションのオーナー確認と
+          // 切り替えトランザクション（予約）を迂回してはならない。
+          // 【補足】既に別セッションが所有している（または確認できない）worktree は使わずにエラーにする。
           await withWorktreeReservation(
             hookResult.worktreePath,
             async (reservation) => {
@@ -1125,6 +1179,9 @@ export async function runAgent(
             // resolve `head` from the parent's active checkout. These are
             // separate concerns: a parent already inside a worktree may have a
             // different HEAD that the child is expected to inherit.
+            // 子のディレクトリは正規のリポジトリを根にしつつ、`head` は親の現在のチェックアウトから
+            // 解決する。この 2 つは別の関心事: 既に worktree 内にいる親は異なる HEAD を持つことがあり、
+            // 子はそれを引き継ぐことが期待される。
             fromCwd: getCwd(),
           },
         );
@@ -1141,6 +1198,9 @@ export async function runAgent(
       // Since the agent operates in an isolated copy of the repo, file edits and
       // shell commands are safe — the main working tree is never touched.
       // This avoids per-tool permission prompts that defeat the purpose of parallel execution.
+      // worktree で隔離されたエージェントは自動的に 'acceptEdits' パーミッションモードを使う。
+      // リポジトリの隔離コピーで動くため、ファイル編集やシェルコマンドは安全（メインの作業ツリーには触れない）。
+      // これにより、並列実行の意味を失わせるツールごとの確認プロンプトを避ける。
       if (
         !definition.permissionMode ||
         definition.permissionMode === 'default'

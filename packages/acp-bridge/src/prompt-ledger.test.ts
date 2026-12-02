@@ -24,7 +24,8 @@ import {
 // - クラッシュで途中まで書かれた行（torn tail）や不正行を読み飛ばし、次の追記で「封じる（seal）」こと
 // - tailBytes による末尾ウィンドウ読み込み（長いセッションで全体を読まないための最適化）
 // - danglingInFlightPromptIds / recentPromptTerminalRecords の集計ロジック
-// 本番では packages/cli/src/serve/prompt-terminal-ledger.ts や restart-recovery-scan.ts がこれらを使う。
+// 本番では packages/cli/src/serve/prompt-terminal-ledger.ts（読み込み・照合）と、
+// その createPromptLedgerSink() 経由のブリッジ（書き込み）がこれらを使う。
 
 // 【補足】テスト全体で共有する一時ディレクトリ。mkdtempSync はランダムな接尾辞付きの
 // ディレクトリを同期的に作る。afterAll で再帰削除して後片付けする。
@@ -353,7 +354,7 @@ describe('readPromptLedgerRecords tail window', () => {
 
 // 【補足】danglingInFlightPromptIds: 「in_flight のまま終了レコードが無い」プロンプト ID の一覧を返す。
 // デーモン再起動後に、終了を記録できずに中断されたプロンプトを見つけるために使われる
-// （packages/cli/src/serve/restart-recovery-scan.ts などから呼ばれる）。
+// （packages/cli/src/serve/prompt-terminal-ledger.ts の reconcileDanglingPromptTerminals() から呼ばれる）。
 describe('danglingInFlightPromptIds', () => {
   // 【補足】p1 は completed で決着済みなので除外、p2・p3 は in_flight のままなので報告される。
   it('reports prompts whose latest record is still in_flight', () => {
@@ -384,7 +385,8 @@ describe('danglingInFlightPromptIds', () => {
 
 // 【補足】recentPromptTerminalRecords: 終了レコードだけを抽出し、末尾の最大 64 件
 // （prompt-ledger.ts の PROMPT_TERMINALS_RESPONSE_LIMIT）に絞って返す。
-// セッションのロード応答に直近の終了結果を載せるために使われる。
+// セッションのロード応答に直近の終了結果を載せるために使われる
+// （packages/cli/src/serve/prompt-terminal-ledger.ts の readRecentPromptTerminals() から呼ばれる）。
 describe('recentPromptTerminalRecords', () => {
   // 【補足】in_flight を除外し、ファイル順を保つこと。isPromptLedgerTerminalRecord は
   // 型ガード（戻り値型 `record is ...`）で、Java の instanceof 判定に近い役割を持つ。

@@ -438,6 +438,8 @@ describe('LocalShellStreamCapture', () => {
     ]);
     // F4 R1/R2: the straddled segment opens its own next page instead of
     // poisoning the revision flushed behind it — no latch, no storage_failed.
+    // F4 R1/R2: 時間的に重なったセグメントは、背後でフラッシュされた改訂を汚染せず、自分用の次のページを開く
+    // — ラッチ（故障状態の固定）も storage_failed も起きない。
     expect(r.captured.brokenReason).toBeNull();
     await r.captured.finish('stderr', true);
     const final = await r.captured.finalize('success', [], undefined, {
@@ -465,6 +467,11 @@ describe('LocalShellStreamCapture', () => {
     // A manifest held at its own publish proves the single-flight slot:
     // the sibling publish's work lands its number exactly one step later,
     // never sharing the stale counter a non-serialized chain would leak.
+    // 自身の公開地点で保留されたマニフェストが、同時に 1 つしか走らない枠（single-flight slot）の存在を示す:
+    // 兄弟の公開処理は番号をちょうど 1 つ後に付ける。直列化されていないチェーンなら漏れてしまう古いカウンタを
+    // 共有することは決して無い。
+    // 【補足】stdout と stderr の finish を同時に始め、最初のマニフェスト公開を保留してから解放する。
+    // 記録された改訂番号が 1, 2, 3, ... と欠番・重複なく並ぶことを検証する。
     const r = await rig({ segmentsPerPage: 1 });
     await r.captured.open();
     r.captured.setStarted(1);
@@ -482,6 +489,9 @@ describe('LocalShellStreamCapture', () => {
     expect(revisions).toEqual(revisions.map((_, index) => index + 1));
   });
 
+  // 【補足】1 ページ 2 セグメントで 5MiB を書くと 3 ページ（2・2・1 セグメント）になり、各ページの
+  // firstOrdinal（0, 2, 4）と offset（0, 2MiB, 4MiB）が連続していること、最終マニフェストの各ページ枠に
+  // 正しく対応すること（isToolResultPageAt）、セグメント番号に欠番・重複が無く合計が 5MiB であることを検証する。
   it('continues the page cursor and links every page to its manifest slot', async () => {
     const r = await rig({ segmentsPerPage: 2 });
     await r.captured.open();
@@ -520,6 +530,7 @@ describe('LocalShellStreamCapture', () => {
       ).toBe(true);
     });
     // The same cursor space answers continuity: no gap, no overlap.
+    // 同じカーソル空間で連続性も確認できる: 隙間も重なりも無い。
     const ordinals = parsed.flatMap((page) =>
       page.segments.map((segment, index) => ({
         ordinal: page.firstOrdinal + index,
@@ -541,6 +552,12 @@ describe('LocalShellStreamCapture', () => {
     // against pages the held flush has not committed yet throws the
     // manifest validator, latches storage_failed through no storage
     // failure, and silently drops the queued tail.
+    // Round-17 P2: stderr のページフラッシュが公開の途中で保留される。その時点でバッチは既に切り出され、
+    // カウンタも既に進んでいる。さらに後続の stderr バイトのキューがその後ろで待つ。そこへ stdout 自身の改訂が
+    // マニフェストを構築する。マニフェストのストリームごとのフラッシュは、stderr 自身の境界チェーン上で
+    // 実行されなければならない — 保留中のフラッシュがまだコミットしていないページに対して、生きている
+    // ダイジェスト/バイト長を凍結すると、マニフェスト検証で例外になり、ストレージ障害が無いのに storage_failed が
+    // ラッチされ、キューにある末尾が黙って捨てられてしまう。
     const r = await rig({ segmentsPerPage: 1 });
     await r.captured.open();
     r.captured.setStarted(1);
@@ -556,6 +573,12 @@ describe('LocalShellStreamCapture', () => {
     // behind the held flush, while without it the empty-pending branch
     // freezes live counters, the manifest validator throws and the
     // capture latches storage_failed through no storage failure.
+    // 兄弟（stdout）は自身のページが公開された直後にマニフェスト構築に到達する。そこから先のストリーム横断の
+    // 参照は純粋なマイクロタスクだけなので、1 ターン待てば起こり得るすべての状況を網羅できる: 境界チェーンが
+    // あれば保留中のフラッシュの後ろで待たされ、無ければ「保留が空」の分岐が生きたカウンタを凍結し、
+    // マニフェスト検証が例外を投げ、ストレージ障害が無いのにキャプチャが storage_failed をラッチする。
+    // 【補足】vi.waitFor は条件が満たされるまで繰り返し評価して待つ。setImmediate を 1 回待つことで、
+    // 溜まったマイクロタスクをすべて実行させてから保留を解放している。
     await vi.waitFor(() => {
       expect(
         r.pages.filter(
@@ -570,6 +593,8 @@ describe('LocalShellStreamCapture', () => {
     await Promise.all([held, queued, sibling]);
     // No latch and no drop: the sibling's revision froze stderr at its
     // own completed boundary, and the queued segment got its own page.
+    // ラッチも欠落も無い: 兄弟の改訂は stderr をそれ自身の完了済み境界で凍結し、キューにあったセグメントは
+    // 自分用のページを得た。
     expect(r.captured.brokenReason).toBeNull();
     await r.captured.finish('stdout', true);
     await r.captured.finish('stderr', true);
@@ -615,6 +640,11 @@ describe('LocalShellStreamCapture', () => {
     }
   });
 
+  // 【補足】4MiB（2 ページ）を正常に公開した後でセグメント保存が拒否されるようになった場合を検証する。
+  //   - キャプチャは storage_failed をラッチし、最終結果は partial / storage_failed になる。
+  //   - 最後から 2 番目の版が「劣化の告知」（unknown / partial / storage_failed）、最後の版が確定版
+  //     （error / SIGKILL）で、確定版は pending 時代の最後の版からの正当なチェーンの続き（chain link）である。
+  //   - 失われた 1MiB はどのセグメントにもページにも入っていない。
   it('succeeds the pending chain after a late storage failure', async () => {
     const r = await rig({ segmentsPerPage: 2 });
     await r.captured.open();
@@ -643,6 +673,8 @@ describe('LocalShellStreamCapture', () => {
     // The latch announces itself as its own revision between the pending
     // chain and the settled one, so the manifest never reads healthy-open
     // over a blind stream.
+    // ラッチは pending のチェーンと確定版の間に、自分自身の改訂として告知される。これにより、見えなくなった
+    // ストリームの上でマニフェストが「健全・open」と読まれることが決して無い。
     const announced = r.manifests.at(-2)!;
     expect(announced['executionStatus']).toBe('unknown');
     expect(announced['captureStatus']).toBe('partial');
@@ -652,6 +684,7 @@ describe('LocalShellStreamCapture', () => {
     expect(settled['signal']).toBe('SIGKILL');
     expect(isToolResultManifestChainLink(pendingLast, settled)).toBe(true);
     // Byte-level: the lost tail never entered any published page or segment.
+    // バイト単位の確認: 失われた末尾は、公開されたどのページ・セグメントにも入っていない。
     const lostDigest = createHash('sha256').update(lost).digest('hex');
     expect(
       r.segments.some(
@@ -665,6 +698,9 @@ describe('LocalShellStreamCapture', () => {
     ).not.toContain(lostDigest);
   });
 
+  // 【補足】確定（finalize）時のマニフェスト公開が失敗した場合を検証する。結果エンベロープは
+  // unavailable / storage_failed / manifest: null に劣化し、公開済みの最後の版（pending のまま）は
+  // そのまま残る（巻き戻しも、偽の終端状態の記録もしない）。
   it('degrades the settle envelope when its revision cannot be written', async () => {
     const r = await rig();
     await r.captured.open();
@@ -684,10 +720,14 @@ describe('LocalShellStreamCapture', () => {
     });
     // The last published revision stands — nothing rewinds and nothing fake
     // terminal was committed.
+    // 最後に公開された改訂がそのまま有効 — 何も巻き戻らず、偽の終端状態も何もコミットされていない。
     expect(r.manifests.at(-1)).toEqual(lastPublished);
     expect(lastPublished['captureStatus']).toBe('pending');
   });
 
+  // 【補足】最初からセグメント保存が拒否される場合、storage_failed がラッチされ、1 バイトも保存されていない
+  // ので最終状態は（partial ではなく）unavailable になることを検証する。最終マニフェストは error / SIGKILL /
+  // storage_failed を記録し、両ストリームとも 0 バイト、失われたデータのダイジェストはどこにも現れない。
   it('latches a storage failure and never admits the lost bytes', async () => {
     const r = await rig();
     await r.captured.open();
@@ -704,6 +744,7 @@ describe('LocalShellStreamCapture', () => {
     expect(r.captured.brokenReason).toEqual({ reason: 'storage_failed' });
     // Nothing was ever stored: both streams are incomplete at zero bytes,
     // which the contract calls unavailable, never partial.
+    // 何も保存されなかった: 両ストリームとも 0 バイトで不完全。契約上これは unavailable と呼び、partial ではない。
     expect(final.capture?.captureStatus).toBe('unavailable');
     const last = r.manifests.at(-1)!;
     expect(last['executionStatus']).toBe('error');

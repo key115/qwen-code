@@ -15,6 +15,14 @@ import {
   WRITE_FILE_TOOL_NAME,
 } from '../../tools/definitions/base-declarations.js';
 
+// 【補足】このファイルの役割: 組み込みサブエージェント「statusline-setup」の定義を返すファクトリ
+// StatusLineSetupAgent を提供する。ユーザーのシェル設定（PS1）を読み取り、TUI 下部に表示する
+// ステータスライン用コマンドを作成して settings.json に書き込む専用エージェント。
+// src/agents/registry/agentRegistry.ts で組み込みエージェントとして登録される。
+// システムプロンプトには、ステータスラインコマンドが標準入力（stdin）で受け取る JSON の形式
+// （セッション ID、モデル、コンテキストウィンドウ使用率など）が詳しく書かれている。
+
+// 【補足】ユーザー設定ディレクトリの表示用パス（例: `~/.qwen`）。モジュール読み込み時に 1 回だけ評価される。
 const USER_CONFIG_PATH = getUserConfigDisplayPath();
 
 const buildStatusLineSystemPrompt = () =>
@@ -135,6 +143,14 @@ Guidelines:
 /**
  * A specialized agent that configures the user's custom statusline command.
  * It can read shell configs, create scripts, and update settings.json.
+ *
+ * 日本語
+ * ユーザー独自のステータスラインコマンドを設定する専用エージェント。
+ * シェル設定の読み取り、スクリプトの作成、settings.json の更新ができる。
+ *
+ * 【補足】他の組み込みエージェントと違い、引数に AgentLoopContext を取る。これは使用する
+ * シェルツール名（Bash か PowerShell か）を config.getDefaultShellToolName() で決めるため。
+ * toolConfig で使えるツールを読み取り・編集・書き込み・シェルの 4 つに限定している（許可リスト方式）。
  */
 export const StatusLineSetupAgent = (
   context: AgentLoopContext,
@@ -144,8 +160,10 @@ export const StatusLineSetupAgent = (
   description:
     "Use this agent to configure the user's custom status line setting. It reads shell configs, creates scripts, and updates settings.json.",
   // TUI-only: SDK hosts do not render a status line.
+  // TUI 専用: SDK のホストはステータスラインを描画しないので、SDK モードでは登録しない。
   skipInSdkMode: true,
   // No outputConfig - uses default `{ result: string }` format
+  // outputConfig なし — 既定の `{ result: string }` 形式で結果を返す。
   modelConfig: {
     model: 'inherit',
   },
@@ -159,6 +177,8 @@ export const StatusLineSetupAgent = (
   },
   promptConfig: {
     systemPrompt: buildStatusLineSystemPrompt(),
+    // 【補足】`'${request}'` は通常の文字列（テンプレートリテラルではない）で、最初のユーザーメッセージの
+    // テンプレート。【推測】実行時に呼び出し時の入力 request で置換される想定（types.ts の PromptConfig.query 参照）。
     query: '${request}',
   },
 });

@@ -153,6 +153,11 @@ export function buildHeaders(token?: string): Record<string, string> {
   return headers;
 }
 
+// 【補足】共通の POST 処理。
+//   - 独自の AbortController を作り、timeoutMs 経過で中断する（既定 40 秒）
+//   - 呼び出し元の signal が中断されたら、それも内部の controller に伝播させる
+//   - HTTP エラー時は本文の ret/errcode/errmsg を可能な範囲で読み取り WeixinApiError にする
+//   - 成功時はレスポンス JSON を T 型として返す（`as T` は実行時の検証をしない型アサーション）
 async function post<T>(
   baseUrl: string,
   path: string,
@@ -177,6 +182,7 @@ async function post<T>(
     });
     if (!resp.ok) {
       // Try to parse the API error body for ret/errcode/errmsg
+      // API のエラー本文から ret/errcode/errmsg の解析を試みる
       let ret: number | undefined;
       let errcode: number | undefined;
       let errmsg: string | undefined;
@@ -191,6 +197,7 @@ async function post<T>(
         errmsg = errBody.errmsg;
       } catch {
         // ignore parse errors — use status-based message
+        // 解析エラーは無視し、ステータスに基づくメッセージを使う
       }
       const message = errmsg
         ? `WeChat API error (HTTP ${resp.status}, ret=${ret}, errcode=${errcode}): ${errmsg}`
@@ -203,6 +210,10 @@ async function post<T>(
   }
 }
 
+// 【補足】新着メッセージをロングポーリングで取得する（monitor.ts の startPollLoop() から呼ばれる）。
+// getUpdatesBuf は「どこまで受信したか」を表すサーバー発行のカーソル。
+// 中断（AbortError: タイムアウトまたは呼び出し元の abort）は「新着なし」として空の結果を返し、
+// カーソルは変えない。ロングポーリングでは時間切れが正常系なので、エラー扱いにしない。
 export async function getUpdates(
   baseUrl: string,
   token: string,
@@ -231,6 +242,9 @@ export async function getUpdates(
   }
 }
 
+// 【補足】メッセージ送信（send.ts の sendText/sendImage から呼ばれる）。HTTP 200 でも本文の ret/errcode が
+// 非 0 なら失敗として WeixinApiError（status=200）を投げ、retryWithBackoff の判定に委ねる。
+// `SendMessageReq['msg']` はインデックスアクセス型: SendMessageReq 型の msg プロパティの型を取り出す。
 export async function sendMessage(
   baseUrl: string,
   token: string,
@@ -258,6 +272,9 @@ export async function sendMessage(
   });
 }
 
+// 【補足】ユーザーごとの Bot 設定を取得する。現状は typing_ticket（入力中表示を送るためのチケット）の取得に使う
+// （WeixinAdapter.ts の setTyping()）。sendTyping は ticket を添えて TYPING/CANCEL を送る。
+// `Omit<SendTypingReq, 'base_info'>` は「base_info を除いた型」を作るユーティリティ型（base_info はここで付与する）。
 export async function getConfig(
   baseUrl: string,
   token: string,
@@ -281,6 +298,8 @@ export async function sendTyping(
   return post<SendTypingResp>(baseUrl, '/ilink/bot/sendtyping', body, token);
 }
 
+// 【補足】getuploadurl のリクエスト/レスポンス型（このファイル内でのみ使うので export していない）。
+// rawsize/rawfilemd5 は暗号化前のサイズと MD5、filesize は AES 暗号化後のサイズ、aeskey は 16 進文字列の鍵。
 interface GetUploadUrlReq {
   filekey: string;
   media_type: number;
@@ -304,8 +323,15 @@ interface GetUploadUrlResp {
 
 /**
  * Request an upload URL and CDN credentials for media.
+ *
+ * 日本語
+ * メディア用のアップロード URL と CDN 認証情報を要求する。
+ * 【補足】send.ts の sendImage() の手順 2 で呼ばれる。media_type: 1 は画像を表す。
+ *
  * @param aeskeyHex 16-byte AES key as 32-char hex string (e.g. "00112233445566778899aabbccddeeff")
+ *   （16 バイトの AES 鍵を 32 文字の 16 進文字列にしたもの）
  * @returns Either the full CDN upload URL or the upload_param string
+ *   （CDN の完全なアップロード URL、または upload_param 文字列のいずれか）
  */
 export async function getUploadUrl(
   baseUrl: string,
@@ -338,6 +364,7 @@ export async function getUploadUrl(
     );
 
     // Check API-level error first
+    // まず API レベルのエラーを確認する
     if (
       (resp.ret !== undefined && resp.ret !== 0) ||
       (resp.errcode !== undefined && resp.errcode !== 0)
@@ -351,11 +378,13 @@ export async function getUploadUrl(
     }
 
     // upload_full_url: CDN upload URL with all params embedded
+    // upload_full_url: 全パラメータが埋め込まれた CDN アップロード URL
     if (resp.upload_full_url) {
       return resp.upload_full_url;
     }
 
     // upload_param: CDN upload params only (must construct URL with filekey)
+    // upload_param: CDN アップロード用パラメータのみ（filekey と組み合わせて URL を組み立てる必要がある）
     if (resp.upload_param) {
       return resp.upload_param;
     }
@@ -371,7 +400,15 @@ export async function getUploadUrl(
 
 /** Upload encrypted media to CDN.
  *  If urlOrParam is a full URL, use it directly (host must match).
- *  If it's just a param, construct the URL. */
+ *  If it's just a param, construct the URL.
+ *
+ *  日本語
+ *  暗号化済みメディアを CDN にアップロードする。
+ *  urlOrParam が完全な URL ならそのまま使う（ホストが一致する必要がある）。
+ *  パラメータだけなら URL を組み立てる。
+ *  【補足】サーバーが返した URL をそのまま信用せず、HTTPS かつ既知の CDN ホストであることを確認してから
+ *  送る（画像データを任意のホストへ送らされないための防御）。戻り値はレスポンスヘッダー
+ *  x-encrypted-param の値で、sendImage() の手順 4 でメッセージの media に埋め込まれる。 */
 export async function uploadToCdn(
   urlOrParam: string,
   filekey: string,
@@ -406,6 +443,7 @@ export async function uploadToCdn(
       });
       if (!resp.ok) {
         // Try to extract error details from CDN response
+        // CDN のレスポンスからエラー詳細の抽出を試みる
         let cdnErrMsg: string | undefined;
         let cdnRet: number | undefined;
         let cdnErrCode: number | undefined;
@@ -420,6 +458,7 @@ export async function uploadToCdn(
           cdnErrCode = errBody.errcode;
         } catch {
           // ignore
+          // （無視する）
         }
         throw new WeixinApiError(
           cdnErrMsg
@@ -431,6 +470,7 @@ export async function uploadToCdn(
         );
       }
       // Extract x-encrypted-param from response header
+      // レスポンスヘッダーから x-encrypted-param を取り出す
       const encryptParam = resp.headers.get('x-encrypted-param');
       if (!encryptParam) {
         throw new WeixinApiError(
