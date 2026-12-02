@@ -1230,6 +1230,12 @@ export function registerHostedSessionOpenRoutes({
     // generation, this proves the tenant/Workspace the caller claims to
     // continue for. A drifted Session Store address is the caller's own
     // lookup failing, so it answers a retryable conflict with its own code.
+    //
+    // 日本語
+    // 再応答（re-answer）は常駐 Session の clientId を再び渡すことになるので、下の 2 つの分岐のどちらを
+    // 実行する前にも、アタッチメントを開いたときのストアの同一性を一度だけ再証明する。書き込みフェンスは
+    // 世代を証明し、ここでは呼び出し元が継続すると主張するテナント/Workspace を証明する。Session Store の
+    // アドレスがずれているのは呼び出し元自身の検索の失敗なので、専用のコードで再試行可能な衝突（409）を返す。
     if (resident !== undefined && !create) {
       const key = resident.managed.authority.sessionHeader.sessionKey;
       if (
@@ -1245,6 +1251,8 @@ export function registerHostedSessionOpenRoutes({
       }
       // The owner proven above restates the host's capability; a later
       // Turn reads it, never a stale one from the first attach.
+      // 上で証明された所有者がホストの能力を改めて指定する。後のターンはそれを読み、
+      // 最初のアタッチ時の古い値を読むことはない。
       if (
         (resident.publicChildAgentsVersion ?? 0) !== publicChildAgentsVersion
       ) {
@@ -1273,6 +1281,8 @@ export function registerHostedSessionOpenRoutes({
         error(res, 409, 'hosted_tool_profile_conflict');
         return;
       }
+      // 【補足】子エージェントの起動可否を更新する。子エージェント管理があれば、その直列化キュー
+      // （serialized）の中で変更して、進行中の子エージェント操作と競合しないようにする。
       if (resident.childAgents) {
         await resident.childAgents.serialized(async () => {
           resident.publicChildLaunchEnabled =
@@ -1286,6 +1296,8 @@ export function registerHostedSessionOpenRoutes({
         await resident.childAgents?.stopCancelledSources();
       resident.childWorkspaces = childWorkspaces;
       resident.childSnapshots = childSnapshots;
+      // 【補足】アイドルで未決着ターンも無いのに後始末負債が残っていれば、ここで清算を再試行する
+      // （失敗してもログだけ残して続行）。
       if (
         !resident.active &&
         brokerOptions &&
@@ -1308,6 +1320,13 @@ export function registerHostedSessionOpenRoutes({
       // wait had ended since the attach. The no-tool arm settles
       // unconditionally here too, and the owed-work gate reads the work
       // exactly as on the first load.
+      //
+      // 日本語
+      // キャンセル信号は、アタッチ済みの再応答でもまったく同じように清算される（R9-2）。以前は決着の分離が
+      // 最初のロードの分岐にしか無かったため、アタッチ済み Session に強制されたキャンセル引き継ぎは受動処理の
+      // 中核へ落ちていた。受動処理は永続的な待機を受動的に進めることはなく、アタッチ以降に待機が終わっていると
+      // 停止（park）を未知のフェーズとして投げ返していた。ツール無しの経路はここでも無条件に決着させ、
+      // 返却義務のある作業のゲートは最初のロードとまったく同じように作業を読む。
       if (
         !resident.hooks &&
         resident.active === undefined &&
@@ -1367,9 +1386,17 @@ export function registerHostedSessionOpenRoutes({
             // cancel only ever settleReplay a settled Turn. Disarm it
             // with the re-answer, or /prompt refuses this Session for
             // the rest of the incarnation.
+            //
+            // 日本語
+            // 決着によって停止中ターンは片付いたので、以前のロードの失われた応答が設定した未駆動マーカーには、
+            // もう守る対象も、それを解除するルートも無い（continue と cancel は決着済みターンに対して
+            // settleReplay するだけ）。再応答と一緒に解除しないと、この世代の間ずっと /prompt が
+            // この Session を拒否してしまう。
             resident.recoveredTurn = undefined;
             // The journal owes nothing more: the re-answer carries the
             // refreshed watermark the already-running stream settles from.
+            // ジャーナルにはもう返却義務は無い。再応答は、既に動いているストリームが決着の基準とする
+            // 更新済みのウォーターマークを運ぶ。
             refusedAdoptions.delete(sessionId);
             sendAttachment(res, sessionId, resident);
             return;

@@ -26,7 +26,35 @@
  *
  * The OpenTUI component owns the Ink text buffer and keyboard; it delegates
  * completion and submission decisions here.
+ *
+ * 日本語
+ * OpenTUI の入力欄（composer）向けの InputPrompt の振る舞いモデル（PR1 スライス:
+ * 実際の InputPrompt の移植）。
+ *
+ * 元の ink の `InputPrompt`（packages/cli/src/ui/components/InputPrompt.tsx）とその補完フックの
+ * 内部にある判断ロジックをフレームワーク非依存に移植したもので、OpenTUI レンダラーが
+ * 同じ振る舞いを再現できるようにする:
+ *
+ *  - 補完モードの検出（AT `@path`、行頭の SLASH `/cmd`、入力途中の `/cmd`）。
+ *    useCommandCompletion のカーソル行の走査を、バックスラッシュでエスケープされた空白の
+ *    境界規則も含めてそのまま再現する;
+ *  - スラッシュコマンド候補の順位付けは useSlashCompletion のあいまい検索（fuzzy）経路と同様
+ *    （name + altNames に対する fzf v2、一致の強さ/優先度/最近の利用で重み付けした並び順、
+ *    fzf が使えない場合は前方一致にフォールバック）;
+ *  - 候補の確定時は元と同じ末尾空白の規則に従う（ディレクトリの場合はキャレットを直後に
+ *    置いたままにし、`@dir/` の続きを入力できるようにする）;
+ *  - 送信の判断（空白だけなら送信しないガード、末尾の `\` は改行になる）;
+ *  - Esc 2 回押しでのクリアの状態機械（待機開始 → 500ms の時間枠 → クリア）;
+ *  - 移植した InputHistory に渡す、履歴の端での判断。
+ *
+ * OpenTUI コンポーネントは Ink のテキストバッファとキーボードを持ち、補完と送信の判断は
+ * ここに委譲する。
  */
+
+// 【補足】このファイルの役割: input-prompt.tsx（OpenTUI の入力欄コンポーネント）が使う
+// 「純粋な判断ロジック」の集まり。UI フレームワークに依存しないので単体テストしやすい。
+// 主な内容: カーソル座標の変換 → 補完対象の検出（detectCompletionTarget）→
+// 候補の生成（スラッシュ/サブコマンド/引数/@パス）→ 候補の適用 → 送信判断 → Esc 2 回押しの状態機械。
 
 import { Fzf, type FzfResultItem } from 'fzf';
 import type { Suggestion, SuggestionCategory } from '../utils/suggestions.js';
@@ -67,10 +95,23 @@ export { MAX_SUGGESTIONS_TO_SHOW };
 // legacy converters describe scalar-width coordinates. Editing now uses the
 // existing Ink buffer directly: grapheme/display positions are not invertible.
 // Native mouse/view projection lives in text-buffer-view.ts.
+//
+// 日本語
+// ── OpenTUI のカーソル座標の変換 ──
+// 固定されたバージョンの @opentui/core は、カーソル座標を表示幅（端末のセル）単位で報告する:
+// edit-buffer.zig の Cursor には「row, col は表示幅の座標」「offset: バッファ先頭からの
+// 全体での表示幅オフセット」と記載されており、text-buffer-iterators.zig の coordsToOffset は
+// line_start_weight + col を計算する（rope 構造では改行 1 つの重みを 1 とする）。このモジュールの
+// ヘルパーはコードポイント単位（toCodePoints の座標で、移植元の ink の実装と同じ）で動作する。
+// これらの純粋な旧来の変換関数は、スカラー幅の座標を記述するものである。現在の編集処理は
+// 既存の Ink バッファを直接使っている: 書記素（grapheme）/表示上の位置は逆変換できないため。
+// ネイティブのマウス/ビューの射影は text-buffer-view.ts にある。
+// 【補足】例: "a日b" の場合、コードポイントの添字は a=0, 日=1, b=2 だが、表示幅（全角は 2 セル）の
+// 列は a=0, 日=1, b=3 になる。以下の 4 関数はこの 2 つの座標系を相互に変換する。
 
 const codePointWidth = (cp: string): number => getCachedStringWidth(cp);
 
-/** Display-width column within one line → code-point index in that line. */
+/** Display-width column within one line → code-point index in that line. （1 行内の表示幅の列 → その行のコードポイント添字） */
 export function displayColToCodePointIndex(
   line: string,
   displayCol: number,
@@ -84,7 +125,7 @@ export function displayColToCodePointIndex(
   return codePoints.length;
 }
 
-/** Code-point index in a line → display-width column. */
+/** Code-point index in a line → display-width column. （行内のコードポイント添字 → 表示幅の列） */
 export function codePointIndexToDisplayCol(
   line: string,
   index: number,
@@ -98,7 +139,7 @@ export function codePointIndexToDisplayCol(
   return width;
 }
 
-/** Global display-width offset over the whole buffer → code-point index. */
+/** Global display-width offset over the whole buffer → code-point index. （バッファ全体での表示幅オフセット → コードポイント添字） */
 export function displayOffsetToCodePointIndex(
   text: string,
   displayOffset: number,
@@ -113,6 +154,7 @@ export function displayOffsetToCodePointIndex(
       index++;
     }
     // The rope weighs the newline itself as 1 in the global offset.
+    // rope 構造では、全体オフセットにおいて改行自体の重みを 1 とする。
     if (width >= displayOffset) return index;
     width += 1;
     index++;

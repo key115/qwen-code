@@ -84,7 +84,7 @@ import { sanitizeChildEnv } from '../utils/sanitize-child-env.js';
 
 const debugLogger = createDebugLogger('MONITOR');
 
-// 【補足】イベント数・アイドルタイムアウトの既定値と上限。上限はスキーマで表現できないため
+// 【補足】イベント数・アイドルタイムアウトの既定値と上限。JSON スキーマには上限（maximum）を書いていないため
 // validateToolParamValues() と execute() の Math.min でも強制する。
 // PARTIAL_LINE_BUFFER_CAP は 1 行（または改行の来ない未完了行）の最大文字数。
 const DEFAULT_MAX_EVENTS = 1000;
@@ -699,7 +699,8 @@ class MonitorToolInvocation extends BaseToolInvocation<
       abortHandler();
     }
 
-    // 【補足】レジストリ登録に失敗した場合（同時実行上限の競合など【推測】）は、起動済みプロセスを止め、
+    // 【補足】レジストリ登録に失敗した場合（例: 上の事前チェック後に別モニターが登録され、register() が同時実行上限で throw）は、
+    // 起動済みプロセスを止め、
     // ストリームを破棄し、以後の 'error' イベントでクラッシュしないよう空ハンドラを付けてから失敗を返す。
     try {
       registry.register(registration);
@@ -1017,7 +1018,7 @@ export class MonitorTool extends BaseDeclarativeTool<
       false, // canUpdateOutput （実行中に出力を逐次更新しない）
       true, // shouldDefer — monitoring is infrequent （遅延ロード対象 — 監視は頻繁に使われないため）
       false, // alwaysLoad （常時ロードしない）
-      // 【補足】遅延ロードされたツールを検索で見つけるためのキーワード【推測】。
+      // 【補足】searchHint: ToolSearch のキーワード一致スコアリングに使う空白区切りのキーワード（tools.ts 参照）。
       'monitor watch tail log stream background',
     );
   }

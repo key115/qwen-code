@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: Web Shell のチャット入力欄（コンポーザー / composer）本体。
+// テキスト入力（デスクトップは CodeMirror、タッチ端末は素の textarea）、送信/停止ボタン、
+// スラッシュコマンド（/）メニュー、@ メンション、ファイル添付・ドラッグ&ドロップ・アップロード、
+// 音声入力、フォローアップ提案、そしてツールバー（承認モード、Plan、ワークフロー、モデル選択、
+// 推論レベル、コンテキスト使用量リング、Git ブランチ、ワークスペース、幅切替）をまとめて描画する。
+// 入力状態・送信ロジックの中核は ../hooks/useComposerCore.ts の useComposerCore() に委譲し、
+// このファイルは主に UI レイアウトとツールバー/ポップオーバーの制御を担う。
+// 主な利用元: ../chat-core/ChatSurface.tsx（メインチャット面）、./managed/WorkspaceBindingCreator.tsx。
+// 公開する型 ComposerToolbarAction は ../App.tsx や ./ChatPane.tsx からも参照される。
 import {
   ModelRefreshControl,
   ModelRefreshError,
@@ -191,8 +200,12 @@ import {
 import styles from './ChatEditor.module.css';
 import popoverStyles from './GitModePopover.module.css';
 
+// 【補足】ドロップ確認ダイアログに一覧表示するファイル行の上限（それ以上は省略表示）。
 const MAX_DROP_DIALOG_ROWS = 100;
 
+// 【補足】ツールバーに表示できる操作の識別子を列挙した文字列リテラルのユニオン型。
+// Java の enum に近いが、実体は単なる文字列なので実行時コストがない。
+// ホスト（App.tsx / ChatPane.tsx）は visibleToolbarActions でこの中から表示対象を選ぶ。
 export type ComposerToolbarAction =
   | 'approvalMode'
   | 'plan'
@@ -206,10 +219,17 @@ export type ComposerToolbarAction =
   | 'voice'
   | 'workspace'
   // Like Plan, addMenu is only shown when explicitly listed by the host.
+  // Plan と同様、addMenu はホストが明示的に列挙したときだけ表示される。
   | 'addMenu';
 
 // Dropped folders surface in `dataTransfer.files` as 0-byte Files; only the
 // items API can tell them apart, and folder uploads are out of scope.
+//
+// 日本語
+// ドロップされたフォルダは `dataTransfer.files` 上では 0 バイトの File として現れ、
+// 区別できるのは items API（webkitGetAsEntry）だけ。フォルダのアップロードは対象外なので除外する。
+// 【補足】ドラッグ&ドロップされた DataTransfer から「ファイルだけ」の配列を取り出す。
+// items が使えない環境では files をそのまま返すフォールバックになる。
 function collectDroppedFiles(dataTransfer: DataTransfer): File[] {
   const items = dataTransfer.items;
   if (!items || items.length === 0) {

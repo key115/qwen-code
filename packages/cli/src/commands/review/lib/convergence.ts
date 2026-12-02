@@ -202,6 +202,11 @@ export interface PrevRound {
    * known-incomplete. Measured at up to 35 shed per round on the worst PRs
    * this feature targets — exactly the loops the diagnosis speaks to, so the
    * undercount is disclosed rather than presented as a full count.
+   *
+   * 日本語
+   * マーカーが台帳のバイト予算に収めるため指摘を削った（shed）ので、一覧は不完全と分かっている。この機能が
+   * 対象とする最悪の PR では 1 ラウンドあたり最大 35 件が削られたと測定されており、まさに診断が語る
+   * ループなので、数え不足は完全な数として示さず開示する。
    */
   truncated?: boolean;
   /**
@@ -210,12 +215,21 @@ export interface PrevRound {
    * cluster cites can name rounds this account never ran. Disclosed rather
    * than dropped: the citation is still the best evidence available, and a
    * reader who knows where it came from can check it.
+   *
+   * 日本語
+   * 由来のマーカーをこのアカウントが投稿していない。復元処理は投稿者にかかわらず最大ラウンドのマーカーを
+   * 採用するので、クラスターが引用するラウンド番号はこのアカウントが実行していないラウンドを指し得る。
+   * 捨てずに開示する: 引用は依然として入手可能な最良の証拠であり、出所を知る読み手なら確認できる。
    */
   foreign?: boolean;
   /**
    * The work list is WHOLE — nothing was shed by the marker's byte budget,
    * nothing was refused by the admission test, and it really was recovered.
    * Absence of an id from an incomplete list proves nothing.
+   *
+   * 日本語
+   * 作業リストが「完全」— マーカーのバイト予算で削られたものも、受理テストで拒否されたものも無く、実際に
+   * 復元できた。不完全な一覧に ID が無いことは何も証明しない。
    */
   complete?: boolean;
   /**
@@ -224,6 +238,12 @@ export interface PrevRound {
    * can honestly claim: "may not be this account's own" over a work list
    * that is predominantly this account's own certified entries overstates
    * by exactly the part the union protected.
+   *
+   * 日本語
+   * その他アカウントのマーカーが、このアカウント自身の指摘の上に「マージ」された（自身の指摘は自身の ID で
+   * 和集合の中に残る）。これは開示が正直に主張できる内容を変える: 大部分がこのアカウント自身の認証済み
+   * 項目である作業リストに「このアカウント自身のものではないかもしれない」と言うと、和集合が守った部分の
+   * ぶんだけ誇張になる。
    */
   merged?: boolean;
   /**
@@ -233,20 +253,35 @@ export interface PrevRound {
    * foreign author — but the absence-based inferences read the list like a
    * pure-foreign one: a vanished id may sit in a list no identity vouched,
    * so the closure mint and the `land-and-defer` gate both withhold.
+   *
+   * 日本語
+   * 指摘が「匿名の」全体書き込みで採用された — 保証する ID 情報（identity）無しで復元が走った
+   * （`pr-context` が記録に刻印する）。開示の注記にとっては `foreign` ではない（不明な identity は他者の
+   * 作者ではない）が、不在に基づく推論はこの一覧を純粋な他者のものと同様に扱う: 消えた ID は誰も保証して
+   * いない一覧にあるかもしれないので、クローズの採番と `land-and-defer` ゲートはどちらも控える。
    */
   anonymousAdoption?: boolean;
   /**
    * The posting floor it ran under, when its marker recorded one. A round
    * that posted under a different floor is not a comparable point on this
    * loop's volume trend — the posture changed, not the loop.
+   *
+   * 日本語
+   * 前ラウンドが従った投稿下限（マーカーに記録されていれば）。異なる下限で投稿したラウンドは、このループの
+   * 量の傾向上で比較可能な点ではない — 変わったのは姿勢であってループではない。
+   * 【補足】'c' = critical 下限に解決された、'o' = open（critical に解決されなかった）。
+   * compose-review.ts がマーカー作成時に `floorKind === undefined ? 'o' : 'c'` で書き込む。
    */
   floor?: 'c' | 'o';
   /**
    * How many of its comments were findings reported for the FIRST time.
    * The number the trend is about — see `fresh` on the diagnosis.
+   *
+   * 日本語
+   * コメントのうち「初めて」報告された指摘の件数。傾向が対象とする数値 — 診断の `fresh` を参照。
    */
   fresh?: number;
-  /** Its own round number; 0 when nothing was recovered. */
+  /** Its own round number; 0 when nothing was recovered. （前ラウンド自身の番号。何も復元できなければ 0。） */
   round?: number;
   /**
    * Whether it carried an incremental anchor THIS round can use — a grafted

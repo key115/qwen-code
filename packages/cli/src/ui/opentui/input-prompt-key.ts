@@ -70,7 +70,7 @@ export function handleEditorKey(
   } else if (nativeSelection) {
     // These native bindings only move the caret or extend the selection.
     // これらのネイティブの割り当てはキャレットを動かすか選択範囲を広げるだけである。
-    // 【補足】textarea 側で動いたカーソル位置（UTF-16 のオフセット）をコードポイント単位に
+    // 【補足】textarea 側で動いたカーソル位置（ネイティブ側のオフセット）をコードポイント単位に
     // 変換して TextBuffer のカーソルにも反映し、両者のカーソルを同期させる。
     if (!editor.handleKeyPress(key)) return false;
     buffer.moveToOffset(nativeOffsetToCodePoint(editor, editor.cursorOffset));

@@ -192,6 +192,11 @@ const HOSTED_HOOK_RECONCILE_BUDGET_MS = 30_000;
 /**
  * The terminal classification of a turn whose runner threw. A deadline
  * expiry is an attributable failure, never a cancellation.
+ *
+ * 日本語
+ * ランナーが例外を投げたターンの終端分類。期限切れは原因を特定できる失敗（error）であり、決してキャンセルではない。
+ * 【補足】中断されていなければ error、期限切れ番兵による中断なら error/deadline_exceeded、
+ * それ以外の中断（ユーザーキャンセル）なら cancelled を返す。
  */
 function settledTurnOutcome(abort: AbortController): {
   state: 'cancelled' | 'error';
@@ -203,6 +208,11 @@ function settledTurnOutcome(abort: AbortController): {
     : { state: 'cancelled', stopReason: 'cancelled' };
 }
 
+// 【補足】このターンで使うツール承認（approval）設定を組み立てる。承認機能が無効なら undefined。
+// live（特定のワークスペースツールプロファイルかつ lineage を持たないルートセッション）の場合は、
+// ターン中も外部ストアから最新の承認モード選択を読み直す readSettings を付ける。
+// `...(cond ? {...} : {})` はスプレッド構文による条件付きプロパティ追加（Java には無い書き方）。
+// 呼び出し元: 本ファイルの executeHostedTurn()、takeover-routes.ts。
 export async function hostedApprovalForTurn(
   session: HostedSession,
   promptId: string,
@@ -254,6 +264,12 @@ export async function hostedApprovalForTurn(
  * lineage has a composed first input to read; a root Session's user
  * prompt never makes one. The body's route shape is the `/prompt`
  * array-of-parts, while funnel-written inputs carry a bare `{text}`.
+ *
+ * 日本語
+ * H4e-b3 の決定 5/9：このランで最初にコミットされた入力が、エスケープされていない
+ * `plan-mode="required"` の前置き（preamble）を持っていたかどうか。合成された最初の入力を読めるのは
+ * lineage（親子関係）を持つセッションだけで、ルートセッションのユーザープロンプトはそれを作らない。
+ * 本文のルート形式は `/prompt` の parts 配列だが、ファネル（funnel）経由で書かれた入力は素の `{text}` を持つ。
  */
 async function hostedFirstInputPlanMode(
   managed: ManagedSession,
@@ -278,6 +294,12 @@ async function hostedFirstInputPlanMode(
  * its first input is durable — at Session create it has none committed
  * yet, so the flag is answered lazily on every turn construction until a
  * positive answer is cached. A root prompt never arms it.
+ *
+ * 日本語
+ * H4e-b3a のレビュー指摘：メンバー（チームの子）セッションのプランモードは、最初の入力が永続化されて
+ * 初めて確定する — セッション作成時点ではまだ何もコミットされていないので、肯定の答えがキャッシュされるまで
+ * ターンを構築するたびに遅延評価で答える。ルートのプロンプトがこれを有効にすることはない。
+ * 【補足】true は session.memberPlanMode にキャッシュされるが、false はキャッシュしない（後で true に変わり得るため）。
  */
 export async function ensureMemberPlanMode(
   session: HostedSession,
@@ -299,6 +321,11 @@ export async function ensureMemberPlanMode(
 // without it exactly as the recovery arms do. A hosted-harness input that
 // carries only attachments restarts from empty text, as its live Turn ran:
 // executeHostedTurn reads the attachments back from the input itself.
+// 日本語
+// 再開されたターンはこのテキストから再スタートするので、アクションの駐車（Action park）は、
+// リカバリー分岐と同様に、このテキストを持たないターンを拒否する。添付だけを持つ hosted-harness 入力は、
+// 生きていたターンと同じく空テキストから再スタートする：executeHostedTurn が入力自身から添付を読み戻す。
+// 【補足】戻り値: テキストがあればそれ、添付のみなら ''、どちらも無ければ undefined（＝再開不可）。
 export async function hostedOriginalPromptText(
   managed: ManagedSession,
   promptId: string,
@@ -315,6 +342,14 @@ export async function hostedOriginalPromptText(
     : undefined;
 }
 
+// 【補足】セッション再ロード（session-open.ts）時に、未決着のターンを再開する。
+// 1. ジャーナルの input.accepted から期限（deadline）を、cancel.requested からキャンセル済みかを読み取る。
+// 2. 期限タイマーを設定（unref() でタイマーがプロセス終了を妨げないようにする）。キャンセル済みなら即中断。
+// 3. session.active を立てて executeHostedTurn() をバックグラウンドで実行する。
+// 4. ready Promise は「ワークスペース所有権の獲得などが済み、再開準備ができた」時点で解決される
+//    （onResumeReady コールバック）。このため呼び出し側には準備完了まで待たせ、ターン完了までは待たせない。
+// `let resolveReady!: ...` の `!` は「確定代入アサーション」。Promise コンストラクタ内で代入されることを
+// コンパイラに伝えるための TypeScript 構文。
 export async function startHostedRecoveredTurn(
   session: HostedSession,
   sessionId: string,
@@ -373,6 +408,10 @@ export async function startHostedRecoveredTurn(
   // The record reaches this callback even when its own commit later dies,
   // so the turn's already-computed stopReason outlives the raw cause —
   // an armed write latch reports that only as ManagedSessionWritesStoppedError.
+  // 日本語
+  // レコードは、そのコミット自体が後で失敗しても、このコールバックには届く。そのため、ターンが計算済みの
+  // stopReason は元の原因より長く生き残る — 書き込みラッチが作動した後は、原因は
+  // ManagedSessionWritesStoppedError としてしか報告されないからである。
   let turnResult: ChatRecord | undefined;
   const resumed = executeHostedTurn(
     session,
@@ -392,6 +431,8 @@ export async function startHostedRecoveredTurn(
   );
   // Do not attach a Session whose original continuation cannot acquire
   // Workspace ownership. The caller can retry load without losing it.
+  // 日本語
+  // 元の継続がワークスペース所有権を獲得できないセッションは接続しない。呼び出し側はそれを失わずにロードを再試行できる。
   void resumed.catch(rejectReady);
   void resumed
     .catch((cause: unknown) => {
