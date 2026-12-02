@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ホスト型セッションのジャーナルに保存される MCP 関連レコードの検証と遷移判定。
+// - McpConfiguration: MCP サーバー 1 つの設定・接続の記録（探索カタログの公開と、接続解放の状態を持つ）
+// - McpOperation: resource_read / prompt_get の 1 回の呼び出し記録（tool_call はツール呼び出し側で記録される【推測】）
+// 実行状態の遷移は managed-extension-record.ts の ExtensionRun に委譲する。
+// 主な利用箇所: managed-extension-projection.ts（検証関数の登録）、packages/cli/src/serve/hosted-mcp-session.ts。
 import {
   isExtensionRunStart,
   isExtensionRunSuccessor,
@@ -19,6 +24,8 @@ import {
   type ManagedSessionJsonValue,
 } from './managed-session-records.js';
 
+// 【補足】releaseState は接続解放の進行: active（使用中）→ releasing（解放中）→ drained（処理済み）→ released（解放済み）。
+// catalogRevision / connectionGeneration / catalogRef は設定完了（settled）時にまとめて公開される（それまでは null）。
 export interface McpConfiguration {
   readonly configurationId: string;
   readonly runtimeSessionId: string;
@@ -32,6 +39,7 @@ export interface McpConfiguration {
   readonly run: ExtensionRun;
 }
 
+// 【補足】呼び出し時点の設定・カタログ・接続世代の番号を固定して記録する。argsRef は引数、resultRef は結果のリソース参照。
 export interface McpOperation {
   readonly operationId: string;
   readonly configurationId: string;
@@ -73,6 +81,7 @@ const OPERATION_KEYS = [
   'resultRef',
   'run',
 ] as const;
+// 【補足】設定レコードの後継リビジョンで変化してはならないフィールド。
 const CONFIG_FIXED = [
   'configurationId',
   'runtimeSessionId',
@@ -85,6 +94,7 @@ function fail(message: string): never {
   throw new ManagedSessionRecordError(message);
 }
 
+// 【補足】値がプレーンオブジェクトで、キー集合が keys と完全一致することを確認する。
 function closed<Key extends string>(
   value: unknown,
   keys: readonly Key[],
@@ -102,6 +112,7 @@ function closed<Key extends string>(
   return { ...value } as Record<Key, ManagedSessionJsonValue>;
 }
 
+// 【補足】改訂番号・世代番号は 1 以上の整数でなければならない。
 function revision(value: ManagedSessionJsonValue, label: string): number {
   const parsed = assertManagedSessionSequence(value, label);
   if (parsed < 1) fail(`${label} must be positive.`);
@@ -112,6 +123,8 @@ function ref(value: ManagedSessionJsonValue, label: string) {
   return Object.freeze(assertManagedSessionDurableRef(value, label));
 }
 
+// 【補足】MCP 用の run はサーバー定義（ID・改訂）を固定し、ディスパッチや配信（delivery）を持たないこと。
+// `run.definition?.definitionId` の `?.` はオプショナルチェーン（definition が null なら undefined になり不一致扱い）。
 function pinnedRun(value: unknown, serverId: string, serverRevision: number) {
   const run = parseExtensionRun(value);
   if (
@@ -126,6 +139,8 @@ function pinnedRun(value: unknown, serverId: string, serverRevision: number) {
   return run;
 }
 
+// 【補足】解放してよいのは「確定的に完了した」場合のみ: 実行が settled で結果が成功/失敗、
+// または一度も開始されなかったことが証明済みで取り消し済み。実行中・結果不明の接続は解放できない。
 function canRelease(run: ExtensionRun): boolean {
   return (
     (run.execution === 'settled' &&
@@ -134,6 +149,11 @@ function canRelease(run: ExtensionRun): boolean {
   );
 }
 
+// 【補足】設定レコードの検証。主な不変条件:
+// 1. effectId が configurationId と一致（物理リクエストの識別）
+// 2. active 以外の releaseState は canRelease を満たす run でのみ可能
+// 3. catalogRef・catalogRevision・connectionGeneration の有無は run.state === 'settled' と完全に連動し、
+//    公開時は実行が settled でランタイム束縛があること
 export function parseMcpConfiguration(value: unknown): McpConfiguration {
   const body = closed(value, CONFIG_KEYS);
   const serverId = assertManagedSessionStableId(body.serverId, 'serverId');
@@ -194,6 +214,8 @@ export function parseMcpConfiguration(value: unknown): McpConfiguration {
   return Object.freeze(parsed);
 }
 
+// 【補足】操作レコードの検証。operationKind の値、effectId と operationId の一致、
+// 成功（settled）なら resultRef 必須、resultRef があれば物理実行が settled でランタイム束縛があることを確認する。
 export function parseMcpOperation(value: unknown): McpOperation {
   const body = closed(value, OPERATION_KEYS);
   const serverId = assertManagedSessionStableId(body.serverId, 'serverId');
@@ -248,6 +270,7 @@ export function parseMcpOperation(value: unknown): McpOperation {
   return Object.freeze(parsed);
 }
 
+// 【補足】検証エラーだけを false に変換し、想定外の例外は再送出する。
 function accepts(check: () => boolean): boolean {
   try {
     return check();
@@ -257,6 +280,7 @@ function accepts(check: () => boolean): boolean {
   }
 }
 
+// 【補足】is*Start: レコードの最初のリビジョンとして妥当か。
 export function isMcpConfigurationStart(value: unknown): boolean {
   return accepts(() => isExtensionRunStart(parseMcpConfiguration(value).run));
 }
@@ -272,10 +296,16 @@ export function isMcpOperationStart(value: unknown): boolean {
   });
 }
 
+// 【補足】JSON 文字列化による簡易な深い等価判定。
 function same(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+// 【補足】設定の後継判定:
+// 1. CONFIG_FIXED のフィールドは不変、run は許可された遷移のみ
+// 2. releaseState は据え置き、または active→releasing（canRelease 時のみ）/ releasing→drained /
+//    drained→released / releasing→released のいずれか
+// 3. カタログ公開後は releaseState 以外を一切変えられない
 export function isMcpConfigurationSuccessor(
   previous: unknown,
   next: unknown,
@@ -305,6 +335,8 @@ export function isMcpConfigurationSuccessor(
   });
 }
 
+// 【補足】操作の後継判定: 固定フィールド不変、cancelRequested は false→true の一方向、
+// resultRef は一度設定されたら不変、終端状態の後は変更不可。
 export function isMcpOperationSuccessor(
   previous: unknown,
   next: unknown,

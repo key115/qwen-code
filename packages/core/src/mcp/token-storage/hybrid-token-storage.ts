@@ -9,8 +9,17 @@ import { FileTokenStorage } from './file-token-storage.js';
 import type { TokenStorage, SecretStorage, OAuthCredentials } from './types.js';
 import { TokenStorageType } from './types.js';
 
+// 【補足】このファイルの役割: OS キーチェーンが使えればキーチェーンへ、使えなければ暗号化ファイルへ
+// 保存先を自動で切り替える「ハイブリッド」ストレージ。全メソッドは選ばれたバックエンドへ委譲するだけ。
+// 主な呼び出し元: packages/core/src/mcp/oauth-token-storage.ts（MCP OAuth トークン）、
+// packages/core/src/extension/extensionSettings.ts（拡張機能の機密設定）、
+// packages/core/src/extension/extension-git-credentials.ts（Git 認証情報）。
+
+// 【補足】この環境変数が 'true' ならキーチェーンを試さず、最初からファイル保存を使う。
 const FORCE_FILE_STORAGE_ENV_VAR = 'QWEN_CODE_FORCE_FILE_STORAGE';
 
+// 【補足】交差型（intersection type）`A & B` は「両方のインターフェースを満たす型」。
+// Java で 2 つの interface を implements したクラス型に相当する。
 type HybridBackend = TokenStorage & SecretStorage;
 
 export class HybridTokenStorage
@@ -25,6 +34,11 @@ export class HybridTokenStorage
     super(serviceName);
   }
 
+  // 【補足】バックエンド選択の手順:
+  // 1. 強制フラグが無ければ keychain-token-storage.ts を動的 import（await import）し、isAvailable() を確認
+  //    （ネイティブモジュールが無い環境でもモジュール読み込み時に落ちないよう遅延読み込みしている）。
+  // 2. 利用可能ならキーチェーンを採用。例外・利用不可なら 3 へ。
+  // 3. 暗号化ファイル（FileTokenStorage）を採用。
   private async initializeStorage(): Promise<HybridBackend> {
     const forceFileStorage = process.env[FORCE_FILE_STORAGE_ENV_VAR] === 'true';
 
@@ -71,6 +85,7 @@ export class HybridTokenStorage
     //
     // 日本語
     // 初期化の完了を待ちます。
+    // 【補足】複数の呼び出しが同時に来ても同じ Promise を共有するので、初期化（キーチェーン確認）は 1 回だけ走る。
     return await this.storageInitPromise;
   }
 
@@ -106,6 +121,7 @@ export class HybridTokenStorage
 
   async getStorageType(): Promise<TokenStorageType> {
     await this.getStorage();
+    // 【補足】`!` は非 null アサーション（non-null assertion）。getStorage() 後は必ず設定済みであるとコンパイラに伝える。
     return this.storageType!;
   }
 

@@ -7,8 +7,8 @@
 // 【補足】このファイルの役割: メディアメモリのグラフ全体（MediaMemorySnapshot）を
 // `.qwen/omni/memory.json` に読み書きする永続化層。直列化（同一ファイルへの同時書き込み防止）、
 // アトミック書き込み、破損ファイルの退避と自己修復を担う。
-// 呼び出し元: 同ディレクトリの service.ts（MediaMemoryService が transact/read を使う）。
-// GC（packages/core/src/omni/gc.ts）からも omniObjectsPrefix() などが参照される【推測】。
+// 呼び出し元: 同ディレクトリの service.ts（MediaMemoryService。書き込みと GC ルート収集で
+// omniObjectsPrefix() を使用）と recall.ts（MediaMemoryRecallService。読み出し）。
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { serializeFileOperation } from '../../omni/json-cache-file.js';
@@ -119,6 +119,27 @@ function pruneMalformedRecords(snapshot: MediaMemorySnapshot): void {
  * document is rewritten in a single rename. Multi-record commits
  * (OmniPolicySucceeded: execution + versions + entries + edge updates)
  * therefore land all-or-nothing by construction.
+ *
+ * 日本語
+ * メディアメモリのグラフの v1 JSON 永続化。すべての file/version/execution/entry レコードを保持する
+ * 1 つのドキュメント（`.qwen/omni/memory.json`）。omni の JSON エントリキャッシュと意図的に同じ規律に
+ * 従う（S4 の決定 D2 — バックエンドは内部の詳細であり、コレクターとリコールサービスは
+ * {@link MediaMemorySnapshot} しか見ない）:
+ *
+ * - ファイル単位で直列化した 読み込み→変更→保存（プロセス内）。omni のファイル操作チェーンを
+ *   共有するので、同じファイルに対する 2 つのストアインスタンスが競合することはない。
+ * - アトミックな書き込み（一時ファイル + rename、`noFollow`、パーミッション 0600/0700 を強制）。
+ * - 破損したドキュメントは `.corrupt-<ts>` として退避し、空で作り直す — メモリを失っても
+ *   再導出のコストで済み、パイプラインが壊れることはない。
+ * - 存在するが読めないドキュメントの場合、その操作は何もしない（no-op）。一時的な EACCES が
+ *   グラフを消し去る保存につながってはならない。
+ *
+ * トランザクションの意味論（M §12）: {@link transact} の 1 回の呼び出しが 1 回のアトミックなコミットである —
+ * 変更関数はメモリ上のスナップショット全体に対して動き、ドキュメントは 1 回の rename で書き換えられる。
+ * したがって複数レコードのコミット（OmniPolicySucceeded: 実行 + バージョン + エントリ + 辺の更新）は
+ * 構造上、全部成功か全部失敗のどちらかになる。
+ * 【補足】RDB のトランザクションに相当する仕組みを「ファイル全体の読み直し＋全体書き換え」で実現している。
+ * データ量が増えると毎回全件を読み書きするコストが増える点は v1 の割り切り。
  */
 export class MediaMemoryStore {
   readonly filePath: string;
@@ -134,6 +155,11 @@ export class MediaMemoryStore {
    * keeps its content-addressed copies. A version whose `fileRef` starts
    * with this prefix anchors its only persistent bytes in the store —
    * the GC root collection matches on it.
+   *
+   * 日本語
+   * omni のオブジェクトストアが内容アドレス方式のコピーを置くディレクトリの接頭辞（末尾に区切り文字付き）。
+   * `fileRef` がこの接頭辞で始まるバージョンは、唯一の永続的なバイト列をストア内に持つ —
+   * GC のルート収集はこれで判定する。
    */
   omniObjectsPrefix(): string {
     return path.join(this.omniRootDir, 'objects') + path.sep;
@@ -144,6 +170,14 @@ export class MediaMemoryStore {
    * operation result plus whether it mutated the snapshot (triggering an
    * atomic save). When the document exists but cannot be read,
    * `unreadableResult` is returned and nothing is saved.
+   *
+   * 日本語
+   * スナップショットに対して直列化された操作を 1 回実行する。`fn` は操作の結果と、スナップショットを
+   * 変更したかどうか（変更していればアトミックな保存を行う）を返す。ドキュメントは存在するが読めない
+   * 場合は `unreadableResult` を返し、何も保存しない。
+   * 【補足】<R> はジェネリクス（Java と同じ考え方）。fn は同期・非同期のどちらでもよく（戻り値が
+   * 値または Promise のユニオン型）、await で統一的に扱う。serializeFileOperation は同じファイルパスに
+   * 対する操作を Promise チェーンで順番待ちさせる（Java の synchronized に近い排他を非同期で実現）。
    */
   async transact<R>(
     unreadableResult: R,
@@ -162,7 +196,7 @@ export class MediaMemoryStore {
     });
   }
 
-  /** Read-only view over the snapshot (recall, queries). */
+  /** Read-only view over the snapshot (recall, queries). （スナップショットの読み取り専用ビュー（リコール、問い合わせ用）。changed を返さないので保存は起きない。） */
   async read<R>(
     unreadableResult: R,
     fn: (snapshot: MediaMemorySnapshot) => R | Promise<R>,
@@ -172,6 +206,11 @@ export class MediaMemoryStore {
     }));
   }
 
+  // 【補足】ドキュメントを読み込む。戻り値の意味:
+  //   - ファイルが無い（ENOENT/ENOTDIR）→ 空のスナップショット（初回利用）
+  //   - それ以外の読み込みエラー（権限など）→ null（呼び出し側は操作をスキップし、上書き保存しない）
+  //   - JSON 不正・形が想定外 → .corrupt-<時刻> に退避して空のスナップショット
+  //   - 正常 → 不正なレコード値を除去してから返す
   private async load(): Promise<MediaMemorySnapshot | null> {
     let raw: string;
     try {
@@ -220,6 +259,7 @@ export class MediaMemoryStore {
       }
     } catch {
       // Hygiene only; never let it affect the read path.
+      // 整理のためだけの処理なので、読み込み経路には決して影響させない。
     }
   }
 
@@ -227,6 +267,10 @@ export class MediaMemoryStore {
     // Unlike the caches, a memory commit that cannot persist must SURFACE:
     // the collector treats it as a collection failure (logged, delivery
     // unaffected) rather than silently reporting success.
+    // キャッシュと異なり、永続化できなかったメモリのコミットは表面化させなければならない。
+    // コレクターはそれを収集の失敗として扱う（ログに記録し、配信には影響させない）のであって、
+    // 黙って成功を報告するのではない。
+    // 【補足】そのためここでは例外を握りつぶさず、呼び出し元へ伝播させる。
     await fs.mkdir(path.dirname(this.filePath), {
       recursive: true,
       mode: 0o700,

@@ -18,12 +18,29 @@ import {
 import { ManagedSideQueryError } from './managed-side-query.js';
 import { normalizeOpenAiWireBaseUrl } from '../core/openaiContentGenerator/constants.js';
 
+// 【補足】このファイルの役割: managed-side-query.ts が組み立てたサイドクエリ（btw / recap）の
+// リクエストを、設定された認証種別（AuthType）に応じたプロバイダー SDK で 1 回だけ送信し、
+// ストリーミング応答を集約して結果（outcome とテキスト）に分類する。
+// 対応プロバイダー: Gemini（@google/genai）、Anthropic（@anthropic-ai/sdk）、
+// OpenAI Responses API、OpenAI Chat Completions（いずれも openai SDK）。
+// 通常の対話用 ContentGenerator（packages/core/src/core/*ContentGenerator）を使わず、
+// リトライやフォールバックも行わない軽量な経路。主な呼び出し元:
+// packages/cli/src/serve/hosted-side-query.ts。
+// Anthropic / OpenAI SDK は動的 import（`await import(...)`）で必要なときだけ読み込む。
+
+// 【補足】outcome は 'success' / 'empty_response' / 'filtered'（安全フィルタ）/ 'truncated'（出力上限到達）/
+// 'tool_request'（ツール呼び出しを要求された＝サイドクエリでは不可）/ 'unknown_completion' のいずれか。
 export interface ManagedSideQueryResult {
   outcome: string;
   text: string;
   usage?: GenerateContentResponseUsageMetadata;
 }
 
+// 【補足】Gemini 形式の応答ストリーム（AsyncIterable）を `for await` で最後まで読み、テキストを連結する。
+// テキストが増えるたびに progress（累積テキスト）を呼ぶ。最終 outcome は
+// filtered > truncated > tool_request > 最後に確定した completion の優先順で決める
+// （途中のチャンクで一度でもフィルタ等が起きたらそれを優先する）。
+// `||=` は「左辺が falsy のときだけ代入」する論理代入演算子。
 async function collectStream(
   stream: AsyncIterable<GenerateContentResponse>,
   progress: (text: string) => void,
@@ -58,6 +75,10 @@ async function collectStream(
   };
 }
 
+// 【補足】1 つの応答（チャンク）を分類する。思考（thought）パートは本文から除外する。
+// 判定順: promptFeedback.blockReason または安全系の finishReason → 'filtered'、MAX_TOKENS → 'truncated'、
+// functionCall を含む → 'tool_request'、STOP → 本文があれば 'success' 無ければ 'empty_response'、
+// それ以外（ストリーム途中で finishReason 未確定など）→ 'unknown_completion'。
 export function classifyManagedSideQueryResponse(
   response: GenerateContentResponse,
 ): ManagedSideQueryResult {
@@ -91,7 +112,11 @@ export function classifyManagedSideQueryResponse(
   return { outcome, text, usage: response.usageMetadata };
 }
 
-/** One SDK call; intentionally has no Config, Session, retry loop, or fallback. */
+/** One SDK call; intentionally has no Config, Session, retry loop, or fallback. （SDK を 1 回呼ぶだけ。Config・セッション・リトライループ・フォールバックを意図的に持たない） */
+// 【補足】前提条件: apiKey・baseUrl・authType が揃い、リクエストのモデル名が設定と一致すること。
+// 中断シグナル（AbortSignal）が既に中断済みなら即座に例外を投げる。
+// progress は累積テキストが 512 KiB を超えると 'response_too_large' を投げてストリームを打ち切る。
+// タイムアウトは設定値か既定 300 秒。各 SDK のリトライはすべて無効（attempts: 1 / maxRetries: 0）。
 export async function generateManagedSideQuery(
   model: ContentGeneratorConfig,
   request: GenerateContentParameters,
@@ -145,6 +170,10 @@ export async function generateManagedSideQuery(
       progress,
     );
   }
+  // 【補足】Anthropic 経路: 本家ホスト（*.anthropic.com）なら x-api-key（apiKey）で認証し、
+  // 互換エンドポイントなら Bearer トークン（authToken）として送る。User-Agent も出し分ける。
+  // Gemini 形式のリクエストを AnthropicContentConverter で変換し、ストリームのテキスト差分で
+  // progress を通知した後、最終メッセージを Gemini 形式に戻して分類する。
   if (model.authType === AuthType.USE_ANTHROPIC) {
     const [{ default: Anthropic }, { AnthropicContentConverter }] =
       await Promise.all([
@@ -205,6 +234,7 @@ export async function generateManagedSideQuery(
       converter.convertAnthropicResponseToLlm(response),
     );
   }
+  // 【補足】ここから OpenAI 系。Responses API の場合は baseUrl を正規化して /v1 を付ける。
   const { default: OpenAI } = await import('openai');
   const client = new OpenAI({
     apiKey: model.apiKey,
@@ -240,6 +270,11 @@ export async function generateManagedSideQuery(
       },
       { signal, maxRetries: 0 },
     );
+    // 【補足】Responses API の SSE イベントを Gemini 形式の応答に変換する非同期ジェネレーター
+    // （`async function*` と `yield`。Java の Iterator を非同期にしたもの）。
+    // 拒否（refusal）イベントや拒否パートを含む完了は SAFETY 扱い（→ 'filtered'）にし、
+    // 出力上限・コンテンツフィルタ以外の理由で incomplete になった場合は finishReason を
+    // 未指定に落として 'unknown_completion' に分類されるようにする。
     const state = new ResponsesStreamState();
     async function* convertedStream() {
       for await (const event of stream) {
@@ -282,6 +317,8 @@ export async function generateManagedSideQuery(
     }
     return collectStream(convertedStream(), progress);
   }
+  // 【補足】最後は OpenAI Chat Completions 経路。それ以外の authType はサポート外としてエラー。
+  // チャンクの delta.refusal（拒否文）は本文に追加した上で SAFETY として扱う。
   if (model.authType !== AuthType.USE_OPENAI)
     throw new ManagedSideQueryError('model_config_unavailable');
   const { convertLlmRequestToOpenAI, convertOpenAIChunkToLlm } = await import(

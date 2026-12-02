@@ -9,8 +9,15 @@ import { BaseTokenStorage } from './base-token-storage.js';
 import type { OAuthCredentials } from './types.js';
 import { createDebugLogger } from '../../utils/debugLogger.js';
 
+// 【補足】このファイルの役割: npm パッケージ keytar（ネイティブモジュール）経由で OS のキーチェーン
+// （macOS Keychain / Windows 資格情報マネージャー / Linux libsecret）に OAuth トークンとシークレットを保存するバックエンド。
+// hybrid-token-storage.ts の initializeStorage() から動的 import され、isAvailable() が true の場合に採用される。
+// extensionSettings.ts / extension-git-credentials.ts から直接生成される経路もある。
+// 保存形式: service=serviceName, account=サーバー名（サニタイズ済み）または "__secret__<key>", password=JSON/値。
+
 const debugLogger = createDebugLogger('MCP_KEYCHAIN');
 
+// 【補足】keytar の型定義に依存しないよう、使うメソッドだけを自前のインターフェースで宣言している。
 interface Keytar {
   getPassword(service: string, account: string): Promise<string | null>;
   setPassword(
@@ -24,6 +31,8 @@ interface Keytar {
   ): Promise<Array<{ account: string; password: string }>>;
 }
 
+// 【補足】account 名の接頭辞。動作確認用の一時エントリと汎用シークレットを、
+// OAuth トークン（サーバー名がそのまま account）と区別して一覧から除外するために使う。
 const KEYCHAIN_TEST_PREFIX = '__keychain_test__';
 const SECRET_PREFIX = '__secret__';
 
@@ -48,6 +57,8 @@ export class KeychainTokenStorage extends BaseTokenStorage {
       //
       // 日本語
       // タイムアウトを自分で設定せず keytar のインポートを試み、OS に処理を任せます。
+      // 【補足】モジュール名を変数に入れて動的 import することで、バンドラー（esbuild）が
+      // keytar を静的に解決・同梱しようとするのを避けている【推測】。未インストールでも catch で吸収される。
       const moduleName = 'keytar';
       const module = await import(moduleName);
       this.keytarModule = module.default || module;
@@ -77,6 +88,7 @@ export class KeychainTokenStorage extends BaseTokenStorage {
 
       const credentials = JSON.parse(data) as OAuthCredentials;
 
+      // 【補足】期限切れ（5 分前バッファ込み）なら null。JSON 破損は下の catch で SyntaxError として扱う。
       if (this.isTokenExpired(credentials)) {
         return null;
       }
@@ -192,6 +204,9 @@ export class KeychainTokenStorage extends BaseTokenStorage {
     return result;
   }
 
+  // 【補足】serviceName 配下の全 account を削除する。listServers() と違い接頭辞で除外しないため、
+  // "__secret__" で始まるシークレットも消える。個別の削除失敗は集約して最後にまとめて例外にする。
+  // keytarModule が未ロードなら（checkKeychainAvailability 済みなので通常はロード済み）何も削除しない。
   async clearAll(): Promise<void> {
     if (!(await this.checkKeychainAvailability())) {
       throw new Error('Keychain is not available');
@@ -231,6 +246,7 @@ export class KeychainTokenStorage extends BaseTokenStorage {
   // キーチェーンで設定、取得、削除の一連の操作が機能するか確認します。
   // いずれかの操作が失敗した場合は false を返します。
   async checkKeychainAvailability(): Promise<boolean> {
+    // 【補足】結果はインスタンス内にキャッシュし、2 回目以降は実際のキーチェーン操作を行わない。
     if (this.keychainAvailable !== null) {
       return this.keychainAvailable;
     }

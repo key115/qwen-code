@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: LLM が要求したツール呼び出し（function call）の実行を管理するスケジューラー
+// CoreToolScheduler の実装。1 つのバッチ内の各呼び出しを次の状態機械で進める:
+//   validating（引数検証・PreToolUse フック）→ awaiting_approval（権限確認・ユーザー承認）→ scheduled
+//   → executing（実行・出力ストリーミング）→ success / error / cancelled
+// 権限判定（permission flow / AUTO モード分類器）、フック（PreToolUse / PostToolUse / PostToolUseFailure /
+// PostToolBatch / PermissionRequest）、出力の切り詰めとディスク退避、OpenTelemetry の span 記録、
+// コードモードの入れ子呼び出しもここで扱う。全呼び出しが終端状態になると onAllToolCallsComplete で結果を返す。
+// 主な生成元: packages/cli/src/services/interactive-mod-tool-scheduler.ts（対話 UI。useReactToolScheduler.ts から利用）、
+// packages/core/src/core/nonInteractiveToolExecutor.ts（非対話実行）、packages/core/src/agents/runtime/agent-core.ts（サブエージェント）。
 import {
   attachToolOutputRecovery,
   getToolOutputRecovery,
@@ -7957,6 +7966,8 @@ export class CoreToolScheduler {
           if (cancelIfFinished(cancelMessage)) return;
 
           // Append additional context from hook if provided
+          // 日本語: フックが追加コンテキストを返した場合はキャンセルメッセージに追記する
+          // （親エージェントに回すべき文脈なら keepFailureContextForParent が保持し、ここでは追記しない）。
           if (
             failureHookResult.additionalContext &&
             !this.keepFailureContextForParent(
@@ -8507,6 +8518,7 @@ export class CoreToolScheduler {
         if (cancelIfFinished()) return;
         // Recompute AFTER truncation so it reflects the model-facing length;
         // the final batch pass recomputes it again after aggregate reduction.
+        // 日本語: 切り詰めの「後」に再計算し、モデルが実際に見る長さを反映する。最後のバッチ処理で、全体の削減後にもう一度再計算される。
         contentLength =
           typeof content === 'string' ? content.length : undefined;
 
@@ -8516,6 +8528,8 @@ export class CoreToolScheduler {
           content,
           { recoveryText: toolResult.recoveryText, persistedOutputFiles },
         );
+        // 【補足】convertToFunctionResponse で LLM へ返す functionResponse の Part 配列に変換し、
+        // processToolResultImages で画像を処理する（モデルが画像を扱えない場合のビジョンブリッジ等）。
         const processedImages = await this.processToolResultImages(
           convertedResponse,
           signal,
@@ -8536,6 +8550,8 @@ export class CoreToolScheduler {
         // Raw media-policy artifacts, captured from the tool's OWN result —
         // deliberately excluding the PostToolUse hook artifacts merged into
         // `artifacts` above, which must never impersonate policy outputs.
+        // 日本語: メディアポリシー用の生の成果物（artifact）。ツール「自身」の結果から取得し、上で `artifacts` に
+        // マージした PostToolUse フックの成果物は意図的に除外する（フックの成果物がポリシー出力になりすましてはならない）。
         const policyArtifacts: PolicyArtifactBatch | undefined =
           scheduledCall.tool.mediaPolicyDescriptor &&
           toolResult.artifacts &&
@@ -8557,6 +8573,12 @@ export class CoreToolScheduler {
         // Awaited (the commit must not race the next turn's recall) and
         // internally never-throwing — collection failure cannot affect the
         // tool result (D12).
+        // 日本語: モデル/クライアント由来の成功も、fixed-policy のオーケストレーターが使うのと同じ OmniPolicySucceeded の
+        // 境界に入れる（memory design M §7.1/§17）。これがないと、アドバイザーが提案した証拠収集の呼び出しが成功しても
+        // 記録されず、次の想起で同じ欠落が報告され、セッションのたびに同じ作業をやり直すことになる。
+        // await する（コミットが次ターンの想起と競合してはならない）が、内部で例外を投げないので、収集の失敗が
+        // ツール結果に影響することはない（D12）。
+        // 【補足】`await import(...)` は動的 import。必要になったときだけモジュールを読み込む（循環依存や起動コストの回避）。
         if (
           policyArtifacts &&
           policyArtifacts.executionOrigin.kind !== 'fixed_policy' &&
@@ -8574,6 +8596,8 @@ export class CoreToolScheduler {
             // The REAL execution window (approval wait excluded). Without
             // it the record would hold the collection window instead, and
             // a 98-minute audio extraction reads as 0.6s.
+            // 日本語: 「実際の」実行時間帯（承認待ちは除く）。これがないと記録には収集処理の時間帯が入ってしまい、
+            // 98 分かかった音声抽出が 0.6 秒と記録される。
             ...('executionStartTime' in scheduledCall &&
             typeof scheduledCall.executionStartTime === 'number'
               ? { startedAt: scheduledCall.executionStartTime }
@@ -8597,6 +8621,8 @@ export class CoreToolScheduler {
             : {}),
           // Propagate modelOverride from skill tools. Use `in` to distinguish
           // "skill returned undefined (inherit)" from "non-skill tool (no field)".
+          // 日本語: スキルツールの modelOverride を伝える。`in` 演算子で「スキルが undefined を返した（継承する）」と
+          // 「スキル以外のツール（フィールド自体がない）」を区別する。
           ...(processedImages.modelOverride !== undefined
             ? { modelOverride: processedImages.modelOverride }
             : 'modelOverride' in toolResult
@@ -8618,6 +8644,11 @@ export class CoreToolScheduler {
         // run BEFORE setStatusInternal: completion callbacks may submit the
         // continuation turn synchronously, and it should already see the
         // sanitized history.
+        // 日本語: exit_plan_mode が「承認」された後、モデルのターンの functionCall に残っている大きな `plan` 引数を、
+        // 保存済みプランファイルへの参照に置き換える。そうしないとこの大きなテキストがモデルの注意範囲に残り、
+        // 後の応答で繰り返し出力されてしまう（#6237）。判定はツールの成功だけでなく承認時の llmContent の接頭辞で行い、
+        // 却下・アクションなしの結果では修正用にプラン本文を残す。setStatusInternal より「前」に実行する必要がある。
+        // 完了コールバックが続きのターンを同期的に送信することがあり、その時点で整理済みの履歴が見えていなければならないため。
         if (
           canonicalName === ToolNames.EXIT_PLAN_MODE &&
           typeof toolResult.llmContent === 'string' &&
@@ -8632,6 +8663,9 @@ export class CoreToolScheduler {
             // pointer must never claim a save that failed or reference a
             // file holding a different plan. A missing/unreadable file
             // throws here and skips the redaction entirely.
+            // 日本語: ディスク上のプランが履歴内のテキストと実際に一致する場合だけ置き換える。savePlanBestEffort は
+            // ファイルシステムエラーを握りつぶすため、参照が失敗した保存を指したり、別のプランを含むファイルを
+            // 指したりしてはならない。ファイルがない・読めない場合はここで例外となり、置き換え自体をスキップする。
             const savedPlan = fsSync.readFileSync(planPath, 'utf-8');
             const redacted = this.config
               .getLlmClient?.()
@@ -8645,6 +8679,9 @@ export class CoreToolScheduler {
             // non-string plan argument, or in-history text differing from
             // the saved file — trace those so a "plan still in history"
             // report can tell a skipped rewrite from a run one.
+            // 日本語: 書き換えは、call id が一致しない、plan 引数が文字列でない、履歴内テキストが保存ファイルと異なる、
+            // のいずれかで黙って見送られる。「プランがまだ履歴に残っている」という報告があったとき、書き換えが
+            // スキップされたのか実行されたのかを区別できるようトレースを残す。
             if (redacted === false) {
               debugLogger.debug(
                 `Approved-plan redaction left history unchanged for ` +
@@ -8680,6 +8717,8 @@ export class CoreToolScheduler {
         // Mirrors setToolSpanFailure/setToolSpanCancelled — every tool span
         // ends with an explicit `success` attribute so backends can filter
         // failures the same way they filter llm_request failures.
+        // 日本語: setToolSpanFailure / setToolSpanCancelled と対になる処理。すべてのツール span が明示的な `success`
+        // 属性を持って終わるので、バックエンドは llm_request の失敗と同じ方法でツールの失敗を絞り込める。
         try {
           span.setAttribute('success', true);
         } catch {
@@ -8697,6 +8736,9 @@ export class CoreToolScheduler {
       } else {
         // It is a failure
         // PostToolUseFailure Hook
+        // 日本語: ここからは失敗時の処理。PostToolUseFailure フックを発火する。
+        // 【補足】preserveErrorBody: タイムアウト、または「isError=true だが error 未設定」（本文自体がエラー詳細）の場合は
+        // エラー本文（llmContent）をそのまま残す経路を使う。それ以外はエラーメッセージのみを返す経路。
         const preserveErrorBody =
           isTimeout ||
           (toolResult.isError === true && toolResult.error === undefined);
@@ -8739,6 +8781,7 @@ export class CoreToolScheduler {
           }
 
           // Append additional context from hook if provided
+          // 日本語: フックが追加コンテキストを返した場合は追記する（本文を残す経路では最後の Part に、それ以外はエラーメッセージに）。
           if (
             failureHookResult.additionalContext &&
             !this.keepFailureContextForParent(
@@ -8763,6 +8806,10 @@ export class CoreToolScheduler {
           // a no-op under its own budget; anything appended after the mark
           // stays bounded. A marked producer with no declared budget keeps
           // the stand-down (it claims the sizing decision for itself).
+          // 日本語: 予算適用済みの印（outputBudgetApplied）が付いた本文には汎用ゲートが手を出さない。その代わり、
+          // 失敗の詳細はツール自身が宣言した予算で制限する（成功経路のツール別パスと同じく文字数のみ）。正直なツールなら
+          // 自分の予算内なので何も起きず、印の後に追記されたものも制限内に収まる。印付きで予算を宣言していないツールは
+          // 汎用ゲートを見送ったまま（サイズの判断を自分で引き受けたとみなす）。
           const markedProducerBudget =
             toolResult.outputBudgetApplied === true
               ? scheduledCall.tool.maxOutputChars
@@ -8801,6 +8848,7 @@ export class CoreToolScheduler {
             } catch (truncErr) {
               // A truncation/IO failure must never demote the result — keep
               // the detail and warn, same as the success-path pass.
+              // 日本語: 切り詰めや I/O の失敗で結果を格下げしてはならない。成功経路と同じく詳細を残して警告だけ出す。
               debugLogger.warn(
                 `TRUNCATION (failure detail) failed for ${toolName}: ${
                   truncErr instanceof Error
@@ -8924,12 +8972,16 @@ export class CoreToolScheduler {
         }
 
         // Truncate oversized error messages (e.g., large stderr)
+        // 日本語: 大きすぎるエラーメッセージ（例: 巨大な stderr）を切り詰める
         const errorGateThreshold =
           this.config.getTruncateToolOutputThreshold() + GATE_HEADROOM;
         // Only skip when the message still IS the body the producer sized.
         // Producers that build `error.message` separately (spawn/setup
         // failures) and any failure-hook context appended above both change the
         // string, so those keep the gate.
+        // 日本語: スキップするのは、メッセージがツール自身でサイズ調整した本文そのものである場合だけ。`error.message` を
+        // 別に組み立てるツール（起動・準備の失敗）や、上で失敗フックのコンテキストを追記した場合は文字列が変わるので、
+        // ゲートを通す。
         const errorBodyAlreadyBounded =
           toolResult.outputBudgetApplied === true &&
           errorMessage === toolResult.llmContent;
@@ -8965,6 +9017,9 @@ export class CoreToolScheduler {
 
         const error = new Error(errorMessage);
         // Match createErrorResponse's legacy string fallback, including failure-hook context.
+        // 日本語: createErrorResponse の旧来の文字列フォールバック（失敗フックのコンテキストを含む）に合わせる。
+        // 【補足】returnDisplay が文字列なら undefined を渡してエラーメッセージを表示に使わせ、シェル結果の表示なら
+        // text だけを（切り詰め後の）エラーメッセージに差し替える。
         let errorResponse = createErrorResponse(
           scheduledCall.request,
           error,
@@ -8984,6 +9039,8 @@ export class CoreToolScheduler {
             new Set(errorPersistedOutputFiles),
           );
         }
+        // 【補足】エラー結果にも画像（トップレベル、または functionResponse.parts 内に入れ子）が含まれていれば、
+        // 画像処理（ビジョンブリッジ等）を通したうえでエラー応答に添付する。EXEC ツールの場合は音声 Part も添付する。
         const imageParts = normalizeParts(toolResult.llmContent).flatMap(
           (part) => {
             const nestedImages = (part.functionResponse?.parts ?? [])
@@ -9072,6 +9129,11 @@ export class CoreToolScheduler {
       // see false positives. Both are still success: false; only the
       // sanitized error message and (for cancellation) the UNSET status
       // differ.
+      // 日本語: 実行サブ span 上で、ユーザーによるキャンセルと本物のツール例外を区別し、エラーで絞り込むトレース
+      // バックエンドに誤検知を見せないようにする。どちらも success: false だが、サニタイズ済みエラーメッセージと
+      // （キャンセル時の）UNSET ステータスだけが異なる。
+      // 【補足】executionThrew: execute() の決着前（実行中）に例外が出たか。false なら決着後の後処理での例外か、
+      // 実行開始前（not_started）の例外。
       const executionThrew =
         !executionSettled && executionStatus !== 'not_started';
       const explicitErrorType = (
@@ -9134,6 +9196,8 @@ export class CoreToolScheduler {
         // `executionThrew` distinguishes a tool interrupted mid-flight (its
         // work did NOT finish) from a throw raised after `execute()` already
         // settled — e.g. by a post-processing transform.
+        // 日本語: PostToolUseFailure フック（ユーザーによる中断）。`executionThrew` により、実行途中で中断された
+        // ツール（処理は完了していない）と、`execute()` の決着後に（例えば後処理の変換で）投げられた例外を区別する。
         let failureMessage = cancelMessage;
         let failureHookArtifacts: ToolArtifact[] | undefined;
         if (hooksEnabled && messageBus) {
@@ -9163,6 +9227,7 @@ export class CoreToolScheduler {
           if (cancelIfFinished(cancelMessage)) return;
 
           // Append additional context from hook if provided
+          // 日本語: フックが追加コンテキストを返した場合は失敗メッセージに追記する。
           if (
             failureHookResult.additionalContext &&
             !this.keepFailureContextForParent(
@@ -9186,6 +9251,7 @@ export class CoreToolScheduler {
         return;
       } else {
         // PostToolUseFailure Hook
+        // 日本語: PostToolUseFailure フック（中断ではない本物の例外の場合）
         let exceptionErrorMessage = errorMessage;
         let failureHookArtifacts: ToolArtifact[] | undefined;
         if (hooksEnabled && messageBus) {
@@ -9221,6 +9287,7 @@ export class CoreToolScheduler {
           }
 
           // Append additional context from hook if provided
+          // 日本語: フックが追加コンテキストを返した場合は例外のエラーメッセージに追記する。
           if (
             failureHookResult.additionalContext &&
             !this.keepFailureContextForParent(
@@ -9237,6 +9304,7 @@ export class CoreToolScheduler {
             scheduledCall.request,
             // The abort landed while the failure hook was running; the
             // tool's own outcome is still what `executionThrew` says.
+            // 日本語: 中断は失敗フックの実行中に届いた。ツール自体の結果は依然として `executionThrew` が示すとおり。
             executionThrew
               ? cancelledBeforeCompletionMessage(signal)
               : cancelledAfterCompletionMessage(signal),
@@ -9260,6 +9328,8 @@ export class CoreToolScheduler {
         // A throw raised after the producer already settled replaces its
         // outcome: the error body is not a derivation of the tool output, so
         // it must not inherit the producer's raw size or budget attribution.
+        // 日本語: ツールが決着した後に投げられた例外は、その結果を置き換える。エラー本文はツール出力から派生したもの
+        // ではないので、ツールの生サイズや予算の帰属を引き継いではならない（replacement=true で渡す）。
         observeProducerOutput(errorResponse, true);
         this.setStatusInternal(callId, 'error', errorResponse);
         setToolSpanFailure(
@@ -9269,11 +9339,22 @@ export class CoreToolScheduler {
         );
       }
     } finally {
+      // 【補足】成功・失敗・例外のいずれでも、中断転送リスナーとスリープ抑止を必ず解放する。
       removeParentAbortForward?.();
       sleepInhibitorHandle.release();
     }
   }
 
+  // 【補足】バッチ内の全ツール呼び出しが終端状態（success / error / cancelled）になったかを確認し、
+  // そうなら完了処理を行う。setStatusInternal の状態遷移後などから呼ばれる。主な手順:
+  // 1. toolCalls を空にして完了済み呼び出しを取り出す（isFinalizingToolCalls で再入を抑止）
+  // 2. 呼び出しのリソース解放を待ち、バッチ出力予算を適用
+  // 3. PostToolBatch フックを発火し、停止・追加コンテキスト・成果物を反映
+  // 4. PreToolUse 等のフックコンテキストを追記して最終予算を再適用
+  // 5. span の確定、テレメトリ記録（logToolCall）、結果の記録
+  // 6. onAllToolCallsComplete コールバック（設定元は packages/cli/src/ui/hooks/useReactToolScheduler.ts、
+  //    packages/core/src/core/nonInteractiveToolExecutor.ts、packages/core/src/agents/runtime/agent-core.ts など）で結果を受け渡す
+  // 7. finally で呼び出しごとの状態マップを掃除し、待機中のリクエストキューを処理する
   private async checkAndNotifyCompletion(): Promise<void> {
     const allCallsAreTerminal = this.toolCalls.every(
       (call) =>
@@ -9297,6 +9378,8 @@ export class CoreToolScheduler {
       const batch = this.activeRequest;
       // Captured before PostToolBatch, which can rewrite a cancelled call
       // into an error; a cancelled call never delivers PreToolUse context.
+      // 日本語: PostToolBatch はキャンセルされた呼び出しをエラーに書き換えることがあるので、その前に取得しておく。
+      // キャンセルされた呼び出しが PreToolUse のコンテキストを届けることはない。
       const preToolUseContextCallIds = new Set(
         completedCalls
           .filter((call) => call.status !== 'cancelled')
@@ -9390,6 +9473,7 @@ export class CoreToolScheduler {
 
           // Order matters: stop replaces the last response, so append
           // additionalContext only after the stop decision is applied.
+          // 日本語: 順序が重要。停止は最後の応答を置き換えるので、additionalContext の追記は停止判定を適用した後に行う。
           if (batchHookResult.shouldStop) {
             const stopMessage =
               batchHookResult.stopReason ||
@@ -9416,6 +9500,8 @@ export class CoreToolScheduler {
               // Known gap: on a mixed batch the stopped call (last completed)
               // can differ from the deferred-span call (last validating), so
               // post_hook_stopped has no span to attach to.
+              // 日本語: 既知の欠落: 種類が混在するバッチでは、停止された呼び出し（最後に完了したもの）と span の確定を
+              // 遅らせた呼び出し（最後に validating だったもの）が異なることがあり、post_hook_stopped を付ける span がない。
               debugLogger.debug(
                 `PostToolBatch stop: no tool span for stopped call ${stoppedCall?.request.callId}; post_hook_stopped not recorded`,
               );
@@ -9456,6 +9542,9 @@ export class CoreToolScheduler {
         // final budget so the batch/send caps still bound it. A call whose
         // turn is aborted before its result is recorded keeps its output but
         // not the context.
+        // 日本語: PostToolBatch の後に行うのはバッチ停止で消されないようにするため、最終予算の前に行うのは
+        // バッチ/送信の上限で引き続き制限されるようにするため。結果が記録される前にターンが中断された呼び出しは、
+        // 出力は保持するがコンテキストは付けない。
         const isAborted = (callId: string) =>
           callSignals.get(callId)?.aborted === true;
         const hookContexts = this.takeHookContexts(
@@ -9472,6 +9561,8 @@ export class CoreToolScheduler {
                   ...call.response,
                   // The provenance stamp spreads each part, which drops the
                   // non-enumerable recovery handle, so re-attach it last.
+                  // 日本語: 来歴スタンプは各 Part をスプレッドでコピーするため、列挙不可（non-enumerable）の
+                  // 復元ハンドルが落ちる。そのため最後に付け直す。
                   responseParts: attachToolOutputRecovery(
                     attachToolOutputProvenance(
                       call.response.responseParts,
@@ -9489,12 +9580,16 @@ export class CoreToolScheduler {
 
         // Hooks may replace responses or append context, so enforce the same
         // final invariant again after PostToolBatch.
+        // 日本語: フックは応答を置き換えたりコンテキストを追記したりできるので、PostToolBatch の後に同じ最終不変条件
+        // （バッチ出力予算）を再び適用する。
         completedCalls = await this.applyBatchOutputBudget(
           appendHookContexts(withoutHookContext, hookContexts),
         );
         // The budget can await persistence. If a call's turn was aborted
         // meanwhile, redo the budget without that call's context rather than
         // cutting it out of already-budgeted text.
+        // 日本語: 予算適用は永続化を await することがある。その間に呼び出しのターンが中断された場合は、予算適用済みの
+        // テキストから切り取るのではなく、その呼び出しのコンテキストを除いて予算適用をやり直す。
         while ([...hookContexts.keys()].some(isAborted)) {
           for (const callId of [...hookContexts.keys()]) {
             if (isAborted(callId)) hookContexts.delete(callId);
@@ -9512,6 +9607,8 @@ export class CoreToolScheduler {
           // An earlier exec can leave an aborted child in a hook. Detach
           // those children so they can't hold this batch's completed results
           // or block the next batch's nested calls.
+          // 日本語: 以前の exec が中断済みの子をフック内に残していることがある。その子を切り離し、このバッチの
+          // 完了結果を保持し続けたり、次のバッチの入れ子呼び出しをブロックしたりしないようにする。
           if (this.pendingNestedTools.size > 0) {
             this.pendingNestedTools.clear();
             this.nestedToolScheduler = undefined;
@@ -9524,6 +9621,8 @@ export class CoreToolScheduler {
         }
 
         // A cancelled batch can settle after /clear rotates this Config.
+        // 日本語: キャンセルされたバッチは、/clear でこの Config のセッションが切り替わった後に決着することがある
+        // （その場合は別セッションのテレメトリとして記録しない）。
         const ownsTelemetry =
           this.activeSessionId === this.config.getSessionId();
         for (const call of completedCalls) {
@@ -9532,6 +9631,7 @@ export class CoreToolScheduler {
               .map(getToolOutputProvenance)
               .find(Boolean) ?? provenanceByCall.get(call.request.callId);
           // Read the recovery handle before the provenance spread drops it.
+          // 日本語: 来歴のスプレッドで失われる前に復元ハンドルを読み取っておく。
           const recovery =
             call.response.responseParts
               .map(getToolOutputRecovery)
@@ -9551,6 +9651,7 @@ export class CoreToolScheduler {
           );
           this.runtimeContentGeneratorViews.delete(call.request.callId);
           // A call its owner refused to launch never ran.
+          // 日本語: 所有者が起動を拒否した呼び出しは実行されていないので、ツール呼び出しとしてログに残さない。
           if (
             !this.launchRefusedCallIds.delete(call.request.callId) &&
             ownsTelemetry
@@ -9571,6 +9672,11 @@ export class CoreToolScheduler {
         // next tool call arrived (#9420). Placed immediately before the
         // callback (no await in between) so the clear and the history commit
         // land in the same React render.
+        // 日本語: 完了コールバックを await する前に、表示リストが空になったことをオブザーバーに通知する。TUI はその
+        // コールバック内で確定した tool_group を履歴にコミットし、そのコールバックは次のモデルターン全体を await する
+        // ことがある（#9121）。この通知を finally まで遅らせると、次のツール呼び出しが来るまで完了したグループが
+        // 仮想化リストの最下部に残り続けた（#9420）。コールバックの直前（間に await なし）に置くことで、
+        // クリアと履歴へのコミットが同じ React レンダーで反映される。
         this.notifyToolCallsUpdate();
         if (this.onAllToolCallsComplete) {
           await this.onAllToolCallsComplete(completedCalls);
@@ -9580,6 +9686,8 @@ export class CoreToolScheduler {
           // Completion callbacks and output-budget transforms are external
           // failure points. Never leave the one span deliberately deferred
           // for PostToolBatch open when one of them throws.
+          // 日本語: 完了コールバックと出力予算の変換は外部要因で失敗しうる箇所。そのどれかが例外を投げても、
+          // PostToolBatch のために意図的に確定を遅らせた span を開いたままにしない。
           for (const call of completedCalls) {
             this.hookOwners.delete(call.request.callId);
             this.preToolUseContexts.delete(call.request.callId);
@@ -9612,6 +9720,10 @@ export class CoreToolScheduler {
     // The producer already sized this body. This gate sits below some per-tool
     // budgets, so applying it too would decide that window under a second
     // policy.
+    // 日本語: ツール自身が既にこの本文のサイズを調整済み。このゲートは一部のツール別予算より小さいので、
+    // ここでも適用すると、その範囲を別のポリシーで二重に決めてしまう。
+    // 【補足】このメソッドは、閾値（全体閾値 + GATE_HEADROOM）を超えるテキスト結果をディスクに保存し、
+    // 切り詰めた本文と保存先ファイルを返す。対象外ツール（GATE_EXEMPT_TOOLS）や切り詰め済みのものはそのまま返す。
     if (outputBudgetApplied || this.schedulerOptions.isFinished?.()) {
       return { content };
     }
@@ -9684,6 +9796,12 @@ export class CoreToolScheduler {
    * On a code-mode nested scheduler, keeps PostToolUseFailure context for the
    * parent exec result instead of the error handed to the script. Returns
    * false on a top-level scheduler, which keeps appending it to the error.
+   *
+   * 日本語
+   * コードモードの入れ子スケジューラーでは、PostToolUseFailure のコンテキストをスクリプトに渡すエラーではなく
+   * 親の exec 結果のために保持する。トップレベルのスケジューラーでは false を返し、呼び出し元は従来どおり
+   * エラーに追記する。
+   * 【補足】入れ子かどうかは hookContextSink（親へコンテキストを渡すコールバック）の有無で判定している。
    */
   private keepFailureContextForParent(
     callId: string,
@@ -9698,6 +9816,11 @@ export class CoreToolScheduler {
    * Takes (and clears) each call's stored hook context — PreToolUse, plus
    * nested exec calls' context — and returns the bounded text for the
    * deliverable ones. A nested scheduler hands it to its parent instead.
+   *
+   * 日本語
+   * 各呼び出しに保存されたフックコンテキスト（PreToolUse と、入れ子の exec 呼び出しのコンテキスト）を取り出して
+   * 消去し、届けるべきものについて上限内に収めたテキストを返す。入れ子のスケジューラーでは代わりに親へ渡す。
+   * 【補足】checkAndNotifyCompletion() から呼ばれ、戻り値は appendHookContexts() で応答に追記される。
    */
   private takeHookContexts(
     completedCalls: CompletedToolCall[],
@@ -9734,6 +9857,10 @@ export class CoreToolScheduler {
     return contexts;
   }
 
+  // 【補足】バッチ全体の出力予算（getToolOutputBatchBudget）を適用し、1 回の応答で LLM に返すツール出力の
+  // 合計サイズを制限する（コンテキストウィンドウの保護）。実処理は finalizeToolResponses に委譲し、
+  // 結果の responseParts / persistedOutputFiles / contentLength を各呼び出しに反映した新しい配列を返す。
+  // 予算が無限かつ診断も無効ならそのまま返す。
   private async applyBatchOutputBudget(
     completedCalls: CompletedToolCall[],
   ): Promise<CompletedToolCall[]> {
@@ -9789,6 +9916,10 @@ export class CoreToolScheduler {
       const nested = call.request.source === 'code_mode';
       // Aggregate owners record the outer exec only. Its script can discard
       // or rewrite nested output, so Goal facts need their original records.
+      // 日本語: 集約側の所有者は外側の exec だけを記録する。そのスクリプトは入れ子の出力を捨てたり書き換えたり
+      // できるため、Goal の事実には元の記録が必要になる（そのため Goal 文脈付きの入れ子呼び出しは
+      // Config のチャット記録サービスにも記録する）。
+      // 【補足】recordToolResults はツール結果をチャット記録（セッション履歴の永続化）に書き込む。
       const recorder =
         this.chatRecordingService ??
         (nested && call.request.goalContext
@@ -9823,6 +9954,8 @@ export class CoreToolScheduler {
     }
   }
 
+  // 【補足】現在のツール呼び出し一覧（入れ子含む）を onToolCallsUpdate オブザーバー（UI など）に通知する。
+  // オブザーバーの例外はログに出すだけでスケジューラーには伝播させない。
   private notifyToolCallsUpdate(): void {
     if (!this.onToolCallsUpdate) {
       return;
@@ -9848,6 +9981,11 @@ export class CoreToolScheduler {
     });
   }
 
+  // 【補足】ユーザーがある呼び出しを「常に許可（ProceedAlways*）」で承認した後に呼ばれ、承認待ちの他の呼び出しを
+  // 権限フロー（evaluatePermissionFlow）で再評価して、新しいルールで許可されるものを自動承認する。
+  // AUTO モードで追加審査が必要なものは evaluateAutoMode（分類器）で判定し、approved / blocked / fallback に振り分ける。
+  // isActive() が false になったら（バッチが入れ替わった等）途中で打ち切る。各 await の後で呼び出しがまだ存在し、
+  // 中断されていないかを確認しているのは、待機中に状態が変わりうるため。
   private async autoApproveCompatiblePendingTools(
     signal: AbortSignal,
     triggeringCallId: string,
@@ -9862,6 +10000,8 @@ export class CoreToolScheduler {
         // A PreToolUse 'ask' must NOT be auto-approved as a side effect of
         // approving a sibling: the hook explicitly requested confirmation of
         // this call.
+        // 日本語: PreToolUse の 'ask' は、兄弟の呼び出しを承認した副作用として自動承認してはならない。
+        // フックがこの呼び出しの確認を明示的に要求しているため。
         !this.preToolUseAsks.has(call.request.callId),
     ) as WaitingToolCall[];
 
@@ -9875,6 +10015,7 @@ export class CoreToolScheduler {
           continue;
         }
         // Re-run L3→L4 to see if the tool can now be auto-approved
+        // 日本語: 権限判定の L3→L4 を再実行し、このツールが今なら自動承認できるか確認する
         const toolParams = pendingTool.invocation.params as Record<
           string,
           unknown
@@ -9906,6 +10047,7 @@ export class CoreToolScheduler {
 
         // Preserve this contract for future invocation implementations.
         // Named-workspace confirmations are excluded by hideAlwaysAllow above.
+        // 日本語: 将来の呼び出し実装のためにもこの契約を守る。名前付きワークスペースの確認は、上の hideAlwaysAllow で除外済み。
         const forceAutoReviewForAllow =
           this.config.getApprovalMode() === ApprovalMode.AUTO &&
           shouldRequireAutoModeReviewForAllow(
@@ -10102,6 +10244,9 @@ export class CoreToolScheduler {
           // ProceedAlways* outcome auto-approved it. Close the blocked span
           // with auto_approved so the trace explains why this branch
           // skipped a manual decision (#3731 Phase 2).
+          // 日本語: このツールはユーザーの判断待ちだったが、兄弟の ProceedAlways* の結果により自動承認された。
+          // ブロック中の span を auto_approved で閉じ、なぜ手動判断を経なかったかをトレースで説明できるようにする
+          // （#3731 Phase 2）。
           this.finalizeBlockedSpan(
             pendingTool.request.callId,
             'auto_approved',
@@ -10127,6 +10272,10 @@ export class CoreToolScheduler {
         // and the actual decision/source would be lost. If the user
         // never responds, the 30-min TTL in session-tracing.ts cleans
         // up the span (#4321 codex P3 review).
+        // 日本語: ここでは意図的にブロック中の span を確定しない。ツールは `awaiting_approval` のままで、ユーザーは
+        // まだ応答できる。一時的な権限フローのエラーで span を閉じると、後のユーザーの判断が無効化され（Map は消去済み）、
+        // 実際の判断と出所が失われる。ユーザーが応答しなければ、session-tracing.ts の 30 分の TTL が span を掃除する
+        // （#4321 codex P3 レビュー）。
       }
     }
   }

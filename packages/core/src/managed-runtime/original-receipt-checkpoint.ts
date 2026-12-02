@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションのスナップショット（JSON）を読み取り専用で検査し、
+// 「元の（original）ツール公開のレシート（tool.receipt）」が後続のハーネスチェックポイントで
+// 正しくカバー（反映・消費）されているかを観測する。判定だけを行い、何も書き換えない。
+// - 呼び出し元: packages/cli/src/serve/managed-csi-checkpoint-evidence.ts（スナップショット JSON ファイルを
+//   引数に取る CLI スクリプト。結果を JSON で標準出力し、matched なら終了コード 0）。
+// - 失敗理由はすべて requireFact の reason 文字列（例: 'receipt_not_covered'）として unresolved で返す。
+// - CSI は Kubernetes の Container Storage Interface（docs/plans では「Workspace CSI」として登場）。
+//   originalCSI はそのランタイムバインディング情報（bindingId / runtimeGeneration）と【推測】。
 import { isDeepStrictEqual } from 'node:util';
 import { readHarnessCheckpoint } from './managed-checkpoint-history.js';
 import { readOnlyManagedSessionSnapshot } from './http-managed-session-store.js';
@@ -29,6 +37,8 @@ import {
   parseToolResultManifestBytes,
 } from './managed-tool-result.js';
 
+// 【補足】観測結果。unresolved は条件を満たせなかった理由付き、matched は照合できたレシートと
+// それをカバーするチェックポイントの位置情報（シーケンス番号・フェーズ等）を返す。
 export type OriginalReceiptCheckpointObservation =
   | { readonly status: 'unresolved'; readonly reason: string }
   | {
@@ -44,6 +54,7 @@ export type OriginalReceiptCheckpointObservation =
       readonly phase: HarnessCheckpointV1['continuation']['phase'];
     };
 
+// 【補足】条件が偽なら reason をメッセージにした Error を投げる。最外周の catch で unresolved の理由になる。
 function requireFact(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new Error(reason);
 }
@@ -56,7 +67,18 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** One original publication observation, never a physical release decision. */
+/** One original publication observation, never a physical release decision. （元の公開 1 件についての観測結果であり、物理的な解放（リリース）の判断ではない） */
+// 【補足】検査の手順（いずれか失敗すれば unresolved）:
+//  1. スナップショット・original・originalCSI のスコープ（セッション・publicationId・バインディング世代）が一致。
+//  2. 読み取り専用の LocalManagedSessionAuthority を開き、圧縮（compaction）されていないこと、
+//     現在のアクティベーションがバインディングと同じであることを確認。
+//  3. 対象 executionCallId の tool.receipt がちょうど 1 件あり、対応するトランザクション・参照が一致。
+//  4. 保存済み outcome が committed かつキャプチャ complete で、マニフェストの識別子が一致し全コンテンツ sealed。
+//  5. checkpoint.committed の連鎖（previousCheckpointId）を検証し、最新チェックポイントがレシートを
+//     カバーし、以降は activation.changed しか無い（未カバーの後続作業が無い）こと。
+//  6. 元のディスパッチ時チェックポイント（await_runtime）と tool.intent が実行を正しく記録していること。
+//  7. 現在のチェックポイントに保留作業が無く、ツールが settled（必要に応じ consumed）であること。
+//     before_model フェーズなら、直前のチェックポイントと turn.settled の組で検証する。
 export async function inspectOriginalReceiptCheckpointCoverage(
   value: unknown,
 ): Promise<OriginalReceiptCheckpointObservation> {
@@ -154,6 +176,9 @@ export async function inspectOriginalReceiptCheckpointCoverage(
         isDeepStrictEqual(envelope.capture.manifest, manifestRef),
       'original_outcome_not_complete',
     );
+    // 【補足】保存済み outcome の形式は 2 種類を許容する:
+    // (a) 4 キー版（version=1、identity がバインディング由来の識別子と一致）
+    // (b) 5 キー版（schemaVersion=1、manifestRef と hosted 用の history{messageId(UUID),timestamp,model,parts}）
     requireFact(
       (Object.keys(saved).length === 4 &&
         saved['version'] === 1 &&
@@ -194,6 +219,8 @@ export async function inspectOriginalReceiptCheckpointCoverage(
     const checkpoints = events.filter(
       (event) => event.kind === 'checkpoint.committed',
     );
+    // 【補足】全チェックポイントを順に読み、ID→状態のマップを作りつつ、前後の連鎖と
+    // イベント本体との整合性（coveredSequence がイベント自身より前など）を検証する。
     const checkpointStates = new Map<string, HarnessCheckpointV1>();
     let previousCheckpointId: string | null = null;
     for (const event of checkpoints) {
@@ -249,6 +276,9 @@ export async function inspectOriginalReceiptCheckpointCoverage(
         ),
       'uncovered_later_work',
     );
+    // 【補足】バインディング作成時に参照したチェックポイント（ディスパッチ時点の状態）を探し、
+    // そこでツールが in_progress / runtime ディスパッチ中として記録されていたことを確かめる。
+    // argsDigest.slice(7) は先頭の 'sha256:' 接頭辞（7 文字）を除いた hex 部分。
     const originalCheckpoint = checkpoints.find((event) =>
       isDeepStrictEqual(event.payload['stateRef'], binding.checkpointRef),
     );
@@ -287,6 +317,9 @@ export async function inspectOriginalReceiptCheckpointCoverage(
         dispatch.identity.coveredSequence >= binding.intentSequence,
       'original_dispatch_evidence_conflict',
     );
+    // 【補足】matchesTool: チェックポイント状態の中で対象ツールが settled で、元の outcome を指していること
+    // （consumed=true なら結果がモデルに消費済みであることも）を確認する。
+    // noPendingWork: 未処理イベント・未完了ツール・ディスパッチ中ランタイム・承認待ちが無いこと。
     const matchesTool = (state: HarnessCheckpointV1, consumed: boolean) => {
       const item = state.tools?.items.find(
         (item) => item.executionCallId === binding.executionCallId,
@@ -336,6 +369,10 @@ export async function inspectOriginalReceiptCheckpointCoverage(
           ),
       'checkpoint_unrepresented_tool_work',
     );
+    // 【補足】before_model（ターン完了後、次のモデル呼び出し前）の場合、ツール情報は直前のチェックポイントに
+    // あるため、「turn.settled + ターン完了チェックポイント」の 2 イベント 1 トランザクションと、
+    // 直前チェックポイントでツールが consumed 済みであることを検証する。
+    // それ以外（results_ready / turn_settled）は現在のチェックポイント自体で検証する。
     if (current.continuation.phase === 'before_model') {
       const covered = current.identity.coveredSequence;
       const companion = events.find((event) => event.sequence === covered + 1);

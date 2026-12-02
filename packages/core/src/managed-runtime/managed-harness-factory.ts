@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 1 つのアクティベーション（実行権を持つプロセスの世代）に対する
+// 「Harness ハンドル」（ManagedHarnessHandle）を作るファクトリーと、その実装クラス。
+// ハンドルは managed-harness-checkpoint.ts の遷移関数でチェックポイントを作り、
+// LocalManagedSessionAuthority（managed-session-authority.ts）経由でセッションログへコミットする。
+// 承認待ち・ランタイム実行待ち・子エージェント待ち・コマンド待ちといった「永続的な待ち（durable wait）」
+// をクラッシュ後も安全に再開できるよう、各操作は冪等（同じ要求の再送は同じ境界を返す）に設計されている。
+// 主な呼び出し元: packages/cli/src/serve/hosted-harness-session/turn.ts、takeover-routes.ts、
+// turn-cancellation.ts、wake-recovery.ts、packages/cli/src/serve/hosted-runtime-recovery.ts。
 import { createHash } from 'node:crypto';
 import {
   createAwaitActionHarnessCheckpoint,
@@ -39,6 +47,8 @@ import type { ManagedSession } from './managed-session-assembly.js';
 import type { ManagedSessionDurableRef } from './managed-session-records.js';
 import { managedCommandId } from './managed-command-id.js';
 
+// 【補足】Harness の再開・実行が blocked と判定されたときに投げる例外。reason に blocked の理由を持つ。
+// `Exclude<Union, X>` はユニオン型から X に当たるメンバーを除く型演算で、ここでは blocked 版の reason 型を取り出している。
 export class ManagedHarnessBlockedError extends Error {
   readonly code = 'managed_harness_blocked';
   readonly reason: Exclude<
@@ -58,6 +68,8 @@ export class ManagedHarnessBlockedError extends Error {
   }
 }
 
+// 【補足】安全点（safety boundary）の型。ハンドルを切り離し（detach）て別プロセスに引き継げる地点を表す。
+// turn_complete = ターン完了、durable_wait = 永続的な待ちの途中。
 export interface HarnessTurnCompleteBoundary {
   readonly kind: 'turn_complete';
   readonly checkpointId: string;
@@ -78,6 +90,11 @@ export type HarnessSafetyBoundary =
   | HarnessTurnCompleteBoundary
   | HarnessDurableWaitBoundary;
 
+// 【補足】以下は Harness ハンドルへの入力・出力の型。
+// - ManagedDurableWaitCommit: 承認待ちを永続化するための情報（参照は既に永続化済みの ref）。
+// - ManagedDurableWaitRequest / Decision: 承認要求と決定の素の値【推測: ホスト側で ref に変換される】。
+// - ManagedAwaitRuntimeCommit: ランタイムへ送出するツール実行 1 件の永続化情報。
+// - ManagedRuntimeOutcome*: ランタイム実行結果（モデル向け functionResponse）。
 export interface ManagedDurableWaitCommit {
   readonly requestId: string;
   readonly kind: string;
@@ -149,7 +166,7 @@ export interface ManagedRuntimeOutcomeRead {
 }
 
 export interface ManagedHarnessHandle {
-  /** The activation this handle is allowed to present. */
+  /** The activation this handle is allowed to present. （このハンドルが名乗ってよいアクティベーション） */
   readonly activation: {
     readonly activationId: string;
     readonly epoch: number;
@@ -158,12 +175,20 @@ export interface ManagedHarnessHandle {
    * Commits a `before_model` checkpoint when the session is a legal initial
    * start, then returns the parsed v1 state a model request may run from.
    * Does not send a user prompt.
+   *
+   * 日本語
+   * セッションが正当な初回開始であれば `before_model` チェックポイントをコミットし、
+   * モデルリクエストを開始できるパース済み v1 状態を返す。ユーザープロンプトは送らない。
    */
   ensureRunnable(): Promise<HarnessCheckpointV1>;
   /**
    * Ensures a runnable checkpoint, then runs the supplied Agent exactly once.
    * The Agent is the existing QwenAgent/ACP Session/LlmChat path, not a
    * separate runner.
+   *
+   * 日本語
+   * 実行可能なチェックポイントを確保したうえで、渡されたエージェント処理をちょうど 1 回実行する。
+   * エージェントは既存の QwenAgent / ACP Session / LlmChat の経路そのものであり、別の実行器ではない。
    */
   run<T>(agent: () => Promise<T>): Promise<T>;
   /**
@@ -173,11 +198,23 @@ export interface ManagedHarnessHandle {
    * nothing in such a log names Runtime work, so the checkpoint covers the
    * committed log as-is. A restored hosted session with content but no
    * checkpoint stays blocked — it must never call this.
+   *
+   * 日本語
+   * セッションにチェックポイントがなければ初期の `before_model` チェックポイントをコミットし、
+   * 既存のチェックポイントがあればそのままにする。以前のスライス（段階的リリースの各段階【推測】）で
+   * チェックポイントなしに記録していたローカルホストは、ここからランタイムの証跡を開始する。
+   * そのようなログにはランタイム作業を示すものがないため、チェックポイントは現状のコミット済みログを
+   * そのままカバーする。内容はあるがチェックポイントのない復元済みホスト型セッションは blocked のままで、
+   * これを呼んではならない。
    */
   ensureCheckpoint(): Promise<HarnessCheckpointV1>;
   /**
    * Observes an already-committed turn-complete or durable-wait checkpoint.
    * Does not wait for an in-flight turn, and does not invent a boundary.
+   *
+   * 日本語
+   * 既にコミット済みのターン完了または永続待ちのチェックポイントを観測して返す。
+   * 実行中のターンの完了を待つことはせず、境界を捏造することもない。
    */
   requestBoundary(): Promise<HarnessSafetyBoundary>;
   /**
@@ -185,15 +222,25 @@ export interface ManagedHarnessHandle {
    * not release the Session writer, Runtime, or activation; a later handle
    * continues. At `await_runtime` this hands the original invocation to the
    * coordinator gate instead of cancelling it.
+   *
+   * 日本語
+   * ターン完了または永続待ちのチェックポイントの後で、このハンドルを退避（drain）させる。
+   * セッションの書き込み権・ランタイム・アクティベーションは解放せず、後続のハンドルが続きを担う。
+   * `await_runtime` では元の呼び出しをキャンセルせず、コーディネーターのゲートへ引き渡す。
    */
   detach(): Promise<void>;
-  /** True after {@link detach}; a successor handle continues the wait. */
+  /** True after {@link detach}; a successor handle continues the wait. （{@link detach} 後は true。待ちは後継ハンドルが引き継ぐ） */
   isDetached(): boolean;
   /**
    * Commits safety point B: a requested approval as `await_action` with
    * `durable_wait`. The next model request stays blocked until
    * `resolveDurableWait`. With `turn`, an approval that starts a turn binds
    * it to this activation, as `commitAwaitRuntimeBatch` does.
+   *
+   * 日本語
+   * 安全点 B をコミットする: 要求中の承認を `await_action`（境界 `durable_wait`）として記録する。
+   * 次のモデルリクエストは `resolveDurableWait` が呼ばれるまでブロックされる。`turn` を渡すと、
+   * ターンを開始する承認はそのターンをこのアクティベーションに紐づける（`commitAwaitRuntimeBatch` と同様）。
    */
   commitDurableWait(
     request: ManagedDurableWaitCommit,
@@ -202,9 +249,13 @@ export interface ManagedHarnessHandle {
   /**
    * Clears a durable approval wait so the turn may continue from
    * `model_output_committed`. No-op when the handle is not waiting.
+   *
+   * 日本語
+   * 永続的な承認待ちを解消し、ターンが `model_output_committed` から続行できるようにする。
+   * ハンドルが待ち状態でなければ何もしない。
    */
   resolveDurableWait(): Promise<HarnessCheckpointV1 | null>;
-  /** Rebinds a proven saved native pre-dispatch plan to the current owner. */
+  /** Rebinds a proven saved native pre-dispatch plan to the current owner. （検証済みの保存済みネイティブ送出前計画を現在のオーナーに再束縛する） */
   adoptPreparedContinuation(
     promptId: string,
     settledResults?: boolean,
@@ -219,6 +270,15 @@ export interface ManagedHarnessHandle {
    * does — it is required: skipping it skips both the turn-binding guard
    * and the activation adoption. The batch entries must be unique on
    * `childRunId` and on `functionCallId` and must not already be consumed.
+   *
+   * 日本語
+   * エージェント待ちの安全点をコミットする: 受理済みのフォアグラウンド子実行を `await_agent`
+   * （境界 `durable_wait`）として記録する。エージェント呼び出しは Broker パイプラインを経由せず
+   * `tool.intent` も書かないため、このチェックポイントがないと再起動した Harness は保留中の
+   * ターンを辞退するしかない。再送に安全: 同一の run 集合を再提示すれば同じ境界を返し、
+   * 異なる集合なら競合になる。`turn` は `commitAwaitRuntimeBatch` と同様に待ちを束縛するもので必須
+   * （省略するとターン束縛のガードとアクティベーションの引き継ぎの両方が飛ばされるため）。
+   * バッチの各要素は `childRunId` と `functionCallId` で一意で、まだ消費されていてはならない。
    */
   commitAwaitAgent(
     runs: readonly HarnessAgentWaitRun[],
@@ -235,6 +295,12 @@ export interface ManagedHarnessHandle {
    * durable wait is in progress; rejects when the open durable wait is not
    * the agent wait; restating an already-consumed run answers the same
    * checkpoint.
+   *
+   * 日本語
+   * 待っていた子実行 1 件について、取り込みのコミット後に consumed を付ける。run が残る間は
+   * `await_agent` のまま、全件消費されると `model_output_committed` へ進む。永続待ちが
+   * 進行していなければ null を返し、開いている永続待ちがエージェント待ちでなければ拒否する。
+   * 既に消費済みの run を再提示すると同じチェックポイントを返す。
    */
   resolveAwaitAgent(childRunId: string): Promise<HarnessCheckpointV1 | null>;
   /**
@@ -248,6 +314,15 @@ export interface ManagedHarnessHandle {
    * Turn keeps the Workspace mount it took in an earlier batch, so a
    * resumed wait takes the Runtime lease back. The batch entries must be
    * unique on `commandId` and on `functionCallId` and none already folded.
+   *
+   * 日本語
+   * コマンド待ちの安全点（H4e-b3）をコミットする: バッチ内のメンバーのコマンド呼び出しを
+   * `await_command`（境界 `durable_wait`）として記録する。コマンドバッチはその最初の呼び出しが
+   * 動く前に受理されるので、チェックポイントはバッチの全コマンド呼び出しを列挙しなければならない。
+   * `commitAwaitAgent` と同様に再送に安全（同一集合なら同じ境界、異なれば競合）。`turn` は
+   * エージェント待ちと同じく待ちを束縛する。`holdsWorkspaceMount` はターンが以前のバッチで
+   * 取得したワークスペースマウントを保持しているかを表し、再開時にランタイムリースを取り戻すのに使う。
+   * バッチ要素は `commandId` と `functionCallId` で一意で、folded 済みのものを含んではならない。
    */
   commitAwaitCommand(
     runs: readonly HarnessCommandWaitRun[],
@@ -269,6 +344,13 @@ export interface ManagedHarnessHandle {
    * answers the same checkpoint. `options.timedOut` stamps decision 4's
    * durable lock on the Turn, so a replacement owner of the same Turn
    * refuses the next command at once.
+   *
+   * 日本語
+   * 保留中のコマンド呼び出し 1 件について、応答のコミット後に folded を付ける。呼び出しが残る間は
+   * `await_command` のまま、全件 folded で `model_output_committed` へ進む。永続待ちがなければ
+   * null、開いている永続待ちがコマンド待ちでなければ拒否、folded 済みの再提示は同じチェックポイントを返す。
+   * `options.timedOut` はターンに決定事項 4 の永続ロックを刻み、同じターンの代替オーナーが
+   * 次のコマンドを即座に拒否するようにする。
    */
   resolveAwaitCommand(
     commandId: string,
@@ -284,11 +366,24 @@ export interface ManagedHarnessHandle {
    * text. No-op where the open durable wait is not a command wait, and
    * never folds any run. Restating it on an already-locked Turn is a
    * silent replay.
+   *
+   * 日本語
+   * タイムアウトを検出した時点で（タイムアウトした呼び出しが決着・応答する前に）、保留中の
+   * コマンド待ちのターンに決定事項 4 の永続ロックを刻む。ロックは待ちグループではなくターンの
+   * ものなので、以降のそのターンのチェックポイントはすべて（後続のコマンドバッチやランタイム作業を
+   * 経ても）ロックを持ち越し、代替オーナーはそのターンの次のコマンドを拒否する。拒否の証拠は
+   * 構造的なものであり、ジャーナル上のテキストを走査して判断するものではない。開いている永続待ちが
+   * コマンド待ちでなければ何もせず、run を取り込むこともない。既にロック済みのターンへの再実行は
+   * 黙って同じ結果を返す。
    */
   markCommandWaitTimeout(): Promise<HarnessCheckpointV1 | null>;
   /**
    * Commits safety point C: an admitted Runtime tool as `await_runtime` with
    * `durable_wait`. The original executionCallId is dispatched at most once.
+   *
+   * 日本語
+   * 安全点 C をコミットする: 受理済みのランタイムツールを `await_runtime`（境界 `durable_wait`）として
+   * 記録する。元の executionCallId は高々 1 回しか送出されない（at-most-once）。
    */
   commitAwaitRuntime(
     request: ManagedAwaitRuntimeCommit,
@@ -296,6 +391,9 @@ export interface ManagedHarnessHandle {
   /**
    * Atomically commits a batch of admitted Runtime tools before any member
    * starts executing.
+   *
+   * 日本語
+   * 受理済みランタイムツールのバッチを、どのメンバーも実行を始める前に原子的（atomic）にコミットする。
    */
   commitAwaitRuntimeBatch(
     requests: readonly ManagedAwaitRuntimeCommit[],
@@ -304,6 +402,10 @@ export interface ManagedHarnessHandle {
   /**
    * Settles admitted Runtime work so the turn may continue from
    * `results_ready`. No-op when the handle is not waiting on Runtime.
+   *
+   * 日本語
+   * 受理済みのランタイム作業を決着させ、ターンが `results_ready` から続行できるようにする。
+   * ランタイム待ちでなければ何もしない。
    */
   resolveAwaitRuntime(
     executionCallId: string,
@@ -314,16 +416,29 @@ export interface ManagedHarnessHandle {
    * recorded them durably ready for the model — on the Hosted turn, present
    * on the next model request; on the local host, committed before the next
    * model round starts. No-op when the handle is not at `results_ready`.
+   *
+   * 日本語
+   * ホストが結果を「モデルに渡す準備ができた」と永続的に記録した後で、未消費の決着済み
+   * ランタイム受領結果を consumed にする。ホスト型ターンでは次のモデルリクエストに載せた時点、
+   * ローカルホストでは次のモデルラウンド開始前にコミットした時点。`results_ready` でなければ何もしない。
    */
   consumeRuntimeResults(): Promise<HarnessCheckpointV1 | null>;
   /**
    * Closes a consumed `results_ready` continuation after the model request
    * finishes. No-op until every settled receipt is consumed.
+   *
+   * 日本語
+   * モデルリクエスト完了後、消費済みの `results_ready` 継続を閉じる（turn_settled にする）。
+   * 決着済み受領結果がすべて消費されるまでは何もしない。
    */
   settleConsumedRuntimeContinuation(): Promise<HarnessCheckpointV1 | null>;
   /**
    * Trusted Harness calls this only after an original after-tool Hook stop
    * has settled. Close that continuation without claiming model consumption.
+   *
+   * 日本語
+   * 信頼された Harness が、元のツール実行後 Hook による停止が決着した後にだけ呼ぶ。
+   * モデルが結果を消費したとは主張せずに、その継続を閉じる。
    */
   settleHookStoppedRuntimeContinuation(): Promise<HarnessCheckpointV1 | null>;
 }
@@ -332,6 +447,13 @@ export interface ManagedHarnessHandle {
  * Builds a logical Harness handle for one activation. The caller must already
  * hold the session writer and a matching live activation; this does not
  * acquire either, and it does not start the model.
+ *
+ * 日本語
+ * 1 つのアクティベーション用の論理的な Harness ハンドルを作る。呼び出し側は既にセッションの
+ * 書き込み権と、一致する生きたアクティベーションを保持していなければならない。この関数は
+ * どちらも取得せず、モデルも開始しない。
+ * 【補足】`Pick<ManagedSession, 'authority' | 'activation'>` は型から指定プロパティだけを抜き出す
+ * ユーティリティ型。呼び出し元例: packages/cli/src/serve/hosted-harness-session/turn.ts。
  */
 export function createManagedHarnessHandle(
   session: Pick<ManagedSession, 'authority' | 'activation'>,
@@ -339,6 +461,13 @@ export function createManagedHarnessHandle(
   return new LocalManagedHarnessHandle(session.authority, session.activation);
 }
 
+// 【補足】ManagedHarnessHandle の実装。主な内部状態:
+// - ran: run() を既に呼んだか（1 ハンドルで 1 回だけ）
+// - runStartCheckpointId: run() 開始時のチェックポイント ID（それ自体は安全点とみなさない）
+// - detached: detach() 済みか
+// - checkpointMutation: チェックポイント更新を直列化するための Promise チェーン（簡易ミューテックス）
+// コンストラクタ引数の `private readonly authority` は TypeScript の「パラメータプロパティ」で、
+// 宣言とフィールド代入を同時に行う（Java でいう this.authority = authority の省略形）。
 class LocalManagedHarnessHandle implements ManagedHarnessHandle {
   private ran = false;
   private runStartCheckpointId: string | undefined;
@@ -366,6 +495,9 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
       // only carries records from slices that wrote none: blocked with no
       // checkpoint means content from a slice that recorded before this one,
       // and nothing else reaches the branch.
+      // 日本語: チェックポイントを 1 つも持たないログは、空であれ、チェックポイントを書かなかった
+      // スライスの記録だけを持つものであれ、ここから開始する。「チェックポイントなしで blocked」とは
+      // このスライスより前に記録したスライスの内容があるという意味で、他にこの分岐に来る経路はない。
       if (
         authorization.status === 'initial' ||
         (authorization.status === 'blocked' &&
@@ -387,6 +519,8 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     });
   }
 
+  // 【補足】ロック（mutateCheckpoint）取得済みの前提で呼ぶ内部版。復元バンドルの検証 →
+  // 実行可否の判定 → 初回なら before_model をコミット → モデル開始可能フェーズかを確認、の順。
   private async ensureRunnableUnlocked(): Promise<HarnessCheckpointV1> {
     this.assertNotDetached();
     this.assertCurrentActivation();
@@ -411,6 +545,10 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
       this.runStartCheckpointId = checkpoint.identity.checkpointId;
       // The Agent may commit checkpoints itself, so release the queue before
       // awaiting its completion.
+      // 日本語: エージェント自身がチェックポイントをコミットすることがあるので、完了を待つ前に
+      // キュー（ロック）を解放する。
+      // 【補足】Promise をオブジェクトに包んで返すのがポイント。async 関数から Promise を直接返すと
+      // 自動的に await されてしまい、ロックを持ったままエージェント完了を待ってデッドロックする。
       return { running: agent() };
     });
     return running;
@@ -485,6 +623,9 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
         // A settled binding needs no handoff: resolving it returns early, so
         // handing it off would only re-insert an already-settled id that
         // pruning may have evicted, as a handed-off entry that never settles.
+        // 日本語: 決着済みの束縛は引き渡し不要。その解決は早期 return するので、引き渡すと
+        // 刈り込み（pruning）で既に追い出されたかもしれない決着済み ID を、決して決着しない
+        // 引き渡しエントリとして再登録してしまうだけになる。
         const settled = new Set(
           (authorization.checkpoint.tools?.items ?? [])
             .filter((item) => item.state === 'settled')
@@ -500,6 +641,10 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     });
   }
 
+  // 【補足】処理の流れ: 1) 既に永続待ち中なら、同じ requestId の承認待ちであれば同じ境界を返し
+  // （冪等）、違えば競合。2) 実行可能状態を確保し、ターン／アクティベーションの整合性を確認
+  // （新しいターンを始められる before_model / turn_settled 以外では別ターンへの切替を拒否）。
+  // 3) await_action チェックポイントを作ってコミットし、境界を返す。
   async commitDurableWait(
     request: ManagedDurableWaitCommit,
     turn?: { readonly turnId: string; readonly promptId: string },
@@ -666,6 +811,9 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     // Boundary-side validation the parser keeps only on the read path:
     // refuse here, or the duplicate / already-consumed batch becomes a
     // checkpoint durable-blocked forever at the next read (R1-30).
+    // 日本語: パーサーは読み出し側でしか検証しないので、書き込み側の境界でもここで拒否する。
+    // さもないと重複や消費済みを含むバッチが、次回読み出し時に永続的にブロックされる
+    // チェックポイントになってしまう（R1-30）。
     const seenChildRuns = new Set<string>();
     const seenCalls = new Set<string>();
     for (const run of runs) {
@@ -695,6 +843,10 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
         // same wait answers the same boundary — a re-driven batch names the
         // same child runs again; anything else conflicts, never a second
         // wait and never a rewrite.
+        // 日本語: 再送の規律。同じ待ちに対して同一の run 集合を再提示した場合は同じ境界を返す
+        // （再駆動されたバッチは同じ子実行を再び名指しする）。それ以外は競合とし、2 つ目の待ちを
+        // 作ったり書き換えたりは決してしない。
+        // 【補足】`same` は順序を無視した集合の等価判定（双方向の包含チェック）。
         if (previous.continuation.phase === 'await_agent') {
           const waited = previous.agentWait?.runs ?? [];
           const same =
@@ -818,6 +970,8 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     // Boundary-side validation the parser keeps only on the read path:
     // refuse here, or the duplicate / already-folded batch becomes a
     // checkpoint durable-blocked forever at the next read.
+    // 日本語: パーサーは読み出し側でしか検証しないので、ここで拒否する。さもないと重複や
+    // folded 済みを含むバッチが、次回読み出し時に永続的にブロックされるチェックポイントになる。
     const seenCommands = new Set<string>();
     const seenCalls = new Set<string>();
     for (const run of runs) {
@@ -847,6 +1001,9 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
         // same wait answers the same boundary — a re-driven batch names the
         // same commands again; anything else conflicts, never a second
         // wait and never a rewrite.
+        // 日本語: 再送の規律。同じ待ちに同一の run 集合を再提示した場合は同じ境界を返す
+        // （再駆動されたバッチは同じコマンドを再び名指しする）。それ以外は競合とし、
+        // 2 つ目の待ちの作成や書き換えは決してしない。
         if (previous.continuation.phase === 'await_command') {
           const waited = previous.commandWait?.runs ?? [];
           const same =
@@ -973,6 +1130,14 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
         // resolve is inapplicable here": the authorization read itself
         // must surface — swallowing it would let the continue route start
         // the model round on an identity the adoption never proved (R2-9).
+        // 日本語: 待ちは既に先へ進んでいる（全件消費済みグループを持ち越した model_output_committed）。
+        // 消費済み run の再提示は、待ちを保留したアクティベーションの下では黙って同じ結果を返すが、
+        // 新しいアクティベーションはターンに紐づくコミットに自分の識別情報を与える義務がある。
+        // `consumeRuntimeResults` はこのフェーズでは何もしないので、ここで引き継ぎ（adoption）を
+        // しないと次の `commitAwaitRuntimeBatch` が「Runtime work cannot continue a prior activation」
+        // を投げてしまう（R2-1）。`null` は「この resolve はここでは該当しない」という意味だけであり、
+        // 認可の読み出し自体のエラーは表に出さなければならない。握りつぶすと、continue ルートが
+        // 引き継ぎで証明されていない識別情報のままモデルラウンドを始めてしまう（R2-9）。
         const previous = (await this.requireRunnableAuthorization()).checkpoint;
         if (
           previous.continuation.phase !== 'model_output_committed' ||
@@ -1023,6 +1188,11 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
       // advancing commit, or that batch is refused as work of a prior
       // activation. Consumption before the last run keeps the parking
       // activation — the wait is still the dead owner's in flight.
+      // 日本語: 最後に残った run を取り込む代替オーナーは、ターンの次のツールバッチをモデルへ渡す。
+      // そのため前進するコミットでターンの識別情報を引き継がないと、そのバッチは以前の
+      // アクティベーションの作業として拒否される。最後より前の消費では保留したアクティベーションの
+      // ままにする（待ちはまだ停止したオーナーの実行中のものだから）。
+      // 【補足】`agentWait!` の `!` は非 null アサーション（null でないとコンパイラに伝える）。
       const willAdvance = previous.agentWait!.runs.every(
         (run) => run.childRunId === childRunId || run.consumed,
       );
@@ -1066,6 +1236,9 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
         // model_output_committed. Restating a folded call replays
         // silently under the parking activation, but a fresh activation
         // owes the Turn-bound commits its identity.
+        // 日本語: 待ちは既に先へ進んでいる（全件 folded のグループを持ち越した model_output_committed）。
+        // folded 済み呼び出しの再提示は保留したアクティベーションの下では黙って同じ結果を返すが、
+        // 新しいアクティベーションはターンに紐づくコミットへ自分の識別情報を与える必要がある。
         const previous = (await this.requireRunnableAuthorization()).checkpoint;
         if (
           previous.continuation.phase !== 'model_output_committed' ||
@@ -1116,6 +1289,10 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
       // advancing commit, or that batch is refused as work of a prior
       // activation. A fold before the last run keeps the parking
       // activation — the wait is still the dead owner's in flight.
+      // 日本語: 最後に残った呼び出しを取り込む代替オーナーは、ターンの次のツールバッチをモデルへ渡す。
+      // 前進するコミットでターンの識別情報を引き継がないと、そのバッチは以前のアクティベーションの
+      // 作業として拒否される。最後より前の取り込みでは保留したアクティベーションのままにする
+      // （待ちはまだ停止したオーナーの実行中のものだから）。
       const willAdvance = previous.commandWait!.runs.every(
         (run) => run.commandId === commandId || run.folded,
       );
@@ -1189,6 +1366,10 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     });
   }
 
+  // 【補足】保存済みの計画を現オーナーへ引き継ぐ。許可されるのは before_model / model_output_committed、
+  // settledResults 指定時の results_ready / turn_settled、または前のターンが完全に終わっている
+  // （全ツール消費済みかつ turn.settled イベントあり）turn_settled のみ。未払いのランタイム作業
+  // （未決着・未消費のツール）が残っていれば拒否する。
   async adoptPreparedContinuation(
     promptId: string,
     settledResults?: boolean,
@@ -1265,6 +1446,13 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
         'Runtime wait batch must contain at least one invocation.',
       );
     }
+    // 【補足】処理の流れ:
+    //   1. 既存の待ちがあればそれを、なければ実行可能状態を確保して previous とする。
+    //   2. ターン／アクティベーションの整合性を確認（下に同一条件のチェックが 2 回あるが動作は同じ）。
+    //   3. まだ記録されていない要求（pending）だけを抽出。全件記録済みなら既存境界を返す（冪等）。
+    //   4. 送出ゲート（managedRuntimeDispatchGate）で各 executionCallId を claim し二重送出を防ぐ。
+    //   5. ツール項目とランタイム束縛を追加した await_runtime チェックポイントをコミット。
+    //   6. 失敗時は claim を unclaim してから再送出する。
     return this.mutateCheckpoint(async () => {
       this.assertNotDetached();
       this.assertCurrentActivation();
@@ -1469,6 +1657,9 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
       // A replacement owner that took the Turn over and now feeds the settled
       // batch to the model adopts the Turn. Without this its next tool batch
       // is refused as Runtime work of a prior activation.
+      // 日本語: ターンを引き継ぎ、決着済みバッチをモデルへ渡そうとしている代替オーナーは
+      // ターンを自分のものとして引き継ぐ。これがないと次のツールバッチが、以前の
+      // アクティベーションのランタイム作業として拒否される。
       const adopt =
         previous.identity.activationId !== this.activation.activationId &&
         items.length > 0 &&
@@ -1576,6 +1767,11 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     };
   }
 
+  // 【補足】チェックポイント更新を 1 つずつ直列に実行するための非同期ミューテックス。
+  // 直前の処理の Promise を待ってから自分の処理を実行し、finally で次の処理を解放する。
+  // Node.js はシングルスレッドだが await を挟むと処理が交互に進むため、
+  // 「最新チェックポイントを読んで次を書く」操作が競合しないようにこの直列化が必要。
+  // `let release!: () => void;` の `!` は「後で必ず代入される」ことをコンパイラに伝える確定代入アサーション。
   private async mutateCheckpoint<T>(mutation: () => Promise<T>): Promise<T> {
     const previous = this.checkpointMutation;
     let release!: () => void;
@@ -1598,6 +1794,9 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     }
   }
 
+  // 【補足】このハンドルのアクティベーションが、現在コミットされている生きたアクティベーションと
+  // 一致するかを確認する。別プロセスに実行権が移った（epoch が変わった）後の古いハンドルによる
+  // 書き込み（いわゆる split-brain）を防ぐためのフェンシング。
   private assertCurrentActivation(): void {
     const current = this.authority.currentActivation;
     if (
@@ -1652,6 +1851,8 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     return authorization.checkpoint;
   }
 
+  // 【補足】次のチェックポイントの ID を、現在のコミット済みシーケンス番号から決定的に作る
+  // （ckpt-<seq+1>）。決定的な ID にすることで、再送時に同じ ID になり冪等性を保ちやすい。
   private nextCheckpointIdentity(): {
     checkpointId: string;
     coveredSequence: number;
@@ -1686,6 +1887,10 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     );
   }
 
+  // 【補足】チェックポイントを authority 経由でセッションログへコミットする共通処理。
+  // commandId は「プレフィックス + coveredSequence」から作る決定的な ID で、同じ操作の
+  // 再送を重複排除するため。contentDigest は永続化される状態バイト列の SHA-256。
+  // tool_call 由来の承認待ちでは toolAction も一緒に記録する。
   private async commitHarnessCheckpoint(
     commandPrefix: string,
     checkpoint: HarnessCheckpointV1,
@@ -1719,6 +1924,8 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
   }
 }
 
+// 【補足】境界文字列が安全点（turn_complete / durable_wait）かを判定する型ガード。
+// 戻り値型 `boundary is ...` により、true の分岐で boundary の型がその 2 値に絞り込まれる。
 function isHarnessSafetyBoundary(
   boundary: string | null | undefined,
 ): boundary is
@@ -1754,6 +1961,12 @@ function asFunctionResponse(
 /**
  * Reads the model-facing functionResponse from a published Runtime
  * outcome. Missing or malformed receipts are not synthesized.
+ *
+ * 日本語
+ * 公開されたランタイム結果から、モデル向けの functionResponse を読み出す。
+ * 欠落や不正な受領結果を補って合成することはしない（null を返す）。
+ * 【補足】functionResponse はトップレベルか body 配下のどちらかにあり得る。id は呼び出し元が
+ * 渡した functionCallId で上書きし、モデルの関数呼び出しと確実に対応付ける。
  */
 export function parseManagedRuntimeOutcomePart(
   functionCallId: string,

@@ -21,7 +21,23 @@ import type {
 // (packages/cli/src/serve/hosted-team-session.ts) commits, and the blocked
 // state a reader derives from a board. See
 // docs/design/2026-10-10-managed-agent-team-lead-runtime.md.
+//
+// 日本語
+// #12827 の H4e-b1: リード（lead）側チームランタイムのうち、純粋な「構築」部分。
+// チームファネル（packages/cli/src/serve/hosted-team-session.ts）がコミットする
+// チームとボード（タスク板）のすべてのリビジョンと、読み手がボードから導出する
+// ブロック状態をここで組み立てる。
+// docs/design/2026-10-10-managed-agent-team-lead-runtime.md を参照。
+//
+// 【補足】このファイルの役割: エージェントチーム機能（リードセッションがメンバーを束ね、
+// タスクボードと計画承認を管理する）の永続レコード本体（body）を生成する純関数群。
+// 副作用は一切なく、すべて Object.freeze した不変オブジェクトを返す（前の版をスプレッドで
+// コピーして一部を差し替える「イミュータブル更新」。Java の record + with メソッドに近い）。
+// 主な呼び出し元: packages/cli/src/serve/hosted-team-session.ts。型は managed-team-record.ts。
 
+// 【補足】チーム関連レコードに埋め込む「論理的な run」を作る。チームやタスクは実プロセスを
+// 持たないため、実行関連フィールド（executionCallId や delivery など）はすべて null で、
+// state（admitted / waiting / settled / cancelled など）だけが意味を持つ。
 function logicalRun(state: ExtensionRun['state']): ExtensionRun {
   return Object.freeze({
     state,
@@ -37,6 +53,8 @@ function logicalRun(state: ExtensionRun['state']): ExtensionRun {
   });
 }
 
+// 【補足】メンバーが提出した計画（plan）承認要求を開く。決定（decision）とフィードバックは未設定、
+// run は 'waiting'（リードの判断待ち）で始まる。
 export function teamPlanOpenBody(params: {
   readonly teamId: string;
   readonly requestId: string;
@@ -52,6 +70,7 @@ export function teamPlanOpenBody(params: {
   });
 }
 
+// 【補足】リードが計画に判断（承認/却下など）を下した次の版。run は 'settled'（決着済み）になる。
 export function teamPlanDecisionBody(
   previous: TeamPlan,
   decision: TeamPlanDecision,
@@ -65,11 +84,13 @@ export function teamPlanDecisionBody(
   });
 }
 
+// 【補足】計画承認要求の取り下げ。内容はそのままで run だけ 'cancelled' にする。
 export function teamPlanWithdrawBody(previous: TeamPlan): TeamPlan {
   return Object.freeze({ ...previous, run: logicalRun('cancelled') });
 }
 
-/** The opening of a team: active, led by this Session, with no members. */
+/** The opening of a team: active, led by this Session, with no members. （チームの開設: active 状態、このセッションがリード、メンバーなし） */
+// 【補足】membershipRevision は 1 から始まり、メンバー追加ごとに +1 される楽観的なバージョン番号。
 export function teamOpenBody(params: {
   readonly teamId: string;
   readonly name: string;
@@ -86,7 +107,7 @@ export function teamOpenBody(params: {
   });
 }
 
-/** One membership fact: the member appended to the roster. */
+/** One membership fact: the member appended to the roster. （1 件のメンバーシップ事実: 名簿の末尾にメンバーを追加する） */
 export function teamJoinBody(
   previous: TeamState,
   member: TeamMember,
@@ -98,7 +119,9 @@ export function teamJoinBody(
   });
 }
 
-/** One lifecycle step; a deleted team's run is cancelled, which freezes it. */
+/** One lifecycle step; a deleted team's run is cancelled, which freezes it. （ライフサイクルを 1 段進める。削除されたチームの run は cancelled となり、以後凍結される） */
+// 【補足】`Exclude<TeamLifecycle, 'active'>` はユーティリティ型で、ユニオン型から 'active' を除いたもの。
+// 開設時以外に 'active' へ戻す遷移を型レベルで禁止している。
 export function teamLifecycleBody(
   previous: TeamState,
   lifecycle: Exclude<TeamLifecycle, 'active'>,
@@ -110,7 +133,7 @@ export function teamLifecycleBody(
   });
 }
 
-/** The opening of a board task: pending, unowned and unblocked. */
+/** The opening of a board task: pending, unowned and unblocked. （ボードタスクの作成: pending 状態、担当者なし、ブロッカーなし） */
 export function teamTaskOpenBody(params: {
   readonly teamId: string;
   readonly taskId: string;
@@ -133,6 +156,15 @@ export function teamTaskOpenBody(params: {
  * The next revision of a task: the given fields replaced, the new blockers
  * appended after the stored ones (an edge already stored is kept once),
  * and a deletion ending the run.
+ *
+ * 日本語
+ * タスクの次のリビジョン: 指定されたフィールドを置き換え、新しいブロッカーは保存済みのものの後ろに
+ * 追加し（既に保存済みの依存辺は 1 回だけ保持）、削除（status='deleted'）なら run を終了させる。
+ * 【補足】処理手順:
+ *   1. 分割代入で addBlockedBy（既定値 []）とそれ以外の fields に分ける。
+ *   2. fields のうち値が undefined のキーは除外して上書きする（省略=変更なし、null=明示的クリア）。
+ *   3. blockedBy は「既存に無い」かつ「addBlockedBy 内で最初の出現」のものだけを追記（重複排除・順序保持）。
+ *   4. 新しい status が 'deleted' なら run を 'cancelled' に、それ以外は 'admitted' にする。
  */
 export function teamTaskRevisionBody(
   previous: TeamTask,
@@ -169,6 +201,13 @@ export function teamTaskRevisionBody(
  * The blockers that still block `task`: a dependency is stored once and
  * only grows, so whether it blocks is read from the blocker, which stops
  * blocking once it is completed or deleted.
+ *
+ * 日本語
+ * `task` を現在もブロックしているブロッカー一覧。依存関係は一度だけ保存され増える一方なので、
+ * ブロック中かどうかはブロッカー側の状態から読み取る。ブロッカーは completed か deleted になると
+ * ブロックしなくなる。
+ * 【補足】ボードに存在しない ID（tasks.get が undefined）は status が undefined となり、
+ * 「まだブロック中」として扱われる点に注意。
  */
 export function teamTaskOpenBlockers(
   task: TeamTask,

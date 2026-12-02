@@ -4,6 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Session（マネージドセッション）の「意味上の権威
+// （semantic authority）」である LocalManagedSessionAuthority を定義する。
+// セッションは追記専用のジャーナル（JSONL ログ）として永続化され、このクラスは
+//   - ログを読み直して（open）インメモリの索引（イベント ID、チェックポイント、
+//     アクション、拡張（Stage H）レコードなど）を再構築し、
+//   - 新しいトランザクション（イベント群 + コミットマーカー）を検証してから
+//     ジャーナルハンドルに渡す（commit）、
+// という役割を持つ。物理的な直列化・フェンシング・永続化はジャーナルストア側
+// （local-jsonl-managed-session-journal-store.ts など）が担う。
+// 主な利用元: packages/cli/src/serve/ 配下のホスト型セッション実装
+// （hosted-* 系）や managed-runtime 内の各種 operations ファイル。
+// 関連: managed-session-records.ts（レコード形式・検証）、
+// managed-session-storage.ts（ジャーナル/リソースのインターフェース）、
+// managed-harness-checkpoint.ts（Harness チェックポイント形式）。
+// 書き込みはすべて runSerial() でキュー化され、1 つずつ順番に処理される。
+
 import { randomUUID } from 'node:crypto';
 import { parseManagedToolStage } from './managed-tool-stage-record.js';
 import {
@@ -151,6 +167,8 @@ export type {
   ManagedSessionCommitReceipt,
 } from './managed-session-storage.js';
 
+// 【補足】ジャーナル 1 行に載るマネージドセッション本体の 3 種（ヘッダー・イベント・
+// コミットマーカー）のユニオン型（判別共用体）。
 export type ManagedSessionRecordBody =
   | ManagedSessionHeader
   | ManagedSessionEvent
@@ -169,13 +187,17 @@ export interface ManagedSessionCommand {
   readonly commandId: string;
   readonly sessionKey: ManagedSessionKey;
   readonly contentDigest: string;
-  /** Required for execution commands; the caller's view of the log tail. */
+  /** Required for execution commands; the caller's view of the log tail. （実行系コマンドでは必須。呼び出し側が把握しているログ末尾のシーケンス番号） */
+  // 【補足】楽観的排他（optimistic concurrency）用。実際の末尾と食い違えばコミットは拒否される。
   readonly expectedSequence?: number;
 }
 
+// 【補足】上の ManagedSessionCommand は 1 トランザクションを識別するコマンド。
+// commandId と contentDigest により、同じコマンドの再送を冪等に扱える。
+
 export interface ManagedSessionActor {
   readonly class: ManagedSessionActorClass;
-  /** The activation the Harness holds; rejected once a later epoch exists. */
+  /** The activation the Harness holds; rejected once a later epoch exists. （Harness が保持するアクティベーション。より新しいエポックが存在すると拒否される） */
   readonly activation?: {
     readonly activationId: string;
     readonly epoch: number;
@@ -188,12 +210,24 @@ export interface ManagedSessionActor {
  * `blocked` is a real outcome, not an error path: execution continuation
  * depends on a checkpoint, so a session that has model or tool history but no
  * checkpoint must not silently restart from an older state or an empty history.
+ *
+ * 日本語
+ * ストレージ仕様上の復元基準（restore basis）。`checkpoint` はチェックポイント
+ * リソースが存在することを意味するだけで、Harness が実行してよいことは意味しない。
+ * その判定には `harnessRunAuthorization()` を使う。`blocked` はエラー経路ではなく
+ * 正規の結果である: 実行の継続はチェックポイントに依存するため、モデルやツールの
+ * 履歴があるのにチェックポイントがないセッションを、古い状態や空の履歴から
+ * 黙って再開してはならない。
  */
 export type ManagedSessionRestoreBasis = 'checkpoint' | 'initial' | 'blocked';
 
 /**
  * Storage §2.2 closed set. `blocked` is a recovery status, not a basis;
  * a continuation without a checkpoint uses `restoreBasis=null`.
+ *
+ * 日本語
+ * ストレージ仕様 §2.2 の閉じた集合。`blocked` は復旧状態であって基準ではない。
+ * チェックポイントのない継続は `restoreBasis=null` を使う。
  */
 export type ManagedSessionRestoreBundleBasis =
   | 'checkpoint'
@@ -215,6 +249,13 @@ export interface ManagedSessionRestoreBundle {
   readonly recoveryStatus: ManagedSessionRestoreRecoveryStatus;
 }
 
+// 【補足】復元バンドルの各フィールドの組み合わせが仕様どおりかを検査する。
+//   - restoreBasis=null       → blocked かつ checkpointRef/restoreProofRef とも null
+//   - 'checkpoint'            → checkpointRef あり、restoreProofRef は null
+//   - 'initial'               → 両 ref とも null、recoveryStatus は ok
+//   - history_rewind/copy/format_upgrade → restoreProofRef あり、checkpointRef は null
+// 末尾の `const _exhaustive: never` は網羅性チェック。ユニオンに新しい値が追加されて
+// 分岐を書き忘れるとコンパイルエラーになる（Java の switch 式の網羅性検査に近い）。
 export function assertManagedSessionRestoreBundle(
   bundle: ManagedSessionRestoreBundle,
 ): void {
@@ -303,15 +344,17 @@ export interface ManagedSessionDomainReceipt {
   readonly revision: number;
 }
 
-/** One committed revision of a Stage H record, as its chain holds it. */
+/** One committed revision of a Stage H record, as its chain holds it. （Stage H レコードのコミット済みリビジョン 1 つ。そのリビジョンチェーンが保持する形） */
+// 【補足】Stage H = 拡張ドメイン（MCP、Hook、子実行、チャネル、チーム、スケジュール等）の
+// レコード群。各レコードはリビジョン番号付きのチェーンとして追記される。
 export interface ManagedSessionExtensionRecord {
   readonly domain: ManagedSessionDomain;
   readonly recordId: string;
   readonly revision: number;
-  /** The command that committed the first revision; stable for the record. */
+  /** The command that committed the first revision; stable for the record. （最初のリビジョンをコミットしたコマンド。レコードの生涯を通じて不変） */
   readonly operationId: string;
   readonly recordRef: ManagedSessionDurableRef;
-  /** The closed record body, parsed and frozen. */
+  /** The closed record body, parsed and frozen. （閉じた形のレコード本体。解析済みかつ凍結済み） */
   readonly record: unknown;
   readonly run: ExtensionRun;
   readonly task: ManagedSessionTaskView | null;
@@ -330,6 +373,14 @@ export interface ManagedSessionExtensionReceipt {
  * What an operation/command identity already landed: an extension record
  * revision, or the marker of an operation honored without one (decision
  * replay — the honored revision is named, nothing was revised).
+ *
+ * 日本語
+ * ある operation/command の識別子で既にコミットされたもの: 拡張レコードの
+ * リビジョン、またはレコードを伴わずに受理された操作のマーカー（決定のリプレイ ―
+ * 受理済みリビジョンを名指しするだけで、何も改訂されていない）。
+ *
+ * 【補足】`kind` で判別するタグ付きユニオン（discriminated union）。
+ * `if (x.kind === 'record')` と書くと TypeScript が型を絞り込み、x.result にアクセスできる。
  */
 export type CommittedExtensionOperation =
   | {
@@ -358,10 +409,19 @@ export interface ManagedSessionInputRequest {
    * immediate delivery. The self-paced loop wakeup is the first producer; the
    * wake pump defers a not-yet-due input rather than polling. Distinct from
    * `deadline`, which is the absolute turn completion deadline.
+   *
+   * 日本語
+   * この入力がターンを開始してよい最も早い時刻（エポックミリ秒）。null なら即時配送。
+   * 最初の生成元は自己ペースのループ起床（self-paced loop wakeup）で、
+   * wake ポンプはポーリングせず、まだ期限に達していない入力を後回しにする。
+   * ターン完了の絶対期限である `deadline` とは別物。
    */
   readonly notBefore?: number | null;
 }
 
+// 【補足】以下はこのファイル固有のエラークラス群。どれも ManagedSessionRecordError を継承し、
+// 機械可読な `code` を持つ（呼び出し側は instanceof か code で判別する）。
+// `override readonly code` は親クラスのプロパティを上書きすることを明示する TS 構文。
 export class ManagedSessionConflictError extends ManagedSessionRecordError {
   override readonly code = 'managed_session_conflict';
 
@@ -380,7 +440,7 @@ export class ManagedSessionTitleSupersededError extends ManagedSessionRecordErro
   }
 }
 
-/** The refusal for an activation ID the log already holds. */
+/** The refusal for an activation ID the log already holds. （ログに既に存在するアクティベーション ID に対する拒否エラー） */
 export function activationAlreadyInstalledError(
   activationId: string,
 ): ManagedSessionConflictError {
@@ -389,7 +449,7 @@ export function activationAlreadyInstalledError(
   );
 }
 
-/** The digest-chain head of a log that has no commit marker yet. */
+/** The digest-chain head of a log that has no commit marker yet. （まだコミットマーカーのないログにおけるダイジェストチェーンの先頭値。64 個の '0'） */
 export const EMPTY_COMMIT_PREFIX_HASH = '0'.repeat(64);
 
 /**
@@ -397,6 +457,13 @@ export const EMPTY_COMMIT_PREFIX_HASH = '0'.repeat(64);
  * truncate the tail under an exclusive writer, which needs a lease capability
  * that does not exist yet, so the authority stays blocked instead of reusing
  * the sequences the tail already consumed.
+ *
+ * 日本語
+ * 最後のイベントとそのコミットマーカーの間でクラッシュした状態。対処は排他的
+ * ライターの下で末尾を切り詰める（truncate）ことだが、それには未実装のリース能力が
+ * 必要なため、末尾が既に消費したシーケンス番号を再利用するのではなく、
+ * 権威（authority）はブロックされたままになる。
+ * 【補足】明示的な修復は LocalManagedSessionAuthority.recoverUncommittedTail() で行う。
  */
 export class ManagedSessionUncommittedTailError extends ManagedSessionRecordError {
   override readonly code = 'managed_session_uncommitted_tail';
@@ -433,13 +500,13 @@ export interface OpenManagedSessionAuthorityOptions {
   readonly sessionKey: ManagedSessionKey;
   readonly cwd: string;
   readonly version: string;
-  /** Supplied when creating a session; ignored once a header exists. */
+  /** Supplied when creating a session; ignored once a header exists. （セッション作成時に指定する。ヘッダーが既にあれば無視される） */
   readonly create?: {
     readonly definitionRef: ManagedSessionDurableRef;
     readonly rootSnapshotRef: ManagedSessionDurableRef;
     readonly createdBy: string;
   };
-  /** Reject an existing header instead of reopening it through a create path. */
+  /** Reject an existing header instead of reopening it through a create path. （作成経路で既存ヘッダーを再オープンせず、拒否する） */
   readonly requireNew?: boolean;
   readonly now?: () => number;
   /**
@@ -447,25 +514,46 @@ export interface OpenManagedSessionAuthorityOptions {
    * supplied, the scanned log must match it exactly: a mismatch means the log
    * drifted after the seal, and the session stays blocked rather than
    * continuing from an unproven state.
+   *
+   * 日本語
+   * 封印（seal）された前任者がライターロックに固定したコミット証明（commit proof）。
+   * 指定された場合、走査したログはこれと完全一致しなければならない。不一致は
+   * 封印後にログが変化したことを意味し、証明されていない状態から続行せず
+   * セッションはブロックされたままになる。
    */
   readonly expectedCommitProof?: ManagedSessionCommitProof;
-  /** Required only for domain records, whose bodies live in resources. */
+  /** Required only for domain records, whose bodies live in resources. （ドメインレコードにのみ必要。その本体はリソースストアに置かれる） */
   readonly resources?: ManagedSessionResourceStore;
   /**
    * Keeps the Stage H resources that opening verified until
    * `takeVerifiedExtensionResources()` takes them. Otherwise they are
    * released once the log is open.
+   *
+   * 日本語
+   * オープン時に検証した Stage H リソースを、`takeVerifiedExtensionResources()` が
+   * 取得するまで保持する。指定しなければログのオープン完了時に解放される。
    */
   readonly retainVerifiedResources?: boolean;
 }
 
-/** How long resume waits for a settle answer before its one extra read. */
+/** How long resume waits for a settle answer before its one extra read. （再開（resume）時に、決着の回答を待ってから追加の 1 回の読み取りを行うまでの待機時間） */
 const UNSETTLED_RESUME_BUDGET_MS = 30_000;
 
 /**
  * The semantic authority for one Managed Session. It validates complete
  * transactions, then gives them to one journal handle; the selected store owns
  * physical serialization, fencing and durability.
+ *
+ * 日本語
+ * 1 つの Managed Session に対する意味上の権威（semantic authority）。完全な
+ * トランザクションを検証してから 1 つのジャーナルハンドルに渡す。物理的な
+ * 直列化、フェンシング（fencing）、永続性は選択されたストアが担う。
+ *
+ * 【補足】コンストラクタは private で、生成は静的ファクトリ LocalManagedSessionAuthority.open()
+ * のみ（非同期でログを読む必要があるため。Java の static factory パターンと同じ）。
+ * コンストラクタ引数の `private readonly x` は TS のパラメータプロパティで、
+ * 宣言と代入を兼ねる。インメモリ索引（eventIds, actions, extensionRecords など）は
+ * open() 時にログ全体から再構築され、以後はコミットのたびに更新される。
  */
 export class LocalManagedSessionAuthority {
   private readonly checkpointHistory: ManagedCheckpointHistory | undefined;
@@ -503,6 +591,13 @@ export class LocalManagedSessionAuthority {
    * these exact bytes landed and, when the head has not moved, submits them
    * again under the same command. A writer lease that lapsed under an outage
    * can re-attest instead of fencing the Session for good.
+   *
+   * 日本語
+   * 追記結果をジャーナルがまだ確定（settle）していないトランザクション。これを
+   * 保持している間ログは死んでいない: 再開時にジャーナルへ「このバイト列は
+   * 書き込まれたか」を問い合わせ、先頭（head）が動いていなければ同じコマンドで
+   * 再送する。障害中に失効したライターリースは、セッションを永久に締め出す
+   * （fence）代わりに再証明（re-attest）できる。
    */
   private unsettledAppend:
     | {
@@ -519,6 +614,9 @@ export class LocalManagedSessionAuthority {
       }
     | undefined;
   private recoveryBlocked = false;
+  // 【補足】書き込み直列化用の Promise チェーン。runSerial() が前の処理の完了後に
+  // 次の処理をつなぐことで、単一スレッドの JS でも await をまたぐ操作の交錯を防ぐ
+  // （Java の synchronized / 単一スレッド Executor に相当する役割）。
   private queue: Promise<unknown> = Promise.resolve();
   private retirementPreparation?: Promise<readonly unknown[]>;
   private readonly eventIds = new Map<string, ManagedSessionEvent>();
@@ -530,6 +628,11 @@ export class LocalManagedSessionAuthority {
    * The first committed `tool.receipt` per execution call. Shell capture
    * resolves a call's receipt on every accept; scanning the whole log for it
    * made each call O(history).
+   *
+   * 日本語
+   * 実行呼び出し（execution call）ごとの、最初にコミットされた `tool.receipt`。
+   * シェルキャプチャは受理のたびに呼び出しの受領記録を解決するため、ログ全体を
+   * 走査すると 1 回あたり O(履歴長) になってしまっていた。
    */
   private readonly receiptsByExecutionCall = new Map<
     string,
@@ -548,18 +651,23 @@ export class LocalManagedSessionAuthority {
    * The domain, revision and reference each committed domain record event
    * carried, by sequence: a command identity is unique per session, not per
    * domain, so the replay check compares the domain before answering.
+   *
+   * 日本語
+   * コミット済みの各ドメインレコードイベントが持っていたドメイン・リビジョン・参照を
+   * シーケンス番号ごとに記録する。コマンド識別子はドメイン単位ではなくセッション単位で
+   * 一意なので、リプレイ判定では回答前にドメインも比較する。
    */
   private readonly domainEvents = new Map<
     number,
     { domain: string; revision: number; recordRef: ManagedSessionDurableRef }
   >();
   private readonly actions = new Map<string, ManagedSessionAction>();
-  /** The latest revision of each Stage H record, by its chain key. */
+  /** The latest revision of each Stage H record, by its chain key. （各 Stage H レコードの最新リビジョン。チェーンキーで索引） */
   private readonly extensionRecords = new Map<
     string,
     ManagedSessionExtensionRecord
   >();
-  /** The same records by domain, in the order each record first committed. */
+  /** The same records by domain, in the order each record first committed. （同じレコードをドメイン別に、最初にコミットされた順で保持する。Map は挿入順を保つ） */
   private readonly extensionDomains = new Map<
     ManagedSessionDomain,
     Map<string, ManagedSessionExtensionRecord>
@@ -569,6 +677,12 @@ export class LocalManagedSessionAuthority {
    * checking a new record does not read every earlier one: the command that
    * opened each record, consumed once keys, each Hook occurrence's binding
    * and ordinals, and the digest each Hook catalog pin names.
+   *
+   * 日本語
+   * 受け入れ（admission）時に一意性を保つ対象を、Session ストアと同じ方法で索引化したもの。
+   * これにより新しいレコードの検査で過去のレコードをすべて読み直さずに済む:
+   * 各レコードを開いたコマンド、消費済みの once キー、各 Hook 発生（occurrence）の
+   * バインディングと序数（ordinal）、各 Hook カタログピンが指すダイジェスト。
    */
   private readonly openingOperations = new Map<
     string,
@@ -591,6 +705,13 @@ export class LocalManagedSessionAuthority {
    * opens only once it proved it never started. The Java store scans every
    * continuation instead and relies on the same invariant, so a second
    * release condition must change both.
+   *
+   * 日本語
+   * 継続された各前任者（predecessor）の最新の継続（continuation）を、子実行 ID ごとに保持（H4d）。
+   * 前任者をまだ保持し得るのは最新のものだけ: 別の継続は、前の継続が一度も
+   * 開始しなかったと証明された後にしか開かれない。Java ストアは代わりに全継続を
+   * 走査するが同じ不変条件に依存しているので、2 つ目の解放条件を追加するなら
+   * 両方を変更しなければならない。
    */
   private readonly childContinuations = new Map<string, string>();
   /**
@@ -598,6 +719,12 @@ export class LocalManagedSessionAuthority {
    * they reference, each read and verified once. Resources are immutable by
    * ID, so a later revision that names the same reference needs no second
    * read. Kept past the open only until a caller takes them.
+   *
+   * 日本語
+   * オープンしたログがリプレイした Stage H レコードリソースと、それらが参照する
+   * リソース。それぞれ 1 回だけ読み込み・検証される。リソースは ID に対して不変
+   * （immutable）なので、同じ参照を指す後続リビジョンは再読み込み不要。
+   * オープン後は呼び出し側が取得するまでの間だけ保持される。
    */
   private readonly verifiedResources = new Map<
     string,
@@ -606,7 +733,7 @@ export class LocalManagedSessionAuthority {
       readonly verified: Promise<void>;
     }
   >();
-  /** Which revision each committed Stage H event carried, by sequence. */
+  /** Which revision each committed Stage H event carried, by sequence. （コミット済み各 Stage H イベントが運んだリビジョンを、シーケンス番号ごとに記録） */
   private readonly extensionEvents = new Map<
     number,
     Omit<ManagedSessionExtensionReceipt, 'receipt'>
@@ -619,6 +746,10 @@ export class LocalManagedSessionAuthority {
   /**
    * The highest sequence a compaction already claims to have replaced, so the
    * next one states a range that does not overlap an earlier claim.
+   *
+   * 日本語
+   * 既存のコンパクション（履歴圧縮）が置き換えたと主張している最大のシーケンス番号。
+   * 次のコンパクションが以前の主張と重ならない範囲を指定できるようにするため。
    */
   get compactedThroughSequence(): number {
     return this.compactedThrough;
@@ -634,7 +765,7 @@ export class LocalManagedSessionAuthority {
     return this.header;
   }
 
-  /** The envelope fields every record of this session states. */
+  /** The envelope fields every record of this session states. （このセッションの全レコードが記載するエンベロープ項目（cwd と version）） */
   get recordEnvelope(): { readonly cwd: string; readonly version: string } {
     return { cwd: this.cwd, version: this.version };
   }
@@ -642,6 +773,10 @@ export class LocalManagedSessionAuthority {
   /**
    * True after an append failed. Its records may already be on disk, so this
    * authority accepts no further writes and the Session needs recovery.
+   *
+   * 日本語
+   * 追記が失敗した後は true。そのレコードは既にディスク上にあるかもしれないため、
+   * この権威はそれ以上の書き込みを受け付けず、Session には復旧が必要になる。
    */
   get writesStopped(): boolean {
     return this.writeFailure !== undefined;
@@ -650,6 +785,10 @@ export class LocalManagedSessionAuthority {
   /**
    * Whether the log records anything beyond activation bookkeeping, which is
    * all a Session that never received input ever writes.
+   *
+   * 日本語
+   * ログにアクティベーション管理以外の何かが記録されているか。入力を一度も
+   * 受けていない Session が書くのはアクティベーション管理のレコードだけである。
    */
   get hasSessionContent(): boolean {
     return (
@@ -658,12 +797,18 @@ export class LocalManagedSessionAuthority {
     );
   }
 
-  /** The highest activation epoch committed so far; 0 when none exists. */
-  /** The activation the log currently records, if any. */
+  /** The highest activation epoch committed so far; 0 when none exists. （これまでにコミットされた最大のアクティベーションエポック。なければ 0） */
+  /** The activation the log currently records, if any. （ログが現在記録しているアクティベーション。なければ undefined） */
+  // 【注意: 実装との差異】1 つ目の JSDoc（最大エポック / なければ 0）に対応する getter は
+  // 存在せず、直下の currentActivation は ManagedSessionActivationState | undefined を返す。
+  // 1 つ目の JSDoc は削除漏れの古いコメントと思われる。
   get currentActivation(): ManagedSessionActivationState | undefined {
     return this.activation;
   }
 
+  // 【補足】復旧をブロック状態として永続化する（リソース不足・ワークスペース・実行の
+  // いずれかが原因）。ジャーナルが blockRecovery を実装していなければエラー。
+  // 成功後は recoveryBlocked フラグを立て、以後の書き込みを拒否させる。
   blockRecovery(request: {
     readonly status:
       | 'BLOCKED_RESOURCE'
@@ -682,6 +827,13 @@ export class LocalManagedSessionAuthority {
     });
   }
 
+  // 【補足】権威を開く静的ファクトリ。処理手順:
+  //   1. journal.read() でログ全体を走査（scan）する。
+  //   2. expectedCommitProof があれば、コミット位置とダイジェストが封印時と一致するか検査。
+  //   3. 未コミットの末尾があれば ManagedSessionUncommittedTailError（書き込み禁止）。
+  //   4. ヘッダーがなければ、create 指定時のみ実行エンジン記録 + ヘッダーを追記して新規作成。
+  //   5. インスタンスを生成し、全イベントを再生してインメモリ索引を構築する。
+  //   6. 拡張（Stage H）レコードを再構築し、不要なら検証済みリソースのキャッシュを破棄する。
   static async open(
     options: OpenManagedSessionAuthorityOptions,
   ): Promise<LocalManagedSessionAuthority> {
@@ -731,6 +883,10 @@ export class LocalManagedSessionAuthority {
       // Recorded before the header, in the container's own metadata shape, so
       // every existing execution-engine guard sees a Managed session instead of
       // defaulting to legacy and letting a legacy-only operation run on it.
+      // 日本語
+      // ヘッダーより前に、コンテナ自身のメタデータ形式で記録する。こうすることで既存の
+      // 実行エンジン判定ガードがすべて Managed セッションと認識し、レガシー扱いに
+      // フォールバックしてレガシー専用の操作が実行されてしまうことを防ぐ。
       const records: unknown[] = [];
       if (scan.engineRecords === 0) {
         const engineUuid = randomUUID();
@@ -800,6 +956,14 @@ export class LocalManagedSessionAuthority {
    * verifies the sealed transcript proof against the live file, which is what
    * makes the barrier meaningful: a writer that never sealed cannot silently
    * adopt the log.
+   *
+   * 日本語
+   * Managed セッションのライター（書き込み権）を取得する。
+   *
+   * Managed セッションは close 時にロックを削除せず「封印済みロック」を残すため、
+   * 再取得とはその封印を引き継ぐ（takeover）ことを意味する。認証付きの引き継ぎは
+   * 封印されたトランスクリプト証明を実ファイルと照合する。これがバリアを有効にしている:
+   * 封印しなかったライターが黙ってログを乗っ取ることはできない。
    */
   static acquireWriter(options: {
     runtimeBaseDir: string;
@@ -809,7 +973,7 @@ export class LocalManagedSessionAuthority {
     return acquireLocalManagedSessionWriter(options);
   }
 
-  /** The commit position the current log stands at, for sealing or proofs. */
+  /** The commit position the current log stands at, for sealing or proofs. （現在のログのコミット位置。封印や証明に使う） */
   get commitProof(): ManagedSessionCommitProof {
     return {
       lastCommitSequence: this.committed,
@@ -825,6 +989,15 @@ export class LocalManagedSessionAuthority {
    * and the authority afterwards refuses to reopen the log at all. Sealing
    * keeps a lock that a default acquire declines, so the authoritative log
    * stays closed to writers that do not know how to take it over.
+   *
+   * 日本語
+   * ライターを解放せずに封印（seal）する。
+   *
+   * `release()` はロックを削除するため、Managed トランスクリプトにバリアが一切
+   * 残らない: どのライターでも取得してレガシーレコードを追記でき、その後この権威は
+   * ログの再オープンを拒否してしまう。封印はデフォルトの acquire が拒否するロックを
+   * 残すので、引き継ぎ方を知らないライターに対して権威あるログは閉じたままになる。
+   * 【補足】退役（retirement）準備中は最終境界を退役処理が所有するため close できない。
    */
   async close(wake?: ManagedSessionWakeStamp): Promise<void> {
     if (this.retirementPreparation) {
@@ -838,6 +1011,10 @@ export class LocalManagedSessionAuthority {
   /**
    * True once the writer seal committed. A close() rejection thrown before
    * that point left the writer open, so the Session is still usable.
+   *
+   * 日本語
+   * ライターの封印がコミットされた後は true。それより前に close() が reject した場合は
+   * ライターが開いたままなので、Session はまだ使用可能である。
    */
   get writerSealed(): boolean {
     return this.journal.writerSealed;
@@ -848,6 +1025,12 @@ export class LocalManagedSessionAuthority {
    * the retained prefix reads cleanly. Repair is explicit: opening a session
    * reports the tail and refuses to write, because a read-only owner or a
    * compatibility probe must never rewrite a transcript.
+   *
+   * 日本語
+   * コミットマーカーなしで追記された末尾を、残す側の先頭部分が正しく読めることを
+   * 証明したうえで破棄する。修復は明示的に行う: セッションのオープンは末尾を報告して
+   * 書き込みを拒否するだけである。読み取り専用の所有者や互換性プローブが
+   * トランスクリプトを書き換えることは決してあってはならないため。
    */
   static async recoverUncommittedTail(options: {
     lease: SessionWriterLease;
@@ -865,6 +1048,13 @@ export class LocalManagedSessionAuthority {
    * Separate from the paged read on purpose: that one starts at the beginning
    * and caps at `maxReadEvents`, so a caller looking for the latest of
    * something would silently find nothing once the log outgrows a page.
+   *
+   * 日本語
+   * 指定種別（kind）の最新のコミット済みイベント。
+   *
+   * ページング読み取りと意図的に分けている: あちらは先頭から始まり `maxReadEvents` で
+   * 打ち切られるため、最新のものを探す呼び出し側は、ログが 1 ページを超えると
+   * 黙って何も見つけられなくなってしまう。
    */
   lastEventOfKind(
     kind: ManagedSessionEventKind,
@@ -883,11 +1073,17 @@ export class LocalManagedSessionAuthority {
   /**
    * The first committed `tool.receipt` for an execution call, in the same
    * order a scan from sequence 1 would return.
+   *
+   * 日本語
+   * 実行呼び出しに対する最初のコミット済み `tool.receipt`。シーケンス 1 から走査した
+   * 場合と同じ順序（＝最初に見つかるもの）を返す。
    */
   committedReceipt(executionCallId: string): ManagedSessionEvent | undefined {
     return this.receiptsByExecutionCall.get(executionCallId);
   }
 
+  // 【補足】コミット済みイベントを「種別ごとの最新」と「実行呼び出しごとの最初の受領記録」
+  // の 2 つの索引に登録する。open() の再生時とコミット時の両方から呼ばれる。
   private indexCommittedEvent(event: ManagedSessionEvent): void {
     this.latestByKind.set(event.kind, event);
     if (event.kind !== 'tool.receipt') return;
@@ -907,6 +1103,13 @@ export class LocalManagedSessionAuthority {
    * Same reason as {@link lastEventOfKind} for not going through the paged
    * read: a caller describing a range has to see all of it, and a page would
    * silently truncate the description.
+   *
+   * 日本語
+   * 両端を含むシーケンス範囲内のコミット済みイベントすべて。
+   *
+   * ページング読み取りを経由しない理由は {@link lastEventOfKind} と同じ: 範囲を
+   * 記述する呼び出し側はその全体を見る必要があり、ページ単位だと記述が黙って
+   * 切り詰められてしまう。
    */
   eventsInSequenceRange(
     fromSequence: number,
@@ -914,6 +1117,8 @@ export class LocalManagedSessionAuthority {
   ): readonly ManagedSessionEvent[] {
     if (!(fromSequence <= toSequence)) return [];
     // Journal validation keeps every sequence from 1; no prefix is evicted.
+    // ジャーナル検証によりシーケンス 1 から全イベントが保持され、先頭が追い出されることはない。
+    // 【補足】そのため sequence N は配列添字 N-1 に対応し、slice で直接切り出せる。
     return this.events.slice(
       Math.max(0, Math.ceil(fromSequence) - 1),
       Math.max(0, Math.floor(toSequence)),
@@ -922,6 +1127,10 @@ export class LocalManagedSessionAuthority {
 
   /**
    * Bounded read of the committed prefix. It never needs a live Harness.
+   *
+   * 日本語
+   * コミット済み部分の上限付き読み取り。稼働中の Harness は一切不要。
+   * 【補足】afterSequence より後のイベントを最大 limit 件（maxReadEvents が上限）返す。
    */
   readEvents(
     options: { afterSequence?: number; limit?: number } = {},
@@ -953,6 +1162,16 @@ export class LocalManagedSessionAuthority {
    * (`resultRef`) and owns the guard that the replaced turn never started;
    * the fixed `turn:<turnId>` event id here refuses a turn that already
    * settled.
+   *
+   * 日本語
+   * 受理した入力と起床意図（wake intent）を 1 トランザクションで永続化する。
+   * `replacement` がある場合、置き換えられる入力のターンは、新しい入力をコミットする
+   * のと「同じ」トランザクション内で `cancelled`（モデル不使用）として決着する。
+   * これは自己ペースのループ起床における「未発火は 1 つだけ」という不変条件のため:
+   * 再アームによって未発火の入力が 2 つ残ることは、決着とアームの間でクラッシュしても
+   * あってはならない。呼び出し側はターン結果本体（`resultRef`）を公開し、置き換え対象の
+   * ターンが開始していないことのガードも担う。ここで固定のイベント ID
+   * `turn:<turnId>` を使うことで、既に決着済みのターンは拒否される。
    */
   submitInput(
     command: ManagedSessionCommand,
@@ -966,6 +1185,8 @@ export class LocalManagedSessionAuthority {
     return this.runSerial(() => {
       // Read inside the lock: the committed sequence moves as other
       // transactions commit.
+      // ロック（runSerial）の内側で読む: 他のトランザクションがコミットすると
+      // コミット済みシーケンスが進むため。
       const occurredAt = this.now();
       if (replacement === undefined) {
         return this.commit(
@@ -1004,6 +1225,13 @@ export class LocalManagedSessionAuthority {
   /**
    * Conditional append for one actor. The events must continue the committed
    * sequence exactly.
+   *
+   * 日本語
+   * 1 アクターによる条件付き追記。イベントはコミット済みシーケンスにちょうど
+   * 続く番号でなければならない。
+   * 【補足】下の appendExecutionEvent / appendExecutionEvents は、シーケンス番号を
+   * ロック内で採番してからイベントを生成するコールバック版。呼び出し側が番号を
+   * 事前に知る必要がない。
    */
   appendExecution(
     command: ManagedSessionCommand,
@@ -1044,7 +1272,7 @@ export class LocalManagedSessionAuthority {
     });
   }
 
-  /** The latest committed action for this request, if any. */
+  /** The latest committed action for this request, if any. （このリクエストに対する最新のコミット済みアクション。なければ undefined） */
   action(requestId: string): ManagedSessionAction | undefined {
     return this.actions.get(requestId);
   }
@@ -1052,6 +1280,11 @@ export class LocalManagedSessionAuthority {
   /**
    * Harness-only: a tool_call permission ticket. Final decisions go through
    * {@link resolveAction} as the trusted arbiter, not this method.
+   *
+   * 日本語
+   * Harness 専用: tool_call の権限チケット（許可要求）を発行する。最終決定はこのメソッド
+   * ではなく、信頼された調停者として {@link resolveAction} を通す。
+   * 【補足】同じ requestId が既に requested なら冪等に既存を返し、決定済みなら衝突エラー。
    */
   requestToolAction(
     command: ManagedSessionCommand,
@@ -1124,6 +1357,12 @@ export class LocalManagedSessionAuthority {
    * given, `admit` is asked inside the serial section just before a new
    * outcome is written, so a caller's own precondition cannot change while the
    * write waits its turn; refusing writes nothing.
+   *
+   * 日本語
+   * 調停者専用の最終決定。後から矛盾する結果は拒否されるが、同じ結果なら冪等なので
+   * クライアントの重複応答も安全。`admit` が与えられた場合は、新しい結果を書き込む
+   * 直前に直列セクション内で呼ばれる。そのため書き込みが順番待ちしている間に
+   * 呼び出し側の前提条件が変わることはない。拒否された場合は何も書き込まない。
    */
   resolveAction(
     command: ManagedSessionCommand,
@@ -1187,7 +1426,7 @@ export class LocalManagedSessionAuthority {
     });
   }
 
-  /** The newest committed checkpoint, if the session has one. */
+  /** The newest committed checkpoint, if the session has one. （セッションの最新コミット済みチェックポイント。なければ undefined） */
   get latestCheckpoint(): ManagedSessionCheckpoint | undefined {
     return this.checkpoint;
   }
@@ -1195,6 +1434,12 @@ export class LocalManagedSessionAuthority {
   /**
    * Storage-spec restore basis. The authority decides this; a Harness must not
    * pick a weaker basis for itself. Runnable authorization is a separate gate.
+   *
+   * 日本語
+   * ストレージ仕様上の復元基準。これは権威が決めるもので、Harness が自分で
+   * より弱い基準を選んではならない。実行可能かどうかの認可は別のゲートである。
+   * 【補足】チェックポイントあり→checkpoint、継続（モデル/ツール履歴）ありでチェックポイントなし
+   * →blocked、どちらもなし→initial。
    */
   restoreBasis(): ManagedSessionRestoreBasis {
     if (this.checkpoint !== undefined) return 'checkpoint';
@@ -1207,6 +1452,13 @@ export class LocalManagedSessionAuthority {
    * `restoreBasis=null` plus `recoveryStatus=blocked` so it cannot be renamed
    * to `initial`. A stored checkpoint that fails authorization stays
    * `restoreBasis=checkpoint` with its original ref.
+   *
+   * 日本語
+   * ストレージ仕様 §2.2 のパッケージ（復元バンドル）。継続があるのにチェックポイントが
+   * ない場合、`restoreBasis()` は依然 `blocked` を返すが、このバンドルではその状態を
+   * `restoreBasis=null` + `recoveryStatus=blocked` として表し、`initial` に
+   * 言い換えられないようにする。保存済みチェックポイントが認可に失敗した場合は
+   * 元の参照を保ったまま `restoreBasis=checkpoint` のままとなる。
    */
   async restoreBundle(): Promise<ManagedSessionRestoreBundle> {
     const checkpoint = this.checkpoint;
@@ -1257,6 +1509,21 @@ export class LocalManagedSessionAuthority {
    * Publishes the Harness state and commits the checkpoint that covers the log
    * up to this point. `boundary` is null for the first checkpoint a legitimate
    * initialisation establishes before any model request.
+   *
+   * 日本語
+   * Harness の状態を公開し、ここまでのログをカバーするチェックポイントをコミットする。
+   * 正当な初期化がモデル要求より前に確立する最初のチェックポイントでは、
+   * `boundary` は null になる。
+   *
+   * 【補足】処理の流れ:
+   *   1. state が Harness v1 として解析できれば、識別情報（checkpointId,
+   *      coveredSequence, previousCheckpointId）を割り当て値で上書きし、
+   *      checkpointHistory.prepare() で前回との差分（ページング）形式に整える。
+   *   2. resources.publish() で状態本体をリソースストアに保存し stateRef を得る。
+   *   3. toolAction 指定時は action.changed(requested) を同一トランザクションに含め、
+   *      続けて checkpoint.committed イベントをコミットする。
+   * command を関数で渡すと、確定した状態バイト列とカバー範囲から
+   * コマンド（contentDigest 等）を後から組み立てられる。
    */
   async commitCheckpoint(
     command:
@@ -1390,6 +1657,14 @@ export class LocalManagedSessionAuthority {
    * one transaction. Storage forbids covering events from this transaction, so
    * `coveredSequence` is the prefix already committed before this call; the
    * settle event is the atomic companion, not part of coverage.
+   *
+   * 日本語
+   * 安全点 A/D: 保留中の Harness 作業がない、終了したターン。終端の `turn.settled`
+   * イベントと「次ターン準備完了」のチェックポイントを 1 トランザクションで書き込む。
+   * ストレージ仕様は同じトランザクション内のイベントをカバー範囲に含めることを禁じるため、
+   * `coveredSequence` はこの呼び出し前に既にコミット済みの部分となる。決着イベントは
+   * 不可分（atomic）な相方であって、カバー範囲の一部ではない。
+   * 【補足】そのため checkpointId は `ckpt-${covered + 2}`（決着イベントが +1、チェックポイントが +2）。
    */
   async commitTurnComplete(
     command: ManagedSessionCommand,
@@ -1554,6 +1829,12 @@ export class LocalManagedSessionAuthority {
    * not Harness v1; use readParsedCheckpointState for a logical Harness view.
    * A checkpoint whose body cannot be resolved is a blocked recovery, not an
    * empty one, so resource-store failures propagate.
+   *
+   * 日本語
+   * 最新チェックポイントが参照する物理バイト列を読む。ページ化されたルートは
+   * Harness v1 ではないため、論理的な Harness ビューには readParsedCheckpointState を使う。
+   * 本体を解決できないチェックポイントは「空」ではなく「ブロックされた復旧」なので、
+   * リソースストアの失敗はそのまま伝播させる。
    */
   async readCheckpointState(): Promise<Buffer | undefined> {
     const current = this.checkpoint;
@@ -1567,6 +1848,8 @@ export class LocalManagedSessionAuthority {
     return store.read(current.stateRef);
   }
 
+  // 【補足】チェックポイント履歴（ページ化された差分）を辿って論理的な Harness v1 状態に
+  // 復元し、解析結果（ok/エラー）を返す。
   async readParsedCheckpointState(): Promise<
     HarnessCheckpointParseResult | undefined
   > {
@@ -1585,6 +1868,12 @@ export class LocalManagedSessionAuthority {
    * checkpoint is not runnable until its nine-group v1 state parses and
    * matches this session; opaque historical blobs stay `restoreBasis=
    * checkpoint` but authorize as blocked.
+   *
+   * 日本語
+   * 現在の復元基準から Harness が実行してよいか。保存済みチェックポイントは、
+   * その 9 グループからなる v1 状態が解析でき、かつこのセッションと一致するまで
+   * 実行可能にならない。不透明な過去のバイナリ（blob）は `restoreBasis=checkpoint`
+   * のままだが、認可は blocked となる。
    */
   async harnessRunAuthorization(): Promise<HarnessRunAuthorization> {
     const basis = this.restoreBasis();
@@ -1629,6 +1918,11 @@ export class LocalManagedSessionAuthority {
    * Every domain may commit into any header this writer creates: readers
    * since #12837 parse them all, so nothing here distinguishes Sessions
    * by their minimumReader. Only the enablement list gates a domain.
+   *
+   * 日本語
+   * このライターが作成したヘッダーには、どのドメインもコミットしてよい: #12837 以降の
+   * 読み手はすべてのドメインを解析できるため、ここで minimumReader によって
+   * Session を区別することはない。ドメインを制限するのは有効化リストだけである。
    */
   private assertDomainAdmittable(domain: ManagedSessionDomain): void {
     assertManagedSessionDomainEnabled(domain);
@@ -1639,6 +1933,19 @@ export class LocalManagedSessionAuthority {
    * first, because the event carries only a reference to it; the authority
    * composes the envelope so a caller cannot choose its own revision or break
    * the per-domain chain.
+   *
+   * 日本語
+   * 登録済みドメインレコードを 1 件コミットする。イベントは本体への参照しか持たないため、
+   * 本体を先にリソースとして公開する。エンベロープ（operationId/revision/previousRecordRef）は
+   * 権威が組み立てるので、呼び出し側が自分でリビジョンを選んだり、ドメイン単位の
+   * チェーンを壊したりすることはできない。
+   *
+   * 【補足】ドメイン別の追加検査:
+   *   - config_install: 拡張設定ならインストール後継の妥当性と configBinding の一致、
+   *     MCP 設定（hosted-mcp-settings）なら expectedRevision による楽観的排他。
+   *   - session_metadata: タイトル改訂番号（managedRenameRevision）が単調増加すること。
+   *     古い番号なら ManagedSessionTitleSupersededError。
+   * configBinding があれば config.bound イベントを同一トランザクションに追加する。
    */
   async commitDomainRecord(
     command: ManagedSessionCommand,
@@ -1658,18 +1965,24 @@ export class LocalManagedSessionAuthority {
     return this.runSerial(async () => {
       // A retry returns what it committed even if the domain was disabled
       // since.
+      // 再試行は、その後ドメインが無効化されていても、以前コミットした結果を返す。
       const replayed = this.replayedDomain(command, request.domain);
       if (replayed !== undefined) return replayed;
       assertExtensionActor(actor.class);
       assertCommandIdentity(command);
       this.assertDomainAdmittable(request.domain);
       // Refused before publishing, so a retry loop leaves no body behind.
+      // 公開（publish）前に拒否するので、再試行ループが孤立した本体リソースを残さない。
       this.assertCommandWritable(command);
       this.assertExpectedSequence(command);
       if (managedSessionDomainCarriesRecord(request.domain)) {
         // The fence in commit() stays the backstop for the event channels;
         // validating the record here keeps a refused domain commit from
         // leaving a published envelope no event will ever reference.
+        // 日本語
+        // commit() 内のフェンスはイベントチャネルに対する最後の砦として残す。ここで
+        // レコードを検証しておけば、拒否されたドメインコミットが、どのイベントからも
+        // 参照されない公開済みエンベロープを残すことを防げる。
         const validated = validateManagedReaderFacingRecord(
           request.content['record'],
           this.sessionKey.sessionId,
@@ -1766,6 +2079,7 @@ export class LocalManagedSessionAuthority {
             throw new ManagedSessionTitleSupersededError();
           }
           // Local/manual title writers retain the hosted ordering watermark.
+          // ローカル/手動でタイトルを書く側も、ホスト側の順序付け用ウォーターマーク（改訂番号）を引き継ぐ。
           content = {
             ...content,
             managedRenameRevision: requestedRevision ?? savedRevision,
@@ -1778,6 +2092,9 @@ export class LocalManagedSessionAuthority {
         Buffer.from(
           // The envelope comes last so a content key can never overwrite the
           // operationId/revision/previousRecordRef this method composes.
+          // エンベロープを最後に置くことで、content 側のキーがこのメソッドの組み立てる
+          // operationId/revision/previousRecordRef を上書きできないようにする
+          // （スプレッド構文では後に書いたキーが勝つ）。
           JSON.stringify({
             ...content,
             operationId: command.commandId,
@@ -1831,6 +2148,14 @@ export class LocalManagedSessionAuthority {
    * revision must open its run and each later one must be a successor of the
    * one before. An input commits in the same transaction, together with the
    * wake the authority generates for it.
+   *
+   * 日本語
+   * Stage H レコード（managed-extension-record/1）のリビジョンを 1 つコミットする。
+   * リソースには閉じた本体だけが入る。リビジョンチェーンはレコード自身の識別子を
+   * キーとしジャーナル順に従うため、最初のリビジョンは実行（run）を開始する形でなければ
+   * ならず、以降の各リビジョンは直前のリビジョンの後継でなければならない。
+   * 入力（input）は、権威がそのために生成する起床（wake）と一緒に同じトランザクションで
+   * コミットされる。
    */
   async commitExtensionRecord(
     command: ManagedSessionCommand,
@@ -1844,6 +2169,9 @@ export class LocalManagedSessionAuthority {
     return this.commitExtensionRecordWithCompaction(command, request, actor);
   }
 
+  // 【補足】履歴メンテナンス（コンテキスト圧縮）レコードのコミット。現在の Harness のみ
+  // 実行可能。compaction を渡すと context.compacted イベントも同一トランザクションで
+  // 書き込まれる（圧縮結果 'compressed' とコンテキストスナップショットを不可分にするため）。
   commitHistoryMaintenance(
     command: ManagedSessionCommand,
     request: {
@@ -1867,6 +2195,14 @@ export class LocalManagedSessionAuthority {
     );
   }
 
+  // 【補足】commitExtensionRecord / commitHistoryMaintenance の共通実装。手順:
+  //   1. 同一コマンドの再試行ならリプレイ結果を返す（replayedExtension）。
+  //   2. アクター・コマンド識別子・入力イベント ID の重複・ドメイン有効化を事前検査。
+  //   3. ドメイン固有の検査（history_maintenance の圧縮基準、child_run の種別ゲート、
+  //      channel_route のアダプタ有効化、session_message/session_command の入力有無）。
+  //   4. リビジョンチェーン検査（assertExtensionRevision）。
+  //   5. 本体をリソースとして公開し、domain.committed（+ context.compacted、+ 入力イベント）
+  //      をコミット。apply コールバックでインメモリ索引を同時に更新する。
   private async commitExtensionRecordWithCompaction(
     command: ManagedSessionCommand,
     request: {
@@ -1895,6 +2231,7 @@ export class LocalManagedSessionAuthority {
     return this.runSerial(async () => {
       // A retry returns what it committed even if the domain was disabled
       // since.
+      // 再試行は、その後ドメインが無効化されていても、以前コミットした結果を返す。
       const replayed = this.replayedExtension(command);
       if (replayed !== undefined) return replayed;
       if (request.domain === 'history_maintenance') {
@@ -1911,6 +2248,7 @@ export class LocalManagedSessionAuthority {
           );
       }
       // Every refusal the caller decides runs before any body publishes.
+      // 呼び出し側起因の拒否判定はすべて、本体を公開する前に実行する。
       assertExtensionActor(actor.class);
       assertCommandIdentity(command);
       if (request.input !== undefined) {
@@ -1973,6 +2311,10 @@ export class LocalManagedSessionAuthority {
                   // it must not hold compaction for its whole delay window.
                   // Its continuation re-reads guidance after a compaction, so
                   // compacting beneath it is safe. A due loop input still blocks.
+                  // 日本語
+                  // まだ期限前のループ起床は「延期中」であって実行直前ではない: 遅延期間中
+                  // ずっと圧縮を止めてはならない。その継続は圧縮後に指示を読み直すので、
+                  // その下で圧縮しても安全。期限到来済みのループ入力は引き続きブロックする。
                   !(
                     event.payload['source'] === 'loop' &&
                     typeof event.payload['notBefore'] === 'number' &&
@@ -2007,6 +2349,9 @@ export class LocalManagedSessionAuthority {
         // The one domain carries two capabilities with independent gates
         // (H3's shell, H4's child agent), so its admission is per kind,
         // decided from the parsed body.
+        // 日本語
+        // この 1 つのドメインは独立したゲートを持つ 2 つの機能（H3 のシェル、H4 の子
+        // エージェント）を運ぶため、受け入れ判定は種別ごとに、解析済み本体から決める。
         const child = parseChildRun(parsed.record);
         assertManagedSessionChildRunKindEnabled(child.kind);
         if (isChildSessionRun(child) && child.predecessorChildRunId !== null) {
@@ -2029,6 +2374,10 @@ export class LocalManagedSessionAuthority {
         // fact, so a redelivery that finds the receipt can never add a
         // second input. Checked after the chain rules, so a different
         // message under a taken id answers as the conflict it is.
+        // 日本語
+        // H4d: 受領記録とそのメッセージを運ぶ入力は 1 つの事実なので、受領記録を
+        // 見つけた再配送が 2 つ目の入力を追加することは決してない。チェーン規則の後で
+        // 検査するので、使用済み ID に別のメッセージが来た場合は正しく衝突として扱われる。
         const message = parseSessionMessage(parsed.record);
         const opening =
           message.direction === 'inbound' &&
@@ -2046,11 +2395,15 @@ export class LocalManagedSessionAuthority {
       if (request.domain === 'session_command' && request.input !== undefined) {
         // H4e-b3: a command is answered by the leader, never by waking a
         // model, so no revision of it ever carries an input.
+        // 日本語
+        // H4e-b3: コマンドはモデルを起床させるのではなくリーダーが応答するので、
+        // そのどのリビジョンも入力を伴わない。
         throw new ManagedSessionConflictError(
           'A session command never carries an input.',
         );
       }
       // Refused before publishing, so a retry loop leaves no body behind.
+      // 公開（publish）前に拒否するので、再試行ループが孤立した本体リソースを残さない。
       this.assertCommandWritable(command);
       this.assertExpectedSequence(command);
       const recordRef = await store.publish(
@@ -2113,6 +2466,8 @@ export class LocalManagedSessionAuthority {
         eventId,
         // Applied with the rest of the transaction's state, so no reader
         // sees the event committed and the record not.
+        // トランザクションの他の状態と一緒に適用するので、「イベントはコミット済みなのに
+        // レコードは未反映」という状態をどの読み手も観測しない。
         apply: () => {
           applied = this.applyExtensionRevision(
             sequence,
@@ -2127,6 +2482,8 @@ export class LocalManagedSessionAuthority {
       if (applied === undefined) {
         // The command key named another transaction, which the replay
         // check above refuses before anything is published.
+        // コマンドキーが別のトランザクションを指していた場合。通常は上のリプレイ検査が
+        // 公開前に拒否する。
         throw new ManagedSessionConflictError(
           `command ${command.commandId} was committed without a Stage H record.`,
         );
@@ -2135,7 +2492,7 @@ export class LocalManagedSessionAuthority {
     });
   }
 
-  /** The latest committed revision of a Stage H record, if any. */
+  /** The latest committed revision of a Stage H record, if any. （Stage H レコードの最新コミット済みリビジョン。なければ undefined） */
   extensionRecord(
     domain: ManagedSessionDomain,
     recordId: string,
@@ -2158,6 +2515,12 @@ export class LocalManagedSessionAuthority {
    * answering a relayed operation's retry with its original result must
    * never rebuild the revision first (the rebuilt body would not
    * digest-match the committed one).
+   *
+   * 日本語
+   * 以前の `commitExtensionRecord` または `commitOperationReplayed` が、この
+   * operation/command 識別子でコミットした拡張コミット。コミット経路が行う内容比較は
+   * しない: 中継された操作の再試行に元の結果で応答する呼び出し側は、先にリビジョンを
+   * 再構築してはならない（再構築した本体はコミット済みのものとダイジェストが一致しない）。
    */
   committedExtensionOperation(
     operation: string,
@@ -2178,6 +2541,13 @@ export class LocalManagedSessionAuthority {
    * operation kind must find the landing and conflict, not slip past into
    * a second commit. The transactions map is rebuilt from the journal on
    * reopen, so the check survives the control plane losing its own row.
+   *
+   * 日本語
+   * 操作名をキーに含めない同じ検索。冪等キーは公開 API 上 1 つの操作に対応するので、
+   * 別の操作種別での再試行も既存のコミットを見つけて衝突とすべきで、2 回目のコミットに
+   * すり抜けてはならない。transactions マップは再オープン時にジャーナルから再構築されるため、
+   * コントロールプレーンが自分の行（DB レコード）を失ってもこの検査は有効なまま。
+   * 【補足】コマンドキーは `operation + '\0' + commandId` 形式なので、末尾一致で探している。
    */
   committedExtensionOperationByCommandId(commandId: string):
     | {
@@ -2200,6 +2570,8 @@ export class LocalManagedSessionAuthority {
     return undefined;
   }
 
+  // 【補足】トランザクションのシーケンス範囲を走査し、Stage H レコードのイベントがあれば
+  // 'record'、operation.replayed マーカーがあれば 'replayed' として返す。
   private operationFromTransaction(
     previous: ManagedSessionCommittedTransaction,
   ): CommittedExtensionOperation | undefined {
@@ -2250,6 +2622,13 @@ export class LocalManagedSessionAuthority {
    * would apply its content over a revision another request committed
    * meanwhile. The marker names the extension record revision it honored;
    * it revises nothing itself.
+   *
+   * 日本語
+   * 拡張レコードの操作を、リビジョンを作らずに受理するという決定をコミットする。
+   * 変化のない更新の結果も、リビジョンと同じく呼び出し側への応答より長く残らなければ
+   * ならない。さもないと、応答が失われた後の再試行が、その間に別リクエストが
+   * コミットしたリビジョンの上に自分の内容を適用してしまう。マーカーは受理した
+   * 拡張レコードのリビジョンを名指しするだけで、自身は何も改訂しない。
    */
   async commitOperationReplayed(
     command: ManagedSessionCommand,
@@ -2266,6 +2645,10 @@ export class LocalManagedSessionAuthority {
       // command keyed to another Session falls through to
       // assertCommandWritable's fence, the way the sibling replay paths
       // (replayedDomain, replayedExtension) already do.
+      // 日本語
+      // リプレイの応答はこの Session 自身のコマンドログに属する: 別 Session をキーとする
+      // コマンドは、兄弟のリプレイ経路（replayedDomain, replayedExtension）と同様に
+      // assertCommandWritable のフェンスへ落ちる。
       const replayed = managedSessionKeysEqual(
         command.sessionKey,
         this.sessionKey,
@@ -2291,6 +2674,7 @@ export class LocalManagedSessionAuthority {
         );
       }
       // Refused before publishing, so a retry loop leaves no body behind.
+      // 公開（publish）前に拒否するので、再試行ループが孤立した本体リソースを残さない。
       this.assertCommandWritable(command);
       this.assertExpectedSequence(command);
       const receipt = await this.commit(
@@ -2310,6 +2694,8 @@ export class LocalManagedSessionAuthority {
               // The authoritative ref of the honored revision, not the
               // caller's: the guard above proves resourceId and digest,
               // and the marker must answer the ref the record carries.
+              // 呼び出し側のものではなく、受理したリビジョンの権威ある参照を使う: 上のガードで
+              // resourceId と digest は確認済みであり、マーカーはレコードが持つ参照を返すべきため。
               recordRef: record.recordRef,
             },
           },
@@ -2328,6 +2714,14 @@ export class LocalManagedSessionAuthority {
    * itself descend into what those referenced resources reference in turn.
    * Only a log opened with `retainVerifiedResources` keeps them, and only
    * until the first call takes them; a later call returns none.
+   *
+   * 日本語
+   * このログのオープン時に読み込み・検証した Stage H リソースを、リソース ID ごとに返す:
+   * 各レコードと、その本体が参照するすべてのリソース。より広い閉包（closure）を検証する
+   * 呼び出し側はこれらをスキップできるが、同じ ID を別内容で指す参照がないことは確認し、
+   * さらにそれらの参照先リソースが参照するものへは自分で降りていく必要がある。
+   * 保持されるのは `retainVerifiedResources` 付きでオープンしたログだけで、かつ最初の
+   * 呼び出しが取得するまで。2 回目以降の呼び出しは空を返す。
    */
   async takeVerifiedExtensionResources(): Promise<
     ReadonlyMap<string, ManagedSessionDurableRef>
@@ -2344,6 +2738,12 @@ export class LocalManagedSessionAuthority {
   /**
    * The Session's task list, rebuilt from the committed records: newest
    * first, then by task ID, both descending.
+   *
+   * 日本語
+   * コミット済みレコードから再構築した Session のタスク一覧。作成日時の新しい順、
+   * 同時刻ならタスク ID の降順。
+   * 【補足】`(task): task is ManagedSessionTaskView => ...` は型ガード（type predicate）。
+   * filter 後の配列から null が除かれた型として扱える。
    */
   taskViews(): readonly ManagedSessionTaskView[] {
     return [...this.extensionRecords.values()]
@@ -2367,6 +2767,15 @@ export class LocalManagedSessionAuthority {
    * slices that register phases add their checks. Nothing is journaled, so
    * issuing again later renews the grant, and the Runtime's gate accepts
    * another owner or scope only under a new revision of the record.
+   *
+   * 日本語
+   * コミット済みレコードの所有者に OperationGrant（操作許可）を発行し、モデルの
+   * アクティベーションなしで列挙したフェーズを完了できるようにする。操作・リビジョン・
+   * 計画はコミット済みの事実（レコードを開いたコマンド、現在のリビジョン、その
+   * リビジョンのリソース）から取る。所有者・Workspace 世代・フェーズは呼び出し側が
+   * 指定し、フェーズを登録する各スライスが独自の検査を加える。ジャーナルには何も
+   * 記録しないので、後で再発行すれば許可が更新される。Runtime のゲートが別の所有者や
+   * スコープを受け入れるのは、レコードの新しいリビジョンの下でだけである。
    */
   issueOperationGrant(request: {
     readonly domain: ManagedSessionDomain;
@@ -2401,6 +2810,11 @@ export class LocalManagedSessionAuthority {
   /**
    * A retried command returns what it committed, before anything is
    * published again.
+   *
+   * 日本語
+   * 再試行されたコマンドは、何かを再度公開する前に、以前コミットした結果を返す。
+   * 【補足】同じ commandId で内容ダイジェストが異なれば衝突エラー。セッションキーが
+   * 異なる場合は undefined を返し、後段の assertCommandWritable のフェンスに任せる。
    */
   private replayedDomain(
     command: ManagedSessionCommand,
@@ -2428,6 +2842,8 @@ export class LocalManagedSessionAuthority {
       const committed = this.domainEvents.get(sequence);
       // A retry naming another domain falls through to the conflict below
       // rather than resolving with the record its own domain committed.
+      // 別ドメインを名指しする再試行は、そのドメインがコミットしたレコードで解決せず、
+      // 下の衝突エラーに落ちる。
       if (committed !== undefined && committed.domain === domain) {
         return {
           receipt: {
@@ -2448,6 +2864,11 @@ export class LocalManagedSessionAuthority {
   /**
    * A retried command returns what it committed, before anything is
    * published again.
+   *
+   * 日本語
+   * 再試行されたコマンドは、何かを再度公開する前に、以前コミットした結果を返す。
+   * 【補足】同じ commandId で内容ダイジェストが異なれば衝突エラー。セッションキーが
+   * 異なる場合は undefined を返し、後段の assertCommandWritable のフェンスに任せる。
    */
   private replayedExtension(
     command: ManagedSessionCommand,
@@ -2493,6 +2914,12 @@ export class LocalManagedSessionAuthority {
    * committed policy names the adapter, so the gate reads the policy the
    * closure just verified; a rebind may change the policyRef, so the gate
    * runs on every channel route revision, not only the opening one.
+   *
+   * 日本語
+   * H5b: ルートチェーンの開始と再バインドは、有効化されたアダプタに対してのみ許可される。
+   * コミット済みポリシーがアダプタを名指しするので、ゲートは直前に閉包検証したポリシーを
+   * 読む。再バインドで policyRef が変わり得るため、ゲートは開始時だけでなく
+   * チャネルルートの全リビジョンで実行する。
    */
   private async assertChannelRouteAdmittable(
     domain: ManagedSessionDomain,
@@ -2508,6 +2935,10 @@ export class LocalManagedSessionAuthority {
   /**
    * `operationId` is the command that commits the revision. The command that
    * opens a record becomes its operation, so it may open no other record.
+   *
+   * 日本語
+   * `operationId` はリビジョンをコミットするコマンド。レコードを開いたコマンドが
+   * そのレコードの操作（operation）になるので、同じコマンドで他のレコードを開くことはできない。
    */
   private assertExtensionRevision(
     domain: ManagedSessionDomain,
@@ -2523,6 +2954,12 @@ export class LocalManagedSessionAuthority {
       // Every revision passes the mode gate: the mode is not a fixed key of
       // the chain, so a later revision could otherwise name a mode no
       // first revision may open.
+      // 日本語
+      // H6b: 定義（スケジュール）は対象 Session 内に置かれ、モードゲートが許可する
+      // モードだけがチェーンを開始できる（決定事項 1 と 13）。
+      // モードはチェーンの固定キーではないため、全リビジョンがモードゲートを通る。
+      // さもないと、後続リビジョンが「最初のリビジョンでは開けないモード」を
+      // 名乗れてしまう。
       const schedule = parseScheduleRecord(parsed.record);
       assertManagedSessionScheduleSessionModeEnabled(schedule.sessionMode);
       if (
@@ -2538,6 +2975,10 @@ export class LocalManagedSessionAuthority {
       // H6b: a run binds to its live definition at the current revision,
       // and its id is the derivation of its own occurrence, so a second
       // claim of one occurrence meets the committed run (decisions 2, 3).
+      // 日本語
+      // H6b: 自動化実行（automation run）は現リビジョンの稼働中の定義に結び付き、
+      // その ID は自身の発生（occurrence）から導出される。そのため同一発生に対する
+      // 2 回目の要求は、コミット済みの実行に突き当たる（決定事項 2, 3）。
       const run = parseAutomationRunRecord(parsed.record);
       const target = this.extensionRecord('schedule', run.scheduleId);
       const schedule =
@@ -2567,6 +3008,11 @@ export class LocalManagedSessionAuthority {
       // second claim of that occurrence: the committed run answers it, not
       // a no-op revision that shifts every later step's number (decision
       // 2). Generic replay by command id never reaches this branch.
+      // 日本語
+      // チェーンに既にある実行に対する「要求（claim）形」のリビジョンは、その発生への
+      // 2 回目の要求である: 以降の全ステップの番号をずらす無意味なリビジョンではなく、
+      // コミット済みの実行がそれに答える（決定事項 2）。コマンド ID による汎用リプレイは
+      // この分岐には到達しない。
       const run = parseAutomationRunRecord(parsed.record);
       if (run.run.state === 'admitted') {
         reject('A second claim of one occurrence meets the committed run.');
@@ -2576,6 +3022,9 @@ export class LocalManagedSessionAuthority {
       // H5c: a delivery goes out through a committed, live binding at the
       // revision it was planned against — never through a retired route or
       // one re-keyed since the plan.
+      // 日本語
+      // H5c: 配信（delivery）は、計画時に固定したリビジョンのコミット済みかつ稼働中の
+      // バインディングを通って送られる。退役したルートや計画後にキーが変わったルートは使わない。
       const delivery = parseChannelDelivery(parsed.record);
       const route = this.extensionRecord('channel_route', delivery.routeId);
       const binding =
@@ -2605,6 +3054,8 @@ export class LocalManagedSessionAuthority {
     if (domain === 'hook_registration') {
       // Every committed registration of a pin names the same digest, so the
       // indexed one decides as all of them would.
+      // あるピンのコミット済み登録はすべて同じダイジェストを指すので、索引に入っている
+      // 1 件で判定すれば全件で判定したのと同じ結果になる。
       const pin = parsed.run.definition!;
       const digest = this.hookDefinitionPins.get(hookDefinitionPinKey(pin));
       if (digest !== undefined && digest !== pin.definitionDigest) {
@@ -2732,6 +3183,11 @@ export class LocalManagedSessionAuthority {
       // chain exists, and may never retract to unknown/rejected once it
       // does. Before any acceptance, accepting → unknown stays legal as
       // the relay's retry vocabulary.
+      // 日本語
+      // 受理記録側のレコード横断チェックの逆方向（H4b 決定事項 7）: 受理（acceptance）
+      // レコードが正であるため、実行の配送状態が accepted/consumed に達するのは受理チェーンが
+      // 存在した後だけで、存在した後は unknown/rejected に戻ってはならない。受理前であれば、
+      // リレーの再試行用語として accepting → unknown は引き続き許される。
       const child = parseChildRun(parsed.record);
       if (isChildSessionRun(child)) {
         const delivery = child.run.delivery!.state;
@@ -2763,6 +3219,11 @@ export class LocalManagedSessionAuthority {
       // definition, and a predecessor is continued at most once, so the
       // chain stays linear. A continuation proven never to have started
       // left the predecessor untouched, so it releases it.
+      // 日本語
+      // H4d の continueChildRun: 継続（continuation）は、この Session で完了した実行の後に、
+      // 同じスコープ・ツリー・ワークスペース・定義で新しい実行を開く。前任者が継続されるのは
+      // 高々 1 回なので、チェーンは線形のまま。一度も開始しなかったと証明された継続は
+      // 前任者に触れていないため、前任者を解放する（再度継続できる）。
       const child = parseChildRun(parsed.record);
       if (isChildSessionRun(child) && child.predecessorChildRunId !== null) {
         const named = this.extensionRecord(
@@ -2820,6 +3281,10 @@ export class LocalManagedSessionAuthority {
       // H4d: each journal proves what it holds. The records in the parent's
       // journal bind to its child run; a child's own lineage lives with the
       // control plane, whose store checks the other two routes.
+      // 日本語
+      // H4d: 各ジャーナルは自分が保持するものを証明する。親のジャーナル内のレコードは
+      // その子実行に結び付く。子自身の系譜はコントロールプレーン側にあり、
+      // 残り 2 つのルートはそちらのストアが検査する。
       const message = parsed.record as SessionMessage;
       const self = this.sessionKey.sessionId;
       if (
@@ -2846,6 +3311,8 @@ export class LocalManagedSessionAuthority {
         if (message.direction === 'inbound') {
           // Before the attach the parent cannot tell its child's Session
           // yet: the delivery waits, it is not a forgery.
+          // アタッチ前は親が子の Session をまだ特定できない: 配送は待機中なのであって、
+          // 偽造ではない。
           if (child.childSessionId === null) {
             reject(
               'Session message from a child arrives only once its run attached.',
@@ -2877,6 +3344,10 @@ export class LocalManagedSessionAuthority {
       // H4e-b3: each journal proves what it holds. The leader's receipt
       // binds to a child run of its own journal; a member's own lineage
       // lives with the control plane, whose store checks the outbound side.
+      // 日本語
+      // H4e-b3: 各ジャーナルは自分が保持するものを証明する。リーダーの受領記録は
+      // 自身のジャーナル内の子実行に結び付く。メンバー自身の系譜はコントロールプレーン側に
+      // あり、outbound 側はそちらのストアが検査する。
       const command = parsed.record as SessionCommand;
       const self = this.sessionKey.sessionId;
       if (
@@ -2912,6 +3383,9 @@ export class LocalManagedSessionAuthority {
     if (domain === 'team_state') {
       // H4e: a team lives in its lead's journal, and each member joins as a
       // live child Session run of the lead that no other team lists.
+      // 日本語
+      // H4e: チームはリーダーのジャーナル内に存在し、各メンバーは、他のどのチームにも
+      // 載っていない、リーダーの稼働中の子 Session 実行として参加する。
       const team = parseTeamState(parsed.record);
       if (team.leadSessionId !== this.sessionKey.sessionId) {
         reject('Team must be led by this Session.');
@@ -2954,6 +3428,9 @@ export class LocalManagedSessionAuthority {
     ) {
       // H4e: every team record belongs to a team of this journal, and only
       // an active team takes new ones, so a closing team drains.
+      // 日本語
+      // H4e: すべてのチームレコードはこのジャーナルのチームに属し、新規レコードを
+      // 受け付けるのは active なチームだけ。そのため終了中のチームは残りを処理し切る（drain）。
       const { teamId } = parsed.record as { teamId: string };
       const named = this.extensionRecord('team_state', teamId);
       const team =
@@ -3001,6 +3478,9 @@ export class LocalManagedSessionAuthority {
         }
         // Only the new edges can close a cycle: one does exactly when this
         // task is reachable from a new blocker.
+        // 循環を閉じ得るのは新しく追加された辺だけ: 新しいブロッカーからこのタスクへ
+        // 到達できるときに限り循環ができる。
+        // 【補足】以下はスタック（pending）を使った深さ優先探索（DFS）による循環検出。
         const pending = [...added];
         const seen = new Set<string>();
         while (pending.length > 0) {
@@ -3021,6 +3501,9 @@ export class LocalManagedSessionAuthority {
         // Every revision, not only the opening: the roster only grows, so a
         // lawful successor always passes, while one that readdresses the
         // message is refused before its recipient is looked up below.
+        // 日本語
+        // 開始時だけでなく全リビジョンで検査する: 名簿（roster）は増えるだけなので正当な
+        // 後継は常に通る一方、宛先を変えるリビジョンは下で受信者を探す前に拒否される。
         if (!takesPart(message.from) || !takesPart(message.to)) {
           reject(
             'Team message must travel between the leader and members of its team.',
@@ -3029,6 +3512,8 @@ export class LocalManagedSessionAuthority {
         if (message.targetSessionId !== null) {
           // The leader is this Session; a member is the Session its run
           // attached, so a message to one not attached yet stays planned.
+          // リーダーはこの Session、メンバーはその実行がアタッチした Session。そのため
+          // まだアタッチしていないメンバー宛のメッセージは planned のまま留まる。
           let target: string | null = this.sessionKey.sessionId;
           if (message.to !== MANAGED_TEAM_LEADER) {
             const member = team.members.find(
@@ -3078,6 +3563,10 @@ export class LocalManagedSessionAuthority {
     }
   }
 
+  // 【補足】検証済みのリビジョンをインメモリ索引（extensionRecords, extensionDomains,
+  // extensionEvents、および受け入れ用索引）に反映する。タスク種別を持つドメインなら
+  // タスクビュー（taskViews() が返すもの）も投影（projectManagedTask）して更新する。
+  // commit 時（apply コールバック経由）と open 時の再構築の両方から呼ばれる。
   private applyExtensionRevision(
     sequence: number,
     occurredAt: number,
@@ -3126,6 +3615,7 @@ export class LocalManagedSessionAuthority {
     }
     inDomain.set(key, record);
     // What admission indexes never changes across a record's revisions.
+    // 受け入れ用の索引の対象はレコードのリビジョン間で変化しないので、初回リビジョンでのみ登録する。
     if (previous === undefined) {
       this.openingOperations.set(operationId, {
         domain,
@@ -3179,6 +3669,11 @@ export class LocalManagedSessionAuthority {
    * Replays the Stage H records a reopened log holds. Every revision was
    * checked when it committed, so one that no longer reads or chains means
    * the log or its resources are corrupt, and opening fails.
+   *
+   * 日本語
+   * 再オープンしたログが保持する Stage H レコードを再生する。各リビジョンはコミット時に
+   * 検査済みなので、読めない・チェーンにつながらないリビジョンがあれば、ログか
+   * そのリソースが壊れていることを意味し、オープンは失敗する。
    */
   private async rebuildExtensionRecords(): Promise<void> {
     const events = this.events.filter(
@@ -3195,6 +3690,11 @@ export class LocalManagedSessionAuthority {
     }
     // Reading and verifying run a bounded window ahead; the chain checks
     // and the state they build still follow the journal order.
+    // 日本語
+    // 読み込みと検証は上限付きのウィンドウで先読み（並行実行）するが、チェーン検査と
+    // それが構築する状態は引き続きジャーナル順に従う。
+    // 【補足】最大 REBUILD_READ_AHEAD 件の Promise を先に起動しておき、shift() で
+    // 先頭から順に await する。I/O を並列化しつつ適用順は保つパターン。
     const loads: Array<Promise<LoadedExtensionRevision | null>> = [];
     let started = 0;
     try {
@@ -3203,6 +3703,8 @@ export class LocalManagedSessionAuthority {
           const load = this.loadExtensionRevision(events[started++]!);
           // Awaited in its turn; an earlier failure must not leave it
           // unhandled.
+          // 順番が来たら await するが、それ以前の失敗で未処理の reject
+          // （unhandled rejection）として残らないよう catch を付けておく。
           load.catch(() => undefined);
           loads.push(load);
         }
@@ -3233,12 +3735,13 @@ export class LocalManagedSessionAuthority {
       }
     } catch (error) {
       // No read started ahead outlives the failed open.
+      // 先読みで開始した読み込みが、失敗したオープンより後まで残らないようにする。
       await Promise.allSettled(loads);
       throw error;
     }
   }
 
-  /** Reads one committed revision and verifies what it references. */
+  /** Reads one committed revision and verifies what it references. （コミット済みリビジョンを 1 件読み込み、その参照先を検証する） */
   private async loadExtensionRevision(
     event: ManagedSessionEvent,
   ): Promise<LoadedExtensionRevision | null> {
@@ -3255,12 +3758,17 @@ export class LocalManagedSessionAuthority {
     // A record an envelope domain committed before its body was registered
     // is not a Stage H body; a body that once passed the closed-key rule
     // cannot parse one, so it is skipped intact.
+    // 日本語
+    // 本体形式が登録される前にエンベロープ形式のドメインがコミットしたレコードは
+    // Stage H 本体ではない。閉じたキー規則を一度通った本体はそれを解析できないので、
+    // 手を付けずにスキップする。
     if (isPreRegistrationEnvelope(value)) {
       return null;
     }
     const parsed = body.parse(value);
     await this.verifyExtensionResources(domain, parsed.record, true);
     // The record and what it references are verified; nothing reads it again.
+    // レコードとその参照先は検証済み。以後これを再度読むことはない（読み込み済みバイト列で登録）。
     await this.verifyResource(recordRef, bytes);
     return { domain, body, parsed, recordRef };
   }
@@ -3269,6 +3777,13 @@ export class LocalManagedSessionAuthority {
    * Reads the resources a record references. A commit reads each of them,
    * as the Session store would refuse a missing one; replaying an opened
    * log reads each distinct resource once.
+   *
+   * 日本語
+   * レコードが参照するリソースを読み込む。コミット時は、Session ストアが欠落を拒否する
+   * のと同様に各リソースを毎回読む。オープンしたログのリプレイ時は、異なるリソースを
+   * それぞれ 1 回だけ読む。
+   * 【補足】ドメインごとにどのフィールドがリソース参照かを列挙している。新ドメインを
+   * 追加する際はここにも分岐を足す必要がある。
    */
   private async verifyExtensionResources(
     domain: ManagedSessionDomain,
@@ -3344,6 +3859,8 @@ export class LocalManagedSessionAuthority {
     }
     // Every read settles before a failure is reported, so none outlives
     // the commit or the open it belongs to.
+    // 失敗を報告する前にすべての読み込みを決着させる（Promise.allSettled）ので、
+    // どの読み込みも所属するコミットやオープンより長く生き残らない。
     const results = await Promise.allSettled(
       refs.map((ref) =>
         ref === null
@@ -3362,6 +3879,13 @@ export class LocalManagedSessionAuthority {
    * names the same resource reuses the verification. A reference that
    * describes the ID differently is read again, so the store judges it as
    * it judged the first.
+   *
+   * 日本語
+   * ログのリプレイ中、リソースを 1 回だけ読む: 同じリソースを指す後続の参照は検証結果を
+   * 再利用する。同じ ID を異なる記述（kind/digest 等）で指す参照は再度読み込み、
+   * 最初と同じ基準でストアに判定させる。
+   * 【補足】検証中の Promise 自体をキャッシュするので、並行する同一 ID の検証も 1 回の
+   * 読み込みを共有する。失敗した場合はキャッシュから削除する。
    */
   private async verifyResource(
     ref: ManagedSessionDurableRef,
@@ -3404,11 +3928,23 @@ export class LocalManagedSessionAuthority {
    * One transaction at a time. The writer lease serialises individual lines,
    * which is not enough: concurrent transactions would interleave their event
    * records around each other's commit markers.
+   *
+   * 日本語
+   * トランザクションは一度に 1 つ。ライターリースは個々の行を直列化するが、それだけでは
+   * 不十分: 並行するトランザクションのイベントレコードが互いのコミットマーカーの前後に
+   * 混ざり込んでしまう。
+   * 【補足】このコメントは本来 runSerial() の説明だが、間に settlePendingAppend() が
+   * 挿入されたため位置がずれている【推測】。
    */
   /**
    * Settles a pending append for a caller that reads replay state or
    * publishes a body before it commits. The work rides the serial queue, so
    * a landed transaction is applied before the caller's read.
+   *
+   * 日本語
+   * リプレイ状態を読む、またはコミット前に本体を公開する呼び出し側のために、保留中の
+   * 追記を決着させる。処理は直列キューに乗るため、書き込み済みのトランザクションは
+   * 呼び出し側の読み取りより前に適用される。
    */
   settlePendingAppend(): Promise<void> {
     return this.runSerial(async () => undefined);
@@ -3427,6 +3963,12 @@ export class LocalManagedSessionAuthority {
       // it would rebuild: a landed-but-unacknowledged attempt must be applied
       // first, or the retry answers with the wrong record reference (or no
       // extension record) while the commit itself replays.
+      // 日本語
+      // 操作がリプレイ状態を読んだり、再構築する本体を公開したりする前に決着させる:
+      // 書き込まれたが確認応答のない試行を先に適用しないと、コミット自体はリプレイされる
+      // 一方で、再試行が誤ったレコード参照（または拡張レコードなし）で応答してしまう。
+      // 【補足】`this.queue.then(run, run)` は前の処理が成功しても失敗しても次を実行する。
+      // queue 自体は常に resolve する Promise に置き換え、エラーが後続に伝播しないようにしている。
       if (this.unsettledAppend !== undefined)
         await this.settleUnsettledAppend();
       if (this.unsettledActivationRenewal !== undefined)
@@ -3441,6 +3983,8 @@ export class LocalManagedSessionAuthority {
     return pending;
   }
 
+  // 【補足】書き込み前の共通ガード: 過去の追記失敗で書き込み停止中でないこと、
+  // コマンドのセッションキーがこのセッションと一致すること（別セッションへの誤書き込み防止）。
   private assertCommandWritable(command: ManagedSessionCommand): void {
     if (this.writeFailure !== undefined) {
       throw new ManagedSessionWritesStoppedError(this.writeFailure);
@@ -3469,6 +4013,21 @@ export class LocalManagedSessionAuthority {
    * domain with a record body is refused, so no path commits one around its
    * revision chain, and so is any other event that takes an ID of the form
    * those events use, so none can block them.
+   *
+   * 日本語
+   * `extension` は呼び出し側が用意した唯一の Stage H レコードイベントを指し、トランザクションの
+   * コミット時にそのリビジョンを適用する。レコード本体を持つドメインの他のイベントは
+   * 拒否されるので、リビジョンチェーンを迂回してコミットする経路は存在しない。
+   * またそれらのイベントと同じ形式の ID を使う他のイベントも拒否されるので、
+   * ID を先取りして妨害することもできない。
+   *
+   * 【補足】全書き込みが通る中核メソッド。手順:
+   *   1. 同じコマンドキーが既にあれば、内容ダイジェスト一致ならリプレイ応答、不一致なら衝突。
+   *   2. 各イベントを解析し、履歴メンテナンス中の禁止種別、アクター権限、セッションキー、
+   *      アクティベーションのフェンス、エポック、Stage H 経路の強制、イベント ID の重複を検査。
+   *   3. シーケンス連続性・サイズ上限・トランザクション全体の制約を検査。
+   *   4. encodeTransaction でコミットマーカー付きのレコード列に変換し、
+   *      読み手向け本体（reader-facing body）を検証してからジャーナルへ追記する。
    */
   private async commit(
     command: ManagedSessionCommand,
@@ -3508,6 +4067,10 @@ export class LocalManagedSessionAuthority {
           // A wake source is admitted during maintenance: the pump defers
           // its turn until compaction settles, so refusing it would stall a
           // delivery every sibling source parks instead.
+          // 日本語
+          // 起床（wake）系の入力元はメンテナンス中も受け付ける: ポンプは圧縮が決着するまで
+          // そのターンを延期するので、拒否すると、他の同種の入力元なら待機させるだけの
+          // 配送を止めてしまう。
           (event.kind === 'input.accepted' &&
             !isChildNotificationSource(source) &&
             ![
@@ -3550,6 +4113,11 @@ export class LocalManagedSessionAuthority {
       // child_run gate is per capability kind; this commit already passed
       // it in commitExtensionRecord, which is the only path a child_run
       // event may take (the check right above).
+      // 日本語
+      // 経路にかかわらず、レコードをコミットできるのは有効化されたドメインだけ: さもないと
+      // 汎用の追記経路が索引内の任意の名前を使えてしまう。child_run のゲートは機能種別ごとで、
+      // child_run イベントが通れる唯一の経路である commitExtensionRecord（直上のチェック）で
+      // このコミットは既にそれを通過している。
       if (event.kind === 'domain.committed') {
         const domain = event.payload['domain'] as ManagedSessionDomain;
         if (domain !== 'child_run') {
@@ -3614,6 +4182,8 @@ export class LocalManagedSessionAuthority {
 
     // Events first, marker last: a crash before the marker leaves the
     // transaction invisible rather than half applied.
+    // イベントが先、マーカーが最後: マーカー前にクラッシュしてもトランザクションは
+    // 半端に適用されるのではなく「見えない」状態になる（マーカーがコミットの証）。
     try {
       await this.journal.appendTransaction(records);
       this.lastRecordUuid = lastRecordUuid;
@@ -3627,6 +4197,11 @@ export class LocalManagedSessionAuthority {
         // exact bytes. Resume submits them again when the head has not moved;
         // re-encoding would mint a new record digest and conflict with a
         // commit that lands after this acknowledgement was lost.
+        // 日本語
+        // ストアは永続化された先頭（head）から結果を証明できるので、正確なバイト列を保持する。
+        // 再開時、head が動いていなければ同じバイト列を再送する。再エンコードすると
+        // 新しいレコードダイジェストが生成され、確認応答が失われた後に書き込まれた
+        // コミットと衝突してしまう。
         this.unsettledAppend = {
           key,
           marker,
@@ -3640,6 +4215,9 @@ export class LocalManagedSessionAuthority {
       }
       // Records may already be on disk, so the sequences this transaction
       // claimed are spent whether or not the marker landed.
+      // レコードが既にディスク上にあるかもしれないので、マーカーが書き込まれたか否かに
+      // かかわらず、このトランザクションが確保したシーケンスは消費済みとみなす
+      // （writeFailure を立てて以後の書き込みを停止する）。
       this.writeFailure =
         cause instanceof Error ? cause : new Error(String(cause));
       throw cause;
@@ -3659,6 +4237,10 @@ export class LocalManagedSessionAuthority {
    * Applies one committed transaction to the in-memory authority. The normal
    * append and the settlement of an append whose acknowledgement was lost both
    * come through here, so the two advance the log identically.
+   *
+   * 日本語
+   * コミット済みトランザクション 1 件をインメモリの権威に適用する。通常の追記も、
+   * 確認応答が失われた追記の決着も、どちらもここを通るため、両者はログを同一に進める。
    */
   private applyCommitted(
     key: string,
@@ -3711,6 +4293,14 @@ export class LocalManagedSessionAuthority {
    * answer keeps the attempt so the next append asks again. A definite
    * rejection drops the batch without stopping the writer. Other failures
    * prove the log cannot be trusted and fence it for good.
+   *
+   * 日本語
+   * ジャーナルが確認応答できなかった追記を解決する。`landed`（書き込み済み）なら
+   * それらのレコードをここで適用する。`absent`（なし）なら同じバイト列を 1 回再送する:
+   * head が動いていないことは保持者がロールバックした証明にはならず、バッチを捨てると、
+   * その保持者が後から書き込んだ場合に次のコミットを締め出してしまう。未決着の回答なら
+   * 試行を保持し、次の追記で再度問い合わせる。明確な拒否ならライターを止めずにバッチを
+   * 破棄する。それ以外の失敗はログが信頼できないことを示し、永久に締め出す（fence）。
    */
   private async settleUnsettledAppend(): Promise<void> {
     if (this.unsettledAppend === undefined) return;
@@ -3760,6 +4350,9 @@ export class LocalManagedSessionAuthority {
     );
   }
 
+  // 【補足】ジャーナルの settleAppend() を、結果（landed/absent）が確定するまで
+  // 250ms 間隔でポーリングする。期限（UNSETTLED_RESUME_BUDGET_MS）経過後も 1 回だけ
+  // 追加で読み、それでも未決着なら ManagedSessionAppendUnsettledError を投げる。
   private async settleUntilKnown(
     deadline: number,
   ): Promise<'landed' | 'absent'> {
@@ -3787,6 +4380,15 @@ export class LocalManagedSessionAuthority {
    * The epoch is the authority's to assign, so the caller supplies an identity
    * and gets back the activation to present on every later append. Only a
    * coordinator may record the transition, so the actor is not a parameter.
+   *
+   * 日本語
+   * 新しいアクティベーションをインストールする。これがあって初めて Harness は追記できる。
+   *
+   * エポックは権威が割り当てるものなので、呼び出し側は識別子を渡し、以後の全追記で
+   * 提示するアクティベーションを受け取る。この遷移を記録できるのはコーディネーター
+   * （coordinator）だけなので、アクターは引数にない。
+   * 【補足】エポックは単調増加の世代番号で、古いエポックを持つ Harness の書き込みは
+   * assertActorFence で拒否される（スプリットブレイン防止のフェンシングトークン）。
    */
   async installActivation(input: {
     readonly activationId: string;
@@ -3795,12 +4397,18 @@ export class LocalManagedSessionAuthority {
      * How long the install claims the activation stays live. The format
      * requires a horizon; a reader compares it against the writer lock to judge
      * whether the holder is still there.
+     *
+     * 日本語
+     * インストールがアクティベーションの生存を主張する期間。形式上は期限（horizon）が
+     * 必須で、読み手はこれをライターロックと比較して保持者がまだ存在するかを判断する。
      */
     readonly leaseDurationMs: number;
     readonly subject?: ManagedSessionSubject;
   }): Promise<{ activationId: string; epoch: number }> {
     // Settlement can land a pending install and advance the epoch; settle
     // first so the epoch assigned below is the one the log will expect.
+    // 決着処理で保留中のインストールが書き込まれエポックが進むことがある。先に決着させ、
+    // 下で割り当てるエポックがログの期待値と一致するようにする。
     if (
       this.unsettledAppend !== undefined ||
       this.unsettledActivationRenewal !== undefined
@@ -3811,6 +4419,11 @@ export class LocalManagedSessionAuthority {
     // would replay the earlier receipt without appending, and the epoch below
     // would name an activation the log never recorded. Refuse it before the
     // body is published; the replay check covers a concurrent repeat.
+    // 日本語
+    // インストールのコマンド識別子はアクティベーション ID なので、ID が重複すると追記せずに
+    // 以前の受領記録をリプレイしてしまい、下のエポックはログに記録されていない
+    // アクティベーションを指すことになる。本体を公開する前に拒否する。並行した重複は
+    // リプレイ検査（receipt.replayed）が担う。
     if (this.hasInstalledActivation(input.activationId)) {
       throw activationAlreadyInstalledError(input.activationId);
     }
@@ -3840,6 +4453,7 @@ export class LocalManagedSessionAuthority {
     });
     if (receipt === undefined) {
       // Unreachable: install passes no in-queue hold.
+      // 到達不能: インストールはキュー内の hold 判定を渡さないため undefined にはならない。
       throw new ManagedSessionRecordError(
         'the activation install was not committed.',
       );
@@ -3850,7 +4464,7 @@ export class LocalManagedSessionAuthority {
     return { activationId: input.activationId, epoch };
   }
 
-  /** Whether the log already holds an install of this activation ID. */
+  /** Whether the log already holds an install of this activation ID. （このアクティベーション ID のインストールが既にログにあるか） */
   hasInstalledActivation(activationId: string): boolean {
     return this.transactions.has(
       managedSessionCommandKey('installActivation', `${activationId}:active`),
@@ -3864,6 +4478,19 @@ export class LocalManagedSessionAuthority {
    * reader eventually sees an expired activation behind a live writer lock.
    * Renewal keeps the activation's id and epoch — it is not a handoff — and a
    * released or missing activation has nothing left to renew.
+   *
+   * 日本語
+   * 現在のアクティベーションの期限を、識別子を変えずに延長する。
+   *
+   * インストールは固定の期限を刻むので、長時間動くワーカーは更新しなければならない。
+   * さもないと、読み手はいずれ「生きたライターロックの裏で期限切れのアクティベーション」
+   * を見ることになる。更新はアクティベーションの ID とエポックを保つ（引き継ぎではない）。
+   * 解放済み・存在しないアクティベーションには更新すべきものがない。
+   *
+   * 【補足】2 つの経路がある:
+   *   1. ジャーナルが renewActivation を実装していれば、ログにイベントを書かずに
+   *      リース（ロック側）だけを更新する（settleActivationRenewal）。
+   *   2. 未対応なら activation.changed（phase=active, renewalSeq 付き）をコミットする。
    */
   async renewActivation(input: {
     readonly leaseDurationMs: number;
@@ -3888,6 +4515,7 @@ export class LocalManagedSessionAuthority {
         if (this.writeFailure)
           throw new ManagedSessionWritesStoppedError(this.writeFailure);
         // Settling a lost acknowledgement can already have renewed this identity.
+        // 失われた確認応答の決着処理で、この識別子が既に更新済みの可能性がある。
         if (live.renewalSeq !== current.renewalSeq)
           return { supported: true, activation: live };
         this.unsettledActivationRenewal = {
@@ -3919,6 +4547,11 @@ export class LocalManagedSessionAuthority {
       // release, a recovery block, or another renewal can have landed
       // meanwhile; a same-epoch 'active' event here would revive the
       // activation the release just ended or write behind the block.
+      // 日本語
+      // 上の検査はこの更新が順番待ちする前に実行されたので、その間に解放・復旧ブロック・
+      // 別の更新が書き込まれている可能性がある。ここで同一エポックの 'active' イベントを
+      // 書くと、解放直後のアクティベーションを復活させたり、ブロックの後ろに書き込んだり
+      // してしまうため、キュー内で hold により再確認する。
       hold: (live) =>
         !this.recoveryBlocked &&
         live !== undefined &&
@@ -3930,6 +4563,11 @@ export class LocalManagedSessionAuthority {
     return receipt === undefined ? undefined : this.activation;
   }
 
+  // 【補足】ジャーナルにリース更新を依頼し、返ってきたリースが現アクティベーションと
+  // 整合するか（ID・エポック・renewalSeq 一致、期限が後退しない）を検証して反映する。
+  // 戻り値 false はジャーナルが更新をサポートしない（null を返した）ことを示し、
+  // 呼び出し側はイベントコミット経路にフォールバックする。
+  // 未決着エラー以外の失敗は writeFailure を立ててジャーナルを abort する。
   private async settleActivationRenewal(): Promise<boolean> {
     const pending = this.unsettledActivationRenewal!;
     const current = pending.activation;
@@ -3978,6 +4616,13 @@ export class LocalManagedSessionAuthority {
    * Without it a reader cannot tell a holder that finished from one that
    * vanished, so the boundary is what recovery reads. Releasing an activation
    * that is already gone is not an error: there is nothing left to fence.
+   *
+   * 日本語
+   * 現在のアクティベーションがセッションを進めるのをやめたことを記録する。
+   *
+   * これがないと、読み手は「正常終了した保持者」と「消えた保持者」を区別できないので、
+   * 復旧処理はこの境界（boundary）を読む。既に存在しないアクティベーションの解放は
+   * エラーではない: 締め出すべきものが何も残っていないだけである。
    */
   async releaseActivation(): Promise<void> {
     const expected = this.activation;
@@ -4020,6 +4665,12 @@ export class LocalManagedSessionAuthority {
       // there is nothing left of this activation to fence. Identity-only
       // conjuncts keep a same-identity release admissible, so the double
       // release in stopAdvancing still resolves via the replay path.
+      // 日本語
+      // キュー投入前の検査は境界の公開を await する前に実行されたので、その間に
+      // 復旧ブロックや後継のインストールが書き込まれている可能性がある。そのどちらかに
+      // 先を越された解放は拒否ではなくスキップする（このアクティベーションに締め出すものは
+      // 残っていない）。識別子だけの条件にしているので同一識別子の解放は許可され、
+      // stopAdvancing での二重解放もリプレイ経路で解決される。
       hold: (live) =>
         !this.recoveryBlocked &&
         live !== undefined &&
@@ -4028,7 +4679,12 @@ export class LocalManagedSessionAuthority {
     });
   }
 
-  /** Stages one original release without appending or applying it locally. */
+  /** Stages one original release without appending or applying it locally. （元の解放を 1 件、追記もローカル適用もせずに準備（ステージ）する） */
+  // 【補足】CSI（元のセッション実装）退役用。hosted-harness 作成・エポック 1・未圧縮・
+  // 期限内の active なアクティベーションに限り、解放イベントをエンコード済みレコードとして
+  // 返す。以後 retirementPreparation が設定され、runSerial/close は拒否される
+  // （最終境界は退役処理が所有するため）。【推測】返したレコードは呼び出し側が別経路で
+  // ジャーナルに書き込む。
   prepareOriginalCsiRelease(): Promise<readonly unknown[]> {
     if (this.retirementPreparation) return this.retirementPreparation;
     const prepared = this.queue.then(async () => {
@@ -4128,6 +4784,10 @@ export class LocalManagedSessionAuthority {
     /**
      * Re-checked inside the serial queue against the live activation before
      * any append; a false verdict writes nothing and resolves undefined.
+     *
+     * 日本語
+     * 追記の前に、直列キュー内で稼働中のアクティベーションに対して再確認される。
+     * false なら何も書かず undefined で解決する。
      */
     readonly hold?: (
       current: ManagedSessionActivationState | undefined,
@@ -4136,6 +4796,10 @@ export class LocalManagedSessionAuthority {
     // A renewal repeats the install's phase under the same activation, so it
     // needs its own command and event identity or the log's idempotency and
     // event-id uniqueness would reject it as a duplicate of the install.
+    // 日本語
+    // 更新は同じアクティベーションの下でインストールと同じフェーズを繰り返すので、
+    // 独自のコマンド/イベント識別子（:renewal:N 接尾辞）が必要。さもないとログの冪等性と
+    // イベント ID の一意性により、インストールの重複として拒否されてしまう。
     const renewalSuffix =
       input.renewalSeq === undefined ? '' : `:renewal:${input.renewalSeq}`;
     return this.runSerial(async () => {
@@ -4190,6 +4854,13 @@ export class LocalManagedSessionAuthority {
    * commit one. The channel list and the acceptance predicate are the
    * projection's own, so a channel the reader learns is fenced here the same
    * day and the two cannot drift.
+   *
+   * 日本語
+   * イベントの読み手向けチャネルがコミットするレコードを、コールドプロジェクション
+   * （再起動後の読み取り）と同じ方法で読み戻す: 読み手向けレコードでない本体は復元時に
+   * セッション全体を失敗させるので、そのイベントのどの書き手もそれをコミットしてはならない。
+   * チャネル一覧と受理判定はプロジェクション自身のものを使うので、読み手が新しく
+   * 理解するチャネルは同じ日にここでもフェンスされ、両者がずれることはない。
    */
   private async assertReaderFacingBody(
     event: ManagedSessionEvent,
@@ -4227,6 +4898,10 @@ export class LocalManagedSessionAuthority {
       // strictness the reader lacks. A fence stricter than its reader
       // refuses a body the reader accepts, and the refusal latches the
       // session writer off.
+      // 日本語
+      // コールドリーダーと同じ方法でデコードする: 素の JSON.parse を使い、読み手にない
+      // 厳格さは加えない。読み手より厳しいフェンスは読み手が受け入れる本体を拒否し、
+      // その拒否がセッションライターを停止状態に固定してしまう。
       value = JSON.parse(body.toString('utf8'));
     } catch {
       throw new ManagedSessionRecordError(
@@ -4252,6 +4927,13 @@ export class LocalManagedSessionAuthority {
    * Classifies the checkpoints a transaction or a cold log carries. It runs
    * before the first physical append, so a checkpoint whose state cannot be
    * verified never reaches the log or the recovery facts.
+   *
+   * 日本語
+   * トランザクションまたはコールドログが運ぶチェックポイントを分類する。最初の物理的な
+   * 追記より前に実行されるので、状態を検証できないチェックポイントがログや復旧用の
+   * 事実（recovery facts）に到達することはない。
+   * 【補足】戻り値は「ブランチチェックポイント」（履歴の巻き戻し・コピー等で別系統から
+   * 持ち込まれた状態）とみなされたイベント ID の集合。
    */
   private async validateRecoveryFacts(
     events: readonly ManagedSessionEvent[],
@@ -4276,6 +4958,10 @@ export class LocalManagedSessionAuthority {
     return branches;
   }
 
+  // 【補足】イベントから復旧判定用の事実を更新する: 最新チェックポイント、アクションの状態、
+  // 圧縮済み範囲、そして hasContinuation（モデル試行・ツール意図/受領・アシスタント/
+  // ツール結果メッセージなど「チェックポイントなしでは再開できない履歴」があるか）。
+  // hasContinuation は restoreBasis() の判定に使われる。
   private recordRecoveryFacts(
     event: ManagedSessionEvent,
     branch: boolean,
@@ -4339,6 +5025,10 @@ export class LocalManagedSessionAuthority {
       // cancelled or failed ahead of its first checkpoint -- left nothing a
       // later run has to resume, so a session without a checkpoint stays
       // initial instead of blocking every later turn.
+      // 日本語
+      // Harness が何もコミットしないうちに決着したターン（最初のチェックポイントより前に
+      // キャンセル・失敗したもの）は、後の実行が再開すべきものを何も残さない。そのため
+      // チェックポイントのないセッションは、以後の全ターンをブロックせず initial のままとする。
       if (this.checkpoint !== undefined) this.hasContinuation = true;
       return;
     }
@@ -4358,6 +5048,8 @@ export class LocalManagedSessionAuthority {
     }
   }
 
+  // 【補足】domain.committed イベントからドメインごとのリビジョン番号を数え上げ、
+  // 最新レコード（domainRecords）とシーケンス別の記録（domainEvents）を更新する。
   private recordDomainEvent(event: ManagedSessionEvent): void {
     const domain = event.payload['domain'] as string;
     const previous = this.domainRecords.get(domain);
@@ -4371,13 +5063,15 @@ export class LocalManagedSessionAuthority {
     this.domainEvents.set(event.sequence, { domain, ...committed });
   }
 
-  /** The latest committed record for a registered domain, if any. */
+  /** The latest committed record for a registered domain, if any. （登録済みドメインの最新コミット済みレコード。なければ undefined） */
   domainRecord(
     domain: ManagedSessionDomain,
   ): { revision: number; recordRef: ManagedSessionDurableRef } | undefined {
     return this.domainRecords.get(domain);
   }
 
+  // 【補足】アクティベーション変更のエポック規則: 新しい ID なら現エポック + 1 でなければ
+  // ならず、同じ ID ならエポックは変えられない。
   private assertActivationEpoch(event: ManagedSessionEvent): void {
     const next = managedSessionActivationStateFrom(event);
     const current = this.activation;
@@ -4397,6 +5091,10 @@ export class LocalManagedSessionAuthority {
     }
   }
 
+  // 【補足】Harness アクターに対するフェンシング検査。Harness は自分が保持する
+  // アクティベーション（ID + エポック）を提示し、それがログ上の現在のアクティベーションと
+  // 一致し、フェーズが installing/active で、イベントの subject も同じアクティベーションを
+  // 指している必要がある。古い Harness（ゾンビ）による書き込みをここで防ぐ。
   private assertActorFence(
     event: ManagedSessionEvent,
     actor: ManagedSessionActor,
@@ -4439,6 +5137,10 @@ export class LocalManagedSessionAuthority {
     }
   }
 
+  // 【補足】イベント列を JSONL レコード列に変換し、末尾にコミットマーカーを付ける。
+  // マーカーは eventsDigest（イベント群のダイジェスト）と previousCommitDigest
+  // （直前マーカーのダイジェスト）を持ち、ブロックチェーン風のハッシュチェーンで
+  // ログの改ざん・欠落を検出できる。各レコードは parentUuid で前のレコードにつながる。
   private encodeTransaction(
     command: ManagedSessionCommand,
     events: readonly ManagedSessionEvent[],
@@ -4509,11 +5211,13 @@ export class LocalManagedSessionAuthority {
   }
 }
 
-/** The event IDs `commitExtensionRecord` assigns, `<domain>:<count>`. */
+/** The event IDs `commitExtensionRecord` assigns, `<domain>:<count>`. （`commitExtensionRecord` が割り当てるイベント ID の形式 `<ドメイン>:<番号>`） */
 const EXTENSION_EVENT_ID = new RegExp(
   `^(?:${Object.keys(MANAGED_EXTENSION_RECORD_BODIES).join('|')}):[0-9]+$`,
 );
 
+// 【補足】inputEvents() が生成する 2 イベント（input.accepted, wake.requested）それぞれの
+// アクター。入力受理は信頼された入口（trusted_entry）、起床要求は権威（authority）が書く。
 const INPUT_ACTORS: readonly ManagedSessionActor[] = [
   { class: 'trusted_entry' },
   { class: 'authority' },
@@ -4523,6 +5227,10 @@ const INPUT_ACTORS: readonly ManagedSessionActor[] = [
  * The actor-class rule of a domain record commit, run before the body is
  * published so a refusal leaves no orphan behind. The commit checks it
  * again.
+ *
+ * 日本語
+ * ドメインレコードのコミットに関するアクター種別規則。本体を公開する前に実行し、
+ * 拒否時に孤立リソースが残らないようにする。コミット時にも再度検査される。
  */
 function assertExtensionActor(actorClass: ManagedSessionActorClass): void {
   assertManagedSessionEventActor(
@@ -4535,6 +5243,11 @@ function assertExtensionActor(actorClass: ManagedSessionActorClass): void {
  * The identity rules the commit marker will apply to the command, run
  * before the body is published so a malformed command leaves no orphan
  * behind. The labels name the command because it has no marker yet.
+ *
+ * 日本語
+ * コミットマーカーがコマンドに適用する識別子の規則。本体を公開する前に実行し、
+ * 不正なコマンドが孤立リソースを残さないようにする。まだマーカーがないので、
+ * エラーラベルはコマンド名（command.*）で示す。
  */
 function assertCommandIdentity(command: ManagedSessionCommand): void {
   assertManagedSessionStableId(command.commandId, 'command.commandId');
@@ -4546,7 +5259,7 @@ function assertCommandIdentity(command: ManagedSessionCommand): void {
   assertManagedSessionDigest(command.contentDigest, 'command.contentDigest');
 }
 
-/** Stage H revisions read ahead of the replay when a log is reopened. */
+/** Stage H revisions read ahead of the replay when a log is reopened. （ログ再オープン時、リプレイに先行して読み込む Stage H リビジョン数） */
 const REBUILD_READ_AHEAD = 32;
 
 interface LoadedExtensionRevision {
@@ -4561,6 +5274,12 @@ interface LoadedExtensionRevision {
  * closed Stage H body rejects. A body that carries them is a record of an
  * envelope domain committed before its body was registered, not a Stage H
  * body, and replaying an opened log skips it.
+ *
+ * 日本語
+ * `commitDomainRecord` が公開するエンベロープ: 閉じた Stage H 本体なら必ず拒否する
+ * 3 つのキー（operationId, revision, previousRecordRef）を持つ。これを持つ本体は、
+ * 本体形式の登録前にエンベロープ形式のドメインがコミットしたレコードであって
+ * Stage H 本体ではないので、オープン時のリプレイではスキップする。
  */
 function isPreRegistrationEnvelope(value: unknown): boolean {
   return (
@@ -4573,7 +5292,7 @@ function isPreRegistrationEnvelope(value: unknown): boolean {
   );
 }
 
-/** Hook catalog pins that must name one digest share this key. */
+/** Hook catalog pins that must name one digest share this key. （同一ダイジェストを指すべき Hook カタログピンが共有するキー。定義 ID と定義リビジョンの組） */
 function hookDefinitionPinKey(pin: {
   readonly definitionId: string;
   readonly definitionRevision: number;
@@ -4585,6 +5304,11 @@ function hookDefinitionPinKey(pin: {
  * An accepted input and the wake the authority generates for it. The wake
  * fact is generated here because an entry may request a wake but must not
  * author it.
+ *
+ * 日本語
+ * 受理した入力と、権威がそのために生成する起床（wake）。入口（entry）は起床を
+ * 要求してよいが自ら書いてはならないため、起床の事実はここで生成する。
+ * 【補足】sequence に input.accepted、sequence + 1 に wake.requested を割り当てる。
  */
 function inputEvents(
   command: ManagedSessionCommand,
@@ -4612,6 +5336,11 @@ function inputEvents(
         // the six legacy fields, so even an explicit null would break
         // ordinary input admission with the loop feature off. An absent
         // field and a null both mean immediate delivery to the wake pump.
+        // 日本語
+        // 具体的な発火時刻がない限りこのフィールドは省略する: 閉じた読み手（CSI のネイティブ
+        // アクティベーション証明や古いパーサー）は従来の 6 フィールドちょうどを要求するので、
+        // 明示的な null でさえ、ループ機能が無効なときの通常の入力受理を壊してしまう。
+        // フィールドの欠落も null も、wake ポンプへの即時配送を意味する。
         ...(typeof input.notBefore === 'number'
           ? { notBefore: input.notBefore }
           : {}),
@@ -4635,6 +5364,8 @@ function inputEvents(
   ];
 }
 
+// 【補足】既存のアクション決定と要求が同一か（状態が同じで、決定参照が両方 null か、
+// ダイジェストとバイト長が一致するか）。resolveAction の冪等判定に使う。
 function actionDecisionsMatch(
   existing: ManagedSessionAction,
   request: {
@@ -4657,6 +5388,16 @@ function actionDecisionsMatch(
  * `maxBytes` bounds the scan to a frozen snapshot: a reader that already froze
  * a byte length has to keep answering from it, or a page it serves would mix in
  * records appended after the cursor was issued.
+ *
+ * 日本語
+ * コミット済みの部分全体を読み込む。その範囲内の壊れた行はスキップせず走査を失敗させる。
+ * スキップすると不完全な状態から実行を再開してしまうためである。
+ *
+ * `maxBytes` は走査を固定されたスナップショットに制限する: 既にバイト長を固定した読み手は
+ * それに基づいて答え続ける必要がある。さもないと、返すページにカーソル発行後に
+ * 追記されたレコードが混ざってしまう。
+ * 【補足】実体は LocalJsonlManagedSessionJournalStore.read() への委譲。権威を開かずに
+ * ログだけを読みたい呼び出し側（読み取り専用の参照など）向け。
  */
 export async function readManagedSessionLog(options: {
   readonly transcriptPath: string;

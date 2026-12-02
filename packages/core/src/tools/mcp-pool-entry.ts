@@ -1400,6 +1400,26 @@ export class PoolEntry {
     // are 0 mid-restart. Cancel BOTH timers + reset `firstIdleAt`
     // so a future detach starts a fresh idle window, and transition
     // `'draining' → 'active'` so the restart completes atomically.
+    //
+    // 日本語
+    // 再起動はドレインより優先する。修正前は `restartByName` が来たときにエントリが
+    // `'draining'` 状態（refs=0 で `drainTimer` と `maxIdleTimer` の両方が稼働中）だと、
+    // `doRestart` の await 中にどちらかのタイマーが発火して `forceShutdown` を呼び、
+    // エントリが `pool.entries` から除去され購読者も離脱していた。その後 `doRestart` が再開し、
+    // `client.connect()` でプールがもう追跡していない新しいサブプロセスを起動してしまう。
+    // ドレインの修正は `drainTimer` を解除したが兄弟の `maxIdleTimer` を見落としていた —
+    // その発火時の `refs.size > 0` チェックは再起動中 refs が 0 なので通らない。
+    // 両方のタイマーを解除し `firstIdleAt` もリセットして次の detach で新しいアイドル期間が
+    // 始まるようにし、`'draining' → 'active'` に遷移させて再起動を不可分に完了させる。
+    //
+    // 【補足】doRestartInner() の全体手順:
+    //   1. タイマー解除・draining→active
+    //   2. 世代番号を +1 し disconnected(reason='restart') を発行
+    //   3. 旧トランスポートを掃除＋切断
+    //   4. タイムアウト付きで connect + discoverAndReturn（失敗なら failed へ遷移して throw）
+    //   5. 世代ガード / 状態ガード（別の再起動や forceShutdown に追い越されたら掃除して throw）
+    //   6. スナップショット更新 → 全購読者ビューへ再適用 → CONNECTED に更新
+    //   7. reconnected / toolsChanged / promptsChanged / resourcesChanged を発行
     this.cancelDrainTimer();
     if (this.maxIdleTimer) {
       clearTimeout(this.maxIdleTimer);
@@ -1424,6 +1444,10 @@ export class PoolEntry {
     // survive as an orphan. The helper mirrors `forceShutdown`'s
     // sweep + disconnect with identical log levels (warn for sweep
     // failures, error for disconnect failures).
+    // 日本語: 共通ヘルパー `sweepAndDisconnect` で掃除＋切断する。修正前は `client.disconnect` だけで
+    // ラッパー（npx / uvx / pnpm dlx）しか止まらず、実際の MCP サーバーの孫プロセスが孤児として
+    // 生き残っていた。このヘルパーは `forceShutdown` の掃除＋切断と同じログレベル
+    // （掃除の失敗は warn、切断の失敗は error）で動く。
     await this.sweepAndDisconnect('restart');
     // wrap connect +
     // discover in try/catch. Pre-fix a thrown `client.connect()` or
@@ -1435,6 +1459,13 @@ export class PoolEntry {
     // On failure: transition to `'failed'` terminal state so
     // `aggregateStatusByName` reflects reality and the next
     // `pool.acquire` for this fingerprint spawns a fresh entry.
+    // 日本語: connect + discover を try/catch で囲む。修正前は `client.connect()` や
+    // `client.discoverAndReturn()` が throw すると `restartByName` まで伝播する一方、エントリは
+    // ゾンビ状態のまま残っていた: `localStatus` は CONNECTED のまま（失敗経路で更新されない）、
+    // `state` は `active` のまま、スナップショットは再起動前のツールを指したまま — プールの
+    // スナップショットは嘘をつき、以後の acquire は壊れたエントリを再利用する。
+    // 失敗時は `'failed'` 終端状態に遷移し、`aggregateStatusByName` が実態を反映し、
+    // この指紋での次の `pool.acquire` が新規エントリを spawn するようにする。
     let snap: {
       tools: DiscoveredMCPTool[];
       prompts: DiscoveredMCPPrompt[];
@@ -1450,6 +1481,13 @@ export class PoolEntry {
       // and the HTTP restart-route handler never returned. The
       // timeout falls through to the existing catch (which sweeps
       // descendants and transitions to `'failed'`).
+      // 日本語: 再起動の connect + discover を、`spawnEntry` と同じ実時間タイムアウトで制限する。
+      // 修正前は再起動中にサーバーがハングすると `restartInFlight` が無期限にブロックされ、
+      // `restart()` は並行呼び出しを同じ Promise にまとめるので、以後の再起動もすべて永遠に
+      // ハングし、HTTP の再起動ルートハンドラーが応答を返さなかった。タイムアウトは既存の
+      // catch（子孫を掃除して `'failed'` に遷移する）に流れる。
+      // 【補足】`(async () => { ... })()` は即時実行の async 関数（IIFE）で、複数の await を
+      // 1 つの Promise にまとめて runWithTimeout に渡すための書き方。
       const timeoutMs = discoveryTimeoutFor(this.cfg);
       snap = await runWithTimeout(
         (async () => {
@@ -1458,6 +1496,8 @@ export class PoolEntry {
           // restart path opts out of applyConfigFilters; per-session
           // SessionMcpView is the authoritative filter (mirrors the
           // pool spawn path in mcp-transport-pool.ts).
+          // 日本語: プールの再起動経路は applyConfigFilters を使わない。セッションごとの
+          // SessionMcpView が正のフィルターとなる（mcp-transport-pool.ts のプール spawn 経路と同じ）。
           return this.client.discoverAndReturn(this.cliConfig, {
             applyConfigFilters: false,
           });
@@ -1478,12 +1518,18 @@ export class PoolEntry {
       // targets the NEW transport's pid (the OLD transport was
       // already disconnected pre-attempt). Best-effort; per-pid
       // failures tolerated by sigtermPids inside the helper.
+      // 日本語: 以前の失敗時 catch は子孫 pid の掃除を飛ばしており、部分的に起動した新しい
+      // トランスポートの孫プロセス（connect や discover が throw する前に前処理を終えた
+      // npx / uvx ラッパー）が孤児として残っていた。ここでの `sweepAndDisconnect` は「新しい」
+      // トランスポートの pid が対象（古いトランスポートは試行前に切断済み）。
+      // ベストエフォート。pid ごとの失敗はヘルパー内の sigtermPids が吸収する。
       await this.sweepAndDisconnect('restart_failed');
       this.state = 'failed';
       this.localStatus = MCPServerStatus.DISCONNECTED;
       this.suppressNextStatusEcho = true;
       this.updateGlobalStatus();
       // Detach the status listener — terminal state mirrors forceShutdown.
+      // ステータスリスナーを解除する — 終端状態での処理は forceShutdown と同じ。
       if (this.statusChangeListener) {
         removeMCPStatusChangeListener(this.statusChangeListener);
         this.statusChangeListener = undefined;
@@ -1497,6 +1543,8 @@ export class PoolEntry {
       // Detach all subscribers since the entry is terminal — they'll
       // get the `failed` event above and remove this server's tools
       // from their session registries via SessionMcpView.teardown.
+      // 日本語: エントリは終端状態なので全購読者を離脱させる — 購読者は上の `failed` イベントを
+      // 受け取り、SessionMcpView.teardown でセッションのレジストリからこのサーバーのツールを除去する。
       for (const [sid] of this.subscribers) {
         this.detach(sid);
       }
@@ -1514,6 +1562,16 @@ export class PoolEntry {
     // class of leak that prior fixes were designed to prevent;
     // applying their pattern here closes the gap on the
     // generation-superseded path.
+    //
+    // 日本語
+    // 世代ガード: 2 つ目の再起動が割り込んできた場合は、自分の結果を捨てる。
+    //
+    // 戻る前に、新しく起動したトランスポートも掃除する。上の `client.connect()` は既に
+    // 新しいサブプロセス（npx/uvx/pnpm dlx のラッパー + MCP サーバーの孫）を起動している。
+    // 古いトランスポートは試行前に `sweepAndDisconnect('restart')` で切断済みなので、
+    // そのままでは新しい起動分がまるごと孤児として漏れる。以前の修正が防ごうとしたのと
+    // 同じ種類のリークであり、そのパターンをここに適用して世代追い越し経路の穴を塞ぐ。
+    // 【補足】restart() は並行呼び出しをまとめるため通常は起きないが、防御的なチェック。
     if (oldGen + 1 !== this._generation) {
       // throw rather
       // than return silently. `restartByName`'s try/catch translates
@@ -1525,6 +1583,12 @@ export class PoolEntry {
       // Operators saw "restart succeeded" while sessions silently
       // lost the server. Sweep the new transport before throwing so
       // the leak fix still holds.
+      // 日本語: 黙って return せず throw する。`restartByName` の try/catch がこの throw を
+      // HTTP 応答の `{restarted: false, reason: <message>}` に変換する。修正前は void の return で
+      // `restart()` が正常に解決 → スナップショットは捨てられ（状態ガード経路では）エントリが
+      // 再起動途中に強制終了されていたのに `restartByName` は `{restarted: true}` を報告していた。
+      // 運用者は「再起動成功」と見る一方、セッションは黙ってサーバーを失っていた。
+      // リーク修正を維持するため、throw の前に新しいトランスポートを掃除する。
       await this.sweepAndDisconnect('restart_superseded');
       throw new Error(
         `Restart of ${this.id} superseded by newer generation; ` +
@@ -1556,6 +1620,27 @@ export class PoolEntry {
     // `this.state as PoolEntryState` re-widens the type — assignment
     // alone preserves the narrowing through the local variable, so a
     // cast is required to defeat CFA explicitly.
+    //
+    // 日本語
+    // 世代ガードの後の状態ガード。`doRestart` のいずれかの await 中に `forceShutdown` が
+    // 走った場合（例: シャットダウン時の再起動途中の `drainAll`、一時的なクローズを起こした
+    // 兄弟の再起動）、エントリは `'closed'` / `'failed'` になっている — プールから除去済みの
+    // ゾンビエントリに CONNECTED を書いて `reconnected` を発行すると、購読者は健全な接続に
+    // 繋がっていると思い込む。スナップショットを捨て、新しいトランスポートも掃除する
+    // （ここに来た時点で `client.connect()` は新しいサブプロセスを起動済みなので、
+    // 黙って return すると孫プロセスが漏れる）。
+    //
+    // 修正: `this.state` を `currentState: PoolEntryState` のローカル変数に読み込む。
+    // TypeScript の制御フロー解析（CFA）は `try { connect; discover } catch` の throw しない経路に
+    // 沿って `this.state` を絞り込む（catch は `state='failed'` にして throw する）ため、この行に
+    // 来た時点で型は `'spawning' | 'active'` になり、`'closed'` / `'failed'` との比較が
+    // TS2367「重なりが無い」ビルドエラーになる。実行時のガードは意味的に必須だが
+    // （並行する `forceShutdown` は `await` 境界をまたいで state を変えうる）、
+    // 絞り込みを無効化しなければならない。
+    // `this.state as PoolEntryState` で型を再び広げる — 代入だけではローカル変数を通じて
+    // 絞り込みが保たれてしまうので、CFA を明示的に無効化するキャストが必要。
+    // 【補足】TypeScript のコンパイラは await をまたいだ他の非同期処理による変更を考慮しない。
+    // Java でいえば volatile なフィールドを読み直す意図を型システムに伝えるためのキャスト。
     const currentState = this.state as PoolEntryState;
     if (currentState === 'closed' || currentState === 'failed') {
       // Same rationale as the generation-guard branch
@@ -1564,6 +1649,9 @@ export class PoolEntry {
       // instead of falsely reporting success on an aborted restart.
       // Sweep the new transport first so the leak fix still
       // covers the throw path.
+      // 日本語: 上の世代ガードの分岐と同じ理由: throw して、中断された再起動について
+      // 成功と偽らず、`restartByName` が HTTP 呼び出し元へ `{restarted: false, reason: <message>}` を
+      // 返すようにする。リーク修正が throw 経路でも効くよう、先に新しいトランスポートを掃除する。
       await this.sweepAndDisconnect('restart_superseded');
       throw new Error(
         `Restart of ${this.id} aborted: entry state is ${currentState} ` +
@@ -1582,6 +1670,13 @@ export class PoolEntry {
     // resources for new and existing subscribers alike. (Trade-off, as in
     // `McpClient.discover()`: a legitimate drop-to-zero keeps the stale set
     // until a non-empty re-read. Tools/prompts keep their existing behavior.)
+    // 日本語: リソースのスナップショットは、再読み込みで何か返ってきたときだけ上書きする:
+    // `discoverAndReturn` / `listMcpResources` は一時的な `resources/list` の失敗を [] として
+    // 握りつぶすため、その空スナップショットを保存すると、再起動「後」に attach した全セッションが
+    // リソース 0 件を受け取ることになる（`SessionMcpView.applyResources` の何もしない処理が守るのは
+    // 既に接続済みのセッションだけ）。以前のスナップショットを保持すれば、新旧どちらの購読者も
+    // リソースを維持できる。（トレードオフは `McpClient.discover()` と同じ: 本当に 0 件に減った場合も、
+    // 空でない再読み込みがあるまで古い集合が残る。ツール/プロンプトは従来の挙動のまま。）
     if (snap.resources.length > 0) {
       this.resourcesSnapshot = snap.resources;
     }
@@ -1594,6 +1689,13 @@ export class PoolEntry {
     // snapshots so each session's registry gets the new tools/prompts/
     // resources (SessionMcpView.applyTools handles the
     // remove-old-then-register-new contract internally).
+    // 日本語: 購読者はエントリの EventEmitter を聞いていないので、toolsChanged / promptsChanged を
+    // 発行するだけでは、セッションの ToolRegistry が再起動前の古い登録を持ったままになる。
+    // コミット 5 で再起動 HTTP ルートが入るまでは潜在的だったが、今は正しさに関わるバグ。
+    // `this.subscribers` を直接走査して新しいスナップショットを再適用し、各セッションの
+    // レジストリが新しいツール/プロンプト/リソースを得るようにする（SessionMcpView.applyTools が
+    // 「古いものを外してから新しいものを登録する」契約を内部で処理する）。
+    // 1 つのビューの失敗が他のビューへの反映を止めないよう、ビューごとに try/catch する。
     for (const [sid, view] of this.subscribers) {
       try {
         view.applyTools(this.toolsSnapshot);
@@ -1641,6 +1743,13 @@ export class PoolEntry {
     // tests) instead of `PoolEntry.opts.drainDelayMs` which falls
     // through to the entry's transport-default 30s. See
     // `mcp-transport-pool.ts:restartByName` for the re-arm site.
+    //
+    // 日本語
+    // 再起動後に `refs.size === 0` ならドレインタイマーを張り直すのは、呼び出し側（プールの
+    // `restartByName`）の責任。張り直しをここでなくプール側に置くのは、エントリのトランスポート
+    // 既定値 30 秒になってしまう `PoolEntry.opts.drainDelayMs` ではなく、運用者が設定した
+    // プールの `drainDelayMs`（例: テストでの 100ms）を使うため。張り直し箇所は
+    // `mcp-transport-pool.ts:restartByName` を参照。
   }
 
   /**
@@ -1658,6 +1767,17 @@ export class PoolEntry {
    * cleanup, budget slot release, and entry eviction for ALL
    * sessions sharing the entry. Now per-listener errors log to
    * debug and the iteration continues to the next listener.
+   *
+   * 日本語
+   * 全購読者にイベントを送る。エントリの EventEmitter の中に留め、
+   * `PooledConnection.on('event', cb)` と `removeListener` が正しく動くようにする。
+   *
+   * `EventEmitter.emit` に直接任せず、リスナーごとに try/catch しながら走査する。
+   * 修正前は 1 つのセッションのリスナーが同期的に throw すると（例: セッション A のビューが
+   * 例外を起こす）emit 呼び出し全体が落ち、兄弟の B、C にはイベントが届かなかった。
+   * `forceShutdown` の「発行してから切断」の手順（line 449）では、1 つのバグったリスナーが
+   * エントリを共有する「全」セッションについて、サブプロセスの後始末・予算枠の解放・
+   * エントリの除去を妨げえた。現在はリスナーごとのエラーをログに出して次のリスナーへ進む。
    */
   emit(event: PoolEvent): void {
     const listeners = this.emitter.listeners('event') as Array<
@@ -1690,13 +1810,20 @@ export class PoolEntry {
    * with same `serverName`) into the process-global
    * `serverStatuses` Map. Pool delegates the aggregation function
    * because only the pool can see sibling entries.
+   *
+   * 日本語
+   * 集約したステータス（同じ `serverName` のエントリ全体で「どれか CONNECTED なら CONNECTED」）を
+   * プロセスグローバルな `serverStatuses` Map に書き込む。兄弟エントリを見られるのはプールだけなので、
+   * 集約関数はプールに委ねる。
+   * 【補足】この書き込みは mcp-client.ts の updateMCPServerStatus() を経由し、UI の
+   * MCP ステータス表示（/mcp コマンドなど）が読むグローバル状態に反映される。
    */
   private updateGlobalStatus(): void {
     const aggregated = this.aggregateStatusByName(this.serverName);
     updateMCPServerStatus(this.serverName, aggregated);
   }
 
-  /** Local status for the pool's aggregator. Not part of public API. */
+  /** Local status for the pool's aggregator. Not part of public API. （プールの集約処理用のローカルステータス。公開 API ではない） */
   getLocalStatus(): MCPServerStatus {
     return this.localStatus;
   }
@@ -1706,6 +1833,12 @@ export class PoolEntry {
  * Public-facing connection handle. Wraps an entry-scoped event
  * listener so subscribers can `release()` cleanly without leaking
  * listeners.
+ *
+ * 日本語
+ * 公開用の接続ハンドル。エントリ範囲のイベントリスナーを包み、購読者がリスナーを
+ * 漏らさずに `release()` できるようにする。
+ * 【補足】ゲッター群はすべて親 PoolEntry の値をそのまま返す薄いラッパー。
+ * セッション 1 つにつきハンドル 1 つで、release() は 1 回だけ有効（released フラグ）。
  */
 class PooledConnectionImpl implements PooledConnection {
   private readonly listeners = new Set<(e: PoolEvent) => void>();
@@ -1726,6 +1859,13 @@ class PooledConnectionImpl implements PooledConnection {
     // Pool-supplied release callback. Wired by `pool.acquire` to call
     // `pool.release(id, sessionId)` so subscribers can `handle.release()`
     // without needing a pool reference.
+    // 日本語: 以前は `_view` 引数を受け取っていたが、保存も参照もされていなかった。アンダースコアの
+    // 接頭辞は「互換性/将来のために残す」という意図を示していたが、その必要は結局生じなかった
+    // （購読者ごとのフィルターは接続ハンドルではなく `SessionMcpView` 自身にある）。コンストラクター
+    // シグネチャから死んだ引数を除き、呼び出し側が冗長な引数を渡さずに済むよう完全に削除した
+    // （プールの `attach` が line ~410 でビューをエントリの購読者 Map に既に結び付けている）。
+    // プールが渡す release コールバック。`pool.acquire` が `pool.release(id, sessionId)` を呼ぶように
+    // 結線するので、購読者はプールへの参照を持たずに `handle.release()` できる。
     private readonly releaseCallback?: () => void,
   ) {}
 
@@ -1776,6 +1916,13 @@ class PooledConnectionImpl implements PooledConnection {
     // per future event for the entry's lifetime. Detect the duplicate
     // pre-attach and short-circuit so internalOn is invoked exactly
     // once per unique (handle, listener) pair.
+    // 日本語: ローカルの `Set<>` は公開 API でのリスナー登録の重複を除くが、`entry.internalOn`
+    // （`EventEmitter.on` の薄いラッパー）は重複を除かない — 同じリスナーで `on(cb)` を 2 回呼ぶと、
+    // `this.listeners` では 1 件に見えるのにエントリのエミッターには 2 回登録される。
+    // `release()`（line 1126）では `internalOff(cb)` を 1 回しか呼ばないので、1 つの登録が
+    // エントリのエミッターに漏れ残り、エントリの生存期間中、以後のイベントごとに 1 回発火し続ける。
+    // 接続前に重複を検出して打ち切り、(ハンドル, リスナー) の組ごとに internalOn を
+    // ちょうど 1 回だけ呼ぶようにする。
     if (this.listeners.has(listener)) return this;
     this.listeners.add(listener);
     this.entry.internalOn(listener);
@@ -1794,6 +1941,8 @@ class PooledConnectionImpl implements PooledConnection {
     this.released = true;
     // Detach all our listeners to avoid leaks (the entry may live
     // beyond this connection in the drain window).
+    // 日本語: リークを避けるため自分のリスナーをすべて外す（ドレイン期間中、エントリは
+    // この接続より長生きしうる）。
     for (const l of this.listeners) {
       this.entry.internalOff(l);
     }
@@ -1803,6 +1952,10 @@ class PooledConnectionImpl implements PooledConnection {
     // review P1 #1 fix: prior to wiring this callback, calling
     // handle.release() was a no-op and leaked refs until the
     // session's `releaseSession` bulk-cleanup fired.
+    // 日本語: プールが渡した release コールバックを呼び、参照が正しく外れて refs=0 で
+    // ドレインタイマーが始まるようにする。コミット 2 のレビュー P1 #1 の修正: このコールバックを
+    // 結線する前は handle.release() が何もせず、セッションの `releaseSession` 一括クリーンアップが
+    // 走るまで参照が漏れていた。
     this.releaseCallback?.();
   }
 }

@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ToolResultSegmentStore（managed-tool-result-store.ts）の実装。
+// シェル等の stdout / stderr 出力を「セグメント」（最大 1MiB）単位でセッションのリソースストアに
+// 決定的なリソース ID で公開し、最後に封印（seal）する。読み出し時はマニフェスト → ページ → セグメントの
+// 順に辿って任意のバイト範囲を再構成する。
+// - 利用元: packages/cli/src/serve/hosted-shell-publisher.ts、hosted-runtime-recovery.ts、
+//   managed-background-delivery.ts、hosted-harness-session/workspace-restore.ts など。
+// - HOSTED_TOOL_RESULT_RESOURCE_LIMITS は http-managed-session-store.ts で種類別サイズ上限として使われる。
+// - データ形式（マニフェスト・ページ・要求のパーサー）は managed-tool-result.ts にある。
 import { createHash } from 'node:crypto';
 import type { ManagedSessionDurableRef } from './managed-session-records.js';
 import { assertManagedSessionDurableRef } from './managed-session-records.js';
@@ -27,6 +35,8 @@ import type {
   ToolResultSegmentStore,
 } from './managed-tool-result-store.js';
 
+// 【補足】リソース ID を呼び出し側が指定して公開できるリソースストア。ID を決定的にすることで、
+// 同じセグメントの再公開が同じリソースになり冪等になる。
 export interface DurableToolResultResourceStore
   extends ManagedSessionResourceStore {
   publish(
@@ -48,6 +58,8 @@ function digest(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+// 【補足】(captureId, streamId, ordinal|'seal') の SHA-256 を決定的なリソース ID にする。
+// 'seal' は封印レコード用の特別な ID。
 function id(
   captureId: string,
   streamId: string,
@@ -66,6 +78,8 @@ function ref(resourceId: string, bytes: Buffer): ManagedSessionDurableRef {
   };
 }
 
+// 【補足】拒否応答の定数: conflict=状態・識別子の矛盾、invalid=要求形式の不正、
+// corrupt=ダイジェスト不一致（データ破損）。`as const` で status/code をリテラル型に固定している。
 const conflict = {
   status: 'refused',
   code: 'managed_tool_result_conflict',
@@ -83,6 +97,8 @@ const ok = <T>(result: T): ToolResultStoreOutcome<T> => ({
   result,
 });
 
+// 【補足】ストリーム（stdout / stderr）ごとのメモリ上の状態。receipts は ordinal 順のセグメントレシート、
+// hash はこれまでの全バイトの累積 SHA-256（逐次更新）、sealed は封印済みフラグ。
 interface Stream {
   readonly receipts: ToolResultSegmentReceipt[];
   readonly hash: ReturnType<typeof createHash>;
@@ -90,7 +106,9 @@ interface Stream {
   sealed: boolean;
 }
 
-/** One foreground producer, in ordinal order. Active uploads are never resumed. */
+/** One foreground producer, in ordinal order. Active uploads are never resumed. （フォアグラウンドの生産者は 1 つで、ordinal 順に書き込む。進行中のアップロードを再開することはない） */
+// 【補足】1 インスタンスは 1 つの captureId 専用（最初の要求で固定され、別 ID は conflict）。
+// 状態はメモリ上だけなので、プロセス再起動後に途中から再開することはできない。
 export class ResourceToolResultSegmentStore implements ToolResultSegmentStore {
   private captureId: string | undefined;
   private readonly streams = new Map<string, Stream>();
@@ -99,6 +117,8 @@ export class ResourceToolResultSegmentStore implements ToolResultSegmentStore {
 
   constructor(private readonly resources: DurableToolResultResourceStore) {}
 
+  // 【補足】Promise チェーン（tail）で全操作を直列化する簡易ミューテックス。前の操作が失敗しても
+  // 後続が実行されるよう tail 側では catch で握りつぶすが、呼び出し元には元の結果（失敗含む）を返す。
   private enqueue<T>(action: () => Promise<T>): Promise<T> {
     if (this.closed)
       return Promise.reject(new Error('Tool result store closed.'));
@@ -127,6 +147,11 @@ export class ResourceToolResultSegmentStore implements ToolResultSegmentStore {
     return stream;
   }
 
+  // 【補足】セグメント 1 つを公開する:
+  // 1. 要求を検証（1MiB 超は invalid）。expectedDigest があれば実データと照合（不一致は corrupt）。
+  // 2. 同じ ordinal が既にあれば、同一レシートなら冪等に成功、違えば conflict。
+  // 3. 封印済み、または ordinal が次の番号でなければ conflict（順序どおりの追記のみ許可）。
+  // 4. 決定的 ID でリソースを公開し、返された参照が期待どおりか確認してからメモリ状態を更新する。
   publish(
     request: unknown,
   ): Promise<ToolResultStoreOutcome<ToolResultSegmentReceipt>> {
@@ -179,6 +204,9 @@ export class ResourceToolResultSegmentStore implements ToolResultSegmentStore {
     });
   }
 
+  // 【補足】ストリームを封印する。要求のセグメント数・総バイト数・ダイジェストが実際の累積値と
+  // 一致した場合のみ、封印レコード（JSON）を 'seal' ID で公開して sealed にする。
+  // 再封印は同じ値なら成功（冪等）、値が違えば conflict。
   seal(
     request: unknown,
   ): Promise<ToolResultStoreOutcome<ToolResultSealReceipt>> {
@@ -214,6 +242,8 @@ export class ResourceToolResultSegmentStore implements ToolResultSegmentStore {
     });
   }
 
+  // 【補足】hash.copy() でハッシュ状態を複製してから digest する（digest() するとハッシュが確定して
+  // 以後 update できなくなるため、元のハッシュは追記用に残す）。
   private prefixOf(stream: Stream): ToolResultPrefix {
     return {
       segmentCount: stream.receipts.length,
@@ -236,6 +266,7 @@ export class ResourceToolResultSegmentStore implements ToolResultSegmentStore {
     });
   }
 
+  // 【補足】リソースを読み、種類・スキーマ版・サイズ上限・実際の長さとダイジェストをすべて検証する。
   private async read(
     resource: ManagedSessionDurableRef,
     kind: string,
@@ -261,6 +292,13 @@ export class ResourceToolResultSegmentStore implements ToolResultSegmentStore {
     return bytes;
   }
 
+  // 【補足】バイト範囲 [offset, offset+length) を再構成する:
+  // 1. 範囲の妥当性（length はセグメント上限以下）を確認。
+  // 2. マニフェストを読み、期待する識別子（テナント〜revision）と完全一致するか確認。
+  // 3. 対象ストリームのエントリを探し、範囲がエントリ長に収まるか確認。
+  // 4. sealed なら封印レコードが実在し内容が一致することを検証。
+  // 5. 各ページを読み、ページ内の各セグメントの [position, end) が要求範囲と重なる部分だけを
+  //    セグメントリソースから読んで output バッファへコピーする。
   readRange(
     request: ToolResultRangeRequest,
   ): Promise<ToolResultStoreOutcome<Buffer>> {
@@ -358,6 +396,7 @@ export class ResourceToolResultSegmentStore implements ToolResultSegmentStore {
     });
   }
 
+  // 【補足】新規操作を拒否し、キュー中の操作の完了を待ってから状態を破棄する。
   async close(): Promise<void> {
     this.closed = true;
     await this.tail;

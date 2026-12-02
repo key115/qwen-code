@@ -28,19 +28,36 @@ import {
 // fixtures in contracts/managed-team-record-v1.fixtures.json pin them, and
 // ManagedTeamRecords in packages/managed-agent-server replays the
 // same cases. See docs/design/2026-10-10-managed-agent-teams.md.
+//
+// 日本語
+// チームレコード本体 4 種類、スキーマバージョン 1（#12827 の H4e）: チームの名簿とライフサイクル
+// （`managed-team_state`）、タスクボード（`managed-team_task`）、メールボックス（`managed-team_message`）、
+// プラン承認（`managed-team_plan`）。いずれもリード（lead）セッションが保持する。
+// packages/core/src/agents/team の旧来（Legacy）チームの用語をそのまま使う。共有フィクスチャ
+// contracts/managed-team-record-v1.fixtures.json がこれらを固定し、packages/managed-agent-server の
+// ManagedTeamRecords が同じケースを再生（replay）する。docs/design/2026-10-10-managed-agent-teams.md を参照。
+//
+// 【補足】このファイルの役割: エージェントチーム機能（リードが複数のメンバー（子エージェント）を束ね、
+// タスク・メッセージ・プラン承認をやり取りする）を Managed セッションのジャーナルに記録するための
+// レコード形式のパーサー（parseX）、初期レコード判定（isXStart）、遷移判定（isXSuccessor）を定義する。
+// - 呼び出し元: managed-team-operations.ts（レコード生成）、managed-extension-projection.ts /
+//   managed-session-authority.ts（ジャーナル検証）、packages/cli/src/serve/hosted-team-session.ts など。
+// - run は ExtensionRun（managed-extension-record.ts）で、チームレコードでは物理実行を伴わない
+//   「論理的な」ライフサイクルとして使われる。
 
+// 【補足】上限値。名前は小文字英数とハイフン、最大 64 文字。メンバーは最大 10 人（リードは含まない）。
 export const MANAGED_TEAM_LIMITS = Object.freeze({
-  /** Legacy `MAX_TEAMMATES`; the lead is not a member. */
+  /** Legacy `MAX_TEAMMATES`; the lead is not a member. （旧来の `MAX_TEAMMATES`。リードはメンバーに含まれない） */
   maxMembers: 10,
   maxNameLength: 64,
   maxBlockers: 64,
-  /** Bytes of a description, a message, a plan or its feedback. */
+  /** Bytes of a description, a message, a plan or its feedback. （説明・メッセージ・プラン・そのフィードバックのバイト数上限） */
   maxContentBytes: 64 * 1024,
-  /** Legacy `MAX_METADATA_BYTES`. */
+  /** Legacy `MAX_METADATA_BYTES`. （旧来の `MAX_METADATA_BYTES`） */
   maxMetadataBytes: 32 * 1024,
 } as const);
 
-/** The name `leader` stands for the lead wherever a record names a participant. */
+/** The name `leader` stands for the lead wherever a record names a participant. （レコードが参加者を名前で示す箇所では、`leader` という名前がリードを表す） */
 export const MANAGED_TEAM_LEADER = 'leader';
 
 export type TeamLifecycle = 'active' | 'closing' | 'deleted';
@@ -59,30 +76,32 @@ export type TeamMessageKind =
   | 'shutdown_rejected';
 export type TeamPlanDecision = 'approved' | 'rejected';
 
+// 【補足】planModeRequired が true のメンバーは、作業前にプランを提出してリードの承認を得る必要がある【推測】。
 export interface TeamMember {
   readonly name: string;
-  /** The member's child Session run in the lead's journal. */
+  /** The member's child Session run in the lead's journal. （リードのジャーナル内における、このメンバーの子セッション実行の ID） */
   readonly childRunId: string;
   readonly planModeRequired: boolean;
 }
 
-/** The body of a `managed-team_state` schema version 1 record. */
+/** The body of a `managed-team_state` schema version 1 record. （`managed-team_state` スキーマ v1 レコードの本体） */
 export interface TeamState {
   readonly teamId: string;
   readonly name: string;
   readonly leadSessionId: string;
   readonly lifecycle: TeamLifecycle;
-  /** One more than the member count: each membership fact is one step. */
+  /** One more than the member count: each membership fact is one step. （メンバー数 + 1。メンバー加入の事実 1 件ごとに 1 段進む） */
   readonly membershipRevision: number;
   readonly members: readonly TeamMember[];
   readonly run: ExtensionRun;
 }
 
-/** The body of a `managed-team_task` schema version 1 record. */
+/** The body of a `managed-team_task` schema version 1 record. （`managed-team_task` スキーマ v1 レコードの本体） */
+// 【補足】説明本文・メタデータは大きくなりうるのでリソースとして別保存し、参照（Ref）だけを持つ。
 export interface TeamTask {
   readonly teamId: string;
   readonly taskId: string;
-  /** The board's `#N`, unique in the team. */
+  /** The board's `#N`, unique in the team. （ボード上の `#N` 番号。チーム内で一意） */
   readonly number: number;
   readonly subject: string;
   readonly descriptionRef: ManagedSessionDurableRef;
@@ -90,12 +109,12 @@ export interface TeamTask {
   readonly metadataRef: ManagedSessionDurableRef | null;
   readonly owner: string | null;
   readonly status: TeamTaskStatus;
-  /** The one stored direction of each dependency; `blocks` is its reverse. */
+  /** The one stored direction of each dependency; `blocks` is its reverse. （依存関係は片方向だけを保存する。`blocks` はその逆向きとして導出する） */
   readonly blockedBy: readonly string[];
   readonly run: ExtensionRun;
 }
 
-/** The body of a `managed-team_message` schema version 1 record. */
+/** The body of a `managed-team_message` schema version 1 record. （`managed-team_message` スキーマ v1 レコードの本体） */
 export interface TeamMessage {
   readonly teamId: string;
   readonly messageId: string;
@@ -104,17 +123,17 @@ export interface TeamMessage {
   readonly to: string;
   readonly contentRef: ManagedSessionDurableRef;
   readonly contentDigest: string;
-  /** Fixed at handover. */
+  /** Fixed at handover. （引き渡し時に確定する） */
   readonly targetSessionId: string | null;
-  /** The input that carries the message in the target Session. */
+  /** The input that carries the message in the target Session. （宛先セッション内でこのメッセージを運ぶ入力の ID） */
   readonly inputId: string | null;
   readonly run: ExtensionRun;
 }
 
-/** The body of a `managed-team_plan` schema version 1 record. */
+/** The body of a `managed-team_plan` schema version 1 record. （`managed-team_plan` スキーマ v1 レコードの本体） */
 export interface TeamPlan {
   readonly teamId: string;
-  /** The member's plan_submit command id, not a D6 Action. */
+  /** The member's plan_submit command id, not a D6 Action. （メンバーの plan_submit コマンド ID。D6 Action ではない） */
   readonly requestId: string;
   readonly member: string;
   readonly planRevision: number;
@@ -169,9 +188,10 @@ const PLAN_KEYS = [
   'run',
   'teamId',
 ] as const;
+// 【補足】*_KEYS は各レコードの許可キー集合（閉じた形式の検証用）、*_FIXED_KEYS は遷移で不変のキー。
 const STATE_FIXED_KEYS = ['leadSessionId', 'name', 'teamId'] as const;
 const TASK_FIXED_KEYS = ['number', 'taskId', 'teamId'] as const;
-/** Every message key but the run is fixed, except the two set once. */
+/** Every message key but the run is fixed, except the two set once. （run と、一度だけ設定される 2 つ（targetSessionId / inputId）を除き、メッセージのキーはすべて不変） */
 const MESSAGE_FIXED_KEYS = [
   'contentDigest',
   'contentRef',
@@ -196,7 +216,7 @@ const TASK_STATUSES: readonly TeamTaskStatus[] = [
   'completed',
   'deleted',
 ];
-/** Who may send each kind: a member to the leader, or the reverse. */
+/** Who may send each kind: a member to the leader, or the reverse. （種類ごとの送信方向: メンバー → リード、またはその逆） */
 const TO_LEADER: readonly TeamMessageKind[] = [
   'plan_approval_request',
   'shutdown_approved',
@@ -212,15 +232,17 @@ const MESSAGE_KINDS: readonly TeamMessageKind[] = [
   ...TO_LEADER,
   ...FROM_LEADER,
 ];
-/** Legacy `sanitizeName` output: dash-separated lowercase runs. */
+/** Legacy `sanitizeName` output: dash-separated lowercase runs. （旧来の `sanitizeName` の出力形式: 小文字英数字の並びをハイフンで区切ったもの） */
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-/** The largest integer both validators read exactly. */
+/** The largest integer both validators read exactly. （両方の検証器（TS と Java サーバー側と思われる）が正確に読める最大の整数） */
 const MAX_COUNT = 9_007_199_254_740_990;
 
 function fail(message: string): never {
   throw new ManagedSessionRecordError(message);
 }
 
+// 【補足】以下は検証ヘルパー群（closed=キー集合の完全一致、count=範囲付き整数、name=チーム名規則、
+// ref=サイズ上限付き永続参照、nullable=null 許容）。不正なら ManagedSessionRecordError を投げる。
 function closed<Key extends string>(
   label: string,
   value: unknown,
@@ -302,6 +324,10 @@ function nullable<T>(
 /**
  * A purely logical lifecycle in one of `states`: nothing runs for a team
  * record, so it pins no definition and names no physical identity.
+ *
+ * 日本語
+ * `states` のいずれかにある、純粋に論理的なライフサイクル: チームレコードのために実際に実行されるものは
+ * 何もないので、定義（definition）を固定せず、物理的な識別子（実行呼び出し ID 等）も持たない。
  */
 function logicalRun(
   value: ManagedSessionJsonValue,
@@ -327,6 +353,8 @@ function logicalRun(
   return run;
 }
 
+// 【補足】検証エラーを false に変換する（is〜 系判定関数用）。それ以外の例外は再送出。
+// same=JSON 比較による深い等価、fixed=指定キーが前後で不変、prefix=before が after の先頭部分に一致（追記のみ）。
 function accepts(check: () => boolean): boolean {
   try {
     return check();
@@ -368,6 +396,11 @@ function parseMember(value: ManagedSessionJsonValue): TeamMember {
  * Parses the body of a `managed-team_state` schema version 1 record: the
  * append-only roster and the lifecycle. The run is `admitted` while the
  * team lives and `cancelled` once it is deleted.
+ *
+ * 日本語
+ * `managed-team_state` スキーマ v1 レコードの本体を解析する: 追記専用の名簿とライフサイクル。
+ * run はチームが存続している間は `admitted`、削除されると `cancelled` になる。
+ * 【補足】他に、メンバー名と childRunId の重複禁止、membershipRevision = メンバー数 + 1 を検証する。
  */
 export function parseTeamState(value: unknown): TeamState {
   const body = closed('Team state', value, STATE_KEYS);
@@ -413,7 +446,7 @@ export function parseTeamState(value: unknown): TeamState {
   });
 }
 
-/** Whether `value` may open a team: active, with no members yet. */
+/** Whether `value` may open a team: active, with no members yet. （`value` がチームを開始するレコードになれるか: active で、まだメンバーがいないこと） */
 export function isTeamStateStart(value: unknown): boolean {
   return accepts(() => {
     const team = parseTeamState(value);
@@ -425,6 +458,12 @@ export function isTeamStateStart(value: unknown): boolean {
  * Whether `next` may follow `previous`: the team's identity and lead never
  * change, the lifecycle stays or takes one step, and an active team that
  * stays active may gain one member, appended. A deleted team is frozen.
+ *
+ * 日本語
+ * `next` が `previous` の後に続けられるかどうか: チームの識別子とリードは決して変わらず、
+ * ライフサイクルは据え置きか 1 段だけ進む（active → closing → deleted）。active のままのチームは
+ * メンバーを 1 人だけ末尾に追加できる。削除済みのチームは凍結される。
+ * 【補足】「凍結」は run の遷移判定（isExtensionRunSuccessor、cancelled は終端）によって担保されている【推測】。
  */
 export function isTeamStateSuccessor(
   previous: unknown,
@@ -457,6 +496,11 @@ export function isTeamStateSuccessor(
  * Parses the body of a `managed-team_task` schema version 1 record: one
  * board item of the Legacy task model. Its run is `admitted` until the
  * task is deleted and `cancelled` after.
+ *
+ * 日本語
+ * `managed-team_task` スキーマ v1 レコードの本体を解析する: 旧来タスクモデルのボード項目 1 件。
+ * run はタスクが削除されるまで `admitted`、削除後は `cancelled`。
+ * 【補足】in_progress には担当者（owner）が必須。blockedBy は重複なし・自分自身を含まない最大 64 件。
  */
 export function parseTeamTask(value: unknown): TeamTask {
   const body = closed('Team task', value, TASK_KEYS);
@@ -520,7 +564,7 @@ export function parseTeamTask(value: unknown): TeamTask {
   });
 }
 
-/** Whether `value` may open a task: any status but deleted. */
+/** Whether `value` may open a task: any status but deleted. （`value` がタスクを開始できるか: deleted 以外の任意の状態） */
 export function isTeamTaskStart(value: unknown): boolean {
   return accepts(() => parseTeamTask(value).status !== 'deleted');
 }
@@ -529,6 +573,10 @@ export function isTeamTaskStart(value: unknown): boolean {
  * Whether `next` may follow `previous`: the task's identity and number
  * never change, its dependencies only grow, and every other field moves
  * freely until the task is deleted, which freezes it.
+ *
+ * 日本語
+ * `next` が `previous` の後に続けられるかどうか: タスクの識別子と番号は決して変わらず、依存関係は
+ * 増えるだけで、その他のフィールドはタスクが削除されるまで自由に変えられる。削除されると凍結される。
  */
 export function isTeamTaskSuccessor(previous: unknown, next: unknown): boolean {
   return accepts(() => {
@@ -551,6 +599,17 @@ export function isTeamTaskSuccessor(previous: unknown, next: unknown): boolean {
  * with a Session message, the send is an act completed by the commit, so
  * the run is settled from its first revision and only its session delivery
  * moves.
+ *
+ * 日本語
+ * `managed-team_message` スキーマ v1 レコードの本体を解析する: 1 人の宛先への 1 通のメールボックスメッセージで、
+ * リードの送信箱（outbox）のエントリとして保持される。セッションメッセージと同様に、送信はコミットによって
+ * 完了する行為なので、run は最初のリビジョンから settled であり、変化するのはセッション配送（delivery）だけ。
+ * 【補足】検証内容:
+ * - 送信方向: TO_LEADER の種類はメンバー → リード、FROM_LEADER の種類はリード → メンバー、
+ *   task_assignment はメンバー宛てのみ。自分宛ては禁止。
+ * - contentDigest は contentRef のダイジェストと一致。
+ * - 配送が planned / cancelled 以外（受け取りが始まった）なら targetSessionId が確定済み。
+ * - inputId は配送が accepted / consumed のときに限り設定される。
  */
 export function parseTeamMessage(value: unknown): TeamMessage {
   const body = closed('Team message', value, MESSAGE_KEYS);
@@ -594,6 +653,7 @@ export function parseTeamMessage(value: unknown): TeamMessage {
   }
   const delivery = run.delivery;
   // The run carries no deliveryId, so the delivery is a session one.
+  // run は deliveryId を持たないので、この配送はセッション配送である。
   if (delivery === null) {
     fail('Team message delivery must be a session delivery.');
   }
@@ -642,7 +702,7 @@ export function parseTeamMessage(value: unknown): TeamMessage {
   });
 }
 
-/** Whether `value` may open a message: its delivery is still planned. */
+/** Whether `value` may open a message: its delivery is still planned. （`value` がメッセージを開始できるか: 配送がまだ planned であること） */
 export function isTeamMessageStart(value: unknown): boolean {
   return accepts(
     () => parseTeamMessage(value).run.delivery?.state === 'planned',
@@ -653,6 +713,10 @@ export function isTeamMessageStart(value: unknown): boolean {
  * Whether `next` may follow `previous`: the message, its parties and its
  * content never change, the target and the input are set once, and the
  * delivery takes one shared step at a time.
+ *
+ * 日本語
+ * `next` が `previous` の後に続けられるかどうか: メッセージ・当事者・内容は決して変わらず、
+ * 宛先セッションと入力 ID は一度だけ設定され、配送は共通の規則に従って 1 段ずつ進む。
  */
 export function isTeamMessageSuccessor(
   previous: unknown,
@@ -676,6 +740,12 @@ export function isTeamMessageSuccessor(
  * plan a member submitted for the leader's approval. Its run waits for the
  * decision, settles with it, or is cancelled when the plan is withdrawn or
  * superseded.
+ *
+ * 日本語
+ * `managed-team_plan` スキーマ v1 レコードの本体を解析する: メンバーがリードの承認を求めて提出した
+ * プラン 1 件。run は決定を待ち（waiting）、決定とともに確定（settled）し、プランが取り下げられたり
+ * 新しいものに置き換えられたりすると取り消される（cancelled）。
+ * 【補足】decision は settled のときに限り設定され、feedbackRef は decision がある場合のみ持てる。
  */
 export function parseTeamPlan(value: unknown): TeamPlan {
   const body = closed('Team plan', value, PLAN_KEYS);
@@ -716,7 +786,7 @@ export function parseTeamPlan(value: unknown): TeamPlan {
   });
 }
 
-/** Whether `value` may open a plan request: it waits for its decision. */
+/** Whether `value` may open a plan request: it waits for its decision. （`value` がプラン要求を開始できるか: 決定待ち（waiting）であること） */
 export function isTeamPlanStart(value: unknown): boolean {
   return accepts(() => parseTeamPlan(value).run.state === 'waiting');
 }
@@ -724,6 +794,10 @@ export function isTeamPlanStart(value: unknown): boolean {
 /**
  * Whether `next` may follow `previous`: the request, its member and its
  * plan never change, and the run ends once, which fixes the decision.
+ *
+ * 日本語
+ * `next` が `previous` の後に続けられるかどうか: 要求・メンバー・プランは決して変わらず、
+ * run は一度だけ終了し、それによって決定が確定する（終了後は完全一致のみ許可）。
  */
 export function isTeamPlanSuccessor(previous: unknown, next: unknown): boolean {
   return accepts(() => {

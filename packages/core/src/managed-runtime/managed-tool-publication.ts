@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「ツール公開（tool publication）」プロトコル
+// （managed-tool-publication/1）のワイヤ形式（JSON）の型定義と厳格なパーサー群。
+// シェル（run_shell_command）やモニター（monitor）の出力キャプチャを、外部の公開先（publisher）に
+// 予約（reserve）・更新（renew）・遮断（fence）・未開始で閉じる（close_not_started）ための要求と、
+// その応答（grant）、およびキャプチャ対象を特定するバインディング（binding）を扱う。
+// - createToolPublicationToken は packages/cli/src/serve/hosted-workspace-tool-turn.ts から呼ばれる。
+// - toolPublicationManifestIdentity は original-receipt-checkpoint.ts と
+//   packages/cli/src/serve/workspace-recovery-session.ts で結果マニフェストの照合に使われる。
+// すべての parse 関数は「閉じた」キー集合・値域・サイズ上限を検証し、Object.freeze した不変値を返す。
 import { createHash, randomBytes } from 'node:crypto';
 import { managedToolDigest } from '../tools/managed-tool-protocol.js';
 import {
@@ -23,6 +32,8 @@ import {
 import type { ToolResultExpectedIdentity } from './managed-tool-result-store.js';
 
 export const TOOL_PUBLICATION_PROTOCOL = 'managed-tool-publication/1';
+// 【補足】サイズ上限: maxBodyBytes=各 JSON 本体 64KiB、maxCaptureBytes=キャプチャ全体 2^41 バイト（2TiB）、
+// producerBytes / admissionBytes は grant 応答でこの固定値と一致することが要求されるバッファ予算。
 export const TOOL_PUBLICATION_LIMITS = Object.freeze({
   maxBodyBytes: 64 * 1024,
   maxCaptureBytes: 2 ** 41,
@@ -30,11 +41,16 @@ export const TOOL_PUBLICATION_LIMITS = Object.freeze({
   admissionBytes: 2 * 1024 * 1024,
 });
 
+// 【補足】公開の所有者（書き手）。writerGeneration は世代番号で、古い世代の書き手からの要求を
+// 区別・排除（フェンシング）するために使われる【推測】。
 export interface ToolPublicationOwner {
   readonly writerId: string;
   readonly writerGeneration: number;
 }
 
+// 【補足】1 回のツール実行キャプチャを、セッション・ターン・モデル呼び出し・引数・アクティベーション・
+// チェックポイントに結び付ける識別情報一式。`typeof TOOL_PUBLICATION_PROTOCOL` は定数の
+// リテラル型（'managed-tool-publication/1' という文字列そのもの）を型として使う TS 特有の書き方。
 export interface ToolPublicationBinding extends ToolPublicationOwner {
   readonly publication: typeof TOOL_PUBLICATION_PROTOCOL;
   readonly publicationId: string;
@@ -62,6 +78,8 @@ export interface ToolPublicationBinding extends ToolPublicationOwner {
   readonly checkpointRef: ManagedSessionDurableRef;
 }
 
+// 【補足】要求は operation で判別される: reserve はバインディングとキャプチャ容量を渡して新規予約、
+// renew/fence/close_not_started は既存の publicationId を指定して延長・遮断・未開始クローズを行う。
 export type ToolPublicationRequest = {
   readonly publication: typeof TOOL_PUBLICATION_PROTOCOL;
   readonly sessionKey: ManagedSessionKey;
@@ -78,6 +96,8 @@ export type ToolPublicationRequest = {
     }
 );
 
+// 【補足】公開先からの許可応答。state が OPEN のときだけ expiresAt（有効期限）を持ち、
+// FENCED / NOT_STARTED では null。bindingDigest で予約時のバインディングと照合できる。
 export interface ToolPublicationGrant {
   readonly publication: typeof TOOL_PUBLICATION_PROTOCOL;
   readonly publicationId: string;
@@ -113,10 +133,14 @@ const BINDING_KEYS = [
   'checkpointRef',
 ] as const;
 
+// 【補足】`asserts condition` は TS のアサーション関数: 正常に戻れば以降 condition が真であると
+// 型推論される（Java には無い機能）。偽なら一律のエラーメッセージで例外を投げる。
 function requireValue(condition: unknown): asserts condition {
   if (!condition) throw new Error('Invalid managed tool publication.');
 }
 
+// 【補足】プレーンオブジェクト（プロトタイプが Object.prototype か null）で、キー集合が keys と
+// 完全一致することを確認し、浅いコピーを返す。クラスインスタンス等の混入やプロトタイプ汚染を防ぐ。
 function closed(
   value: unknown,
   keys: readonly string[],
@@ -139,6 +163,9 @@ function closed(
   );
 }
 
+// 【補足】以下は値の検証ヘルパー: id=安定 ID、token=小文字英数と _- の 1〜128 文字、
+// count=1 以上 max 以下の整数、wireDigest='sha256:'+64 桁 hex、ref=指定 kind の永続参照（サイズ上限付き）、
+// bounded=JSON 化した全体が 64KiB 以内であることを確認して freeze。
 function id(value: ManagedSessionJsonValue | undefined): string {
   return assertManagedSessionStableId(value, 'publication id');
 }
@@ -190,6 +217,8 @@ function bounded<T>(value: T): T {
   return Object.freeze(value);
 }
 
+// 【補足】バインディングの検証。bindingGeneration は文字列で表した 1 以上の 64bit 符号付き整数
+// （Java の long の最大値 9223372036854775807 以下）で、JS の number では精度が足りないため BigInt で比較する。
 export function parseToolPublicationBinding(
   value: unknown,
 ): ToolPublicationBinding {
@@ -241,6 +270,9 @@ export function parseToolPublicationBinding(
   });
 }
 
+// 【補足】要求の検証。operation によって許されるキー集合が変わる。reserve の場合は、
+// バインディング内のセッションキー・書き手 ID・世代が要求の sessionKey / owner と一致することも確認する
+// （別人・別セッションのバインディングを流用できないようにする）。
 export function parseToolPublicationRequest(
   value: unknown,
 ): ToolPublicationRequest {
@@ -342,6 +374,8 @@ export function parseToolPublicationGrant(
   });
 }
 
+// 【補足】バイト列 → 厳格な UTF-8 デコード（不正バイトで例外）→ JSON 解析 → kind に応じたパーサー、
+// の順で検証する入口。オブジェクトリテラルを関数のディスパッチテーブルとして使っている。
 export function parseToolPublicationBytes(
   kind: 'binding' | 'request' | 'grant',
   bytes: Uint8Array,
@@ -362,6 +396,11 @@ export function parseToolPublicationBytes(
   }[kind](value);
 }
 
+// 【補足】実際にディスパッチするペイロード JSON（{ toolName, input }）がバインディングと整合するか検証する。
+// 1. ツール名ごとの入力形状（許可キー・値域）を確認する。
+// 2. ペイロード全体の SHA-256 が binding.requestDigest と一致すること。
+// 3. input のダイジェストが binding.reference.argsDigest と一致すること。
+// これにより、予約時と異なるコマンドを実行・公開することを防ぐ。
 export function assertToolPublicationPayload(
   binding: ToolPublicationBinding,
   payloadJson: string,
@@ -381,6 +420,8 @@ export function assertToolPublicationPayload(
   // H3: the detached capture family publishes background Shell and Monitor
   // payloads beside the foreground Shell; each family keeps its own closed
   // input shape.
+  // H3: 切り離されたキャプチャ系統（detached capture family）は、フォアグラウンドの Shell に加えて
+  // バックグラウンドの Shell と Monitor のペイロードも公開する。各系統はそれぞれ独自の閉じた入力形状を保つ。
   if (toolName === 'run_shell_command') {
     assertShellPublicationInput(input);
   } else if (toolName === 'monitor') {
@@ -395,6 +436,7 @@ export function assertToolPublicationPayload(
   );
 }
 
+// 【補足】Shell 入力: command 必須、timeout は 1〜600000ms、他は任意の既知キーのみ。
 function assertShellPublicationInput(
   input: Record<string, ManagedSessionJsonValue>,
 ): void {
@@ -424,6 +466,7 @@ function assertShellPublicationInput(
   );
 }
 
+// 【補足】Monitor 入力: command 必須、max_events は 1〜10000、idle_timeout_ms は 1〜600000。
 function assertMonitorPublicationInput(
   input: Record<string, ManagedSessionJsonValue>,
 ): void {
@@ -467,6 +510,8 @@ export function toolPublicationBindingDigest(
   );
 }
 
+// 【補足】バインディングから、結果マニフェスト（managed-tool-result.ts）と照合すべき識別フィールドを作る。
+// 公開された結果が本当にこのツール呼び出しのものかを確認するために使う。
 export function toolPublicationManifestIdentity(
   binding: ToolPublicationBinding,
 ): ToolResultExpectedIdentity {
@@ -484,6 +529,7 @@ export function toolPublicationManifestIdentity(
   };
 }
 
+// 【補足】256bit の暗号論的乱数を base64url 文字列にした公開用トークンを生成する。
 export function createToolPublicationToken(): string {
   return randomBytes(32).toString('base64url');
 }

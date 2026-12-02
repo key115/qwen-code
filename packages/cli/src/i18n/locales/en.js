@@ -11,6 +11,18 @@
 // Qwen Code CLI の英語辞書
 // キーは翻訳の識別子であり、既定の英語文言を兼ねる。
 
+// 【補足】このファイルの役割: CLI の UI 文言の英語辞書（キー → 表示文字列のオブジェクト）。
+// packages/cli/src/i18n/index.ts の tryImportBundledTranslations() が
+// `import(./locales/${lang}.js)` で動的に読み込み、t(key, params) が参照する。
+// t() は辞書にキーがなければキー自体を返す（`translations[key] ?? key`）ので、
+// 英語ではキーと値を同じにしておけば表示が崩れない。`{{name}}` のような部分は
+// t() の interpolate() が params の値で置き換えるプレースホルダー。
+// 他言語（zh.js, ja.js など）は同じキーで訳文を持ち、mustTranslateKeys.ts の
+// MUST_TRANSLATE_KEYS に含まれるキーは各ロケールで英語のままにしてはならない（テストで検査）。
+// ~/.qwen/locales/en.js にユーザー定義の辞書があればそちらが優先される。
+// 【補足】TypeScript ではなく .js（ESM の `export default`）なのは、ビルド時に dist/locales/ へ
+// そのままコピーされ、ユーザー辞書と同じ形式で実行時に読み込めるようにするため【推測】。
+
 export default {
   user: 'user',
   assistant: 'assistant',
@@ -264,6 +276,8 @@ export default {
   // 英語の各項目ではキーと値を同じにする。`localizeToolDisplayName` は
   // 同じ値が返る場合に翻訳されていないと判断し、ツールの表示名だけを返す。
   // 翻訳例は zh.js と zh-TW.js を参照。訳がないロケールでは英語の表示名を使う。
+  // 【補足】例: t('toolDisplayName.Grep') は 'toolDisplayName.Grep' を返すので、
+  // localizeToolDisplayName('Grep')（packages/cli/src/i18n/index.ts）は「キーと同じ＝未翻訳」と判断し 'Grep' を返す。
   'toolDisplayName.Exec': 'toolDisplayName.Exec',
   'toolDisplayName.Edit': 'toolDisplayName.Edit',
   'toolDisplayName.WriteFile': 'toolDisplayName.WriteFile',
@@ -1907,7 +1921,7 @@ export default {
   // Needs translation
   //
   // 日本語
-  // 要翻訳
+  // 翻訳が必要（他ロケールでの訳がまだない）
   ' (not in model registry)': ' (not in model registry)',
 
   // ============================================================================

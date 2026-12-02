@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP サーバーが公開するツールを、Qwen Code の通常のツール
+// （BaseDeclarativeTool）として LLM に提供するためのラッパー DiscoveredMCPTool と、その 1 回の
+// 呼び出しを表す DiscoveredMCPToolInvocation を定義する。主な責務:
+//   1. 権限: trust 設定に応じた既定の許可（allow/ask）と、確認ダイアログの詳細生成
+//   2. 実行: MCP の tools/call を呼び出し（進捗通知・タイムアウト・中断シグナル対応）、
+//      接続断なら再接続して安全な場合だけ再実行（replay）する
+//   3. 結果変換: MCP のコンテンツブロック（text/image/audio/resource/resource_link）を
+//      Gemini 形式の Part[]（LLM 向け）と表示用文字列（UI 向け）に変換し、大きすぎる出力を切り詰める
+//   4. MCP Apps: ツールに UI リソース（text/html;profile=mcp-app）があれば読み込み、UI 表示用に渡す
+// 生成元: packages/core/src/tools/mcp-client.ts（ツールのディスカバリー時に DiscoveredMCPTool を作り
+// ToolRegistry に登録する）。実行は packages/core/src/core/coreToolScheduler.ts が build() → execute() で行う。
+
 import { measureToolOutput } from './tool-output-size.js';
 import { safeJsonStringify } from '../utils/safeJsonStringify.js';
 import type {
@@ -80,10 +92,25 @@ const debugLogger = createDebugLogger('MCP_TOOL');
  * into a hard EXECUTION_TIMEOUT the user has to retry by hand (carve-out
  * narrower than the matcher) or past the reconnect matcher (matcher narrower
  * than the carve-out). Keep this the single source of truth.
+ *
+ * 日本語
+ * HTTP サーバーが再起動直後に返す「セッション消失（dead-session）」応答: サーバーは新しい `mcp-session-id`
+ * 空間で戻ってきて、こちらの古い ID に対して、セッションが not found / terminated / expired であると表現する
+ * メッセージ付きの `-32001` を返す。2 つの判断箇所がまさにこの変種について一致している必要があり、
+ * どちらもこの 1 つのパターンを使う:
+ *
+ *  - 下の `MCP_CONNECTION_ERROR_PATTERNS`（`shouldAttemptReconnect` を駆動する）
+ *  - `isExecutionTimeoutFailure` での実行タイムアウトの除外規則
+ *
+ * 両者が食い違うと、対象の変種が誤った経路に流れる — 除外規則の方が狭ければ、ユーザーが手動で再試行しなければ
+ * ならない確定的な EXECUTION_TIMEOUT に、マッチャーの方が狭ければ再接続マッチャーをすり抜ける。
+ * これを唯一の正とすること。
  */
 const MCP_DEAD_SESSION_ERROR_PATTERN =
   /session (not found|terminated|expired)/i;
 
+// 【補足】エラーメッセージがこれらのいずれかに一致すると「接続断」とみなし、再接続を試みる
+// （shouldAttemptReconnect() で使用）。
 const MCP_CONNECTION_ERROR_PATTERNS = [
   /ECONNREFUSED/i,
   /ENOTFOUND/i,
@@ -96,12 +123,19 @@ const MCP_CONNECTION_ERROR_PATTERNS = [
   // The server no longer knows our session id (see
   // `MCP_DEAD_SESSION_ERROR_PATTERN`) — the canonical failure right after an
   // HTTP server restart. Reconnect (a fresh `initialize`) is the remedy.
+  // 日本語
+  // サーバーがこちらのセッション ID をもう知らない（`MCP_DEAD_SESSION_ERROR_PATTERN` 参照）— HTTP サーバー
+  // 再起動直後の典型的な失敗。再接続（新しい `initialize`）が対処法。
   MCP_DEAD_SESSION_ERROR_PATTERN,
 ];
 // The MCP SDK's generic `RequestTimeout` code. It is emitted for both
 // client-configured timeouts (`timeout` / `resetTimeoutOnProgress`) and
 // server-side timeouts, so both collapse into a single EXECUTION_TIMEOUT
 // classification here.
+// 日本語
+// MCP SDK の汎用的な `RequestTimeout` コード。クライアント側で設定したタイムアウト（`timeout` /
+// `resetTimeoutOnProgress`）とサーバー側のタイムアウトの両方で発行されるので、ここではどちらも 1 つの
+// EXECUTION_TIMEOUT 分類にまとめる。
 const MCP_REQUEST_TIMEOUT_CODE = -32001;
 
 // Structural dead-session signal. Per the MCP spec, an HTTP server that no
@@ -112,8 +146,17 @@ const MCP_REQUEST_TIMEOUT_CODE = -32001;
 // dead as "Session not found" — so the structural code must trigger
 // recovery on its own, alongside `MCP_DEAD_SESSION_ERROR_PATTERN` (which
 // only covers enumerated phrasings) (issue #9944).
+// 日本語
+// 構造的なセッション消失のシグナル。MCP 仕様では、リクエストの `mcp-session-id` をもう認識しない HTTP サーバー
+// （再起動直後の典型的な状態）は POST に 404 で応答しなければならない（MUST）。SDK はそれを `code` が HTTP
+// ステータスである `StreamableHTTPError` として表面化させる。サーバーが 404 に添える文言は仕様で固定されていない
+// — "Unknown session" も "Session not found" と同じくセッション消失である — ので、列挙した言い回ししか
+// カバーしない `MCP_DEAD_SESSION_ERROR_PATTERN` と並んで、この構造的なコード単独でも復旧を起動しなければ
+// ならない（issue #9944）。
 const MCP_DEAD_SESSION_HTTP_CODE = 404;
 
+// 【補足】エラーオブジェクトの code が -32001（JSON-RPC の RequestTimeout）かを構造的に判定する。
+// `'code' in error` は「プロパティが存在するか」の実行時チェックで、型の絞り込みにも使われる。
 function isMcpRequestTimeout(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -128,6 +171,11 @@ function isMcpRequestTimeout(error: unknown): boolean {
 // that code now only ever arrives from the server, so attributing it to the
 // host's own limit misstates the failure. Structural check (like
 // `isMcpRequestTimeout`) to keep the SDK import contained in mcp-client.ts.
+// 日本語
+// v2 SDK（`@modelcontextprotocol/client`）は自身のリクエストタイムアウトを、JSON-RPC の `-32001` ではなく
+// 文字列コード付きの `SdkError` として報告する — したがって `-32001` は今やサーバーからしか届かず、それを
+// ホスト側の制限によるものとみなすと失敗の説明を誤る。SDK の import を mcp-client.ts に閉じ込めておくため、
+// （`isMcpRequestTimeout` と同様に）構造的にチェックする。
 const MCP_SDK_REQUEST_TIMEOUT_CODE = 'REQUEST_TIMEOUT';
 
 function isMcpSdkRequestTimeout(error: unknown): boolean {
@@ -138,6 +186,7 @@ function isMcpSdkRequestTimeout(error: unknown): boolean {
   );
 }
 
+// 【補足】エラーの code が HTTP 404（セッション消失）かを判定する。
 function isMcpDeadSessionHttpError(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -161,6 +210,18 @@ function isMcpDeadSessionHttpError(error: unknown): boolean {
  * for servers it has never seen, so the simpler comparison would misroute
  * every timeout from a server whose status was never registered. Default to
  * "timeout" and only divert on positive evidence the transport is dead.
+ *
+ * 日本語
+ * `-32001` での拒否は「リクエストに応答が無かった」ことしか教えてくれない。トランスポートが健全だと
+ * 思われている間なら本物の実行タイムアウトだが、サーバーが DISCONNECTED だと分かっている場合、同じコードは
+ * リクエストの途中で接続が切れたことを意味するにすぎない — その場合 `handleReconnectOnError` が再接続と
+ * 再試行で復旧できる。それを EXECUTION_TIMEOUT と分類すると、復旧可能なトランスポート障害が、ユーザーが手動で
+ * 再試行しなければならない確定的なエラーに変わってしまう。
+ *
+ * `getMCPServerStatus(...) !== CONNECTED` ではなく、「記録された」DISCONNECTED を意図的にチェックしている:
+ * そのゲッターは一度も見たことのないサーバーにも DISCONNECTED を返すため、単純な比較だと状態が一度も登録
+ * されていないサーバーからのタイムアウトをすべて誤った経路に流してしまう。既定は「タイムアウト」とし、
+ * トランスポートが死んでいるという積極的な証拠がある場合だけ振り分けを変える。
  */
 function isExecutionTimeoutFailure(
   error: unknown,
@@ -171,6 +232,10 @@ function isExecutionTimeoutFailure(
   // abort rejection (forwarded by createParentAbortRace) or a timeout that
   // raced with a cancel. Classifying it as EXECUTION_TIMEOUT would count a
   // user cancellation against the timeout SLI, so the abort side wins.
+  // 日本語
+  // 親シグナルが中断済みの間に届いた `-32001` は、SDK の中断による拒否（createParentAbortRace が転送）か、
+  // キャンセルと競合したタイムアウトである。EXECUTION_TIMEOUT と分類するとユーザーのキャンセルがタイムアウトの
+  // SLI（サービスレベル指標）に計上されてしまうので、中断の側を優先する。
   if (signal.aborted) return false;
   if (!isMcpRequestTimeout(error)) return false;
   // `-32001` doubles as the server's dead-session response code when it no
@@ -182,6 +247,13 @@ function isExecutionTimeoutFailure(
   // and the reconnect path would never run (issue #9944). Consumes the same
   // `MCP_DEAD_SESSION_ERROR_PATTERN` as `MCP_CONNECTION_ERROR_PATTERNS` so
   // the reconnect matcher and this carve-out can never drift apart.
+  // 日本語
+  // `-32001` は、サーバーがこちらの `mcp-session-id` をもう認識しないときのセッション消失応答コードも兼ねる
+  // （HTTP サーバー再起動直後に典型的）。それは `handleReconnectOnError` が修復できる切れた接続であって実行
+  // タイムアウトではない — この除外規則が無いと、クライアント側の状態がまだ DISCONNECTED に変わっていない場合
+  // （例: GET の SSE ストリームを保持しないサーバー）には常にタイムアウトとして報告され、再接続経路が一度も
+  // 走らなかった（issue #9944）。再接続マッチャーとこの除外規則が決してずれないよう、
+  // `MCP_CONNECTION_ERROR_PATTERNS` と同じ `MCP_DEAD_SESSION_ERROR_PATTERN` を使う。
   if (MCP_DEAD_SESSION_ERROR_PATTERN.test(getErrorMessage(error))) {
     return false;
   }
@@ -192,6 +264,8 @@ function isExecutionTimeoutFailure(
   );
 }
 
+// 【補足】親の中断シグナル（AbortSignal）による結果を、SDK からの通常の結果/例外と区別するための目印。
+// Symbol は一意な値なので、MCP サーバーの返す任意のオブジェクトと衝突しない。
 const PARENT_ABORT_OUTCOME = Symbol('parent_abort_outcome');
 
 type ParentAbortOutcome = {
@@ -209,6 +283,9 @@ function isParentAbortOutcome(value: unknown): value is ParentAbortOutcome {
   );
 }
 
+// 【補足】ツール呼び出しの Promise と Promise.race で競わせるための「中断時に resolve する Promise」を作る。
+// signal が abort されると ParentAbortOutcome で resolve し、forwardAbort で SDK 側の呼び出しにも中断を伝える。
+// dispose() でリスナーを外す（呼び出し完了後のリスナーのリーク防止）。
 function createParentAbortRace(
   signal: AbortSignal,
   forwardAbort?: (reason: unknown) => void,
@@ -225,6 +302,10 @@ function createParentAbortRace(
       // Ordering-safe: resolve() queues its Promise.race reaction as a
       // microtask before forwardAbort triggers the SDK rejection, so the
       // parent outcome always wins the race.
+      // 日本語
+      // SDK に中断を転送する前に、親側の結果を確定させる。SDK の中断による拒否は本物のリクエストタイムアウトと
+      // 同じ -32001 コードを使うため。順序の安全性: resolve() は forwardAbort が SDK の拒否を引き起こすより前に
+      // Promise.race の反応をマイクロタスクとしてキューに積むので、親側の結果が常に race に勝つ。
       resolve({ [PARENT_ABORT_OUTCOME]: true, reason });
       forwardAbort?.(reason);
     };
@@ -251,6 +332,12 @@ type ToolParams = Record<string, unknown>;
  * Minimal interface for the raw MCP Client's callTool method.
  * This avoids a direct import of the MCP SDK in this file,
  * keeping the dependency contained in mcp-client.ts.
+ *
+ * 日本語
+ * 生の MCP Client の callTool メソッドに対する最小限のインターフェース。
+ * このファイルで MCP SDK を直接 import せず、依存を mcp-client.ts に閉じ込めておくためのもの。
+ * 【補足】TypeScript は構造的型付け（structural typing）なので、SDK の Client クラスが implements を
+ * 宣言していなくても、同じ形のメソッドを持っていればこの型として渡せる（Java の名前的型付けとの違い）。
  */
 export interface McpDirectClient {
   callTool(
@@ -275,9 +362,11 @@ export interface McpDirectClient {
   ): Promise<McpReadResourceResult>;
 }
 
-/** The result shape returned by MCP SDK Client.callTool(). */
+/** The result shape returned by MCP SDK Client.callTool(). （MCP SDK の Client.callTool() が返す結果の形） */
 type McpCallToolResult = McpAppToolResult;
 
+// 【補足】resources/read の結果の形。`[key: string]: unknown` はインデックスシグネチャで、
+// 宣言以外の任意のプロパティも許す（仕様拡張に備えて緩く受ける）。
 interface McpReadResourceResult {
   contents: Array<{
     uri: string;
@@ -290,6 +379,7 @@ interface McpReadResourceResult {
   [key: string]: unknown;
 }
 
+// 【補足】MCP Apps（ツールが UI を持つ拡張）の UI リソースとして認める MIME タイプ。
 const MCP_APP_RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
 
 // `extensionName`/`scope` ride along so a limit warning can name the source
@@ -299,6 +389,13 @@ const MCP_APP_RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
 // `timeout` is the raw written value: `mcpTimeout` arrives already defaulted
 // (`timeout ?? MCP_DEFAULT_TIMEOUT_MSEC`), so only this field tells a written
 // server `timeout` apart from the default.
+// 日本語
+// `extensionName`/`scope` も一緒に持たせ、制限に関する警告が、実際にサーバーを宣言している設定元を示せる
+// ようにする — 拡張機能が宣言したサーバーに `mcpServers.<name>` という設定パスを案内すると破壊的な助言になり
+// （同名の設定エントリがサーバーのオブジェクト全体を置き換える）、プロジェクトのサーバーには効果がない。
+// `timeout` は書かれたままの生の値: `mcpTimeout` は既定値適用済み（`timeout ?? MCP_DEFAULT_TIMEOUT_MSEC`）で
+// 届くので、サーバーに `timeout` が書かれているのか既定値なのかはこのフィールドでしか区別できない。
+// 【補足】`Pick<T, 'a' | 'b'>` は T から指定したプロパティだけを取り出した型を作るユーティリティ型。
 type McpAppResourceLimits = Pick<
   MCPServerConfig,
   | 'appResourceMaxBytes'
@@ -309,6 +406,10 @@ type McpAppResourceLimits = Pick<
 >;
 
 // Discriminated union for MCP Content Blocks to ensure type safety.
+// 日本語
+// 型安全性を確保するための、MCP コンテンツブロックの判別可能なユニオン型（discriminated union）。
+// 【補足】共通の `type` プロパティの値で分岐すると（switch (block.type)）、各 case 内で型が自動的に
+// 絞り込まれる。Java の sealed interface + パターンマッチに近い。
 type McpTextBlock = {
   type: 'text';
   text: string;
@@ -346,6 +447,13 @@ type McpContentBlock =
  * MCP Tool Annotations as defined in the MCP specification.
  * These provide hints about a tool's behavior to help clients make decisions
  * about tool approval and safety.
+ *
+ * 日本語
+ * MCP 仕様で定義されたツールのアノテーション。ツールの振る舞いについてのヒントを提供し、クライアントが
+ * ツールの承認や安全性について判断するのを助ける。
+ * 【補足】readOnlyHint=読み取り専用、destructiveHint=破壊的変更あり、idempotentHint=冪等、
+ * openWorldHint=外部世界（ネットワーク等）とやり取りする。いずれもサーバーの自己申告にすぎない。
+ * このファイルでは readOnlyHint / idempotentHint が「再接続後に再実行して安全か」の判断に使われる。
  */
 export interface McpToolAnnotations {
   readOnlyHint?: boolean;
@@ -354,6 +462,9 @@ export interface McpToolAnnotations {
   openWorldHint?: boolean;
 }
 
+// 【補足】MCP ツールの「1 回の呼び出し」を表すクラス。DiscoveredMCPTool.createInvocation() で
+// LLM が指定した引数（params）ごとに生成され、coreToolScheduler が権限確認 → execute() を行う。
+// retryCount は再接続後の再実行の回数で、MAX_RECONNECT_RETRIES に達したら諦める。
 class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   ToolParams,
   ToolResult
@@ -389,6 +500,10 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   /**
    * The producer-carried identity permission matchers read the server
    * boundary from; see {@link ToolInvocation.mcpIdentity}.
+   *
+   * 日本語
+   * 権限マッチャーがサーバーの境界を読み取るための、生成側が持つ識別情報。
+   * {@link ToolInvocation.mcpIdentity} を参照。
    */
   get mcpIdentity(): { serverName: string; serverToolName: string } {
     return { serverName: this.serverName, serverToolName: this.serverToolName };
@@ -398,10 +513,18 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
    * MCP tool default permission based on trust:
    * - trust: true in a trusted folder → 'allow' (server explicitly trusted by user config)
    * - All other MCP tools → 'ask'
+   *
+   * 日本語
+   * trust に基づく MCP ツールの既定の権限:
+   * - 信頼済みフォルダで trust: true → 'allow'（ユーザー設定でサーバーが明示的に信頼されている）
+   * - それ以外の MCP ツール → 'ask'（実行前にユーザーへ確認）
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
     // MCP servers explicitly marked as trusted bypass confirmation,
     // but only when the workspace folder is also trusted (security gate).
+    // 日本語
+    // 明示的に trusted とされた MCP サーバーは確認を省略するが、ワークスペースのフォルダも信頼されている
+    // 場合に限る（セキュリティ上の関門）。
     if (this.trust === true && this.cliConfig?.isTrustedFolder()) {
       return 'allow';
     }
@@ -410,6 +533,8 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
 
   /**
    * Constructs confirmation dialog details for an MCP tool call.
+   * （MCP ツール呼び出しの確認ダイアログの詳細を組み立てる。permissionRules には登録名を入れ、
+   * 「常に許可」を選んだときの永続化ルールとして coreToolScheduler / 権限マネージャーが使う）
    */
   override async getConfirmationDetails(
     _abortSignal: AbortSignal,
@@ -428,11 +553,15 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
         _payload?: ToolConfirmationPayload,
       ) => {
         // No-op: persistence is handled by coreToolScheduler via PM rules
+        // （何もしない: 永続化は coreToolScheduler が権限マネージャー（PM）のルールで行う）
       },
     };
     return confirmationDetails;
   }
 
+  // 【補足】サーバーへの再接続を試みる。ToolRegistry.discoverToolsForServer() でサーバーのツールを
+  // 再ディスカバリー（新しい initialize を含む）し、同じ登録名の新しい DiscoveredMCPTool を取り直して返す。
+  // 失敗時は例外を投げずに null を返す（呼び出し元が元のエラーを投げ直す）。
   private async attemptReconnect(): Promise<DiscoveredMCPTool | null> {
     if (!this.cliConfig) {
       return null;
@@ -464,6 +593,13 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     }
   }
 
+  // 【補足】ツール実行のエラー時に呼ばれ、接続断なら再接続して（安全な場合だけ）再実行する。
+  // 判定の流れ:
+  //   1. 中断済み / 接続エラーでない / cliConfig なし → 元のエラーを投げる
+  //   2. 再実行が安全でない（canSafelyReplay() が false）→ 次回の呼び出しのために再接続だけ行い、
+  //      「完了していた可能性がある」旨のエラーを投げる（副作用の二重適用を防ぐ）
+  //   3. リトライ回数に余裕があれば再接続し、新しいツールで Invocation を作り直して再帰的に execute()
+  //   4. それでもだめなら元のエラーを投げる
   private async handleReconnectOnError(
     error: unknown,
     signal: AbortSignal,
@@ -494,6 +630,13 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
       // `mcp-session-id` stayed unusable until a full session restart.
       // Best-effort: if the reconnect fails we throw the same error as
       // before.
+      // 日本語
+      // この呼び出しは自動で再実行できない — 結果が曖昧で、再実行すると副作用が二重に適用されうる。
+      // ただし切れた接続そのものは修復可能: サーバーのセッションを再初期化してツールレジストリを読み直し、
+      // 「次の」呼び出しが古いセッションを引き継がないようにする（issue #9944）。修正前は、
+      // `readOnlyHint`/`idempotentHint` アノテーションの無いツールは `attemptReconnect` に到達しなかったため、
+      // 新しい `mcp-session-id` で再起動した HTTP サーバーはセッション全体を再起動するまで使えなかった。
+      // ベストエフォート: 再接続に失敗しても、以前と同じエラーを投げる。
       await this.attemptReconnect();
       throw new Error(DiscoveredMCPToolInvocation.UNSAFE_REPLAY_ERROR_MESSAGE);
     }
@@ -504,6 +647,9 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
       );
       const newTool = await this.attemptReconnect();
       if (newTool) {
+        // 【補足】`newTool['mcpTool']` のようなブラケット記法は private メンバーへのアクセスで、
+        // TypeScript の型チェックを（意図的に）すり抜ける書き方。同じファイル内のクラス同士なので使っている。
+        // 注意: onAppResult は渡していないが、App 呼び出しはそもそもこの関数に来ない（execute 内で別処理）。
         const newInvocation = new DiscoveredMCPToolInvocation(
           newTool['mcpTool'],
           this.serverName,
@@ -542,6 +688,11 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     throw error;
   }
 
+  // 【補足】再接続後に同じ呼び出しを自動で再実行（replay）してよいかの判定。条件:
+  //   - サーバーが trust: true、かつワークスペースが信頼済みフォルダ、かつアノテーションがある
+  //   - readOnlyHint=true でも destructiveHint=true や idempotentHint=false と矛盾する申告なら不可
+  //   - idempotentHint=true（冪等）または readOnlyHint=true（読み取り専用）なら可
+  // 信頼されていないサーバーの自己申告は信用しない、という安全側の設計。
   private canSafelyReplay(): boolean {
     if (
       this.trust !== true ||
@@ -565,6 +716,8 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     );
   }
 
+  // 【補足】エラーが「再接続すべき接続断」かを判定する。中断エラーは対象外。状態が DISCONNECTED、
+  // HTTP 404（セッション消失）、または接続エラーの文言パターンに一致すれば true。
   private shouldAttemptReconnect(error: unknown): boolean {
     if (isAbortError(error)) {
       return false;
@@ -575,6 +728,11 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     // side effect before its response was lost. Reusing the original allow
     // decision for an internal reconnect would turn one authorization into
     // multiple execution attempts. App calls only repair and never replay.
+    // 日本語
+    // 実行境界のガード（tool invocation guard）は、具体的な 1 回の呼び出しの試行を承認するものである。
+    // トランスポートエラーは曖昧で、応答が失われる前に MCP サーバーが副作用を適用済みかもしれない。
+    // 内部の再接続で元の許可判断を使い回すと、1 回の承認が複数回の実行試行に化けてしまう。
+    // App の呼び出しは修復だけで、再実行は決してしない。
     if (!this.onAppResult && this.cliConfig?.getToolInvocationGuard?.()) {
       return false;
     }
@@ -587,6 +745,10 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     // server no longer knows our `mcp-session-id`, regardless of the prose
     // it wrapped the 404 in — the patterns below only cover enumerated
     // phrasings (issue #9944).
+    // 日本語
+    // 仕様で定められた構造的シグナル: セッションの POST に対する HTTP 404 は、404 に添えられた文言に関係なく、
+    // サーバーがこちらの `mcp-session-id` をもう知らないことを意味する — 下のパターンは列挙した言い回ししか
+    // カバーしない（issue #9944）。
     if (isMcpDeadSessionHttpError(error)) {
       return true;
     }
@@ -597,10 +759,13 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     );
   }
 
+  // 【補足】ツール実行の入口。coreToolScheduler から呼ばれる。signal はユーザーのキャンセル（Esc 等）、
+  // updateOutput は実行中の進捗を UI に流すためのコールバック。
   async execute(
     signal: AbortSignal,
     updateOutput?: (output: ToolResultDisplay) => void,
   ): Promise<ToolResult> {
+    // 【補足】同梱の Generated UI サーバーが、このセッションで無効化されている場合は実行させない。
     if (
       this.cliConfig?.isBundledGeneratedUiServer?.(this.serverName) &&
       !this.cliConfig.getBundledGeneratedUiStatus().enabled
@@ -609,6 +774,9 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     }
     // Use direct MCP client if available (supports progress notifications),
     // otherwise fall back to the @google/genai mcpToTool wrapper.
+    // 日本語
+    // 使えるなら直接の MCP クライアントを使い（進捗通知に対応）、そうでなければ @google/genai の
+    // mcpToTool ラッパーにフォールバックする。
     if (this.mcpClient) {
       return this.executeWithDirectClient(signal, updateOutput);
     }
@@ -623,6 +791,16 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
    * notifications via the onprogress callback. This enables real-time
    * streaming of progress updates to the user during long-running
    * MCP tool calls (e.g., browser automation).
+   *
+   * 日本語
+   * onprogress コールバックによる進捗通知に対応した、生の MCP SDK Client を使って実行する。
+   * 長時間かかる MCP ツール呼び出し（例: ブラウザ自動操作）の間、進捗をリアルタイムにユーザーへ流せる。
+   *
+   * 【補足】3 種類の打ち切りを組み合わせている:
+   *   - 親の中断（ユーザーのキャンセル）: createParentAbortRace で callTool と競わせ、SDK にも転送
+   *   - アイドルタイムアウト（mcpToolIdleTimeoutMs）: 進捗通知が来るたびにリセットされる無応答タイマー
+   *   - リクエストタイムアウト（mcpTimeout）: SDK の callTool の timeout オプション
+   * AbortSignal.any([...]) は複数のシグナルのどれかが中断されると中断される合成シグナルを作る。
    */
   private async executeWithDirectClient(
     signal: AbortSignal,
@@ -633,6 +811,7 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     }
 
     // Create an AbortController for idle timeout
+    // （アイドルタイムアウト用の AbortController を作る）
     const idleTimeoutController = new AbortController();
     const parentAbortController = new AbortController();
     const parentAbortRace = createParentAbortRace(signal, (reason) => {
@@ -642,6 +821,7 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     let idleTimeoutWon = false;
 
     // Combine the external signal with our idle timeout controller
+    // （外部のシグナルとアイドルタイムアウトのコントローラーを合成する）
     const combinedSignal = AbortSignal.any([
       parentAbortController.signal,
       idleTimeoutController.signal,
@@ -671,8 +851,11 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
 
     try {
       // Start the idle timeout
+      // （アイドルタイムアウトを開始する）
       resetIdleTimeout();
 
+      // 【補足】サーバー設定で許可されている場合のみ、セッション ID やプロンプト ID などの呼び出し文脈を
+      // MCP リクエストの `_meta` に載せてサーバーへ渡す（許可が無ければ情報を漏らさない）。
       const invocationContext = this.allowInvocationContext
         ? getInvocationContext()
         : undefined;
@@ -701,6 +884,7 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
         {
           onprogress: (progress) => {
             // Reset idle timeout on progress
+            // （進捗が届いたらアイドルタイムアウトをリセットする）
             resetIdleTimeout();
 
             if (updateOutput && !this.onAppResult) {
@@ -731,6 +915,7 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
         idleTimeoutId = undefined;
       }
 
+      // 【補足】MCP App（UI 側）からの呼び出しの場合は、結果を UI へ直接渡し、LLM には短い要約だけ返す。
       if (this.onAppResult) {
         this.onAppResult(callToolResult);
         const summary = callToolResult.isError
@@ -769,6 +954,7 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
           );
         }
         // Repair the connection for later calls without replaying this attempt.
+        // （今回の試行は再実行せず、後続の呼び出しのために接続だけ修復する）
         if (this.shouldAttemptReconnect(error)) await this.attemptReconnect();
         throw new StructuredToolError(
           'MCP App tool call failed.',
@@ -777,6 +963,9 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
       }
       // `idleTimeoutWon` is our own client-side timer firing, so it is an
       // execution timeout regardless of what the transport thinks.
+      // 日本語
+      // `idleTimeoutWon` はこちら側（クライアント側）のタイマーが発火したことを表すので、トランスポートが
+      // どう判断していようと実行タイムアウトである。
       if (
         idleTimeoutWon ||
         isExecutionTimeoutFailure(error, this.serverName, signal)
@@ -789,6 +978,7 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
       return this.handleReconnectOnError(error, signal, updateOutput);
     } finally {
       // Clear the idle timeout in all cases
+      // （どの場合でもアイドルタイムアウトを解除し、中断リスナーも外す）
       if (idleTimeoutId) {
         clearTimeout(idleTimeoutId);
       }
@@ -801,6 +991,11 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
    * lacks: `mcpServers` carries no per-key schema, so a hand-edited
    * `"appResourceMaxBytes": "4194304"` reaches here untyped and would be
    * dropped without a trace while the limit warning names the key.
+   *
+   * 日本語
+   * `boundedAppLimit` に、黙ったフォールバックでは欠けてしまう診断ログを加えたもの: `mcpServers` にはキーごとの
+   * スキーマが無いので、手で編集した `"appResourceMaxBytes": "4194304"`（文字列）のような値が型検査されずに
+   * ここへ届き、制限に関する警告がそのキー名を挙げている一方で、跡形もなく捨てられてしまうため。
    */
   private appResourceLimit(
     value: number | null | undefined,
@@ -816,6 +1011,12 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     // `timeout ?? MCP_DEFAULT_TIMEOUT_MSEC` and the pool fingerprint collapses
     // the two spellings. Warning on it would announce, on every App load, a
     // discard the rest of the codebase does not make.
+    // 日本語
+    // ここを通るすべてのキーについて `!== undefined` ではなく `!= null` を使う: `mcpServers` にはキーごとの
+    // 実行時検証が無いので、手書きの `null` がこのヘルパーに届く。そして、これらのフィールドを読む他のすべての
+    // 箇所は null を未設定として扱う — 本番ではサーバーのタイムアウトを `timeout ?? MCP_DEFAULT_TIMEOUT_MSEC` で
+    // 決め、プールのフィンガープリントも 2 つの書き方を同一視する。null で警告すると、App を読み込むたびに、
+    // コードベースの他の部分では行っていない「破棄」を告知してしまう。
     if (value != null && effectiveAppResourceTimeoutMs(value) === null) {
       debugLogger.warn(
         `Ignoring non-finite MCP App resource limit ${this.appLimitSettingRef(key)} (${typeof value === 'string' ? JSON.stringify(value) : String(value)}); falling back to ${fallback}`,
@@ -830,6 +1031,12 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
    * for settings-declared servers — configuration sources replace whole
    * server objects by precedence, so a partial same-named settings entry
    * would shadow an extension's or project's server rather than merge.
+   *
+   * 日本語
+   * 運用者が変更すべき設定を、サーバーを宣言している設定元の言葉で示す: `mcpServers.<name>.<key>` という
+   * 設定パスが有効なのは settings で宣言されたサーバーだけである — 設定元は優先順位に従ってサーバーの
+   * オブジェクトを丸ごと置き換えるので、同名の部分的な settings エントリは、拡張機能やプロジェクトのサーバーと
+   * マージされるのではなく、それを覆い隠してしまう。
    */
   private appLimitSettingRef(
     key: 'appResourceMaxBytes' | 'appResourceTimeoutMs' | 'timeout',
@@ -844,6 +1051,9 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     return `mcpServers.${this.serverName}.${key}`;
   }
 
+  // 【補足】ツールに MCP App の UI リソース（appResourceUri）がある場合、resources/read で HTML を読み込み、
+  // サイズ上限・タイムアウト・MIME タイプを検証して、UI 表示用の McpAppResultDisplay を組み立てる。
+  // 読み込みに失敗した場合は fallbackText（通常のテキスト表示）で表示できるよう undefined 等を返す。
   private async loadMcpAppDisplay(
     toolResult: McpCallToolResult,
     fallbackText: string,

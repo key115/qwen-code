@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ホスト型セッションのモデル利用統計（リクエスト数、トークン数、レイテンシ、
+// 失敗種別、直近サンプル）と、コミット済みコンテキスト（入力トークンの内訳）のデータ形式・厳格な検証・
+// 集計・サイズ制限を定義する。統計はリソースとしてジャーナルに保存されるため、サイズ上限と
+// 「どの観測が欠けているか（coverage gaps）」を明示的に持つ。
+// 主な利用箇所: managed-session-diagnostics.ts（観測の記録と公開）、managed-hook-activation.ts
+// （試行ごとの統計リソース公開）、http-managed-session-store.ts（保存時の検証）。
 import { createHash } from 'node:crypto';
 import type {
   ModelInvocationObservation,
@@ -14,6 +20,7 @@ import type {
 import { outputTokenCount } from '../telemetry/gen-ai-usage.js';
 import { ManagedSessionRecordError } from './managed-session-records.js';
 
+// 【補足】統計リソースの種別: メイン試行 / Hook 試行 / セッション全体のスナップショット。
 export const MANAGED_MODEL_STATISTICS_KINDS = Object.freeze({
   main: 'managed-hosted-model-usage-v2',
   hook: 'managed-hook-model-usage-v2',
@@ -21,6 +28,8 @@ export const MANAGED_MODEL_STATISTICS_KINDS = Object.freeze({
 });
 export const MANAGED_MODEL_STATISTICS_RESOURCE_KINDS: ReadonlySet<string> =
   new Set(Object.values(MANAGED_MODEL_STATISTICS_KINDS));
+// 【補足】サイズ・件数の上限。統計 40 KiB、コンテキスト 8 KiB、封筒全体 64 KiB、
+// モデル別内訳 16 件、直近サンプル 20 件、コンテキスト詳細 32 件、モデル名 128 バイト。
 export const MANAGED_MODEL_STATISTICS_LIMITS = Object.freeze({
   statisticsBytes: 40 * 1024,
   contextBytes: 8 * 1024,
@@ -30,6 +39,8 @@ export const MANAGED_MODEL_STATISTICS_LIMITS = Object.freeze({
   details: 32,
   nameBytes: 128,
 });
+// 【補足】統計が不完全になった理由の一覧（この順序で並べて保存する）。例: legacy_history（旧形式の履歴）、
+// missing_usage（プロバイダーが使用量を返さなかった）、counter_overflow（カウンタが安全な整数の上限に達した）。
 export const MODEL_STATISTICS_GAPS = [
   'legacy_history',
   'unclosed_turn',
@@ -51,6 +62,8 @@ const TOKEN_KEYS = [
   'cached',
   'thoughts',
 ] as const;
+// 【補足】コンテキスト（入力トークン）の内訳カテゴリ: システムプロンプト、組み込みツール、MCP ツール、
+// 指示ファイル、メモリファイル、スキル、起動時コンテキスト、会話メッセージ。
 export const MANAGED_CONTEXT_CATEGORIES = [
   'systemPrompt',
   'builtinTools',
@@ -65,6 +78,9 @@ export type ManagedContextCategory =
   (typeof MANAGED_CONTEXT_CATEGORIES)[number];
 type TokenCounts = Record<(typeof TOKEN_KEYS)[number], number>;
 
+// 【補足】集計単位（バケット）。requests は結果別件数と合計、tokens は種類別トークン合計、
+// usageKnown は「その種類のトークン数が分かったリクエスト数」（平均計算の分母になる）。
+// timing は初回トークンまでの時間（TTFT）と生成時間・スループット用の合計値。
 export interface ManagedModelMetricBucket {
   requests: Record<ModelObservationOutcome | 'total', number>;
   tokens: TokenCounts;
@@ -81,6 +97,7 @@ export interface ManagedModelMetricBucket {
   backoffRetries: number;
 }
 
+// 【補足】直近のモデル呼び出し 1 件のサンプル（modelKey はモデル名の SHA-256）。
 export interface ManagedModelStatisticsSample {
   executionId: string;
   source: ModelObservationSource;
@@ -96,6 +113,8 @@ export interface ManagedModelStatisticsSample {
   backoffRetryOrdinal: number;
 }
 
+// 【補足】統計全体。totals（全体）、sources（main/hook/compression 別）、models（モデル別、上限超過分は overflow）、
+// recent（直近サンプル）を持つ。modelBreakdownOmitted / samplesTruncated はサイズ制限で情報を落としたことを示す。
 export interface ManagedModelStatistics {
   version: 1;
   snapshotRevision: number;
@@ -116,6 +135,8 @@ export interface ManagedModelStatistics {
   samplesTruncated: boolean;
 }
 
+// 【補足】あるメイン試行の時点でのコンテキストウィンドウ使用状況。inputTokens / contextWindowSize、
+// カテゴリ別内訳、圧縮の閾値（warn ≤ auto ≤ hard、0〜1 の比率）、内訳の詳細（ファイル名等）を持つ。
 export interface ManagedCommittedContext {
   version: 1;
   attemptId: string;
@@ -137,6 +158,7 @@ export interface ManagedCommittedContext {
   detailsTruncated: boolean;
 }
 
+// 【補足】ターン予算（出力トークン上限）のスナップショット。
 export interface ManagedStatisticsBudget {
   sessionId: string;
   promptId: string;
@@ -149,6 +171,8 @@ interface StatisticsEnvelopeBase {
   statistics: ManagedModelStatistics;
   context: ManagedCommittedContext | null;
 }
+// 【補足】保存されるリソースの封筒。version 1 はスナップショット、version 2 はメイン試行（turnId, model）
+// または Hook 試行（operationId 等）。共通部分との交差型（&）とユニオン型（|）の組み合わせで表現している。
 export type ManagedStatisticsEnvelope = StatisticsEnvelopeBase &
   (
     | { version: 1 }
@@ -167,6 +191,9 @@ function fail(label: string): never {
   throw new ManagedSessionRecordError('Invalid model statistics: ' + label);
 }
 
+// 【補足】以下は検証用の小さなヘルパー群。いずれも不正なら fail() で ManagedSessionRecordError を投げる。
+// `asserts value is number` はアサーション関数の戻り値型で、呼び出し後は value が number 型として扱われる
+// （TypeScript の型の絞り込み。Java にはない機能）。
 function closed(value: unknown, keys: readonly string[], label: string) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(label);
   const record = value as Record<string, unknown>;
@@ -183,6 +210,7 @@ function count(value: unknown, label: string): asserts value is number {
     fail(label);
 }
 
+// 【補足】生のトークン数は整数でなくてもよい（有限で 0 以上かつ安全な整数の上限以下）。
 function rawTokens(value: unknown, label: string): asserts value is number {
   if (
     typeof value !== 'number' ||
@@ -213,6 +241,7 @@ function text(
     fail(label);
 }
 
+// 【補足】C0 制御文字（0〜31）と DEL・C1 制御文字（127〜159）を判定する。
 function isControlCharacter(character: string): boolean {
   const code = character.charCodeAt(0);
   return code < 32 || (code >= 127 && code <= 159);
@@ -234,6 +263,8 @@ function byteLimit(value: unknown, limit: number, label: string): void {
   if (Buffer.byteLength(JSON.stringify(value)) > limit) fail(label + ' bytes');
 }
 
+// 【補足】バケットの検証。requests.total が各結果の合計（安全な整数の上限で頭打ち）と一致すること、
+// usageKnown の各値がリクエスト総数を超えないことを確認する。BigInt を使うのは合計時のオーバーフローを避けるため。
 function validateBucket(value: unknown): void {
   const b = closed(
     value,
@@ -281,6 +312,9 @@ function validateBucket(value: unknown): void {
   count(b['backoffRetries'], 'backoffRetries');
 }
 
+// 【補足】統計全体の厳格な検証。キー集合、gaps の重複なし・既定順、モデルキーの一意性、
+// サンプルの executionId が UUID 形式で一意、statusCode が 100〜599、サイズ上限などを確認し、
+// 検証済みの値のディープコピー（structuredClone）を返す。
 export function parseManagedModelStatistics(
   value: unknown,
 ): ManagedModelStatistics {
@@ -405,6 +439,7 @@ export function parseManagedModelStatistics(
   return structuredClone(value) as ManagedModelStatistics;
 }
 
+// 【補足】コミット済みコンテキストの検証（閾値は単調非減少かつ 1 以下、contextWindowSize は 0 不可 など）。
 export function parseManagedCommittedContext(
   value: unknown,
 ): ManagedCommittedContext {
@@ -473,6 +508,8 @@ export function parseManagedCommittedContext(
   return structuredClone(value) as ManagedCommittedContext;
 }
 
+// 【補足】リソース種別（kind）に応じて封筒の形を検証する。main は turnId/model、hook は操作情報を持ち、
+// context を持てるのは main のみ（かつ context の turnId/model が封筒と一致すること）。
 export function parseManagedStatisticsEnvelope(
   kind: string,
   value: unknown,
@@ -556,6 +593,7 @@ export const createManagedModelMetricBucket = (): ManagedModelMetricBucket => ({
   backoffRetries: 0,
 });
 
+// 【補足】空の統計を作る（snapshotRevision は 1 から開始）。
 export function createManagedModelStatistics(): ManagedModelStatistics {
   return {
     version: 1,
@@ -577,6 +615,7 @@ export function createManagedModelStatistics(): ManagedModelStatistics {
   };
 }
 
+// 【補足】欠落理由を追加する。MODEL_STATISTICS_GAPS の定義順を保ち、重複しないように再構築する。
 export function addModelStatisticsGap(
   statistics: ManagedModelStatistics,
   gap: ModelStatisticsGap,
@@ -586,6 +625,7 @@ export function addModelStatisticsGap(
   );
 }
 
+// 【補足】飽和加算: 安全な整数の上限を超えるなら上限で止め、counter_overflow を記録する。
 function plus(
   a: number,
   b: number,
@@ -598,6 +638,7 @@ function plus(
   return a + b;
 }
 
+// 【補足】モデル名から制御文字を除き、128 バイト以内に切り詰める（文字単位なので UTF-8 が壊れない）。空なら 'unknown'。
 export function boundedModelName(value: string): string {
   let result = '';
   for (const character of value) {
@@ -612,6 +653,14 @@ export function boundedModelName(value: string): string {
   return result || 'unknown';
 }
 
+// 【補足】モデル呼び出しの観測 1 件を統計に加算する（statistics を直接変更する）。
+// 1. モデル名のハッシュでモデル別エントリを探し、なければ上限内で新規作成（上限超過なら overflow に集計）
+// 2. 使用量からトークン数を算出。入力は promptTokenCount（0 ならキャッシュ分で代用）、出力は
+//    outputTokenCount()（認証種別により思考トークンの扱いが異なる【推測】）、合計は totalTokenCount か入力+出力
+// 3. 不明なトークン種別があれば missing_usage、中断なら interrupted_observation を記録
+// 4. totals・source 別・モデル別（または overflow）の 3 バケットに同じ値を加算。生成時間は 100ms 以上のときだけ
+//    スループット計算に使う（短すぎる計測は誤差が大きいため【推測】）
+// 5. 直近サンプルを追加し、20 件を超えたら古いものを捨てる
 export function recordManagedModelObservation(
   statistics: ManagedModelStatistics,
   event: ModelInvocationObservation,
@@ -751,6 +800,7 @@ export function recordManagedModelObservation(
   }
 }
 
+// 【補足】バケット from の値を into に加算する（モデル別内訳を overflow に畳み込むときに使う）。
 function mergeBucket(
   into: ManagedModelMetricBucket,
   from: ManagedModelMetricBucket,
@@ -775,6 +825,9 @@ function mergeBucket(
   );
 }
 
+// 【補足】統計を 40 KiB 以内に収める。段階的に情報を落とす:
+// 1. 直近サンプルを古い順に削除 → 2. モデル名を null に → 3. モデル別内訳を overflow に統合して削除。
+// 最後に検証して返す（元の statistics は変更しない）。
 export function boundManagedModelStatistics(
   statistics: ManagedModelStatistics,
 ): ManagedModelStatistics {
@@ -796,6 +849,8 @@ export function boundManagedModelStatistics(
   return parseManagedModelStatistics(result);
 }
 
+// 【補足】コンテキストを件数上限（32）とサイズ上限（8 KiB）に収まるまで details を末尾から削る。
+// `||=` は左辺が偽のときだけ代入する論理代入演算子。
 export function boundManagedCommittedContext(
   context: ManagedCommittedContext,
 ): ManagedCommittedContext {

@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/insight` コマンド（使用状況のインサイトレポート生成）の進捗・完了・失敗を、
+// 通常の info メッセージ本文に JSON 文字列として埋め込んで伝えるための小さな通信プロトコル。
+//   - エンコード側: packages/cli/src/ui/commands/insightCommand.ts が encode*Message() で JSON を作り、
+//     pushMessage() の content に入れて流す。
+//   - デコード側: packages/vscode-ide-companion/src/webview/providers/WebViewProvider.ts が
+//     parseInsightMessage() で解析し、WebView に進捗表示（insightProgress など）として転送する。
+// 専用のイベント型を増やさずに既存のメッセージ経路へ載せるための仕組み（【推測】）。
+
+// 【補足】JSON のキー名（snake_case）がそのままワイヤー形式になる。以下 3 つは送信時のペイロード形状。
 export interface InsightProgressPayload {
   insight_progress: {
     stage: string;
@@ -24,6 +33,9 @@ export interface InsightErrorPayload {
   };
 }
 
+// 【補足】解析結果は `type` プロパティで種類を判別する「判別可能なユニオン型（discriminated union）」。
+// `if (parsed.type === 'insight_ready')` と書くと、その分岐内で path プロパティが使える型に自動で絞り込まれる。
+// Java のシールドクラス + パターンマッチに近い。
 export type ParsedInsightMessage =
   | {
       type: 'insight_progress';
@@ -65,6 +77,10 @@ export function encodeInsightErrorMessage(error: string): string {
   return JSON.stringify(payload);
 }
 
+// 【補足】任意のメッセージ文字列を解析し、インサイトプロトコルのメッセージなら ParsedInsightMessage を、
+// そうでなければ（JSON でない・形が合わない・型が違う）null を返す。通常のテキストメッセージも
+// ここを通るため、例外を投げずに null で「該当なし」を表す設計。
+// 判定順は progress → ready → error。各フィールドは unknown として受け、typeof で実行時に型検証する。
 export function parseInsightMessage(
   message: string,
 ): ParsedInsightMessage | null {

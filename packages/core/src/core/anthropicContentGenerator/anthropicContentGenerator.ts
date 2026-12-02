@@ -308,7 +308,8 @@ type MessageCreateParamsWithThinking = MessageCreateParamsNonStreaming & {
 };
 
 // 【補足】Anthropic 用 ContentGenerator の本体。`implements ContentGenerator` は Java の implements と同様、
-// generateContent / generateContentStream / countTokens / embedContent などの実装を型で保証する。
+// generateContent / generateContentStream / embedContent の実装を型で保証する
+// （Anthropic は埋め込み非対応のため embedContent は常に例外を投げる）。
 export class AnthropicContentGenerator implements ContentGenerator {
   private client: Anthropic;
   private converter: AnthropicContentConverter;
@@ -1656,6 +1657,17 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // Setting it explicitly is a no-op on 4.6 (matches its existing default)
     // and required on 4.7+ to keep behavior consistent across the whole
     // adaptive-thinking model population.
+    //
+    // 日本語
+    // adaptive thinking 対応モデルは budget_tokens フィールド無しの { type: 'adaptive' } を使う。
+    // thinking の予算は代わりにサーバーが output_config.effort で制御する。
+    //
+    // `display: 'summarized'` はサーバー既定に頼らず明示的に指定する。Sonnet 4.6 は adaptive thinking の
+    // `display` の既定が `'summarized'` だが、Opus 4.7 以降とすべての 5.x ファミリー（Sonnet 5、Fable 5、
+    // Mythos 5 など）は既定を黙って `'omitted'` に変えた。エラーは出ず、thinking ブロックは `thinking` テキストが
+    // 空のままストリームで返るので、推論内容を表示する側からは出力前に長い沈黙があるように見える。
+    // 明示指定は 4.6 では何も変えず（既存の既定と同じ）、4.7 以降では adaptive thinking モデル全体で
+    // 挙動を揃えるために必要。
     if (this.modelSupportsAdaptiveThinking()) {
       return { type: 'adaptive', display: 'summarized' };
     }
@@ -1665,6 +1677,11 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // budget that matches the spirit of the effort label written into
     // output_config. xhigh/max only reach here on DeepSeek-anthropic backends
     // (real pre-4.6 Anthropic models clamp them away).
+    // 非 adaptive（4.6 より前）モデル向けの予算経路。resolveEffectiveEffort が既に段階をモデルの受け付ける
+    // 範囲に丸めているので、各段階を output_config に書く effort ラベルの趣旨に合う予算へ対応付ける。
+    // xhigh/max がここに来るのは DeepSeek の Anthropic 互換バックエンドの場合だけ（本物の 4.6 未満の
+    // Anthropic モデルでは丸められて消える）。
+    // 【補足】対応表: low=16,000 / medium（または未指定）=32,000 / high=64,000 / xhigh=96,000 / max=128,000 トークン。
     const budgetTokens =
       effectiveEffort === 'low'
         ? 16_000
@@ -1692,6 +1709,11 @@ export class AnthropicContentGenerator implements ContentGenerator {
     //   - the user didn't set an effort
     // and clamps the tier to what the current model supports. Just consume the
     // value here.
+    // resolveEffectiveEffort は次の場合に既に undefined を返している:
+    //   - リクエストごとの includeThoughts が false（副問い合わせ）
+    //   - 推論が無効または未設定
+    //   - ユーザーが effort を設定していない
+    // そして段階を現在のモデルが対応する範囲に丸めている。ここではその値を使うだけ。
     if (effectiveEffort === undefined) return undefined;
     return { effort: effectiveEffort };
   }
@@ -1710,6 +1732,18 @@ export class AnthropicContentGenerator implements ContentGenerator {
    *
    * Only emitted when `tools` is non-empty — Anthropic rejects requests
    * that carry `tool_choice` without a `tools` array.
+   *
+   * 日本語
+   * リクエストの Gemini 形式 `toolConfig.functionCallingConfig.mode` を Anthropic の `tool_choice` 値に変換する。
+   *
+   * 対応関係:
+   *   強制ツール使用を受け付けるモデルで mode 'ANY' → `{ type: 'any' }`
+   *   Opus 5.5 / Sonnet 5.5 / Fable 5.1 / Mythos 5.1 で mode 'ANY' →
+   *     `{ type: 'auto' }`（これらの ID は "any" と "tool" で 400 になる）
+   *   mode が 'NONE'・'AUTO'・未指定 → undefined（Anthropic には `tool_choice: { type: 'none' }` が無い。
+   *     ツール呼び出しを防ぎたい場合、呼び出し側は `tools` 自体を省略すべき）
+   *
+   * `tools` が空でない場合だけ出力する — Anthropic は `tools` 配列なしで `tool_choice` を含むリクエストを拒否する。
    */
   private resolveToolChoice(
     request: GenerateContentParameters,
@@ -1731,6 +1765,11 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * Opus 5, Sonnet 5, Fable 5 and Mythos 5 stay on the historical mapping.
    * Unknown ids do too. Reseller prefixes and dotted aliases parse through
    * `parseClaudeModelVersion`.
+   *
+   * 日本語
+   * `tool_choice` の type "any" と "tool" を拒否する ID の厳密な一覧。Haiku 5.5、Opus 5、Sonnet 5、Fable 5、
+   * Mythos 5 は従来の対応付けのまま。不明な ID も同様。再販業者の接頭辞やドット表記の別名も
+   * `parseClaudeModelVersion` を通して解析される。
    */
   private modelRejectsForcedToolChoice(): boolean {
     const parsed = parseClaudeModelVersion(
@@ -1748,6 +1787,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
   /**
    * Names declared tools permitted by the caller. Without an allowlist, every
    * declared tool is in scope.
+   *
+   * 日本語
+   * 宣言済みツールのうち、呼び出し側が許可したものの名前。許可リスト（allowedFunctionNames）が
+   * 無ければ、宣言されたすべてのツールが対象になる。
    */
   private schemaToolNames(
     request: GenerateContentParameters,
@@ -1763,6 +1806,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
     return declared.filter((name) => allowedSet.has(name));
   }
 
+  // 【補足】tool_choice を強制できないモデル向けに、「指定ツールのいずれかを呼んで結果を引数に入れよ」
+  // という指示文を最後のユーザーメッセージ末尾に追記する（最後が user でなければ新しい user メッセージを足す）。
+  // respond_in_schema だけの場合は、ツールを呼ばないなら生の JSON だけを返すようにも指示する。
+  // 注意: messages 配列をその場で書き換える（破壊的変更）。
   private appendSchemaToolInstruction(
     messages: Anthropic.MessageParam[],
     names: string[],
@@ -1788,6 +1835,7 @@ export class AnthropicContentGenerator implements ContentGenerator {
     last.content = [...last.content, { type: 'text', text }];
   }
 
+  // 【補足】ストリームをそのまま中継しつつ、途中で発生した例外だけを normalizeStreamError で正規化して投げ直す。
   private async *redactStreamErrors(
     stream: AsyncIterable<RawMessageStreamEvent>,
   ): AsyncGenerator<RawMessageStreamEvent> {
@@ -1800,6 +1848,8 @@ export class AnthropicContentGenerator implements ContentGenerator {
     }
   }
 
+  // 【補足】応答チャンクに意味のある中身（テキスト・思考・思考署名・関数呼び出し）があるかを判定する。
+  // 空ストリーム判定（processStreamWithEmptyFallback）で使う。
   private responseHasAssistantPayload(
     response: GenerateContentResponse,
   ): boolean {
@@ -1816,6 +1866,17 @@ export class AnthropicContentGenerator implements ContentGenerator {
     );
   }
 
+  // 【補足】Anthropic の SSE イベント列を GenAI 形式の応答チャンク列に変換する状態機械。
+  // 主なイベントと処理:
+  //   - message_start: メッセージ ID・モデル名・入力トークン数（キャッシュ読み書き含む）を記録
+  //   - content_block_start: ブロック（text / thinking / tool_use 等）の状態を index ごとに作成
+  //   - content_block_delta: テキスト・思考はその場で yield、ツール引数 JSON と署名は蓄積
+  //   - content_block_stop: tool_use なら蓄積した JSON を解析して functionCall チャンクを作る
+  //   - message_delta: 終了理由（stop_reason）と出力トークン数を記録
+  //   - message_stop: 最終チャンク（finishReason と usage 付き）を出す
+  // ツール呼び出しチャンクは deferredToolCalls に溜めて後でまとめて出し、引数の不正（空・JSON 不正・
+  // オブジェクトでない）は InvalidStreamError として上位のリトライ処理に知らせる。
+  // 上流ストリームの例外は capturedStream で一旦捕まえ、必要な後処理の後に判断する。
   private async *processStream(
     stream: AsyncIterable<RawMessageStreamEvent>,
     telemetryAttempt: GenAiAttemptHandle | undefined,
@@ -1861,6 +1922,8 @@ export class AnthropicContentGenerator implements ContentGenerator {
       });
     };
 
+    // 【補足】上流ストリームの例外をここでは投げずに記録だけしておき、ループ終了後に
+    // 「確定済みのツール呼び出しを先に放出してから投げる」かどうかを判断できるようにする。
     const capturedStream = (async function* () {
       try {
         yield* stream;
@@ -1900,6 +1963,8 @@ export class AnthropicContentGenerator implements ContentGenerator {
             cacheCreationTokensReported;
           break;
         }
+        // 【補足】tool_use ブロックの開始時点で、引数が届く前に「ツール呼び出し準備中」の印
+        // （setToolCallPreparations）を付けた空チャンクを出す。UI が早めに準備表示をするため【推測】。
         case 'content_block_start': {
           const index = event.index ?? 0;
           const type = String(event.content_block.type || 'text');
@@ -2036,6 +2101,11 @@ export class AnthropicContentGenerator implements ContentGenerator {
           blocks.delete(index);
           break;
         }
+        // 【補足】stop_reason が届いた時点でツール呼び出しの健全性を最終判定する:
+        //   - 引数のルートがオブジェクトでない → 例外
+        //   - 途中切れ（不正 JSON・未完了ブロック・tool_use 以外で終わった空引数）かつ max_tokens → 破棄して MAX_TOKENS のみ
+        //   - 途中切れでそれ以外の終了理由 → 例外（InvalidStreamError）
+        //   - 健全 → 保留していたツール呼び出しチャンクをここで放出
         case 'message_delta': {
           const stopReasonValue = event.delta.stop_reason;
           finishMessage ??=
@@ -2066,6 +2136,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
               // truncation, not an executable call. Emit only MAX_TOKENS so the
               // existing output-limit escalation/recovery path can retry with a
               // larger budget; the entire deferred tool-call batch is discarded.
+              // max_tokens の時点で引数バッファが 0 バイト・不正・閉じていない場合は、実行可能な呼び出しでは
+              // なく途中切れ（truncation）である。MAX_TOKENS だけを出して、既存の出力上限の引き上げ/回復経路が
+              // より大きな予算で再試行できるようにする。保留中のツール呼び出しはまとめて破棄する。
               deferredToolCalls.length = 0;
               hasEmptyToolCall = false;
               hasMalformedToolCall = false;
@@ -2092,6 +2165,8 @@ export class AnthropicContentGenerator implements ContentGenerator {
           // Some Anthropic-compatible providers may include additional usage fields
           // (e.g. `input_tokens`, `cache_read_input_tokens`) even though the official
           // Anthropic SDK types only expose `output_tokens` here.
+          // 一部の Anthropic 互換プロバイダーは、公式 SDK の型ではここに `output_tokens` しか無いにもかかわらず、
+          // 追加の usage フィールド（例 `input_tokens`、`cache_read_input_tokens`）を含めることがある。
           const usageUnknown = event.usage as unknown;
           const usageRecord =
             usageUnknown && typeof usageUnknown === 'object'
@@ -2208,6 +2283,20 @@ export class AnthropicContentGenerator implements ContentGenerator {
       // been delivered: a withheld batch never sets
       // `streamYieldedFunctionCall`, so the model would be asked to continue
       // an answer whose tool call it never saw.
+      //
+      // 日本語
+      // LlmChat の再送境界に合わせる: 既知の SSE 途中でのソケット切断と、プロバイダーがリクエスト ID 付きで
+      // 追跡したステータス無しの上流障害は、どちらもエラーを伝播させる前に、既に閉じた（確定した）バッチを放出する。
+      // ステータス無しの分岐がこのプロバイダーに届くのは、エラー本文中の ID を通じてのみ: SDK は
+      // ストリーム途中の失敗をヘッダー無しの `APIConnectionError` として作るので、OpenAI SDK が `x-request-id` を
+      // 刻むようには `request-id` レスポンスヘッダーが `request_id` に届かない。方針は OpenAI 経路と同じで、
+      // 発生源の集合がより狭い — SDK がレスポンスから ID を渡すのではなく、ゲートウェイがフレーム内で自前の ID を
+      // 中継する場合。
+      // 放出することで、2 つのプロバイダーの functionCall 切断時の扱いを揃える — 届けた呼び出しは LlmChat の
+      // 配信済みフラグ（`streamYieldedContentChunk`、`streamYieldedFunctionCall`）を立て、再送と継続を止め、
+      // エラー経路での永続化とスケジューラーの修復フローが引き継ぐ。逆に保留すると、回答テキストを届けた後の
+      // 回復手段が文章の続きからの再開しか残らない: 保留したバッチは `streamYieldedFunctionCall` を立てないので、
+      // モデルは自分が見ていないツール呼び出しを含む回答の続きを求められてしまう。
       if (
         (isRetryableStreamTransportError(upstreamErrorClassification) ||
           isRetryableStatuslessUpstreamError(upstreamErrorClassification)) &&
@@ -2251,6 +2340,12 @@ export class AnthropicContentGenerator implements ContentGenerator {
   // limits hit mid-proxy). When that happens we probe once with the same
   // request in non-streaming mode so the real provider error surfaces
   // instead of the generic "stream ended without a finish reason".
+  //
+  // 日本語
+  // 一部の Anthropic 互換ゲートウェイは、HTTP 200 で SSE ストリームを閉じるのに、アシスタントの内容も
+  // 終了理由も出さないことがある（例: プロキシの途中で課金・クォータ上限に達した場合）。その場合は同じ
+  // リクエストを非ストリーミングで 1 回だけ試し、汎用的な「終了理由なしでストリームが終わった」ではなく
+  // 本当のプロバイダーエラーが表面化するようにする。
   private async *processStreamWithEmptyFallback(
     stream: AsyncIterable<RawMessageStreamEvent>,
     fallbackRequest: MessageCreateParamsWithThinking,
@@ -2288,6 +2383,13 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // (e.g. a 402 credit-balance response). A child of the caller's signal
     // keeps the probe cancellable by the user while ignoring the drain abort,
     // and aborting it once the probe settles releases the SDK's abort listener.
+    //
+    // 日本語
+    // 確認用リクエストには、呼び出し元のシグナルから新しい短命な子を作る。リクエストごとのコントローラーを
+    // 再利用するのは誤り: 共有のストリームガードが元ストリームを読み切った時点（その `finally` の後始末）で
+    // 既に中断しており、中断済みのシグナルを渡すと SDK はプロバイダーの本当のエラー（例: 402 のクレジット残高
+    // 不足）ではなく見せかけの AbortError で即座に失敗する。呼び出し元のシグナルの子にすれば、ユーザーによる
+    // キャンセルは効きつつ読み切り時の中断は無視でき、確認が決着したら中断して SDK の abort リスナーも解放できる。
     const probeAc = createChildAbortController(abortSignal);
     try {
       runtimeDiagnostics.recordAnthropicWireRequest(fallbackRequest);
@@ -2308,6 +2410,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
     }
   }
 
+  // 【補足】1 つの Part（テキスト・思考・関数呼び出しなど）から GenAI 形式の応答チャンク
+  // （GenerateContentResponse、candidates[0] に role 'model' の content を持つ）を組み立てる。
+  // Anthropic の終了理由（end_turn / max_tokens / tool_use 等）は converter で GenAI の FinishReason に変換する。
   private buildLlmChunk(
     part?: {
       text?: string;

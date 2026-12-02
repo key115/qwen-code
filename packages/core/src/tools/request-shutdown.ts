@@ -22,6 +22,29 @@
  * The delivered mailbox entry is unchanged: `sendStructuredMessage` still
  * writes `type: 'shutdown_request'` with `from: LEADER_NAME`. Only the tool
  * surface moved; the wire format did not.
+ *
+ * 日本語
+ * request_shutdown ツール — チームメイト（teammate）に作業の終了（wind down）を依頼する。
+ *
+ * **登録の仕組みによって**リーダー専用になっている: `createToolRegistry` はサブエージェント
+ * コンテキスト用のレジストリ（`forSubAgent`）を構築するときにこのツールを登録しないため、
+ * チームメイトのツール一覧には存在せず、チームメイトはこのツールの呼び出しを生成することすらできない。
+ *
+ * 以前は `send_message` の `type: 'shutdown_request'` という判別子（discriminator）で表現していた。
+ * その形は「不正な状態を*表現可能*にしてしまう」ため廃止された。そのフィールドは全呼び出し元から
+ * 見えており、説明文（「制御フロー用の構造化メッセージ種別」）は、構造化レポートを書くチームメイトが
+ * 設定すべきものに読めてしまう。しかも設定したチームメイトのレポートは配送されずに拒否・破棄されていた。
+ * ツールを分離したことで、リーダー専用という性質が実行時エラーではなく構造的な保証になった（#9276 参照）。
+ *
+ * 配送されるメールボックス（mailbox）のエントリは変わっていない: `sendStructuredMessage` は今も
+ * `from: LEADER_NAME` 付きで `type: 'shutdown_request'` を書き込む。移動したのはツールの入口だけで、
+ * やり取りされるデータ形式（wire format）は変わっていない。
+ *
+ * 【補足】このファイルの役割: エージェントチーム機能（packages/core/src/agents/team/）で、リーダーが
+ * チームメイトに停止を依頼するためのツール。実処理は TeamManager.requestShutdown()
+ * （packages/core/src/agents/team/TeamManager.ts）が行う。packages/core/src/config/config.ts の
+ * createToolRegistry() 内で動的 import され、サブエージェント用レジストリでは登録されない。
+ * 通常のテキストメッセージ送信は send-message.ts（send_message ツール）が担当する。
  */
 
 import type { Config } from '../config/config.js';
@@ -41,7 +64,7 @@ import {
 } from './tools.js';
 
 export interface RequestShutdownParams {
-  /** Teammate name to wind down. Bare name, no `@`. */
+  /** Teammate name to wind down. Bare name, no `@`. （停止を依頼するチームメイト名。`@` を付けない素の名前） */
   to: string;
 }
 
@@ -65,11 +88,24 @@ class RequestShutdownInvocation extends BaseToolInvocation<
    * it still ends another agent's participation and releases its task
    * ownership. Keep the L4 default at 'ask' so AUTO routes through the
    * classifier rather than short-circuiting, matching `send_message`.
+   *
+   * 日本語
+   * シャットダウンは協調的（cooperative）で、チームメイトは `shutdown_rejected` と返して断ることもできる。
+   * それでも他エージェントの参加を終わらせ、そのタスク所有権を解放する操作である。そのため L4 の
+   * 既定値は 'ask' のままにし、AUTO モードでも即許可せず分類器（classifier）を経由させる
+   * （`send_message` と同じ扱い）。
+   * 【補足】'ask' はユーザー確認（または AUTO モードでは自動分類器の判定）が必要という意味の権限判定。
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
     return 'ask';
   }
 
+  // 【補足】実行時のガードを順に適用し、すべて通過したら TeamManager.requestShutdown() を呼ぶ:
+  // 1. プラン承認待ちのチームメイトなら拒否（承認前は副作用のあるツールを使わせない方針）
+  // 2. サブエージェント相当のコンテキストなら拒否（リーダーなりすまし防止）
+  // 3. アクティブなチームが無ければ拒否
+  // 4. 宛先 to が空なら拒否
+  // 失敗はすべて error 付き ToolResult で返し、例外は投げない。_signal（AbortSignal）は未使用。
   async execute(_signal: AbortSignal): Promise<ToolResult> {
     if (isPlanRequiredTeammateAwaitingApproval(this.config)) {
       const msg = getPlanRequiredTeammatePreApprovalMessage(
@@ -88,6 +124,17 @@ class RequestShutdownInvocation extends BaseToolInvocation<
     // Fail closed rather than impersonate the leader: `requestShutdown` writes
     // the mailbox entry as `from: LEADER_NAME` and arms shutdown_approved
     // tracking for the target.
+    //
+    // 日本語
+    // サブエージェントのレジストリに含まれないことが第一の保証だが、それは `forSubAgent` で*構築された*
+    // レジストリにしか効かない。親のレジストリをそのまま再利用するディスパッチ経路もある
+    // （`runSingleDispatch` のワークフロー高速経路はリーダー自身のレジストリをサブエージェントに渡す）ため、
+    // そのレジストリにはこのツールが含まれる。したがって実行時チェックは、チームメイトという身元だけでなく
+    // サブエージェント相当のあらゆるコンテキストを対象にしなければならない。
+    //
+    // リーダーになりすますよりは安全側に倒して失敗させる（fail closed）: `requestShutdown` は
+    // メールボックスのエントリを `from: LEADER_NAME` として書き込み、対象の shutdown_approved
+    // 追跡を開始してしまうからである。
     if (isSubagentLikeExecutionContext()) {
       const msg = 'Only the team leader can request shutdowns.';
       return { llmContent: msg, returnDisplay: msg, error: { message: msg } };
@@ -140,10 +187,10 @@ export class RequestShutdownTool extends BaseDeclarativeTool<
         required: ['to'],
         additionalProperties: false,
       },
-      true, // isOutputMarkdown
-      false, // canUpdateOutput
-      true, // shouldDefer — shutting a teammate down is infrequent
-      false, // alwaysLoad
+      true, // isOutputMarkdown （出力を Markdown として表示する）
+      false, // canUpdateOutput （実行中の出力更新はしない）
+      true, // shouldDefer — shutting a teammate down is infrequent （遅延ロード — チームメイトの停止は頻度が低いため、初期ツール一覧から外して tool_search 経由で発見させる）
+      false, // alwaysLoad （常時ロードしない）
       'shutdown teammate team stop wind down finish',
     );
   }
@@ -157,6 +204,11 @@ export class RequestShutdownTool extends BaseDeclarativeTool<
   /**
    * The recipient is the whole action — forward it so the classifier can see
    * which teammate is being wound down.
+   *
+   * 日本語
+   * 宛先こそがこの操作のすべてなので、分類器がどのチームメイトを停止させようとしているか
+   * 判断できるよう、宛先を渡す。
+   * 【補足】AUTO 権限モードの自動分類器に渡す入力を、判断に必要な項目だけに絞るためのフック。
    */
   override toAutoClassifierInput(
     params: RequestShutdownParams,

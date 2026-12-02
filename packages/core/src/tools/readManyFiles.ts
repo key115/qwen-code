@@ -25,18 +25,31 @@ import { hasVerifiableInode } from '../utils/file-identity.js';
 import { getFolderStructure } from '../utils/getFolderStructure.js';
 import { openNoFollow } from '../utils/no-follow-open.js';
 
+// 【補足】このファイルの役割:
+// - ユーザーがプロンプト内で `@path` と書いて添付したファイル/ディレクトリをまとめて読み込み、
+//   LLM に渡す Part（@google/genai の内容片）の配列を組み立てるユーティリティ（readManyFiles）。
+//   名前に反して LLM 用ツールではなく、ユーザー操作起点の読み取り専用である（下記 NOTE 参照）。
+// - 主な呼び出し元: packages/cli/src/ui/hooks/atCommandProcessor.ts（対話 UI の @ 解決）、
+//   packages/cli/src/acp-integration/session/Session.ts（ACP 連携のセッション）。
+// - 呼び出し側が検証済みのファイル同一性（dev/inode）を渡した場合、読み取り直前・直後に同一性を再確認し、
+//   シンボリックリンク差し替え等の競合（TOCTOU）で別ファイルがモデルのコンテキストに入るのを防ぐ。
+// - 読み取り結果は FileReadCache に記録され、@ 添付したファイルを続けて Edit/WriteFile できるようにする。
+
 /**
  * Options for reading multiple files.
+ * （複数ファイル読み込みのオプション）
  */
 export interface ReadManyFilesOptions {
   /**
    * An array of file or directory paths to read.
    * Paths are relative to the project root.
+   * （読み込むファイルまたはディレクトリのパスの配列。パスはプロジェクトルートからの相対パス）
    */
   paths: string[];
 
   /**
    * Optional AbortSignal for cancellation support.
+   * （キャンセルに対応するための任意の AbortSignal）
    */
   signal?: AbortSignal;
 
@@ -45,6 +58,11 @@ export interface ReadManyFilesOptions {
    * text-only model (instead of an "unsupported" note) so the bridge can
    * transcribe them. Set only by the interactive `@`-resolution path, not by
    * the agent `read_many_files` tool.
+   *
+   * 日本語
+   * true かつ vision bridge が有効なとき、テキスト専用モデル向けでも画像を（「未対応」の注記に
+   * 置き換えずに）インラインのまま保持し、bridge が文字起こしできるようにする。設定するのは対話的な
+   * `@` 解決経路だけで、エージェントの `read_many_files` ツールは設定しない。
    */
   preserveUnsupportedImageForBridge?: boolean;
 
@@ -52,16 +70,27 @@ export interface ReadManyFilesOptions {
    * File identities captured after caller-side workspace/ignore validation.
    * Matching paths are rechecked immediately before and after reading so a
    * replaced symlink or file is dropped instead of entering model context.
+   *
+   * 日本語
+   * 呼び出し側でワークスペース/無視設定の検証を済ませた後に取得したファイル同一性。一致するパスは
+   * 読み取りの直前と直後に再確認され、差し替えられたシンボリックリンクやファイルはモデルのコンテキストに
+   * 入らず破棄される。
+   * 【補足】このマップが渡された場合、マップに無いパスは読み込まれずスキップされる（許可リストとして働く）。
    */
   validatedPathIdentities?: ReadonlyMap<string, ReadManyFilesPathIdentity>;
 
   /**
    * User-facing labels for canonical paths. Callers that validate a realpath'd
    * target can keep the original @ reference in content delimiters.
+   *
+   * 日本語
+   * 正規化（canonical）パスに対するユーザー向けの表示名。realpath 解決後の対象を検証した呼び出し元は、
+   * 内容の区切り表示に元の @ 参照を残せる。
    */
   displayPaths?: ReadonlyMap<string, string>;
 }
 
+// 【補足】ファイルの同一性: デバイス番号（dev）と inode 番号（ino）の組。パス名ではなく実体を識別する。
 export interface ReadManyFilesPathIdentity {
   dev: number;
   ino: number;
@@ -69,13 +98,14 @@ export interface ReadManyFilesPathIdentity {
 
 /**
  * Information about a single file that was read.
+ * （読み込んだ 1 ファイル分の情報）
  */
 export interface FileReadInfo {
-  /** Absolute path to the file */
+  /** Absolute path to the file （ファイルの絶対パス） */
   filePath: string;
-  /** Content of the file (string for text, Part for images/PDFs) */
+  /** Content of the file (string for text, Part for images/PDFs) （ファイルの内容。テキストなら文字列、画像/PDF なら Part） */
   content: PartListUnion;
-  /** Whether this is a directory listing rather than file content */
+  /** Whether this is a directory listing rather than file content （ファイル内容ではなくディレクトリ一覧かどうか） */
   isDirectory: boolean;
   /**
    * Error message when the read failed (e.g. missing pdftotext,
@@ -83,33 +113,48 @@ export interface FileReadInfo {
    * holds the user-facing guidance string that was surfaced to the LLM,
    * and callers should render this entry as a failed read rather than a
    * successful one.
+   *
+   * 日本語
+   * 読み取りに失敗した場合のエラーメッセージ（例: pdftotext が無い、パスワード保護された PDF、
+   * ファイルが大きすぎる）。これがある場合、`content` には LLM に示したユーザー向けの案内文が入っており、
+   * 呼び出し元はこのエントリを成功ではなく失敗した読み取りとして表示すべきである。
    */
   error?: string;
 }
 
 /**
  * Result from reading multiple files.
+ * （複数ファイル読み込みの結果）
  */
 export interface ReadManyFilesResult {
   /**
    * Content parts ready for LLM consumption.
    * For text files, content is concatenated with separators.
    * For images/PDFs, includes inline data parts.
+   *
+   * 日本語
+   * LLM がそのまま消費できる内容パートの配列。テキストファイルは区切り付きで連結される。
+   * 画像/PDF はインラインデータのパートを含む。
    */
   contentParts: PartListUnion;
 
   /**
    * Individual file results with paths and content.
    * Used for recording each file read as a separate tool result.
+   *
+   * 日本語
+   * パスと内容を持つファイルごとの結果。各ファイルの読み取りを個別のツール結果として記録するのに使う。
    */
   files: FileReadInfo[];
 
   /**
    * Error message if an error occurred during file search.
+   * （ファイル探索中にエラーが起きた場合のエラーメッセージ）
    */
   error?: string;
 }
 
+// 【補足】LLM に渡す内容全体を囲む見出しと終端の区切り文字列。
 const DEFAULT_OUTPUT_HEADER = '\n--- Content from referenced files ---';
 const DEFAULT_OUTPUT_TERMINATOR = '\n--- End of content ---';
 
@@ -118,8 +163,13 @@ const DEFAULT_OUTPUT_TERMINATOR = '\n--- End of content ---';
  * read. Files larger than this are always rejected by the downstream
  * `processSingleFileContent` inline-data caps (100 MB for images, ≤ 10 MB
  * for other binary types), so copying them to a temp file is wasted I/O.
+ *
+ * 日本語
+ * 検証済み読み取りのためにスナップショットコピーするファイルサイズの上限。これより大きいファイルは
+ * 後段の `processSingleFileContent` のインラインデータ上限（画像は 100 MB、その他のバイナリは ≤ 10 MB）で
+ * 必ず拒否されるので、一時ファイルにコピーするのは I/O の無駄である。
  */
-const SNAPSHOT_MAX_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB
+const SNAPSHOT_MAX_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB （つまり 100 メガバイト）
 
 /**
  * Reads content from multiple files and directories specified by paths.
@@ -134,6 +184,30 @@ const SNAPSHOT_MAX_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB
  *
  * NOTE: This utility is invoked only by explicit user-triggered file reads.
  * Do not apply workspace filters or path restrictions here.
+ *
+ * 日本語
+ * パスで指定された複数のファイルとディレクトリから内容を読み込む。
+ *
+ * ディレクトリの場合はフォルダ構造を返す。
+ * テキストファイルの場合は区切り付きで 1 つの文字列に連結する。
+ * 画像や PDF ファイルの場合は base64 エンコードしたデータを返す。
+ *
+ * @param config - 実行時設定
+ * @param options - 読み込みのオプション（パス、フィルタ、シグナル）
+ * @returns 内容パートと処理済みファイルを含む結果
+ *
+ * 注意: このユーティリティはユーザーが明示的に起こしたファイル読み取りでのみ呼ばれる。
+ * ここでワークスペースのフィルタやパス制限を適用しないこと（呼び出し元で検証済みのため）。
+ *
+ * 【補足】処理の流れ（パスごと）:
+ *   1. パスを正規化（\ → /）してプロジェクトルート基準で絶対パス化
+ *   2. 検証済み同一性が渡されていれば: マップに無いパスはスキップ、inode=0 ならエラー、同一性不一致ならスキップ
+ *   3. ディレクトリ → フォルダ構造を出力（読み取り後に同一性を再確認）
+ *   4. ファイル → 種類に応じて次のいずれかで読み込む:
+ *      - 通常のファイルシステムのテキスト: no-follow で開いたハンドルから直接読む（readValidatedTextFileContent）
+ *      - それ以外（バイナリ等）: 一時ディレクトリへスナップショットコピーしてから読む（snapshotValidatedFile）
+ *      - 検証なし: そのまま読む
+ *   5. 全体を見出し/終端で囲む。何も無ければ「該当なし」メッセージを返す。
  */
 export async function readManyFiles(
   config: Config,
@@ -147,6 +221,7 @@ export async function readManyFiles(
     displayPaths,
   } = options;
 
+  // 【補足】同じファイルが複数回指定されても 1 回しか読まないための既読集合。
   const seenFiles = new Set<string>();
   const contentParts: Part[] = [];
   const files: FileReadInfo[] = [];
@@ -204,6 +279,9 @@ export async function readManyFiles(
         let shouldUseTextHandle = false;
         let shouldSnapshot = false;
         let validatedFileType: FileType | undefined;
+        // 【補足】読み方の選択: 標準ファイルシステムのテキストはハンドル直読み、それ以外はスナップショット
+        // （サイズ上限内のみ）。スナップショットが必要なのに作れなかった（同一性不一致など）ファイルはスキップする。
+        // validateAfterRead はスナップショットもハンドルも使わない場合に、読み取り後の同一性再確認を行う関数。
         if (validatedIdentity) {
           const standardFileSystem =
             config.getFileSystemService() instanceof StandardFileSystemService;
@@ -265,6 +343,7 @@ export async function readManyFiles(
       }
     }
   } catch (error) {
+    // 【補足】中断（キャンセル）は呼び出し元へ伝播させ、それ以外の予期しないエラーは結果オブジェクトに詰めて返す。
     if (signal?.aborted || isAbortError(error)) {
       throw error;
     }
@@ -300,6 +379,11 @@ async function readValidatedTextFileContent(
   // an lstat/open/fstat identity check instead of collapsing to a plain
   // open that follows symlinks (#8227); the validated-identity re-check
   // below remains the second layer.
+  // O_NOFOLLOW が存在しない環境（Windows）では、ヘルパーはシンボリックリンクを辿る通常の open に
+  // 落とすのではなく、lstat/open/fstat による同一性チェックで補う（#8227）。下の検証済み同一性の
+  // 再確認は第 2 の防御層として残る。
+  // 【補足】開いたハンドルの fstat で同一性を確かめ、同じハンドルから内容を読むので、確認と読み取りの間に
+  // パスが差し替えられても影響を受けない（TOCTOU 対策）。一致しなければ null（＝スキップ）。
   const source = await openNoFollow(filePath);
   try {
     const stats = await source.stat();
@@ -326,6 +410,8 @@ async function readValidatedTextFileContent(
   }
 }
 
+// 【補足】パスの realpath が自分自身と一致し（途中にシンボリックリンクが無い）、かつ stat の dev/ino が
+// 期待値と一致するかを確認する。例外時は false（安全側）。
 async function matchesValidatedPathIdentity(
   filePath: string,
   expected: ReadManyFilesPathIdentity,
@@ -358,6 +444,11 @@ function fileStatsMatchValidatedIdentity(
   return stats.isFile() && statsMatchValidatedIdentity(stats, expected);
 }
 
+// 【補足】検証済みファイルを no-follow で開き、同一性を確認したうえで、内容を一時ディレクトリ
+// （mkdtemp で作る qwen-validated-read-XXXX、権限 0o600、O_EXCL で新規作成のみ）へ 64KB ずつコピーする。
+// コピー中にファイルが縮んだ（bytesRead=0）・伸びた（末尾の 1 バイト読みで検出）場合は undefined を返す。
+// 成功時はコピー先パス・元の stats・後始末関数（cleanup: 一時ディレクトリ削除）を返す。
+// 失敗時は finally で一時ディレクトリを必ず削除する。
 async function snapshotValidatedFile(
   filePath: string,
   expected: ReadManyFilesPathIdentity,
@@ -378,6 +469,8 @@ async function snapshotValidatedFile(
     signal?.throwIfAborted();
     // See readValidatedTextFileContent: the helper keeps the no-follow
     // guarantee on platforms without O_NOFOLLOW (#8227).
+    // readValidatedTextFileContent を参照: このヘルパーは O_NOFOLLOW の無いプラットフォームでも
+    // シンボリックリンクを辿らない保証を保つ（#8227）。
     const source = await openNoFollow(filePath);
     try {
       const stats = await source.stat();
@@ -453,6 +546,7 @@ async function snapshotValidatedFile(
   }
 }
 
+// 【補足】ディレクトリの場合は中身を読まず、ファイル無視設定を反映したフォルダ構造（ツリー表示）を返す。
 async function readDirectory(
   config: Config,
   directoryPath: string,
@@ -500,6 +594,10 @@ function createFileReadErrorResult(
   };
 }
 
+// 【補足】1 ファイルを processSingleFileContent() で読み込み、`Content from <path>:` の見出しを付けた
+// Part 配列と FileReadInfo に変換する。largePdfBehavior: 'reference' は大きな PDF を全文展開せず参照扱いにする指定【推測】。
+// validatedStats が渡されれば（スナップショット経由など）キャッシュ記録用の stats を元ファイルのものに差し替える。
+// 予期しない例外は null（スキップ）にするが、中断は再 throw する。
 async function readFileContent(
   config: Config,
   filePath: string,
@@ -535,6 +633,9 @@ async function readFileContent(
     // silently skipping the file. This preserves actionable guidance
     // (e.g. "pdftotext is not installed, install poppler-utils...",
     // password-protected PDFs, file-too-large) across batch reads.
+    // processSingleFileContent が出したエラーは、黙ってファイルをスキップせずに表に出す。これにより
+    // まとめて読み込む場合でも、対処可能な案内（例: "pdftotext is not installed, install poppler-utils..."、
+    // パスワード保護された PDF、ファイルが大きすぎる）が保たれる。
     if (fileReadResult.error) {
       const errorText =
         typeof fileReadResult.llmContent === 'string'
@@ -556,6 +657,9 @@ async function readFileContent(
     // without a redundant read_file (issue #6289). Key by the canonical
     // (resolved) path — not the display alias — because Edit / WriteFile
     // looks up the cache by canonical path.
+    // 成功した読み取りをセッションの FileReadCache に記録し、`@` 添付したファイルへの後続の Edit / WriteFile が
+    // 冗長な read_file 無しで事前読み取り強制を通過できるようにする（issue #6289）。キーは表示用の別名ではなく
+    // 正規化（解決済み）パスにする。Edit / WriteFile は正規化パスでキャッシュを引くからである。
     recordAttachedFileRead(config, canonicalPath ?? filePath, fileReadResult);
 
     if (typeof fileReadResult.llmContent === 'string') {
@@ -589,6 +693,8 @@ async function readFileContent(
     // For binary files (images, PDFs), add prefix text before the media
     // part(s). A page-rendered PDF yields an array of image parts (plus an
     // optional truncation note), so flatten it after the prefix.
+    // バイナリファイル（画像、PDF）は、メディアパートの前に見出しテキストを付ける。ページ画像化された PDF は
+    // 画像パートの配列（と任意の切り詰め注記）になるので、見出しの後ろに平坦化して並べる。
     const mediaParts = fileReadResult.llmContent;
     const contentParts: Part[] = Array.isArray(mediaParts)
       ? [prefixText, ...(mediaParts as Part[])]
@@ -629,6 +735,22 @@ async function readFileContent(
  * Guards mirror `grepReadTracking.ts`: no-op when the cache is disabled or
  * unavailable, matching the other utility that records reads outside the
  * `read_file` tool.
+ *
+ * 日本語
+ * `@` 添付によるファイル読み取りをセッションの {@link FileReadCache} に記録し、同じファイルへの後続の
+ * Edit / WriteFile が、モデルに `read_file` で読み直させることなく事前読み取り強制を通過できるようにする
+ * （issue #6289）。これが無いと、`@` メンションは内容をコンテキストに読み込むのにキャッシュには触れないため、
+ * `checkPriorRead` は `unknown` と判定して `EDIT_REQUIRES_PRIOR_READ` で編集を拒否していた。
+ *
+ * `@` メンションは offset / limit / pages を明示しないが、`processSingleFileContent` は既定の上限として
+ * `config.getTruncateToolOutputLines()` を適用するので、大きな添付は切り詰められて `full` が `false` に
+ * なりうる — `read-file.ts` と同じ扱いにして、2 つの読み取り経路で Edit / WriteFile が変更してよいものの
+ * 判断を一致させる。バイナリのメディア（画像 / 音声 / ネイティブ PDF）は読み取り結果に `stats` が無いので
+ * ここではスキップされる。それらへの後続の Edit は、事前読み取り強制によって非テキストのデータとして
+ * 正しく拒否される。
+ *
+ * ガードは `grepReadTracking.ts` と同じ: キャッシュが無効または利用できない場合は何もしない。
+ * これは `read_file` ツール以外で読み取りを記録するもう 1 つのユーティリティと揃えたものである。
  */
 function recordAttachedFileRead(
   config: Config,

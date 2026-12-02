@@ -2406,6 +2406,11 @@ export function createResultsReadyHarnessCheckpoint(input: {
  * After a consumed Runtime continuation finishes without another tool
  * call, close the recovery window. Until this checkpoint exists, a
  * successor may re-read the original receipts and must not dispatch again.
+ *
+ * 日本語
+ * 消費済みのランタイム継続が、追加のツール呼び出しなしで終わった後に復旧ウィンドウを閉じる。
+ * このチェックポイントができるまでは、後継（successor）が元の受領結果（receipt）を読み直す
+ * ことはあっても、再送出（再実行）してはならない。
  */
 export function createTurnSettledHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -2454,7 +2459,7 @@ export function createTurnSettledHarnessCheckpoint(input: {
   };
 }
 
-/** An after-tool Hook ended the turn before its results reached a model. */
+/** An after-tool Hook ended the turn before its results reached a model. （ツール実行後の Hook が、結果をモデルに渡す前にターンを終了させた場合のチェックポイント） */
 export function createHookStoppedRuntimeHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
   readonly checkpointId: string;
@@ -2492,6 +2497,10 @@ export function createHookStoppedRuntimeHarnessCheckpoint(input: {
  * After the original Runtime receipts are present on the next model
  * request, mark those settled items consumed. Phase stays
  * `results_ready` so the same turn may still start the model.
+ *
+ * 日本語
+ * 元のランタイム受領結果が次のモデルリクエストに載った後、決着済み項目に consumed を付ける。
+ * phase は `results_ready` のままなので、同じターンでモデルを開始できる。
  */
 export function createConsumedRuntimeResultsHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -2547,6 +2556,10 @@ export function createConsumedRuntimeResultsHarnessCheckpoint(input: {
  * After a durable wait is resolved, the turn continues without a new model
  * start reservation. Phase is `model_output_committed` so the next model
  * request is allowed; the requested approval is cleared.
+ *
+ * 日本語
+ * 永続的な待ちが解消された後、ターンは新しいモデル開始の予約なしに続行する。phase を
+ * `model_output_committed` にして次のモデルリクエストを許可し、要求中だった承認はクリアする。
  */
 export function createModelOutputCommittedHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -2562,6 +2575,9 @@ export function createModelOutputCommittedHarnessCheckpoint(input: {
   // A carried group belongs only to the all-consumed advancement this
   // same module mints — an unconsumed one would be a checkpoint its own
   // assertPhaseShape refuses, durable-blocked at the next read.
+  // 日本語: 持ち越されたグループは、このモジュール自身が作る「全件消費済みへの前進」にだけ属する。
+  // 未消費のものを持ち越すと、自身の assertPhaseShape が拒否するチェックポイントになり、
+  // 次の読み出しで永続的にブロックされてしまう。
   const carried = input.previous.agentWait;
   if (carried !== null && carried.runs.some((run) => !run.consumed)) {
     throw new ManagedSessionRecordError(

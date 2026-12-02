@@ -3043,6 +3043,14 @@ export class GitWorktreeService {
    * top, not the service root: from a subdirectory `ls-files --others`
    * lists only that subtree, while the tracked half of the overlay
    * (stash show) is repository-wide — the two halves must cover one set.
+   *
+   * 日本語
+   * 生のリポジトリ相対の未追跡パス。`-z` は NUL 終端のレコードを出力する: これが無いと git は非 ASCII
+   * （core.quotepath）・引用符・改行を C 形式でクォートし、クォートされた文字列が copyFile にそのままの名前として
+   * 渡って黙って失われる。レコードは trim しない — 先頭/末尾の空白はファイル名として正当な文字。
+   * サービスのルートではなくリポジトリのトップで実行する: サブディレクトリからだと `ls-files --others` は
+   * そのサブツリーしか列挙しないが、オーバーレイの追跡側（stash show）はリポジトリ全体なので、
+   * 2 つの半分が同じ集合を覆う必要がある。
    */
   private async listUntrackedFiles(repoTop: string): Promise<string[]> {
     try {
@@ -3060,6 +3068,9 @@ export class GitWorktreeService {
       // git-excluded, but if the exclude rule is missing (an upgraded or
       // damaged checkout) they must not be carried as user content — a
       // marker copied into another checkout is daemon residue, not work.
+      // 多層防御: daemon 自身の管理ファイルは通常 git で除外されているが、除外ルールが無い場合
+      // （アップグレードされた/壊れたチェックアウト）でもユーザーの内容として持ち越してはならない —
+      // 別のチェックアウトにコピーされたマーカーは daemon の残骸であって作業ではない。
       return raw
         .split('\0')
         .filter(
@@ -3078,6 +3089,11 @@ export class GitWorktreeService {
    * dereferences them: a link to a file would materialize out-of-repo
    * content into the checkout (which a later `git add -A` could commit),
    * and a link to a directory would fail EISDIR and vanish.
+   *
+   * 日本語
+   * オーバーレイのエントリを 1 つコピーする。シンボリックリンクはリンクのまま保つ。`copyFile` はリンクを辿るので、
+   * ファイルへのリンクはリポジトリ外の内容をチェックアウト内に実体化してしまい（後の `git add -A` でコミットされうる）、
+   * ディレクトリへのリンクは EISDIR で失敗して消えてしまう。
    */
   private async copyOverlayEntry(src: string, dst: string): Promise<void> {
     const stat = await fs.lstat(src);
@@ -3098,6 +3114,14 @@ export class GitWorktreeService {
    * existing ancestor's realpath is checked BEFORE mkdir (which follows
    * symlink ancestors), and the parent is re-verified after. Shared by both
    * untracked-copy paths so neither can write outside the checkout.
+   *
+   * 日本語
+   * 書き込み先の封じ込め（containment）付きで、オーバーレイのエントリを 1 つターゲットのチェックアウトにコピーする。
+   * エントリを「新規作成した」ときだけ true を返す。次の場合は例外を投げずにスキップする: 書き込み先が既に存在する
+   * （既存ファイル — 例えば清浄性判定から見えない git-ignored な秘密情報 — は持ち越し後も残らなければならない）、
+   * または祖先のシンボリックリンクが書き込みをターゲットのチェックアウト外へ向ける（コミットされた `out -> <外部>` リンク）。
+   * 存在する最も深い祖先の realpath を mkdir（シンボリックリンクの祖先を辿る）の「前に」検査し、作成後に親を再検証する。
+   * 未追跡コピーの 2 つの経路で共有し、どちらもチェックアウト外へ書けないようにする。
    */
   private async copyOverlayEntryContained(
     srcTop: string,
@@ -3152,6 +3176,12 @@ export class GitWorktreeService {
    * escape the target checkout through an ancestor symlink is skipped.
    * Returns the paths actually CREATED so a caller can undo the overlay on
    * rollback without deleting files that were already there.
+   *
+   * 日本語
+   * このチェックアウトの未追跡ファイルを、同じリポジトリの別のチェックアウトの同じリポジトリ相対位置にコピーする
+   * （ターゲットはサブディレクトリを基点にしていてもよい）。ファイル単位で fail-open。既存の書き込み先は決して
+   * 上書きせず、祖先のシンボリックリンク経由でターゲット外へ出てしまうエントリはスキップする。
+   * 実際に「作成した」パスを返し、呼び出し側がロールバック時に元からあったファイルを消さずにオーバーレイを取り消せるようにする。
    */
   async carryUntrackedFilesTo(targetCwd: string): Promise<string[]> {
     const repoTop = await this.getRepoTopLevel().catch(() => null);
@@ -3174,6 +3204,8 @@ export class GitWorktreeService {
         // Only files this call CREATES are recorded for undo: the caller's
         // rollback removes the returned paths, and a pre-existing file must
         // survive the carry. Containment skips escaping ancestor symlinks.
+        // 取り消し用に記録するのはこの呼び出しが「作成した」ファイルだけ: 呼び出し側のロールバックは返されたパスを
+        // 削除するので、既存ファイルは持ち越し後も残らなければならない。封じ込めにより外へ出る祖先リンクはスキップされる。
         if (
           await this.copyOverlayEntryContained(
             repoTop,
@@ -3186,6 +3218,7 @@ export class GitWorktreeService {
         }
       } catch {
         // Fail-open: skip files that can't be copied.
+        // fail-open: コピーできないファイルはスキップする。
       }
     }
     return copied;
@@ -3202,6 +3235,14 @@ export class GitWorktreeService {
    * untracked work on top of committed state; the per-file copy stays
    * fail-open and contained (no pre-existing overwrite, no ancestor-symlink
    * escape).
+   *
+   * 日本語
+   * 取得したダーティな状態をワークツリーに重ねる: 追跡ファイルの変更を適用し、未追跡ファイルをコピーする。
+   * 追跡側の適用が衝突するか環境要因で失敗した場合は、ワークツリーをコミット済み状態に戻して
+   * WorktreeDirtyCarryConflictError を投げ、ユーザーの作業なしでセッションを移すのではなく作成を拒否させる。
+   * 未追跡側は独立していて追跡側の適用が失敗しても持ち越されるので、fail-open な呼び出し側（setupWorktrees）は
+   * コミット済み状態の上にユーザーの未追跡作業を載せてベースライン化できる。ファイル単位のコピーは fail-open かつ
+   * 封じ込め付き（既存ファイルを上書きしない、祖先シンボリックリンクで外へ出ない）。
    */
   private async applyDirtyState(
     worktreePath: string,
@@ -3231,6 +3272,11 @@ export class GitWorktreeService {
       // leaves a partially applied overlay) must restore committed state:
       // a fail-open caller baselines whatever is on disk, so a half-applied
       // tracked overlay must never survive into the baseline.
+      // 衝突した 3-way 適用はコンフリクトマーカーと未マージの index エントリを書く — simple-git の raw モードは
+      // 非 0 終了でも resolve しうるので、例外ではなく index の状態で検出する。どんな失敗（衝突でも、書き込めない
+      // パスが中途半端な適用を残すような環境要因でも）もコミット済み状態に戻さなければならない:
+      // fail-open な呼び出し側はディスク上にあるものをそのままベースライン化するので、中途半端な追跡オーバーレイを
+      // ベースラインに残してはならない。
       const unmerged = (
         await wtGit.raw(['ls-files', '-u']).catch(() => '')
       ).trim();
@@ -3239,6 +3285,9 @@ export class GitWorktreeService {
         // run (locked index, read-only git dir) the worktree keeps a
         // half-applied overlay, and the error must not claim it was restored
         // to committed state — a fail-open caller would baseline that tree.
+        // 復元自体の失敗を握りつぶさない: reset/clean が実行できない（index ロック、読み取り専用 git ディレクトリ）と
+        // ワークツリーには中途半端なオーバーレイが残るので、エラーは「コミット済み状態に戻した」と主張してはならない —
+        // fail-open な呼び出し側がそのツリーをベースライン化してしまう。
         let restoreError: unknown;
         try {
           await wtGit.raw(['reset', '--hard', 'HEAD']);
@@ -3279,6 +3328,10 @@ export class GitWorktreeService {
     // pre-existing-destination skip apply per file. Only paths actually
     // CREATED are returned, so the caller's carried-overlay record (and its
     // rollback exemption) never names a skipped entry.
+    // 未追跡側は追跡側の適用が失敗しても実行する: 上の reset/clean で追跡状態は戻っており、
+    // fail-open な呼び出し側のために持ち越した未追跡の作業をその上にコピーする。封じ込めと既存書き込み先の
+    // スキップはファイル単位で適用される。実際に「作成した」パスだけを返すので、呼び出し側の持ち越し記録
+    // （とそのロールバック免除）がスキップしたエントリを指すことはない。
     const realTargetTop = await fs
       .realpath(worktreePath)
       .catch(() => worktreePath);
@@ -3287,6 +3340,10 @@ export class GitWorktreeService {
     // the directory at the same path. Only on a clean tracked apply: a
     // conflict restored committed state, and a fail-open caller baselines
     // that committed state (the deletion is part of the conflicted overlay).
+    // 元でディレクトリに置き換えられた追跡ファイルは stash に乗れない。下の未追跡コピーが同じパスに
+    // ディレクトリを mkdir できるよう、ターゲットのファイルを削除する。追跡側の適用がきれいに済んだ場合だけ:
+    // 衝突時はコミット済み状態に戻っており、fail-open な呼び出し側はそのコミット済み状態をベースライン化する
+    // （この削除は衝突したオーバーレイの一部）。
     const removed = carryError
       ? []
       : await this.removeOverlayFilesContained(
@@ -3309,6 +3366,7 @@ export class GitWorktreeService {
         }
       } catch {
         // Non-fatal: skip files that can't be copied.
+        // 致命的ではない: コピーできないファイルはスキップする。
       }
     }
     if (carryError) throw carryError;
@@ -3321,6 +3379,11 @@ export class GitWorktreeService {
    * ancestor symlink escaping the checkout is left alone). Fail-open per
    * file; returns only the paths actually removed. Shared by the
    * create-direction carry and the handoff's file→directory removal.
+   *
+   * 日本語
+   * `targetTop` 配下の指定されたリポジトリ相対パスの通常ファイルを、チェックアウト内に限って削除する
+   * （既存のディレクトリ、シンボリックリンク、チェックアウト外へ出る祖先リンクは触らない）。ファイル単位で fail-open。
+   * 実際に削除したパスだけを返す。作成方向の持ち越しと、引き渡し（handoff）時のファイル→ディレクトリ削除で共有する。
    */
   private async removeOverlayFilesContained(
     targetTop: string,
@@ -3347,6 +3410,7 @@ export class GitWorktreeService {
       } catch {
         // Fail-open: a removal that cannot land leaves the file, and the
         // untracked copy skips the entry as it would without the removal.
+        // fail-open: 削除できなければファイルは残り、未追跡コピーは削除が無かった場合と同様にそのエントリをスキップする。
       }
     }
     return removed;
@@ -3361,6 +3425,14 @@ export class GitWorktreeService {
    * files THIS checkout deleted into directories and removes the matching
    * regular files from `targetCwd` (contained, file-only) before the
    * untracked carry. Returns the repo-relative paths actually removed.
+   *
+   * 日本語
+   * 作成方向のファイル→ディレクトリ持ち越しに対応する、引き渡し（handoff, to=local）側の処理。
+   * stash はパスがディレクトリになった追跡ファイルの削除を省くので、これが無いとローカルのチェックアウトは
+   * ファイルを保持したままになり、未追跡持ち越しの mkdir が ENOTDIR でスキップされる — ルートは 200 を返すのに
+   * エージェントの新しいファイルは取り残される。このチェックアウトがディレクトリに置き換えた追跡ファイルを取得し、
+   * 未追跡持ち越しの前に `targetCwd` から対応する通常ファイルを（封じ込め付き、ファイルのみ）削除する。
+   * 実際に削除したリポジトリ相対パスを返す。
    */
   async removeDeletedToDirectoryFiles(targetCwd: string): Promise<string[]> {
     const repoTop = await this.getRepoTopLevel().catch(() => null);
@@ -3377,6 +3449,9 @@ export class GitWorktreeService {
     // file was modified locally (its blob differs from the version this
     // checkout is deleting), removing it would silently drop local work —
     // refuse as a conflict instead (the plain-deletion path answers 409).
+    // stash はこの削除を運べないので、3-way 適用はそれを見ず衝突も検出できない。ここで同じルールを強制する:
+    // ターゲットのファイルがローカルで変更されている（その blob がこのチェックアウトが削除しようとしている版と違う）なら、
+    // 削除するとローカルの作業を黙って失うので、代わりに衝突として拒否する（通常の削除経路は 409 を返す）。
     const { simpleGit } = await loadSimpleGit();
     const targetGit = simpleGit(targetTop).env(gitEnv());
     for (const relPath of removedPaths) {
@@ -3395,6 +3470,10 @@ export class GitWorktreeService {
       // removedPaths, deleting local work with no comparison (R11-4). Only
       // an exact blob match proves the local file is the version being
       // deleted and is safe to remove.
+      // 検証できない形はすべて fail-closed: 解決できない HEAD:path（例: AD レコード）や、ハッシュできない
+      // ローカルファイル（モード 000）を削除に進ませてはならない — 以前はどちらのスキップもパスを removedPaths に
+      // 残し、比較なしでローカルの作業を削除していた。blob が完全に一致する場合だけ、ローカルファイルが削除対象の版で
+      // あり安全に削除できると証明される。
       if (
         srcBlob === null ||
         dstBlob === null ||
@@ -3416,6 +3495,12 @@ export class GitWorktreeService {
   /**
    * Sets up all worktrees for a session.
    * This is the main entry point for worktree creation.
+   *
+   * 日本語
+   * セッションのすべてのワークツリーをセットアップする。ワークツリー作成の主な入口。
+   * 【補足】主な呼び出し元: packages/core/src/agents/arena/ArenaManager.ts（複数モデルを並べて比較する Arena 機能）。
+   * 手順: 名前検証 → git 有無/リポジトリ確認 → config.json 保存 → ダーティ状態を 1 回だけ取得 →
+   * 各ワークツリー作成（1 つでも失敗したら全削除）→ 各ワークツリーにダーティ状態を重ねてベースラインコミット。
    */
   async setupWorktrees(
     config: WorktreeSetupConfig,
@@ -3429,6 +3514,7 @@ export class GitWorktreeService {
     };
 
     // Validate worktree names early (before touching git)
+    // （git に触れる前に）ワークツリー名を早期に検証する。無害化後に空になる名前や衝突する名前はエラー。
     const sanitizedNames = new Map<string, string>();
     for (const name of config.worktreeNames) {
       const sanitized = this.sanitizeName(name);
@@ -3454,6 +3540,7 @@ export class GitWorktreeService {
     }
 
     // Check git availability
+    // git が使えるか確認する
     const gitCheck = await this.checkGitAvailable();
     if (!gitCheck.available) {
       result.errors.push({ name: 'system', error: gitCheck.error! });
@@ -3461,6 +3548,7 @@ export class GitWorktreeService {
     }
 
     // Ensure source is a git repository
+    // 元が git リポジトリであることを確認する
     const isRepo = await this.isGitRepository();
     if (!isRepo) {
       result.errors.push({
@@ -3471,6 +3559,7 @@ export class GitWorktreeService {
     }
 
     // Create session directory
+    // セッションディレクトリを作成する
     const sessionDir = GitWorktreeService.getSessionDir(
       config.sessionId,
       this.customBaseDir,
@@ -3478,6 +3567,7 @@ export class GitWorktreeService {
     await fs.mkdir(sessionDir, { recursive: true });
 
     // Save session config for later reference
+    // 後で参照するためにセッション設定を保存する
     const configPath = path.join(sessionDir, 'config.json');
     const configFile: SessionConfigFile = {
       sessionId: config.sessionId,
@@ -3492,9 +3582,12 @@ export class GitWorktreeService {
     // Capture the current dirty state (tracked: staged + unstaged changes,
     // plus untracked files) once, without modifying the source working tree
     // or index, then overlay it onto each worktree below.
+    // 現在のダーティ状態（追跡: ステージ済み + 未ステージの変更、および未追跡ファイル）を、元の作業ツリーや
+    // index を変更せずに 1 回だけ取得し、下で各ワークツリーに重ねる。
     const dirtyState = await this.captureDirtyState();
 
     // Create worktrees for each entry
+    // 各エントリのワークツリーを作成する
     for (const name of config.worktreeNames) {
       const createResult = await this.createWorktree(
         config.sessionId,
@@ -3514,6 +3607,7 @@ export class GitWorktreeService {
     }
 
     // If any worktree failed, clean up all created resources and fail
+    // 1 つでも失敗したら、作成したリソースをすべて掃除して失敗を返す
     if (result.errors.length > 0) {
       try {
         await this.cleanupSession(config.sessionId);
@@ -3528,10 +3622,12 @@ export class GitWorktreeService {
     }
 
     // Success only if all worktrees were created
+    // すべてのワークツリーが作成できた場合だけ成功
     result.success = result.worktrees.length === config.worktreeNames.length;
 
     // Overlay the source repo's dirty state onto each worktree so agents
     // see the same files the user currently has on disk.
+    // 元リポジトリのダーティ状態を各ワークツリーに重ね、エージェントがユーザーの現在のディスク上と同じファイルを見られるようにする。
     if (result.success) {
       for (const worktree of result.worktrees) {
         // 1. Apply tracked dirty changes and copy untracked files. A
@@ -3540,6 +3636,10 @@ export class GitWorktreeService {
         // commit below must never stage conflict markers. If the restore
         // itself failed the tree may hold a half-applied overlay — refuse
         // to baseline it as pre-existing user state rather than commit it.
+        // 1. 追跡ファイルのダーティな変更を適用し、未追跡ファイルをコピーする。衝突した持ち越しはコミット済み状態に
+        // 戻して例外を投げる。ワークツリーはコミット済み状態で使える状態のままで、下のベースラインコミットが
+        // コンフリクトマーカーをステージしてはならない。復元自体が失敗した場合、ツリーには中途半端なオーバーレイが
+        // 残っている可能性があるので、既存のユーザー状態としてベースライン化（コミット）せず拒否する。
         try {
           await this.applyDirtyState(worktree.path, dirtyState);
         } catch (error) {
@@ -3548,6 +3648,8 @@ export class GitWorktreeService {
             // A half-applied overlay cannot be baselined as user state. Abort
             // the setup and reap the worktrees already created rather than
             // orphaning them by throwing past the cleanup (R11-4).
+            // 中途半端なオーバーレイはユーザー状態としてベースライン化できない。掃除を飛ばして例外を投げて
+            // 孤児にするのではなく、セットアップを中止し作成済みのワークツリーを回収する。
             await this.cleanupSession(config.sessionId).catch(() => undefined);
             throw error;
           }
@@ -3560,6 +3662,9 @@ export class GitWorktreeService {
         // 2. Create a baseline commit capturing the full starting state
         //    (committed + dirty + untracked). This allows us to later diff
         //    only the agent's changes, excluding the pre-existing dirty state.
+        // 2. 開始時の状態全体（コミット済み + ダーティ + 未追跡）を記録するベースラインコミットを作る。
+        //    これにより後で、元からあったダーティな状態を除いたエージェントの変更だけを diff できる。
+        //    【補足】--no-verify で pre-commit フックを実行しない（ユーザーのフックに邪魔されないため）。
         const { simpleGit } = await loadSimpleGit();
         const wtGit = simpleGit(worktree.path).env(gitEnv());
         try {
@@ -3570,6 +3675,7 @@ export class GitWorktreeService {
           });
         } catch {
           // Non-fatal: diff will fall back to merge-base if baseline is missing
+          // 致命的ではない: ベースラインが無ければ diff は merge-base にフォールバックする
         }
       }
     }
@@ -3579,6 +3685,7 @@ export class GitWorktreeService {
 
   /**
    * Lists all worktrees for a session.
+   * （セッションのすべてのワークツリーを一覧する。ディレクトリが無ければ空配列）
    */
   async listWorktrees(sessionId: string): Promise<WorktreeInfo[]> {
     const worktreesDir = GitWorktreeService.getWorktreesDir(
@@ -3595,6 +3702,7 @@ export class GitWorktreeService {
           const worktreePath = path.join(worktreesDir, entry.name);
 
           // Read the actual branch from the worktree
+          // ワークツリーから実際のブランチを読む
           let branchName = '';
           try {
             branchName = execSync('git rev-parse --abbrev-ref HEAD', {
@@ -3604,15 +3712,18 @@ export class GitWorktreeService {
             }).trim();
           } catch {
             // Fallback if git command fails
+            // git コマンドが失敗したら空文字のまま（フォールバック）
           }
 
           // Try to get stats for creation time
+          // 作成時刻のために stat の取得を試みる
           let createdAt = Date.now();
           try {
             const stats = await fs.stat(worktreePath);
             createdAt = stats.birthtimeMs;
           } catch {
             // Ignore stat errors
+            // stat のエラーは無視する
           }
 
           worktrees.push({
@@ -3637,6 +3748,9 @@ export class GitWorktreeService {
 
   /**
    * Removes a single worktree.
+   * （ワークツリーを 1 つ削除する）
+   * 【補足】まず `git worktree remove --force` を試み、失敗したら fs.rm でディレクトリを消して `worktree prune` で
+   * git 側の登録を掃除する。signal（AbortSignal: 中断シグナル）が中断されたら例外で抜ける。
    */
   async removeWorktree(
     worktreePath: string,
@@ -3654,16 +3768,20 @@ export class GitWorktreeService {
     }
 
     // Keep cancellation outside the catch that falls back to fs.rm.
+    // 中断は fs.rm にフォールバックする catch の外側で扱う（中断時に手動削除へ進まないため）。
     signal?.throwIfAborted();
     try {
       // Remove the worktree from git
+      // git からワークツリーを削除する
       await git.raw(['worktree', 'remove', worktreePath, '--force']);
       return { success: true };
     } catch (error) {
       // Try to remove the directory manually if git worktree remove fails
+      // git worktree remove が失敗したら手動でディレクトリ削除を試みる
       try {
         await fs.rm(worktreePath, { recursive: true, force: true });
         // Prune worktree references
+        // ワークツリーの参照を prune（掃除）する
         await git.raw(['worktree', 'prune']);
         return { success: true };
       } catch (_rmError) {
@@ -3677,6 +3795,7 @@ export class GitWorktreeService {
 
   /**
    * Cleans up all worktrees and branches for a session.
+   * （セッションのすべてのワークツリーとブランチを掃除する）
    */
   async cleanupSession(sessionId: string): Promise<{
     success: boolean;
@@ -3692,12 +3811,14 @@ export class GitWorktreeService {
     };
 
     // Collect actual branch names from worktrees before removing them
+    // 削除前に各ワークツリーの実際のブランチ名を集めておく
     const worktrees = await this.listWorktrees(sessionId);
     const worktreeBranches = new Set(
       worktrees.map((w) => w.branch).filter(Boolean),
     );
 
     // Remove all worktrees
+    // すべてのワークツリーを削除する
     for (const worktree of worktrees) {
       const removeResult = await this.removeWorktree(worktree.path);
       if (removeResult.success) {
@@ -3711,6 +3832,7 @@ export class GitWorktreeService {
     }
 
     // Remove session directory
+    // セッションディレクトリを削除する
     const sessionDir = GitWorktreeService.getSessionDir(
       sessionId,
       this.customBaseDir,
@@ -3724,6 +3846,7 @@ export class GitWorktreeService {
     }
 
     // Clean up branches that belonged to the worktrees
+    // ワークツリーに属していたブランチを掃除する
     try {
       const git = await this.getGit();
       for (const branchName of worktreeBranches) {
@@ -3732,11 +3855,13 @@ export class GitWorktreeService {
           result.removedBranches.push(branchName);
         } catch {
           // Branch might already be deleted, ignore
+          // ブランチは既に削除済みかもしれないので無視する
         }
       }
       await git.raw(['worktree', 'prune']);
     } catch {
       // Ignore branch deletion, loader, and prune errors
+      // ブランチ削除・ローダー・prune のエラーは無視する
     }
 
     return result;
@@ -3747,6 +3872,11 @@ export class GitWorktreeService {
    * Prefers the baseline commit (which includes the dirty state overlay)
    * so the diff only shows the agent's changes. Falls back to the base branch
    * when no baseline commit exists.
+   *
+   * 日本語
+   * ワークツリーとそのベースライン状態の diff を取得する。ベースラインコミット（ダーティ状態のオーバーレイを含む）を
+   * 優先し、diff がエージェントの変更だけを示すようにする。ベースラインコミットが無ければ基点ブランチにフォールバックする。
+   * 【補足】未追跡ファイルも含めるため、withStagedChanges() で一時的に全変更をステージしてから `diff --cached` を取る。
    */
   async getWorktreeDiff(
     worktreePath: string,
@@ -3773,6 +3903,12 @@ export class GitWorktreeService {
    * Diffs from the baseline commit (which already includes the user's
    * dirty state) so the patch only contains the agent's new changes.
    * Falls back to merge-base when no baseline commit exists.
+   *
+   * 日本語
+   * ワークツリーの生の変更を、ターゲットの作業ディレクトリに適用し戻す。
+   *
+   * ベースラインコミット（ユーザーのダーティ状態を既に含む）からの diff を取るので、パッチにはエージェントの
+   * 新しい変更だけが含まれる。ベースラインコミットが無ければ merge-base にフォールバックする。
    */
   async applyWorktreeChanges(
     worktreePath: string,
@@ -3786,11 +3922,13 @@ export class GitWorktreeService {
       const targetGit = simpleGit(target);
       // Prefer the baseline commit (created during worktree setup after
       // overlaying dirty state) so the patch excludes pre-existing edits.
+      // ベースラインコミット（ワークツリー準備時にダーティ状態を重ねた後に作成）を優先し、パッチが既存の編集を含まないようにする。
       let base = await this.resolveBaseline(worktreeGit);
       const hasBaseline = !!base;
 
       if (!base) {
         // Fallback: diff from merge-base
+        // フォールバック: merge-base からの diff
         const targetHead = (await targetGit.revparse(['HEAD'])).trim();
         base = (
           await worktreeGit.raw(['merge-base', 'HEAD', targetHead])
@@ -3818,6 +3956,10 @@ export class GitWorktreeService {
         // --3way is only needed for the merge-base fallback path where the
         // pre-image may not match the working tree; it falls back to index
         // blob lookup which would fail on baseline-relative patches.
+        // ベースラインを使う場合、ターゲットの作業ツリーはパッチの適用前の状態（pre-image）と既に一致している
+        // （どちらもダーティ状態を持つ）ので、素の apply で済む。--3way が必要なのは pre-image が作業ツリーと
+        // 一致しないかもしれない merge-base フォールバックの経路だけ。--3way は index の blob 参照に頼るため、
+        // ベースライン相対のパッチでは失敗してしまう。
         const applyArgs = hasBaseline
           ? ['apply', '--whitespace=nowarn', patchFile]
           : ['apply', '--3way', '--whitespace=nowarn', patchFile];
@@ -3837,6 +3979,7 @@ export class GitWorktreeService {
 
   /**
    * Lists all sessions stored in the worktree base directory.
+   * （ワークツリーのベースディレクトリに保存されたすべてのセッションを一覧する。作成日時の新しい順）
    */
   static async listSessions(customBaseDir?: string): Promise<
     Array<{
@@ -3871,6 +4014,7 @@ export class GitWorktreeService {
               worktreeCount = worktreeEntries.length;
             } catch {
               // Ignore if worktrees dir doesn't exist
+              // worktrees ディレクトリが無ければ無視する
             }
 
             sessions.push({
@@ -3881,6 +4025,7 @@ export class GitWorktreeService {
             });
           } catch {
             // Ignore sessions without valid config
+            // 有効な設定の無いセッションは無視する
           }
         }
       }
@@ -3894,6 +4039,8 @@ export class GitWorktreeService {
   /**
    * Finds the baseline commit in a worktree, if one exists.
    * Returns the commit SHA, or null if not found.
+   * （ワークツリー内のベースラインコミットを探す。見つかればコミット SHA、無ければ null。
+   * コミットメッセージ BASELINE_COMMIT_MESSAGE で `git log --grep` 検索する）
    */
   private async resolveBaseline(
     worktreeGit: SimpleGit,
@@ -3914,7 +4061,8 @@ export class GitWorktreeService {
     }
   }
 
-  /** Stages all changes, runs a callback, then resets the index. */
+  /** Stages all changes, runs a callback, then resets the index. （全変更をステージしてコールバックを実行し、その後 index をリセットする） */
+  // 【補足】<T> はジェネリクス（Java と同様）。fn の戻り値の型をそのまま返す。finally で必ず index を元に戻す。
   private async withStagedChanges<T>(
     git: SimpleGit,
     fn: () => Promise<T>,
@@ -3927,12 +4075,14 @@ export class GitWorktreeService {
         await git.raw(['reset']);
       } catch {
         // Best-effort: ignore reset failures
+        // ベストエフォート: reset の失敗は無視する
       }
     }
   }
 
   private sanitizeName(name: string): string {
     // Replace invalid characters with hyphens
+    // 不正な文字をハイフンに置き換える（小文字化 → 英数字とハイフン以外を - に → 連続 - を 1 つに → 先頭末尾の - を除去）
     return name
       .toLowerCase()
       .replace(/[^a-z0-9-]/g, '-')
@@ -3955,6 +4105,9 @@ export class GitWorktreeService {
   // `<projectRoot>/.qwen/worktrees/<slug>` rather than under the
   // session-scoped Arena baseDir.
   // ──────────────────────────────────────────────────────────────────────
+  // 日本語
+  // ユーザー向けワークツリー API（EnterWorktree / ExitWorktree ツールと AgentTool の `isolation: 'worktree'` が使う）。
+  // これらはセッション単位の Arena 用 baseDir ではなく、`<projectRoot>/.qwen/worktrees/<slug>` 配下にワークツリーを作る。
 
   /**
    * Returns true when `this.sourceRepoPath` is structurally inside a linked
@@ -3963,6 +4116,12 @@ export class GitWorktreeService {
    * value plus the presence of `<gitDir>/commondir` (which git writes
    * exclusively for linked worktrees), so paths containing newlines are never
    * mis-split. Returns false for the main checkout or non-git dirs.
+   *
+   * 日本語
+   * `this.sourceRepoPath` が構造的にリンクされた git ワークツリーの内部にあれば true を返す。どの `worktree.root` で
+   * 作られたか、チェックアウト内のどの深さにあるかは問わない。単一の `--absolute-git-dir` の値と、
+   * `<gitDir>/commondir` の存在（git はリンクされたワークツリーにだけこれを書く）を使うので、改行を含むパスでも
+   * 誤って分割されない。メインのチェックアウトや git 以外のディレクトリでは false。
    */
   async isLinkedWorktree(): Promise<boolean> {
     try {
@@ -3981,6 +4140,7 @@ export class GitWorktreeService {
   /**
    * Returns the directory holding all general-purpose worktrees for this
    * repo: `<projectRoot>/<worktree.root>` (default `<projectRoot>/.qwen/worktrees`).
+   * （このリポジトリの汎用ワークツリーをすべて格納するディレクトリを返す。既定は `<projectRoot>/.qwen/worktrees`）
    */
   getUserWorktreesDir(): string {
     return path.join(this.sourceRepoPath, ...this.userWorktreeRoot.segments);
@@ -3988,6 +4148,7 @@ export class GitWorktreeService {
 
   /**
    * Returns the absolute worktree path for a given slug.
+   * （指定スラッグのワークツリーの絶対パスを返す）
    */
   getUserWorktreePath(slug: string): string {
     return path.join(this.getUserWorktreesDir(), slug);
@@ -4003,6 +4164,14 @@ export class GitWorktreeService {
    * happens to be exact). Uses `randomBytes` for the suffix because
    * hex encoding of raw bytes is unbiased. ~16M combinations × 8 adj
    * × 8 noun ≈ 1B distinct slugs.
+   *
+   * 日本語
+   * 名前の無いワークツリー用に自動スラッグ `{形容詞}-{名詞}-{6桁16進}` を生成する。
+   *
+   * 単語リストの添字には `randomInt` を使う（棄却サンプリングにより構造的に一様 — `randomBytes[i] % len` は
+   * `len` が `2^8` を割り切らないと偏りが出るうえ、CodeQL の `js/biased-cryptographic-random` ルールは
+   * たまたま正確な場合でもそれを指摘する）。接尾辞には `randomBytes` を使う（生バイトの 16 進表現は偏らない）。
+   * 約 1600 万通り × 形容詞 8 × 名詞 8 ≈ 10 億通りのスラッグ。
    */
   static generateAutoSlug(): string {
     const ADJECTIVES = [
@@ -4035,6 +4204,17 @@ export class GitWorktreeService {
    *
    * Mirrors claude-code's `parsePRReference` (utils/worktree.ts:633) so
    * cross-CLI muscle memory transfers.
+   *
+   * 日本語
+   * 文字列から PR 参照を解析する。認識する形式:
+   *
+   * - `#123` — PR 番号の短縮形
+   * - `https://github.com/<owner>/<repo>/pull/123` — 完全な GitHub URL（任意のホスト、クエリ、フラグメント可）
+   *
+   * 一致すれば PR 番号を、そうでなければ `null` を返す。PR ワークツリーのスラッグは呼び出し側で `pr-<N>`、
+   * ブランチは `worktree-pr-<N>` として導出される（`createUserWorktree` 参照）。
+   *
+   * claude-code の `parsePRReference`（utils/worktree.ts:633）に合わせ、CLI 間で操作感が共通になるようにしている。
    */
   static parsePRReference(input: string): number | null {
     if (typeof input !== 'string') return null;
@@ -4046,6 +4226,11 @@ export class GitWorktreeService {
     // - optional sub-path after `/pull/<N>/` (`/files`, `/commits`,
     //   `/checks`, etc.) — users routinely copy URLs while browsing
     //   files on a PR, and the PR number is still unambiguous
+    // GitHub 形式の PR URL: https://<host>/owner/repo/pull/<N>
+    // - 任意のホスト（公開 github.com でもエンタープライズでも）
+    // - 末尾のスラッシュ、クエリ文字列、フラグメントは任意
+    // - `/pull/<N>/` の後のサブパス（`/files`, `/commits`, `/checks` 等）も任意 — ユーザーは PR のファイルを
+    //   見ながら URL をコピーすることが多く、その場合も PR 番号は一意に決まる
     const urlMatch = trimmed.match(
       /^https?:\/\/[^/]+\/[^/]+\/[^/]+\/pull\/(\d+)(?:\/[^?#]*)?(?:[?#].*)?$/i,
     );
@@ -4056,6 +4241,7 @@ export class GitWorktreeService {
 
     // `#N` shorthand. Reject leading zeros (`#0123`) to keep round-trips
     // unambiguous — `gh pr view 0123` errors out anyway.
+    // `#N` 短縮形。往復変換を曖昧にしないため先頭ゼロ（`#0123`）は拒否する — どのみち `gh pr view 0123` はエラーになる。
     const hashMatch = trimmed.match(/^#([1-9]\d*)$/);
     if (hashMatch?.[1]) {
       const n = parseInt(hashMatch[1], 10);
@@ -4099,6 +4285,29 @@ export class GitWorktreeService {
    *    and returns the OUTER repo's root — which would otherwise pass
    *    the common-dir check and let us "re-attach" to a non-worktree
    *    directory. Compare paths to reject this.
+   *
+   * 日本語
+   * `worktreePath` に登録されたワークツリーが「この」リポジトリ（`sourceRepoPath`）のメンバーであることを確認する。
+   * 成功時はブランチと HEAD コミットの SHA を、このリポジトリのワークツリーでなければ `null` を返す。
+   *
+   * Phase D-1 の再アタッチ経路で使う: `--worktree foo` が渡され、`<repoRoot>/.qwen/worktrees/foo` が既に
+   * ディスク上にある場合、chdir しても安全だと仮定する前に、それが本当に現在のリポジトリの Qwen 管理ワークツリー
+   * （誰かがそのパスに置いた単独の `git init` ではない）であることを検証する。同じ呼び出しで HEAD の SHA も返すことで、
+   * chdir 後に取り直すための 2 回目のサブプロセスを避ける。
+   *
+   * 実装 — 4 行を返す 1 回の `git rev-parse`:
+   * 1. `HEAD` → ワークツリーの HEAD コミット SHA（`--symbolic-full-name` は以降の ref にも効き続けるので、その「前」に置く）。
+   * 2. `--symbolic-full-name HEAD` → 完全なブランチ ref（`refs/heads/<name>`）を素の名前に正規化したもの。
+   *    `--abbrev-ref` を使わないのは、同名のタグがあると短縮名が曖昧（`heads/<name>`）になり、サイドカーの素の記録と
+   *    決して一致しないため。detached HEAD ではここが `HEAD` になり、空文字のブランチという慣例で報告して
+   *    呼び出し側が再アタッチできるようにする。
+   * 3. `--git-common-dir` → 共通の `.git` ディレクトリ。このリポジトリの本物のリンクされたワークツリーなら
+   *    `<sourceRepoPath>/.git`、兄弟の `git init` なら `<worktreePath>/.git` に解決される。後者を拒否するため
+   *    このリポジトリ自身の common-dir と比較する。
+   * 4. `--show-toplevel` → git が考えるワークツリーのトップ。本物のリンクされたワークツリーなら `worktreePath` と等しい。
+   *    メインリポジトリ「配下」にある普通のディレクトリ（例: `mkdir <repo>/.qwen/worktrees/foo`）では git が外側の `.git`
+   *    まで遡って「外側」のリポジトリのルートを返す — これは common-dir 検査を通過してしまい、ワークツリーでない
+   *    ディレクトリに「再アタッチ」させてしまう。パスを比較してこれを拒否する。
    */
   async getRegisteredWorktreeBranch(
     worktreePath: string,
@@ -4111,6 +4320,9 @@ export class GitWorktreeService {
       // the toplevel comparison below — otherwise a real worktree
       // under /var/folders compares unequal to git's `/private/var/…`
       // answer and we'd reject every legitimate re-attach on macOS.
+      // 下のトップレベル比較の前に macOS の /var → /private/var を正規化するため `realpath` する —
+      // そうしないと /var/folders 配下の本物のワークツリーが git の `/private/var/…` という答えと一致せず、
+      // macOS では正当な再アタッチをすべて拒否してしまう。
       resolvedWorktreePath = await fs.realpath(worktreePath);
     } catch {
       return null;
@@ -4120,6 +4332,9 @@ export class GitWorktreeService {
     // the source-repo client, the candidate's HEAD-SHA + branch + common-dir +
     // toplevel come from a fresh simple-git rooted at `worktreePath`
     // via a single combined rev-parse.
+    // 2 つのプローブを並行実行する: このリポジトリの common-dir は元リポジトリのクライアントから、
+    // 候補の HEAD SHA + ブランチ + common-dir + トップレベルは `worktreePath` を基点にした新しい simple-git から、
+    // 1 回のまとめた rev-parse で取得する。
     let ourCommonDir: string;
     let headCommit: string;
     let branch: string;
@@ -4166,6 +4381,8 @@ export class GitWorktreeService {
       // Plain directory under the main repo — git walked up and
       // returned the outer repo's toplevel. Refuse to treat as a
       // worktree.
+      // メインリポジトリ配下の普通のディレクトリ — git が上に遡って外側のリポジトリのトップを返した。
+      // ワークツリーとして扱うことを拒否する。
       debugLogger.debug(
         `getRegisteredWorktreeBranch: ${worktreePath} is not a registered worktree (toplevel=${probeToplevel}, expected ${resolvedWorktreePath})`,
       );
@@ -4174,10 +4391,14 @@ export class GitWorktreeService {
     if (!branch) return null;
     // A detached worktree is registered but has no branch ref; report it
     // with the empty-string branch convention so callers can re-attach.
+    // detached なワークツリーは登録されているがブランチ ref を持たない。空文字のブランチという慣例で報告し、
+    // 呼び出し側が再アタッチできるようにする。
     if (branch === 'HEAD') return { branch: '', headCommit };
     // The probe reports the full ref (`refs/heads/<name>`); drop the fixed
     // namespace so the bare name matches the sidecar record even when a
     // same-named tag would make `--abbrev-ref` qualify it as `heads/<name>`.
+    // プローブは完全な ref（`refs/heads/<name>`）を報告するので、固定の名前空間を外し、同名タグのせいで
+    // `--abbrev-ref` が `heads/<name>` と修飾する場合でも、素の名前がサイドカーの記録と一致するようにする。
     return { branch: bareBranchName(branch), headCommit };
   }
 
@@ -4214,6 +4435,30 @@ export class GitWorktreeService {
    * Fail-closed: any git or I/O error returns false, so a caller that gates
    * isolation on this check rejects an unverifiable path rather than
    * silently pinning a sub-agent to a possibly-main tree.
+   *
+   * 日本語
+   * `worktreePath` がこのリポジトリに「登録された」リンク済みワークツリーである — すなわち git 自身の登録エントリが
+   * ちょうどこのパスを指している — かつリポジトリの主作業ツリーではない場合に true を返す。
+   *
+   * どちらか一方では不十分なので、相補的な 2 つの検査を行う:
+   *
+   * 1. **登録（Registry）**（リポジトリ側）: どこかの `<commonDir>/worktrees/<name>/gitdir` がこのパスを指していること。
+   *    ここで読むものはすべてリポジトリ側に属するので、候補が偽造することはできない — `<target>/.git` とそれが指す
+   *    git ディレクトリ（独自の `commondir`/`gitdir` 付き）をでっち上げても候補側のファイルを操作できるだけで、
+   *    それらは参照されない。これにより、`worktrees/<name>` エントリを持たない主作業ツリー、他リポジトリの
+   *    ワークツリー、本物のワークツリーから `.git` ファイルを「コピー」したディレクトリ（エントリは元を指し、コピーは指さない）も拒否される。
+   * 2. **生存性（Liveness）**（パスの内部）: パス自身の `--git-dir` がその同じエントリであること。登録レコードは
+   *    ディレクトリを `rm -rf` しても残る（git は `prunable` と印を付け、gc.worktreePruneExpire（既定 3 か月）の間保持する）。
+   *    その後パスが普通のディレクトリとして再作成されると、git はそれを MAIN チェックアウトに解決する。
+   *    登録は「このパスは登録されているか？」に答え、プローブだけが「今ワークツリーか？」に答える。
+   *
+   * 「`.git` がファイルならワークツリー」という経験則はここでは誤作動する（`git clone --separate-git-dir` や
+   * サブモジュールではメインツリーも `.git` ファイルを持つ）。また登録を直接読むことで `git worktree list` の解析を避ける。
+   * その porcelain 形式は改行区切りで、改行を含むワークツリーパスによって注入されうる — `-z` を使えば防げるが
+   * Git >= 2.36 が必要で古い git が動かなくなる。
+   *
+   * fail-closed: git や I/O のエラーはすべて false を返すので、この検査で隔離を判定する呼び出し側は、検証できない
+   * パスを拒否し、サブエージェントを主ツリーかもしれない場所に黙って固定することはない。
    */
   async isRegisteredLinkedWorktree(worktreePath: string): Promise<boolean> {
     const realpathOr = async (p: string): Promise<string> => {
@@ -4232,6 +4477,11 @@ export class GitWorktreeService {
       // a candidate directory cannot forge an entry: fabricating `<target>/.git`
       // (and the git dir it names, with its own `commondir`/`gitdir`) only
       // controls candidate-side files, which are never consulted.
+      // ── 登録側。「この」リポジトリから読む ──
+      // `<commonDir>/worktrees/<name>/gitdir` は、そのエントリが属するワークツリーのパスを記録している。
+      // ここで読むものはすべてリポジトリ側にあるので、候補ディレクトリはエントリを偽造できない:
+      // `<target>/.git`（とそれが指す、独自の `commondir`/`gitdir` を持つ git ディレクトリ）をでっち上げても
+      // 候補側のファイルを操作できるだけで、それらは参照されない。
       const ourCommonDir = path.resolve(
         this.sourceRepoPath,
         (
@@ -4243,7 +4493,7 @@ export class GitWorktreeService {
       try {
         entryNames = await fs.readdir(worktreesDir);
       } catch {
-        return false; // the repository has no linked worktrees at all
+        return false; // the repository has no linked worktrees at all （リポジトリにリンクされたワークツリーが 1 つも無い）
       }
 
       let entryGitDir: string | null = null;
@@ -4255,9 +4505,10 @@ export class GitWorktreeService {
             await fs.readFile(path.join(entry, 'gitdir'), 'utf8')
           ).trim();
         } catch {
-          continue; // incomplete entry — ignore
+          continue; // incomplete entry — ignore （不完全なエントリ — 無視）
         }
         // `gitdir` holds `<registeredPath>/.git`.
+        // `gitdir` には `<登録パス>/.git` が書かれている。
         if ((await realpathOr(path.dirname(pointer))) === target) {
           entryGitDir = entry;
           break;
@@ -4265,6 +4516,7 @@ export class GitWorktreeService {
       }
       // No entry names this path. This also rejects the primary working tree,
       // which never has a `worktrees/<name>` entry of its own.
+      // このパスを指すエントリが無い。自分の `worktrees/<name>` エントリを決して持たない主作業ツリーもここで拒否される。
       if (!entryGitDir) return false;
 
       // ── Liveness probe, inside the path ───────────────────────────────
@@ -4274,6 +4526,11 @@ export class GitWorktreeService {
       // resolves it into the MAIN checkout, so its `--git-dir` will not be this
       // entry. The registry answers "is this path registered?"; only a probe
       // inside the path answers "is it a worktree right now?".
+      // ── 生存性プローブ。パスの内部で行う ──
+      // 登録レコードはディレクトリを `rm -rf` しても残る（git は `prunable` と印を付け、gc.worktreePruneExpire、
+      // 既定 3 か月の間保持する）。後でパスが普通のディレクトリとして再作成されると git はそれを MAIN チェックアウトに
+      // 解決するので、その `--git-dir` はこのエントリにならない。登録は「このパスは登録されているか？」に答え、
+      // パス内部のプローブだけが「今ワークツリーか？」に答える。
       const { simpleGit } = await loadSimpleGit();
       const rawGitDir = (
         await simpleGit(target).raw(['rev-parse', '--git-dir'])
@@ -4309,6 +4566,24 @@ export class GitWorktreeService {
    * - missing `origin` → tell them the remote is required + how to fix
    * - timeout → mention the configured timeout so they can blame the network
    * - generic failure → "PR may not exist or origin is unreachable"
+   *
+   * 日本語
+   * `origin` リモートから GitHub の PR ref `refs/pull/<N>/head` を fetch し、続く
+   * `createUserWorktree(..., 'FETCH_HEAD')` 呼び出しが PR の先端から分岐できるようにする（Phase D-3）。
+   * 成功時は `{ success: true }`、失敗時はユーザー向けの理由付きで `{ success: false, error }` を返す。
+   *
+   * 実装メモ:
+   *
+   * - `git fetch origin pull/<N>/head` を使う（`gh` CLI に依存しない）。
+   * - 既定で 30 秒の強制タイムアウト（テスト用に上書き可能）。設定の誤った社内プロキシで git プロセスが固まると、
+   *   起動処理全体が止まってしまうため。
+   * - ローカルブランチは作らない — ref には `FETCH_HEAD` 経由でのみアクセスできる。続く
+   *   `git worktree add -b <branch> <wt> FETCH_HEAD` がそこからワークツリーのブランチを実体化する。
+   *
+   * `--worktree=#<N>` が失敗したときのユーザーの第一印象になるため、エラーメッセージの分類は親切にしている:
+   * - `origin` が無い → リモートが必要なことと直し方を伝える
+   * - タイムアウト → 設定されたタイムアウト値を示し、ネットワーク起因と判断できるようにする
+   * - 一般的な失敗 → 「PR が存在しないか origin に到達できない」
    */
   async fetchPullRequestRef(
     prNumber: number,
@@ -4321,6 +4596,7 @@ export class GitWorktreeService {
     ) {
       // Out-of-range PR numbers can't sensibly hit GitHub. Reject locally
       // rather than firing a doomed network call.
+      // 範囲外の PR 番号が GitHub で意味を持つことはない。失敗が確実なネットワーク呼び出しをせず、ローカルで拒否する。
       return {
         success: false,
         error: `Invalid PR number: ${prNumber}.`,
@@ -4343,10 +4619,19 @@ export class GitWorktreeService {
     //    tells git definitively that every subsequent argv element
     //    is positional — defense-in-depth against a future
     //    regression that loosens the entry guard.
+    // refspec の argv 要素に対する 2 層の防御:
+    //
+    // 1. 呼び出し箇所での数字のみの正規表現検証 — CodeQL の `js/second-order-command-line-injection` ルールは
+    //    `/^[1-9][0-9]*$/.test(x)` を字句的なサニタイザとして認識し、`prNumber` が `--upload-pack=…` のような
+    //    フラグに見えないことを証明する。上の入口ガードで実行時には既に保証されているが、CodeQL の手続き間テイント追跡は
+    //    そのガードを見通せない。この正規表現検査こそがそのサニタイザライブラリが認識するパターン。
+    // 2. git 実行時のマーカーとしての `--end-of-options`。第 1 層でフラグ形の refspec はありえないが、このマーカーは
+    //    以降のすべての argv 要素が位置引数であることを git に確定的に伝える — 将来入口ガードが緩められた場合への多層防御。
     const prNumberStr = String(prNumber);
     if (!/^[1-9][0-9]*$/.test(prNumberStr)) {
       // Unreachable given the entry guard; here to make the
       // lexical sanitizer visible to static analyzers.
+      // 入口ガードがあるので到達不能。字句的なサニタイザを静的解析ツールに見えるようにするためにある。
       return {
         success: false,
         error: `Invalid PR number: ${prNumber}.`,
@@ -4360,6 +4645,10 @@ export class GitWorktreeService {
       // through to the generic "PR may not exist" branch even for
       // well-known cases like missing-origin. The git binary itself is
       // unaffected by LANG/LC_ALL beyond message strings.
+      // 下のエラー分類の正規表現が一致するよう、git の stderr を英語に強制する。これが無いと英語以外のロケールの
+      // ユーザーは、origin が無いといった既知のケースでも汎用の「PR が存在しないかも」分岐に落ちてしまう。
+      // git 本体の動作はメッセージ文字列以外 LANG/LC_ALL の影響を受けない。
+      // 【補足】実際のロケール指定は gitRemoteEnv()（utils/git-branches.ts）側で行っている【推測】。
       await execFileAsync(
         'git',
         ['fetch', '--end-of-options', 'origin', refspec],
@@ -4373,6 +4662,7 @@ export class GitWorktreeService {
     } catch (error) {
       // execFile reports timeouts via `signal: 'SIGTERM'` on the
       // error object; the stderr text gives us the underlying git error.
+      // execFile はタイムアウトをエラーオブジェクトの `signal: 'SIGTERM'` で報告する。stderr のテキストから元の git エラーが分かる。
       const err = error as NodeJS.ErrnoException & {
         stderr?: string | Buffer;
         signal?: string;
@@ -4419,6 +4709,7 @@ export class GitWorktreeService {
       }
       // Generic fallback. Include the stderr first line so an operator
       // running with --debug can correlate, but keep it terse.
+      // 汎用のフォールバック。--debug で実行している運用者が照合できるよう stderr の先頭行を含めるが、簡潔に保つ。
       const firstLine = stderr.split('\n').find((l) => l.trim().length > 0);
       const detail = firstLine ? ` (${firstLine.trim()})` : '';
       debugLogger.warn(
@@ -4444,6 +4735,18 @@ export class GitWorktreeService {
    *   {@link AGENT_WORKTREE_SLUG_PATTERN}, so a user-named
    *   `agent-1234567` would be silently deleted after 30 days along
    *   with any work it contained.
+   *
+   * 日本語
+   * ワークツリーのスラッグを検証する。成功時は null、失敗時はエラーメッセージを返す。
+   *
+   * ルール（claude-code の `validateWorktreeSlug` に準拠）:
+   * - 空でなく 64 文字以下
+   * - `[a-zA-Z0-9._-]` の文字のみ。パス区切りは不可
+   * - `..` や先頭/末尾のドットは不可（worktrees ディレクトリの外に解決されてしまう）
+   * - `agent-` で始めてはならない: この接頭辞は `AgentTool isolation:'worktree'` が作る一時ワークツリー用に予約されている。
+   *   起動時の掃除は {@link AGENT_WORKTREE_SLUG_PATTERN} に一致するものを自動削除するので、ユーザーが付けた
+   *   `agent-1234567` は 30 日後に中の作業ごと黙って削除されてしまう。
+   * 【補足】`pr-<数字>` の形も PR 由来のワークツリー用に予約されており、allowPrBackedShape が true のときだけ許可される。
    */
   static validateUserWorktreeSlug(
     slug: string,
@@ -4468,6 +4771,8 @@ export class GitWorktreeService {
       // `--worktree=#<N>` launches own this shape; a user-chosen slug with
       // it would bind the session to PR N (and take the sweep's state
       // stamps) although the session never touched that PR.
+      // この形は `--worktree=#<N>` の起動が所有する。ユーザーがこの形のスラッグを選ぶと、セッションがその PR に
+      // 一度も触れていないのに PR N に紐付けられ（掃除処理の状態スタンプも引き継いで）しまう。
       return (
         'Worktree name must not look like "pr-<number>": that shape is ' +
         'reserved for PR-backed worktrees.'
@@ -4481,6 +4786,10 @@ export class GitWorktreeService {
       // canonical pattern (e.g. `agent-feature`, `agent-1234567890`):
       // those would either get swept after 30 days or never (if not
       // matching the regex), confusing the user either way.
+      // `generateAgentWorktreeSlug` が生成する正確な `agent-<7桁16進>` スラッグは許可する — それらは掃除処理が
+      // 前提とする正当な一時ワークツリーの形。拒否するのは、同じ接頭辞を持つが正規パターンに一致しないユーザー選択の名前
+      // （例: `agent-feature`, `agent-1234567890`）だけ: それらは 30 日後に掃除されるか、（正規表現に一致しなければ）
+      // 決して掃除されないかのどちらかで、いずれにしてもユーザーを混乱させる。
       if (!AGENT_WORKTREE_SLUG_PATTERN.test(slug)) {
         return (
           `Worktree name must not start with "${AGENT_WORKTREE_PREFIX}-": that prefix ` +
@@ -4502,21 +4811,38 @@ export class GitWorktreeService {
    * teammate's push), the call fails with a clear error rather than
    * silently resetting the branch. The previous `-B` form would have
    * dropped any commits unique to that branch — see review #4073.
+   *
+   * 日本語
+   * `<projectRoot>/.qwen/worktrees/<slug>` に、ブランチ `worktree-<slug>` で汎用ワークツリーを作成する。
+   * `EnterWorktreeTool` と `AgentTool isolation:'worktree'` が使う。
+   *
+   * 既存のブランチは上書きしない: `worktree-<slug>` が既に存在する場合（手動の `git checkout -b worktree-foo` や
+   * チームメイトの push など）、ブランチを黙ってリセットせず、明確なエラーで失敗する。以前の `-B` 形式では
+   * そのブランチ固有のコミットが失われていた — レビュー #4073 参照。
+   *
+   * 【補足】大まかな流れ: スラッグ検証 → 既存パス/ブランチの確認 → `git worktree add` → exclude ルール・hooks 設定・
+   * シンボリックリンク作成 → （carryDirtyState なら）元チェックアウトのダーティ状態を持ち越し。
+   * 途中で失敗した場合は、この呼び出しで作ったものだけを巻き戻す（gitAddStarted などのフラグで追跡）。
    */
   async createUserWorktree(
     slug: string,
     baseBranch?: string,
     options?: {
       symlinkDirectories?: readonly string[];
-      /** Cancel before starting Git creation. Once started, finish setup. */
+      /** Cancel before starting Git creation. Once started, finish setup. （Git での作成開始前なら中断する。開始後はセットアップを最後まで行う） */
       signal?: AbortSignal;
-      /** The caller owns the pr-<N> shape (PR-backed startup). */
+      /** The caller owns the pr-<N> shape (PR-backed startup). （呼び出し側が pr-<N> の形を所有する（PR 由来の起動）） */
       prBacked?: boolean;
       /**
        * Apply the source checkout's uncommitted changes (tracked staged +
        * unstaged, and untracked files) to the new worktree, so a session
        * starts from the same files the user has on disk. Fail-open per
        * step; no baseline commit is created.
+       *
+       * 日本語
+       * 元チェックアウトの未コミット変更（追跡ファイルのステージ済み + 未ステージ、および未追跡ファイル）を新しい
+       * ワークツリーに適用し、セッションがユーザーのディスク上と同じファイルから始まるようにする。
+       * 各ステップは fail-open。ベースラインコミットは作らない。
        */
       carryDirtyState?: boolean;
       /**
@@ -4525,6 +4851,11 @@ export class GitWorktreeService {
        * root's managed directory, but the session may live in another
        * checkout of the same repository whose HEAD differs from the
        * main checkout's. Defaults to the service root.
+       *
+       * 日本語
+       * このサービスのルートと異なる場合に、ダーティ状態を取得する元のチェックアウト: ワークツリーはサービスルートの
+       * 管理ディレクトリ配下に置かれるが、セッションは同じリポジトリの別のチェックアウト（HEAD がメインと異なる）に
+       * いるかもしれない。既定はサービスのルート。
        */
       dirtyStateSource?: string;
       /**
@@ -4535,6 +4866,12 @@ export class GitWorktreeService {
        * no journal (handoff, POST /session) leave this unset and carry
        * any size — silently dropping a large overlay there would move the
        * session without the user's work.
+       *
+       * 日本語
+       * シリアライズした持ち越しパス一覧の上限。サイズ上限のあるレコード（ブランチ準備ジャーナル）に永続化する
+       * 呼び出し側向け。上限を超えると持ち越しをスキップし（fail-open でコミット済み状態）、レコードを読めるまま保つ。
+       * ジャーナルを書かない呼び出し側（handoff、POST /session）は未設定のままにして任意のサイズを持ち越す —
+       * そこで大きなオーバーレイを黙って落とすと、ユーザーの作業なしでセッションを移してしまうため。
        */
       maxCarriedPathsBytes?: number;
       /**
@@ -4542,6 +4879,10 @@ export class GitWorktreeService {
        * `worktree-<slug>` branch (Codex-style managed worktrees: several
        * sessions without polluting the branch list). The returned
        * `WorktreeInfo.branch` is `''` while detached.
+       *
+       * 日本語
+       * 名前付きの `worktree-<slug>` ブランチではなく detached HEAD でワークツリーを作る（Codex 風の管理ワークツリー:
+       * ブランチ一覧を汚さずに複数セッションを持てる）。detached の間、返される `WorktreeInfo.branch` は `''`。
        */
       detached?: boolean;
     },
@@ -4582,6 +4923,8 @@ export class GitWorktreeService {
         // Refuse to clobber a pre-existing branch with the same name. Use
         // `for-each-ref` prints the matching local ref. A forced reset here
         // could silently drop unmerged commits.
+        // 同名の既存ブランチを壊さない。`for-each-ref` は一致するローカル ref を出力する。
+        // ここで強制リセットすると、マージされていないコミットを黙って失いうる。
         const branchExists = await raceWithAbort(signal, () =>
           this.localBranchExists(branchName),
         );
@@ -4626,6 +4969,7 @@ export class GitWorktreeService {
       await fs.mkdir(worktreesDir, { recursive: true });
       signal?.throwIfAborted();
       // Keep managed checkouts out of the parent repo's status and file walks.
+      // 管理チェックアウトを親リポジトリの status やファイル走査から外す（exclude ルールを追加）。
       customExcludeRuleAdded = await this.ensureWorktreesGitignored(slug);
       signal?.throwIfAborted();
 
@@ -4642,6 +4986,10 @@ export class GitWorktreeService {
       // of its own). Priority: .husky/ first (common for JS projects),
       // .git/hooks fallback. Mirrors claude-code's performPostCreationSetup.
       // Best-effort: hook failures must not abort worktree creation.
+      // ワークツリー内のコミットがメインリポジトリのフックを実行するよう core.hooksPath を設定する
+      // （新しいワークツリーの .git ディレクトリは自分のフックを持たない）。優先順位: まず .husky/（JS プロジェクトで一般的）、
+      // 次に .git/hooks。claude-code の performPostCreationSetup に準拠。ベストエフォート: フック設定の失敗で
+      // ワークツリー作成を中止してはならない。
       await this.configureHooksPath(worktreePath).catch((error) => {
         debugLogger.warn(
           `createUserWorktree: failed to configure core.hooksPath for ${slug}: ${error}`,
@@ -4652,6 +5000,9 @@ export class GitWorktreeService {
       // repo into the new worktree (e.g. node_modules) so the model can
       // run tests / builds without a fresh install. Same fail-open
       // policy as hooksPath — failures log and continue.
+      // Phase D-2: ユーザーが設定したディレクトリ（例: node_modules）をメインリポジトリから新しいワークツリーに
+      // シンボリックリンクし、モデルが新規インストールなしでテストやビルドを実行できるようにする。
+      // hooksPath と同じ fail-open 方針 — 失敗はログを出して続行する。
       const symlinkPaths = options?.symlinkDirectories ?? [];
       if (symlinkPaths.length > 0) {
         await this.symlinkConfiguredDirectories(
@@ -4679,6 +5030,9 @@ export class GitWorktreeService {
           // relocate the session without the user's tracked edits. Scoped to
           // carry-requesting callers — setupWorktrees ignores captureError
           // and keeps its fail-open degrade.
+          // 追跡オーバーレイの取得に失敗した。ここでの空の持ち越しはクリーンな元を意味しない: ユーザーの追跡編集なしで
+          // セッションを移すのではなく、拒否してワークツリーを削除する。持ち越しを要求した呼び出し側に限った話で、
+          // setupWorktrees は captureError を無視し fail-open な劣化を維持する。
           await this.removeWorktree(worktreePath).catch(() => undefined);
           if (customExcludeRuleAdded) {
             await this.removeCustomWorktreeExcludeRule(slug).catch(
@@ -4689,6 +5043,8 @@ export class GitWorktreeService {
             // An in-progress merge/rebase (unmerged index) is a state the
             // user can clear, not a daemon fault: surface a typed refusal the
             // route maps to a readable 409 instead of a 500 (R12-1).
+            // 進行中の merge/rebase（未マージの index）はユーザーが解消できる状態で daemon の障害ではない:
+            // ルートが 500 ではなく読みやすい 409 に対応付けられる、型付きの拒否（code）を返す。
             return {
               success: false,
               code: 'worktree_merge_in_progress',
@@ -4700,6 +5056,8 @@ export class GitWorktreeService {
           // A genuine environment fault (held index.lock, read-only git dir)
           // keeps the hard refusal so a session is never relocated without
           // the user's tracked edits.
+          // 本物の環境障害（保持された index.lock、読み取り専用 git ディレクトリ）は強い拒否を維持し、
+          // ユーザーの追跡編集なしでセッションが移されることが決してないようにする。
           return {
             success: false,
             error: `Failed to capture the source checkout's dirty state: ${dirtyState.captureError}`,
@@ -4714,6 +5072,9 @@ export class GitWorktreeService {
         // UTF-8 and its cap is in bytes, so non-ASCII paths must be
         // measured the way the reader will refuse them. Only journal-backed
         // callers set a bound; the handoff and POST /session carry any size.
+        // 文字数ではなくバイト長: ジャーナルは UTF-8 で書かれ上限もバイト単位なので、非 ASCII パスは読み取り側が
+        // 拒否するのと同じ方法で測る必要がある。上限を設定するのはジャーナルを使う呼び出し側だけで、
+        // handoff と POST /session は任意のサイズを持ち越す。
         const bound = options.maxCarriedPathsBytes;
         if (
           bound !== undefined &&
@@ -4721,6 +5082,7 @@ export class GitWorktreeService {
         ) {
           // Too large to persist in the preparation journal: skip the
           // carry rather than create a worktree no rollback can reap.
+          // 準備ジャーナルに永続化するには大きすぎる: どのロールバックも回収できないワークツリーを作るのではなく、持ち越しをスキップする。
           debugLogger.warn(
             `createUserWorktree: dirty overlay too large to record for ${slug} ` +
               `(${overlay.length} paths); starting from committed state`,
@@ -4737,6 +5099,8 @@ export class GitWorktreeService {
               // The worktree was restored to committed state; remove it so
               // a failed carry leaves no checkout behind, and fail closed
               // rather than relocate the session without the user's work.
+              // ワークツリーはコミット済み状態に戻されている。失敗した持ち越しがチェックアウトを残さないよう削除し、
+              // ユーザーの作業なしでセッションを移すのではなく fail-closed にする。
               await this.removeWorktree(worktreePath).catch(() => undefined);
               if (customExcludeRuleAdded) {
                 await this.removeCustomWorktreeExcludeRule(slug).catch(
@@ -4752,11 +5116,16 @@ export class GitWorktreeService {
           // explicitly removed (untracked copies and file→directory deletions).
           // A skipped untracked entry (pre-existing destination or escaping
           // ancestor symlink) is not part of the overlay the rollback exempts.
+          // 持ち越しが実際に適用したものだけを記録する: すべての追跡パス（適用は成功した）と、applyDirtyState が
+          // 作成または明示的に削除したパス（未追跡コピーとファイル→ディレクトリの削除）。スキップされた未追跡エントリ
+          // （既存の書き込み先や外へ出る祖先リンク）は、ロールバックが免除するオーバーレイに含めない。
           carriedPaths = [...dirtyState.trackedFiles, ...createdUntracked];
           // Content identities for the managed-session gate. A failure here
           // leaves carriedEntries absent (the gate then treats the overlay as
           // work and snapshots it) without affecting the prepared rollback,
           // which exempts by path in its never-attached context.
+          // 管理セッションの判定用の内容の同一性。ここで失敗しても carriedEntries が未設定になるだけで（判定はオーバーレイを
+          // 作業とみなしてスナップショットする）、準備済みロールバックには影響しない（未アタッチの文脈でパスにより免除するため）。
           carriedEntries = await computeCarriedIdentities(
             worktreePath,
             carriedPaths,
@@ -4789,6 +5158,8 @@ export class GitWorktreeService {
         // Only strip the exclude rule when no checkout survives at the path.
         // A concurrent winner's checkout must keep its rule; the loser must
         // not remove it just because both callers appended the same line.
+        // パスにチェックアウトが残っていない場合だけ exclude ルールを取り除く。並行して勝った側のチェックアウトは
+        // ルールを保持する必要があり、負けた側は両者が同じ行を追記したというだけでそれを消してはならない。
         const wtDir = path.join(this.getUserWorktreesDir(), slug);
         const survivorExists = await fs
           .access(wtDir)
@@ -4811,6 +5182,9 @@ export class GitWorktreeService {
    * Detaches a checkout at its current HEAD, releasing any branch it holds
    * so another checkout can check that branch out (git forbids the same
    * branch in two worktrees). Uncommitted changes survive the detach.
+   * （チェックアウトを現在の HEAD で detach し、保持しているブランチを解放して別のチェックアウトがそのブランチを
+   * チェックアウトできるようにする（git は同じブランチを 2 つのワークツリーで使うことを禁止する）。
+   * 未コミットの変更は detach 後も残る。）
    */
   async detachCheckout(checkoutPath: string): Promise<void> {
     const { simpleGit } = await loadSimpleGit();
@@ -4825,6 +5199,13 @@ export class GitWorktreeService {
    * file the branch tracks — the clean gate uses `git status`, which does not
    * see ignored files, so without this a handoff could silently destroy an
    * ignored file whose content is not in the object store.
+   *
+   * 日本語
+   * チェックアウト内で既存のブランチをチェックアウトする（handoff の持ち越し）。git 自身の拒否（ダーティなツリー、
+   * 他所でチェックアウト中のブランチ）では例外を投げ、呼び出し側が型付きの拒否に対応付けられるようにする。
+   * `noOverwriteIgnore` を指定すると、git はブランチが追跡するローカルの ignored ファイルの上書きを（何も変更する前に
+   * 原子的に）拒否する — 清浄性判定は ignored ファイルが見えない `git status` を使うので、これが無いと handoff が
+   * オブジェクトストアに内容の無い ignored ファイルを黙って破壊しうる。
    */
   async checkoutBranchInCheckout(
     checkoutPath: string,
@@ -4847,6 +5228,12 @@ export class GitWorktreeService {
    * stderr presence (carryApplyErrorDetection): a silent non-zero exit must
    * reject, so the handoff rollback reports a failed restore truthfully
    * instead of claiming a force-restore that never happened (round-10 S19).
+   *
+   * 日本語
+   * 追跡ファイルの作業ツリー変更を破棄してブランチを強制チェックアウトする。ロールバック専用: 呼び出し側は
+   * チェックアウトの以前の状態がクリーン（または失ってもよいコピー）であると分かっていなければならない。
+   * stderr の有無ではなく終了ステータスで判定する（carryApplyErrorDetection）: 黙った非 0 終了も reject させ、
+   * handoff のロールバックが実際には起きていない強制復元を主張せず、復元失敗を正直に報告できるようにする。
    */
   async forceCheckoutBranch(
     checkoutPath: string,
@@ -4861,6 +5248,7 @@ export class GitWorktreeService {
   /**
    * Delete a local branch even when it carries unmerged commits.
    * Rollback-only: used to drop a branch this process just created.
+   * （マージされていないコミットがあってもローカルブランチを削除する。ロールバック専用: このプロセスが作ったばかりのブランチを消すのに使う）
    */
   async deleteLocalBranch(branchName: string): Promise<void> {
     await (await this.getGit()).branch(['-D', branchName]);
@@ -4875,6 +5263,13 @@ export class GitWorktreeService {
    * exit (git 2.39.5 with a held index.lock writes nothing to either stream)
    * must throw, not resolve as '' — otherwise the handoff would relocate the
    * session without the worktree's tracked edits (R13-1).
+   *
+   * 日本語
+   * チェックアウトの未コミットの追跡変更を、作業ツリーや index に触れずに stash コミットとして取得する（`git stash create`）。
+   * 取得するものが無ければ '' を返す（クリーンなツリーは出力なしで終了コード 0）。未追跡ファイルは含まない —
+   * 必要なら呼び出し側が別途コピーする。stderr の有無ではなく終了ステータスで判定する: 黙った非 0 終了
+   * （index.lock 保持時の git 2.39.5 は両ストリームに何も書かない）は '' として resolve せず例外にしなければならない —
+   * そうしないと handoff がワークツリーの追跡編集なしでセッションを移してしまう。
    */
   async createStashSnapshot(checkoutPath: string): Promise<string> {
     const { simpleGit } = await loadSimpleGit();
@@ -4895,6 +5290,14 @@ export class GitWorktreeService {
    * Any other apply failure (e.g. an unwritable index) also throws: the
    * handoff must never move the session without the user's work, so there
    * is no fail-open here.
+   *
+   * 日本語
+   * チェックアウト内で stash コミットのスナップショットを適用する（`git stash apply`）。3-way 適用が衝突した場合
+   * （未マージの index エントリで検出 — simple-git の raw モードは非 0 終了でも resolve しうる）は、まずチェックアウトを
+   * コミット済み状態に戻してコンフリクトマーカーが残らないようにしてから WorktreeDirtyCarryConflictError を投げる。
+   * その復元自体が失敗した場合、エラーは `restoreFailed` を持ちチェックアウトにはマーカーが残っているかもしれないので、
+   * 呼び出し側のロールバックはクリーンなチェックアウトを仮定してはならない。その他の適用失敗（例: 書き込めない index）も
+   * 例外を投げる: handoff はユーザーの作業なしでセッションを移してはならないので、ここに fail-open は無い。
    */
   async applyStashSnapshot(
     checkoutPath: string,
@@ -4913,6 +5316,11 @@ export class GitWorktreeService {
     // snapshot's tracked paths with the target's ignored-untracked set;
     // a hit (or a probe that cannot answer) fails closed as a conflict so
     // the route answers 409 and the file survives.
+    // 変更する「前に」拒否する: `git stash apply` は、どのオブジェクトストアにも内容が無いローカルの ignored な未追跡
+    // ファイルを黙って上書きし、終了コード 0 で未マージエントリも残さない — 下の衝突分岐もエラー分岐も発火しない。
+    // チェックアウトの --no-overwrite-ignore ガードはこの apply を対象にせず、基点で detach した形ではチェックアウト自体が
+    // 走らない。スナップショットの追跡パスとターゲットの ignored 未追跡パスの集合の共通部分を取り、一致があれば
+    // （または答えられないプローブなら）衝突として fail-closed にし、ルートが 409 を返してファイルが残るようにする。
     let snapshotPathsRaw: string;
     try {
       snapshotPathsRaw = await git.raw([
@@ -4939,6 +5347,10 @@ export class GitWorktreeService {
       // probes would use different bases and scopes and miss the collision
       // (R15-1). Enumerate the ignored set from the repo root with --full-name
       // so both sides share one repository-relative, repo-wide basis.
+      // スナップショットのパスはリポジトリ相対で `stash apply` はリポジトリ「全体」に書き込むが、checkoutPath は
+      // サブディレクトリかもしれない: そこで実行した ls-files はそのサブツリーだけを cwd 相対で列挙するので、
+      // 2 つのプローブの基点と範囲が食い違い衝突を見逃す。ignored 集合はリポジトリのルートから --full-name で列挙し、
+      // 両側がリポジトリ相対・リポジトリ全体という同じ基準を共有するようにする。
       let targetTop: string;
       try {
         targetTop = (await git.raw(['rev-parse', '--show-toplevel'])).replace(
@@ -4978,6 +5390,8 @@ export class GitWorktreeService {
         // On a case-insensitive filesystem a case-aliased snapshot path names
         // the same file as the ignored path (R15-3); fold case when the target
         // does so it is not missed by literal equality.
+        // 大文字小文字を区別しないファイルシステムでは、大文字小文字だけ違うスナップショットのパスが ignored パスと
+        // 同じファイルを指す。ターゲットが区別しない場合は大文字小文字を畳み、文字列の完全一致で見逃さないようにする。
         const ignoresCase = await this.targetIgnoresCase(targetGit);
         // Normalize Unicode to NFC so canonical-equivalent names (NFC `café`
         // vs NFD `cafe` + combining acute) compare equal: a normalization-
@@ -4985,6 +5399,10 @@ export class GitWorktreeService {
         // Folding is conservative — on a normalization-sensitive filesystem it
         // can only refuse a rare canonical-equivalent pair, never lose data.
         // Case is folded when the target folds it (R15-3).
+        // Unicode を NFC に正規化し、正準等価な名前（NFC の `café` と、NFD の `cafe` + 結合アキュート）を等しく比較する:
+        // 正規化を区別しないファイルシステム（macOS）はそれらを 1 つのファイルとして扱う。畳み込みは保守的 —
+        // 正規化を区別するファイルシステムでは、まれな正準等価のペアを拒否しうるだけでデータは失わない。
+        // 大文字小文字はターゲットが畳む場合に畳む。
         const norm = (p: string) => {
           const n = p.normalize('NFC');
           return ignoresCase ? n.toLowerCase() : n;
@@ -5012,6 +5430,8 @@ export class GitWorktreeService {
           // A snapshot file at an ancestor directory would replace the very
           // directory that holds the ignored content (R15-2): exact-path
           // equality alone misses `secret` clobbering `secret/unique.txt`.
+          // 祖先ディレクトリの位置にあるスナップショットのファイルは、ignored な内容を抱えるディレクトリそのものを
+          // 置き換えてしまう: パスの完全一致だけでは `secret` が `secret/unique.txt` を潰すケースを見逃す。
           for (const ancestor of ancestorsOf(target)) {
             if (snapshotSet.has(ancestor)) {
               throw new WorktreeDirtyCarryConflictError(
@@ -5025,6 +5445,9 @@ export class GitWorktreeService {
         // ancestor of a snapshot path would be replaced by the directory the
         // snapshot creates there — `secret/agent.txt` clobbering the ignored
         // file `secret`. Exact and forward-ancestor checks both miss it.
+        // 逆方向: スナップショットのパスの祖先位置にある ignored な通常「ファイル」は、スナップショットがそこに作る
+        // ディレクトリで置き換えられてしまう — `secret/agent.txt` が ignored ファイル `secret` を潰す。
+        // 完全一致検査も順方向の祖先検査もこれを見逃す。
         for (const snapshotPath of snapshotPaths) {
           for (const ancestor of ancestorsOf(norm(snapshotPath))) {
             if (ignoredSet.has(ancestor)) {
@@ -5042,6 +5465,10 @@ export class GitWorktreeService {
         // relationships too, since an alias can sit on a parent path rather
         // than the full path. This catches any FS-specific alias the string
         // comparison misses, without maintaining a Unicode fold table.
+        // ファイルシステム上の同一性検査: 文字列の畳み込み（NFC + 大文字小文字）では、ファイルシステムが同じパスとして
+        // 扱うすべての別名を再現できない — macOS は語末シグマ `ς` を `σ` に畳むが、toLowerCase では別のまま。
+        // デバイス + inode でターゲットのファイルシステムに直接問い合わせ、別名は完全パスではなく親パスにある場合もあるので
+        // 祖先関係もカバーする。Unicode の畳み込み表を保守せずに、文字列比較が見逃すファイルシステム固有の別名を捕捉できる。
         const statTarget = (p: string) =>
           fs.stat(path.join(targetTop, p)).catch(() => null);
         const keyOf = (st: { dev: number; ino: number }) =>
@@ -5049,6 +5476,8 @@ export class GitWorktreeService {
         // Inodes of ignored regular files, and of the directories that hold
         // ignored content (so a snapshot file resolving to such a directory is
         // caught even when the alias is on the directory name).
+        // ignored な通常ファイルの inode と、ignored な内容を抱えるディレクトリの inode（別名がディレクトリ名に
+        // ある場合でも、そのようなディレクトリに解決されるスナップショットのファイルを捕捉するため）。
         const ignoredFileIdentity = new Map<string, string>();
         const ignoredDirIdentity = new Set<string>();
         for (const ignoredPath of ignoredPaths) {
@@ -5068,6 +5497,8 @@ export class GitWorktreeService {
           if (st) {
             // The snapshot path itself aliases an ignored file (overwrite) or
             // a directory holding ignored content (file replaces directory).
+            // スナップショットのパス自体が ignored ファイルの別名（上書き）か、ignored な内容を抱えるディレクトリの別名
+            // （ファイルがディレクトリを置き換える）になっている。
             if (st.isFile()) {
               const hit = ignoredFileIdentity.get(keyOf(st));
               if (hit !== undefined) {
@@ -5087,6 +5518,8 @@ export class GitWorktreeService {
           // file would be replaced by the directory the snapshot creates there
           // (the full snapshot path cannot stat through a file, so check each
           // ancestor's identity directly).
+          // スナップショットのパスの祖先が ignored な通常ファイルの別名なら、スナップショットがそこに作るディレクトリで
+          // 置き換えられてしまう（完全なスナップショットパスはファイルを通して stat できないので、各祖先の同一性を直接検査する）。
           for (const ancestor of ancestorsOf(snapshotPath)) {
             const ast = await statTarget(ancestor);
             if (ast && ast.isFile()) {
@@ -5120,6 +5553,9 @@ export class GitWorktreeService {
       // (locked index, read-only git dir) the checkout keeps the conflict
       // markers, and the error must not claim it was restored — the
       // caller's rollback needs to know the checkout may still be dirty.
+      // 復元自体の失敗を握りつぶさない: reset が実行できない（index ロック、読み取り専用 git ディレクトリ）と
+      // チェックアウトにコンフリクトマーカーが残るので、エラーは復元したと主張してはならない —
+      // 呼び出し側のロールバックはチェックアウトがまだダーティかもしれないことを知る必要がある。
       let restoreError: unknown;
       try {
         await git.raw(['reset', '--hard', 'HEAD']);
@@ -5146,6 +5582,9 @@ export class GitWorktreeService {
       // state that could not be read to confirm a clean apply: the handoff
       // must not move the session without the user's work. Fail closed —
       // unlike the worktree-creation path, there is no fail-open here.
+      // 衝突以外の適用失敗（例: 書き込めない index）、またはクリーンな適用を確認するための index 状態が読めなかった:
+      // handoff はユーザーの作業なしでセッションを移してはならない。fail-closed —
+      // ワークツリー作成の経路と違い、ここに fail-open は無い。
       throw new WorktreeDirtyCarryConflictError(
         applyError
           ? `Stash snapshot failed to apply: ${
@@ -5168,6 +5607,14 @@ export class GitWorktreeService {
    * working tree) and checking whether a case-variant of its name resolves to
    * the same inode. Best-effort: a probe that cannot run answers false, which
    * only skips case-folding on a filesystem that reports itself case-sensitive.
+   *
+   * 日本語
+   * ターゲットのファイルシステムがパスの大文字小文字を畳む（区別しない）か。畳む場合、大文字小文字だけ違う
+   * スナップショットのパスが ignored パスと同じファイルを指す。まず git 自身の `core.ignorecase` の記録を読む
+   * （macOS/Windows など大文字小文字を区別しないファイルシステムでは true）。未設定/false の場合は、git ディレクトリ
+   * （同じファイルシステムで作業ツリーの外）に一時ファイルを作り、名前の大文字小文字違いが同じ inode に解決されるかを
+   * 調べてターゲットのファイルシステムを直接プローブする。ベストエフォート: 実行できないプローブは false を返し、
+   * 自らを大文字小文字区別ありと報告するファイルシステムで畳み込みを省くだけになる。
    */
   private async targetIgnoresCase(git: SimpleGit): Promise<boolean> {
     try {
@@ -5177,6 +5624,7 @@ export class GitWorktreeService {
       if (configured === 'true') return true;
     } catch {
       // Unset or unreadable: fall through to the filesystem probe.
+      // 未設定または読めない: ファイルシステムのプローブへ進む。
     }
     try {
       const gitDir = (
@@ -5208,6 +5656,13 @@ export class GitWorktreeService {
    * the checkout sits on it, so callers must record it (treating it as
    * "no branch" would leave the sidecar naming a state that no longer
    * exists and wedge every later handoff in worktree_branch_mismatch).
+   *
+   * 日本語
+   * detached なワークツリーを、現在の HEAD の位置で名前付きブランチにする（「ここにブランチを作成」、Codex 相当の機能）。
+   * チェックアウトが detached でないか、ブランチ名が既に使われていれば例外を投げる — 呼び出し側は先に検証し、
+   * 失敗を型付きの拒否に対応付ける。切り替え成功「後」の post-checkout フックの失敗は失敗ではない: ブランチは存在し
+   * チェックアウトはその上にあるので、呼び出し側はそれを記録しなければならない（「ブランチなし」と扱うと、サイドカーが
+   * もう存在しない状態を示し続け、以降のすべての handoff が worktree_branch_mismatch で行き詰まる）。
    */
   async createWorktreeBranch(
     worktreePath: string,
@@ -5232,6 +5687,9 @@ export class GitWorktreeService {
       // is achieved even though the hook threw. Compare on the bare name:
       // a same-named tag would make `--abbrev-ref` report `heads/<name>`,
       // rethrowing after a switch that actually landed.
+      // `switch -c` は post-checkout フックの実行「前に」チェックアウトを移動する。チェックアウトが新しいブランチ上に
+      // あれば、フックが例外を投げても操作の目的は達成されている。素の名前で比較する: 同名タグがあると `--abbrev-ref` が
+      // `heads/<name>` と報告し、実際には成功した切り替えの後に例外を再送出してしまうため。
       const now = bareBranchName(
         (
           await wtGit.revparse(['--symbolic-full-name', 'HEAD']).catch(() => '')
@@ -5254,9 +5712,20 @@ export class GitWorktreeService {
    * (claude-code's `parseGitConfigValue` reads the config file
    * directly to avoid even that, but the read runs once per worktree
    * creation so the extra ~14ms isn't worth the file-parsing complexity).
+   *
+   * 日本語
+   * `worktreePath` 内の `core.hooksPath` をメインリポジトリのフックディレクトリに向ける。多くの JS プロジェクトの
+   * 慣例に合わせ、`.git/hooks/` より `.husky/` を優先する（husky の prepare スクリプトはメインリポジトリで
+   * `core.hooksPath=.husky` を設定する）。
+   *
+   * 値が既に望む値と一致していれば `git config` の書き込みサブプロセスを省く — 以前の作成サイクルから同じ
+   * `core.hooksPath` を継承しているワークツリーに対して実行するとよく起きる。確認の読み取り自体はサブプロセスのまま
+   * （claude-code の `parseGitConfigValue` はそれも避けるため設定ファイルを直接読むが、読み取りはワークツリー作成ごとに
+   * 1 回なので、約 14ms のためにファイル解析の複雑さを持ち込む価値はない）。
    */
   private async configureHooksPath(worktreePath: string): Promise<void> {
     // .husky/ is the convention for JS projects; check it first.
+    // .husky/ は JS プロジェクトの慣例なので最初に確認する。
     const huskyPath = path.join(this.sourceRepoPath, '.husky');
     let hooksPath: string | null = null;
     try {
@@ -5276,6 +5745,10 @@ export class GitWorktreeService {
     // gitdir, and the constructed path ENOTDIRs. Use `git rev-parse
     // --git-common-dir` to get the canonical hooks parent regardless
     // of worktree/non-worktree shape. (PR #4174 review #3259975237.)
+    // 正規のフックディレクトリにフォールバックする。`<sourceRepoPath>/.git/hooks` を組み立てる方法は `.git` が
+    // ディレクトリであることを前提とする — しかし Qwen 自体がリンクされたワークツリーから起動されると `.git` は本当の
+    // gitdir を指す「ファイル」で、組み立てたパスは ENOTDIR になる。ワークツリーかどうかに関係なく正規のフックの親を
+    // 得るため `git rev-parse --git-common-dir` を使う。
     if (!hooksPath) {
       try {
         const commonDir = (
@@ -5307,17 +5780,24 @@ export class GitWorktreeService {
       // read is also a subprocess — claude-code skips even that via
       // parseGitConfigValue, but the read runs once per worktree
       // creation so the extra ~14ms isn't worth the file-parser tax.
+      // 値が既に一致していれば書き込みサブプロセスを省ける。確認の読み取りもサブプロセス — claude-code は
+      // parseGitConfigValue でそれも省くが、読み取りはワークツリー作成ごとに 1 回なので、約 14ms のために
+      // ファイル解析器を持ち込む価値はない。
       existing = (
         await worktreeGit.raw(['config', '--local', 'core.hooksPath'])
       ).trim();
     } catch {
       // Key not set — empty string means "proceed with the write".
+      // キーが未設定 — 空文字は「書き込みに進む」を意味する。
     }
     // Only write when the key is unset. A non-empty existing value is
     // either inherited (system / global / local config from the user
     // or from a previous Qwen run) or an explicit user policy override
     // — in both cases overwriting silently replaces the user's choice.
     // (PR #4174 review #3259975242.)
+    // キーが未設定のときだけ書き込む。空でない既存値は、継承されたもの（ユーザーや以前の Qwen 実行による
+    // system / global / local 設定）か、ユーザーによる明示的な方針の上書きのどちらか — どちらの場合も
+    // 上書きするとユーザーの選択を黙って置き換えてしまう。
     if (existing === '') {
       await worktreeGit.raw(['config', 'core.hooksPath', hooksPath]);
     } else if (existing !== hooksPath) {
@@ -5351,6 +5831,23 @@ export class GitWorktreeService {
    * - **Other I/O errors**: warn log, continue to the next entry.
    *
    * Mirrors claude-code's `symlinkDirectories` helper (utils/worktree.ts).
+   *
+   * 日本語
+   * Phase D-2 のシンボリックリンク作成ループ。メインリポジトリ配下の設定された各ディレクトリについて、新しい
+   * ワークツリーからメインリポジトリ側の場所へのシンボリックリンクを作る（`<worktreePath>/<dir>` → `<repoRoot>/<dir>`）。
+   *
+   * fail-open の方針 — これが走る時点でワークツリーは既にディスク上にあり使える状態なので、リンク作成の失敗で親の
+   * `createUserWorktree` 呼び出しを中止してはならない。エントリごとの失敗は原因に応じて debug か warn でログを出す:
+   *
+   * - **リンク元で ENOENT**（メインリポジトリにそのディレクトリが無い）: debug ログ、スキップ。`node_modules` を設定したが
+   *   まだ `npm install` していない新規クローンから起動したユーザーによくある。
+   * - **リンク先で EEXIST**（ワークツリー内のリンク先に既に何かある）: debug ログ、スキップ。上書きしない。
+   *   既存の内容（ファイル、ディレクトリ、古いリンクのいずれでも）が優先される。
+   * - **設定値が絶対パスまたはパストラバーサル**: warn ログ、そのエントリをスキップ。設定によって書き込みが `/etc` や `~`、
+   *   リポジトリのサブツリー外に向けられるのを防ぐため、設定値はリポジトリルートからの相対でなければならない。
+   * - **その他の I/O エラー**: warn ログ、次のエントリへ続行。
+   *
+   * claude-code の `symlinkDirectories` ヘルパー（utils/worktree.ts）に準拠。
    */
   private async symlinkConfiguredDirectories(
     worktreePath: string,
@@ -5368,6 +5865,14 @@ export class GitWorktreeService {
     // not share a prefix with that canonical realpath. Without this hoist
     // `isWithinRoot(realSource, repoRootAbs)` silently rejects EVERY
     // configured entry — cf. PR #4381 round 8 regression.
+    // ループ不変の正規パスを、エントリごとのループの外に出しておく。
+    //
+    // リポジトリルートは（純粋に字句的な `path.resolve` ではなく）`fs.realpath` しなければならず、これにより下の
+    // すべての封じ込め検査が正規パス同士の比較になる。stat 後の `realSource = fs.realpath(sourceAbs)` は正規パスを返すが、
+    // リポジトリのパスにシンボリックリンクの要素を含むシステム（macOS の `/tmp → /private/tmp` はどこにでもある。
+    // Linux/Windows でもユーザーがリンクしたソースツリーがある）では、字句的な `path.resolve(sourceRepoPath)` は
+    // その正規の realpath と接頭辞を共有しない。これを外に出さないと `isWithinRoot(realSource, repoRootAbs)` が
+    // 設定されたすべてのエントリを黙って拒否してしまう — PR #4381 の第 8 ラウンドの退行を参照。
     let repoRootAbs: string;
     try {
       repoRootAbs = await fs.realpath(this.sourceRepoPath);
@@ -5377,6 +5882,9 @@ export class GitWorktreeService {
       // a path we can't canonicalise). Bail out — the worktree itself is
       // already on disk so this is non-destructive; we just skip the
       // opt-in symlink step.
+      // 存在しない/アクセスできないリポジトリルートの realpath 失敗は、リンクループの封じ込め検査にとって致命的
+      // （正規化できないパスに対しては検証できない）。中止する — ワークツリー自体は既にディスク上にあるので破壊的ではなく、
+      // 任意のリンク作成ステップを省くだけ。
       debugLogger.warn(
         `symlinkConfiguredDirectories: cannot realpath sourceRepoPath "${this.sourceRepoPath}", skipping all entries`,
       );
@@ -5395,6 +5903,9 @@ export class GitWorktreeService {
     // worktree was just created by `git worktree add`, so the path
     // should exist; fall back to the input path on realpath error so a
     // weird-but-extant worktree path doesn't deadlock the whole loop.
+    // リンク先側にも同じ「正規パス同士」の要件がある。ワークツリーは `git worktree add` で作ったばかりなので
+    // パスは存在するはず。realpath エラー時は入力パスにフォールバックし、変わってはいるが実在するワークツリーパスで
+    // ループ全体が行き詰まらないようにする。
     const realWorktreePath = await fs
       .realpath(worktreePath)
       .catch(() => worktreePath);
@@ -5409,6 +5920,7 @@ export class GitWorktreeService {
 
       // Reject absolute paths and any traversal-prone form. Resolve first
       // to catch `./foo/../../etc` style escapes that look relative.
+      // 絶対パスとトラバーサルしうる形を拒否する。相対に見える `./foo/../../etc` のような脱出を捕まえるため先に resolve する。
       if (path.isAbsolute(raw)) {
         debugLogger.warn(
           `symlinkConfiguredDirectories: refusing absolute path "${raw}"`,
@@ -5421,6 +5933,9 @@ export class GitWorktreeService {
       // contract — settingsSchema description, docs/users/features/
       // worktree.md, WorktreeSettings JSDoc — promises rejection of
       // any entry containing `..`. Enforce that promise here.
+      // 文字どおりの `..` 区切りを最初に拒否する。下の resolve 後の `isWithinRoot` 検査は `foo/../bar`（`bar` に解決され
+      // リポジトリ内）を受け入れてしまうが、公開された約束 — settingsSchema の説明、docs/users/features/worktree.md、
+      // WorktreeSettings の JSDoc — は `..` を含むエントリの拒否を約束している。ここでその約束を守る。
       if (raw.split(/[\\/]/).includes('..')) {
         debugLogger.warn(
           `symlinkConfiguredDirectories: refusing path "${raw}" — contains '..' segment`,
@@ -5432,6 +5947,8 @@ export class GitWorktreeService {
         // `""` / `"."` / `"./"` etc. — pointless and would alias the
         // entire repo into itself. Reject explicitly so the path-prefix
         // checks below don't have to handle this degenerate case.
+        // `""` / `"."` / `"./"` など — 無意味で、リポジトリ全体をそれ自身の中に別名化してしまう。
+        // 下のパス接頭辞検査がこの退化したケースを扱わずに済むよう明示的に拒否する。
         debugLogger.warn(
           `symlinkConfiguredDirectories: refusing empty / repo-root path "${raw}"`,
         );
@@ -5457,6 +5974,13 @@ export class GitWorktreeService {
       // `gitDirAbs` / `qwenDirAbs` are canonical (derived from the
       // realpath'd `repoRootAbs` hoisted above the loop), so these
       // comparisons stay consistent with the post-stat realpath check.
+      // git 内部のパスをワークツリーにリンクすることを拒否する。`.git` はワークツリー内のコミット/status/diff を黙って
+      // 壊す（ワークツリー自身の gitlink ファイルは親の common-dir を指しており、リンクがそれを覆い隠す）。
+      // `.qwen` ツリー全体も禁止: `.qwen`（親）をリンクすると `.qwen/worktrees` が再帰的に新しいワークツリーに取り込まれ
+      // ループが再現される。`.qwen/worktrees` を直接リンクすればより明白に同じループができる。`.qwen/projects` /
+      // `.qwen/tmp` は CLI のメタデータで、ワークツリー間で共有する正当な理由は無い。
+      // `gitDirAbs` / `qwenDirAbs` は正規パス（ループの外で realpath 済みの `repoRootAbs` から導出）なので、
+      // これらの比較は stat 後の realpath 検査と一貫している。
       if (isWithinRoot(sourceAbs, gitDirAbs)) {
         debugLogger.warn(
           `symlinkConfiguredDirectories: refusing git-internal path "${raw}"`,
@@ -5486,6 +6010,8 @@ export class GitWorktreeService {
       // specifically — `node_modules` is canonically a dir, but a user
       // who wants to share a single file (`.env`, `secrets.json`) via
       // `symlinkDirectories` should still get the link.
+      // リンク元が存在することを確認する。ディレクトリであることまでは要求しない — `node_modules` は通常ディレクトリだが、
+      // `symlinkDirectories` で単一ファイル（`.env`, `secrets.json`）を共有したいユーザーにもリンクを作る。
       let sourceStat: { isDirectory: () => boolean } | null = null;
       try {
         sourceStat = await fs.stat(sourceAbs);
@@ -5510,6 +6036,11 @@ export class GitWorktreeService {
       // committed-or-out-of-band source symlink bypasses every guard the
       // lexical loop set up. Use the realpath as the symlink target so
       // the new link points canonically rather than preserving the chain.
+      // リンク元パス中のシンボリックリンクを解決し、realpath に対して封じ込め + 禁止リスト検査を「再実行」する。
+      // 上の字句的な検査は `path.resolve(repoRoot, raw)` しか見ないので、`<repo>/node_modules` が実は `.git`、
+      // 外部ディレクトリ、`.qwen` へ連鎖するシンボリックリンクであることを判別できない。このステップが無いと、
+      // コミットされた（または外部で作られた）リンク元のシンボリックリンクが字句ループの全ガードを素通りする。
+      // 新しいリンクが連鎖を保たず正規の場所を指すよう、realpath をリンク先として使う。
       let realSource: string;
       try {
         realSource = await fs.realpath(sourceAbs);
@@ -5556,6 +6087,9 @@ export class GitWorktreeService {
       // root, but for nested values (`tools/cache`) we may need to
       // create the intermediate dirs first — git worktree add does NOT
       // create them.
+      // `destAbs` の親ディレクトリが存在することを保証する。トップレベルのエントリ（`node_modules`）では
+      // ワークツリーのルートに対して何もしないが、ネストした値（`tools/cache`）では先に中間ディレクトリを作る必要がある —
+      // git worktree add はそれらを作らない。
       try {
         await fs.mkdir(path.dirname(destAbs), { recursive: true });
       } catch (error) {
@@ -5572,6 +6106,10 @@ export class GitWorktreeService {
       // of `<worktree>/tools/cache` traverses through the committed
       // symlink and our `fs.mkdir` / `fs.symlink` write OUTSIDE the
       // worktree. Realpath the dest parent and refuse if it escapes.
+      // 第 7 ラウンドのリンク元側 realpath 検査に対応する、リンク先側のずれへの防御: `path.join(worktreePath, raw)` も
+      // 字句的。`git worktree add` がワークツリー配下にコミット済みのシンボリックリンクを実体化した場合
+      // （例: HEAD に `tools → /etc` が含まれる）、OS による `<worktree>/tools/cache` の解決はそのリンクを通過し、
+      // `fs.mkdir` / `fs.symlink` がワークツリーの「外」に書き込んでしまう。リンク先の親を realpath し、外に出るなら拒否する。
       let realDestParent: string;
       try {
         realDestParent = await fs.realpath(path.dirname(destAbs));
@@ -5591,6 +6129,8 @@ export class GitWorktreeService {
       // `fs.symlink` rejects with EEXIST when the destination already
       // exists. Treat that as "user already populated this slot, leave
       // it alone" — same as claude-code's behavior.
+      // `fs.symlink` はリンク先が既に存在すると EEXIST で reject する。それを「ユーザーが既にこの場所を埋めているので
+      // 触らない」と扱う — claude-code と同じ挙動。
       try {
         // On Windows, `fs.symlink(..., 'dir')` requires
         // SeCreateSymbolicLinkPrivilege (administrator rights, or
@@ -5601,6 +6141,11 @@ export class GitWorktreeService {
         // on Windows also need the same privilege but there's no
         // junction-equivalent for files, so we leave `'file'` as-is and
         // accept the EPERM fall-through for the rare file-symlink case.
+        // Windows では `fs.symlink(..., 'dir')` に SeCreateSymbolicLinkPrivilege（管理者権限、または開発者モード +
+        // 非特権シンボリックリンク作成の有効化）が必要で、一般的な既定インストールでは EPERM になる。ジャンクション
+        // （junction）は再解析ポイントで、ディレクトリについては昇格なしで「このパスはあちらに解決される」という同じ意味を
+        // 実現できる。Windows の `'file'` シンボリックリンクも同じ権限が必要だが、ファイル用のジャンクション相当は無いので
+        // `'file'` はそのままにし、まれなファイルリンクのケースでは EPERM に落ちることを受け入れる。
         const symlinkType = sourceStat.isDirectory()
           ? process.platform === 'win32'
             ? 'junction'
@@ -5609,6 +6154,8 @@ export class GitWorktreeService {
         // Point at the canonical realpath rather than the lexical
         // `sourceAbs` so the new link is one-hop and doesn't preserve
         // the chain we just validated.
+        // 字句的な `sourceAbs` ではなく正規の realpath を指し、新しいリンクが 1 段で済み、
+        // いま検証した連鎖を保持しないようにする。
         await fs.symlink(realSource, destAbs, symlinkType);
         debugLogger.debug(
           `symlinkConfiguredDirectories: linked ${destAbs} → ${realSource} (${symlinkType})`,
@@ -5640,6 +6187,16 @@ export class GitWorktreeService {
    * Conservative on error: returns false so the caller's "not exists"
    * fast path attempts the create (which itself will fail loudly if the
    * branch exists for some reason this check missed).
+   *
+   * 日本語
+   * 指定名のローカルブランチが存在すれば true を返す。
+   *
+   * `for-each-ref` を使うのは、`simple-git.raw` が `show-ref --quiet` の非 0 終了を握りつぶし常に空の stdout で
+   * resolve するため — 以前の `show-ref` 形式は常に `true` を返し、ワークツリー作成を恒久的に阻んでいた。
+   * `for-each-ref` は ref が存在すればその名前を出力し、存在しなければ何も出力せず、常に終了コード 0 なので、出力で判断できる。
+   *
+   * エラー時は保守的: false を返し、呼び出し側の「存在しない」高速経路で作成を試みさせる（この検査が見逃した何らかの
+   * 理由でブランチが存在すれば、作成自体が明確に失敗する）。
    */
   async localBranchExists(branchName: string): Promise<boolean> {
     try {
@@ -5658,6 +6215,8 @@ export class GitWorktreeService {
       // add -b` itself errors out on the duplicate. But log so the
       // root cause (disk full, permission, ref-store corruption) shows
       // up in debug output instead of being invisible.
+      // 防御的な既定: 判断できなければブランチは無いとみなし、作成を試みさせる。最悪でも `git worktree add -b` 自体が
+      // 重複でエラーになる。ただし根本原因（ディスク満杯、権限、ref ストアの破損）が見えなくならないよう、デバッグ出力にログを残す。
       debugLogger.warn(`localBranchExists failed for ${branchName}: ${error}`);
       return false;
     }
@@ -5673,6 +6232,16 @@ export class GitWorktreeService {
    * entry of its own. A pattern containing a slash anchors at the repo
    * root, so the rule is computed relative to the repository top — a
    * service rooted at a subdirectory ignores its own `.qwen/worktrees`.
+   *
+   * 日本語
+   * 管理ワークツリーのディレクトリを、リポジトリの `info/exclude` で冪等に ignore する。ルールをチェックアウト内の
+   * ファイルに置いてはならない: daemon が書いた `.qwen/.gitignore` はそれ自体が未追跡の作業であり、handoff の
+   * ローカル清浄性判定が手付かずのチェックアウトをすべて拒否し、掃除処理の作業あり判定がクリーンなワークツリーを
+   * すべて保持してしまう原因になった。`info/exclude` は自分のエントリを追加せずに `git status` をクリーンに保つ。
+   * スラッシュを含むパターンはリポジトリルートに固定されるので、ルールはリポジトリのトップからの相対で計算する —
+   * サブディレクトリを基点とするサービスは自分の `.qwen/worktrees` を ignore する。
+   * 【補足】戻り値は「カスタム root で、このスラッグ用のルールを今回追加したか」。失敗時のロールバックで
+   * removeCustomWorktreeExcludeRule() を呼ぶかどうかの判断に使われる（createUserWorktree() 参照）。
    */
   private async ensureWorktreesGitignored(slug?: string): Promise<boolean> {
     try {
@@ -5684,6 +6253,7 @@ export class GitWorktreeService {
     } catch (error) {
       // Best-effort: if writing the exclude fails (read-only fs, etc.)
       // it is not worth aborting the worktree creation.
+      // ベストエフォート: exclude の書き込みに失敗しても（読み取り専用ファイルシステムなど）、ワークツリー作成を中止するほどではない。
       debugLogger.warn(
         `ensureWorktreesGitignored failed (non-fatal): ${error}`,
       );
@@ -5697,6 +6267,14 @@ export class GitWorktreeService {
    * managed checkout under a custom `worktree.root` (`/<root>/<slug>/`).
    * Scoping custom-root rules per checkout ensures pointing `worktree.root` at
    * a directory that already holds user files never hides those files from git.
+   *
+   * 日本語
+   * リポジトリの `info/exclude` のパスと、ルートに固定した gitignore ルールを計算する。対象は、既定の専用
+   * `.qwen/worktrees/` ルートか、カスタム `worktree.root` 配下の単一の管理チェックアウト（`/<root>/<slug>/`）のどちらか。
+   * カスタム root のルールをチェックアウト単位にすることで、既にユーザーのファイルがあるディレクトリを `worktree.root` に
+   * 指定しても、それらのファイルが git から隠れることはない。
+   * 【補足】パスに改行が含まれる・リポジトリ外を指すなど、ルールとして表現できない場合は null を返す。
+   * gitignore の特殊文字（\ * ? [ ] # !）と末尾の空白はエスケープする。
    */
   private async computeWorktreeExcludeTarget(slug?: string): Promise<{
     excludePath: string;
@@ -5752,6 +6330,8 @@ export class GitWorktreeService {
    * Removes the per-checkout `info/exclude` rule previously added for a custom
    * `worktree.root` checkout. Best-effort and idempotent; leaves default
    * `/.qwen/worktrees/` untouched.
+   * （カスタム `worktree.root` のチェックアウト用に以前追加した、チェックアウト単位の `info/exclude` ルールを削除する。
+   * ベストエフォートかつ冪等。既定の `/.qwen/worktrees/` には触れない。）
    */
   async removeCustomWorktreeExcludeRule(slug: string): Promise<void> {
     if (this.userWorktreeRoot.isDefault) return;
@@ -5760,6 +6340,7 @@ export class GitWorktreeService {
       if (!target) return;
       // Re-read immediately before writing so a concurrent create's appended
       // rule is not silently dropped by a stale snapshot.
+      // 書き込み直前に読み直し、並行する作成が追記したルールが古いスナップショットで黙って消されないようにする。
       let existing: string;
       try {
         existing = await fs.readFile(target.excludePath, 'utf8');
@@ -5772,6 +6353,7 @@ export class GitWorktreeService {
       if (filtered.length === lines.length) return;
       // Second read narrows the race window: a concurrent append between the
       // first read and here is preserved.
+      // 2 回目の読み取りで競合の窓を狭める: 1 回目の読み取りからここまでの間に並行して追記されたものは保持される。
       let latest: string;
       try {
         latest = await fs.readFile(target.excludePath, 'utf8');
@@ -5798,6 +6380,14 @@ export class GitWorktreeService {
    * true only when the rule is in force; the migration must keep the
    * legacy file when this returns false (unrepresentable path or a rule
    * git does not honor), or the checkout loses its only hiding mechanism.
+   *
+   * 日本語
+   * `info/exclude` ルールを書いて検証するだけ — 旧方式からの移行は行わない。移行処理は古いファイルを unlink する前に
+   * これを呼び、旧方式を取り除く前に代替が存在するようにする。ルールが有効なときだけ true（active）を返す。
+   * これが false（表現できないパス、または git が従わないルール）を返したら、移行処理は旧ファイルを残さなければならない —
+   * そうしないとチェックアウトは唯一の隠蔽手段を失う。
+   * 【補足】検証は `git check-ignore -v` でプローブ用パスを問い合わせ、一致の出所（ソースファイル）が
+   * info/exclude であるかで判定する。
    */
   private async ensureWorktreesExcludeRule(
     slug?: string,
@@ -5833,6 +6423,10 @@ export class GitWorktreeService {
     // .gitignore (any other content) is left in place: if it outranks the
     // rule (e.g. re-includes the worktrees path), the rule is powerless and
     // the migration must keep the legacy file.
+    // 旧来の daemon 製 .qwen/.gitignore は info/exclude より優先され、しかも移行処理が削除するまさにそのファイルなので、
+    // 一時的に脇へ移動して検証する — そうしないとそれが今書いたルールの代わりに答えてしまい、プローブは一致を
+    // info/exclude によるものと判定できない。ユーザーが管理する .gitignore（それ以外の内容）はそのまま残す:
+    // それがルールより優先される（例: worktrees パスを再包含する）なら、ルールは無力で、移行処理は旧ファイルを残さなければならない。
     const legacyGitignore = path.join(
       this.sourceRepoPath,
       '.qwen',
@@ -5852,6 +6446,7 @@ export class GitWorktreeService {
           legacyMoved = moved;
         } catch {
           // Leave it in place; the probe below will attribute conservatively.
+          // その場に残す。下のプローブは保守的に判定する。
         }
       }
     }
@@ -5868,10 +6463,14 @@ export class GitWorktreeService {
     // Format: "<source>:<linenum>:<pattern>\t<path>". Parse from the right
     // (a win32 drive letter and the pattern itself can contain ':'); the
     // line number is the numeric anchor.
+    // 形式: "<ソース>:<行番号>:<パターン>\t<パス>"。右側から解析する（win32 のドライブ文字やパターン自体が ':' を
+    // 含みうる）。行番号が数値の手がかりになる。
     const match = /^(.*):(\d+):(.*)$/.exec(verdict.split('\t')[0]);
     const realExclude = await fs.realpath(excludePath).catch(() => excludePath);
     // git reports the source relative to its cwd (the repo top), e.g.
     // ".git/info/exclude"; resolve it there before comparing realpaths.
+    // git はソースを自分の cwd（リポジトリのトップ）からの相対（例: ".git/info/exclude"）で報告するので、
+    // realpath を比較する前にそこで resolve する。
     const reportedSource = match
       ? await fs
           .realpath(path.resolve(repoTop, match[1]))
@@ -5884,6 +6483,10 @@ export class GitWorktreeService {
     // way, so the migration may complete; requiring pattern equality would
     // strand the legacy file in that shape. A verdict sourced from any
     // OTHER file (a user .gitignore re-include) still fails.
+    // パターンの完全一致ではなく「ソース」で判定する: git は最初に一致したパターンしか報告しないので、この exclude ファイルに
+    // 既にあるより広いルール（例: 古い `.qwen/`）が、今書いたルールも一致するのにプローブに答えてしまう。いずれにせよ
+    // パスはこのファイルによって ignore されているので移行を完了してよい。パターンの一致を要求すると、その形では旧ファイルが
+    // 取り残される。「他の」ファイル由来の判定（ユーザーの .gitignore による再包含）は引き続き失敗とする。
     if (!match || reportedSource !== realExclude) {
       debugLogger.warn(
         `ensureWorktreesGitignored: rule ${rule} does not ignore the worktrees directory`,
@@ -5900,6 +6503,12 @@ export class GitWorktreeService {
    * content is the user's and stays. Called at provisioning and on the
    * handoff paths, which an upgraded checkout may reach without creating
    * a new worktree first.
+   *
+   * 日本語
+   * daemon が生成した `.qwen/.gitignore` が、バイト単位で完全に自分のもので、かつ「未追跡」の場合に削除し、
+   * 以前のビルドで準備されたチェックアウトがダーティと判定されなくなるようにする。追跡されているファイル（ユーザーが
+   * コミットした）や他の内容はユーザーのものなので残す。ワークツリー準備時と、アップグレードされたチェックアウトが
+   * 新しいワークツリーを作らずに到達しうる handoff の経路で呼ばれる。
    */
   async migrateLegacyWorktreeGitignore(): Promise<void> {
     try {
@@ -5916,6 +6525,8 @@ export class GitWorktreeService {
       // A git pathspec, not a filesystem path: path.join would produce
       // backslashes on win32, which git parses as escapes, matching
       // nothing and unlinking a file the user committed.
+      // ファイルシステムのパスではなく git の pathspec: path.join は win32 でバックスラッシュを生成し、git はそれを
+      // エスケープとして解釈して何にも一致せず、ユーザーがコミットしたファイルを unlink してしまう。
       const tracked = await git.raw(['ls-files', '--', '.qwen/.gitignore']);
       if (tracked.trim().length === 0) {
         // Establish the info/exclude replacement BEFORE removing the old
@@ -5926,6 +6537,10 @@ export class GitWorktreeService {
         // be established (unrepresentable path, or git does not honor
         // it), keep the legacy file — it is still the only mechanism
         // hiding the managed directory.
+        // 旧方式を取り除く「前に」info/exclude による代替を確立する: そうしないと、ワークツリーが exclude ルール導入前の
+        // アップグレードされたチェックアウトは、旧ファイルが消えた瞬間にダーティと判定され、handoff の清浄性判定が
+        // すべての handoff を local_checkout_dirty で拒否してしまう。ルールを確立できない場合（表現できないパス、
+        // または git が従わない）は旧ファイルを残す — それが管理ディレクトリを隠す唯一の手段のままだから。
         const established = (await this.ensureWorktreesExcludeRule()).active;
         if (established) {
           await fs.unlink(legacyGitignore);
@@ -5933,6 +6548,7 @@ export class GitWorktreeService {
       }
     } catch {
       // Absent or unreadable: nothing to migrate.
+      // 存在しないか読めない: 移行するものは無い。
     }
   }
 
@@ -5945,24 +6561,40 @@ export class GitWorktreeService {
    * those commits when the cleanup helper sweeps it. Set
    * `forceDeleteBranch: true` to bypass — callers must have already
    * confirmed there is nothing of value on the branch.
+   *
+   * 日本語
+   * ユーザーワークツリーを削除し、必要ならそのブランチも削除する。
+   *
+   * ブランチ削除は既定で `-d` を使う（HEAD にマージされていないコミットを持つブランチの削除を拒否する）ので、
+   * エージェントが作業をコミットしたためにツリーが「クリーン」なワークツリーを掃除処理が回収しても、それらのコミットは失われない。
+   * `forceDeleteBranch: true` で回避できる — 呼び出し側はブランチに価値あるものが無いことを確認済みでなければならない。
+   *
+   * 【補足】主な呼び出し元: packages/core/src/services/worktreeCleanup.ts（起動時の掃除）、
+   * packages/core/src/tools/exit-worktree.ts、daemon の reaper（packages/cli/src/serve/server/worktree-retention.ts）。
+   * 戻り値の branchPreserved / branchSkipped / deletedBranch / keptBranch で、ブランチがどう扱われたかを呼び出し側に伝える。
    */
   async removeUserWorktree(
     slug: string,
     options: {
       deleteBranch?: boolean;
       forceDeleteBranch?: boolean;
-      /** Cancel before Git removal starts. Once started, finish cleanup. */
+      /** Cancel before Git removal starts. Once started, finish cleanup. （Git での削除開始前なら中断する。開始後は掃除を最後まで行う） */
       signal?: AbortSignal;
       /** The slug-derived branch was created by this worktree's named
        * creation (which refuses a pre-existing ref), so it is owned even
        * if the checkout later moved to another branch. Without this,
        * ownership is inferred from the checkout's current branch — safe
        * for detached and in-place-branched session worktrees, which never
-       * created the slug ref. */
+       * created the slug ref.
+       * （スラッグ由来のブランチは、このワークツリーの名前付き作成（既存 ref を拒否する）で作られたので、
+       * 後でチェックアウトが別ブランチに移っても所有している。未指定なら所有権はチェックアウトの現在のブランチから
+       * 推測する — スラッグ ref を作ったことのない detached / その場でブランチ化したセッションワークツリーでも安全。） */
       branchOwned?: boolean;
       /** The commit the worktree was created at. Lets the detached guard
        * tell "the agent committed here" from "the base itself is
-       * unreachable" (a tag checkout, or a branch since moved/deleted). */
+       * unreachable" (a tag checkout, or a branch since moved/deleted).
+       * （ワークツリー作成時のコミット。detached 用のガードが「エージェントがここでコミットした」と
+       * 「基点自体が到達不能」（タグのチェックアウト、その後移動/削除されたブランチ）を区別できるようにする。） */
       baseCommit?: string;
     } = {},
   ): Promise<{
@@ -5971,13 +6603,17 @@ export class GitWorktreeService {
     branchPreserved?: boolean;
     /** The slug branch was not deleted (the checkout never owned it, or
      * the delete was refused). Distinct from branchPreserved, which means
-     * the checkout itself survived. */
+     * the checkout itself survived.
+     * （スラッグのブランチは削除されなかった（チェックアウトが所有していなかった、または削除が拒否された）。
+     * チェックアウト自体が残ったことを意味する branchPreserved とは別物。） */
     branchSkipped?: boolean;
     /** The branch this call actually deleted, if any. Callers report from
-     * this, not from the slug name. */
+     * this, not from the slug name.
+     * （この呼び出しで実際に削除したブランチ。呼び出し側はスラッグ名ではなくこれを基に報告する。） */
     deletedBranch?: string;
     /** A branch that survives this call and holds the work (the checkout's
-     * own branch, or the slug ref when kept), if any. */
+     * own branch, or the slug ref when kept), if any.
+     * （この呼び出し後も残り作業を保持しているブランチ（チェックアウト自身のブランチ、または残したスラッグ ref）。） */
     keptBranch?: string;
   }> {
     const { signal } = options;
@@ -6008,6 +6644,11 @@ export class GitWorktreeService {
     // The registered-worktree probe (common-dir + toplevel) returns null in
     // that state, so fail closed. A directory already gone is a legitimate
     // no-op the removal flow below handles (branchSkipped), not a refusal.
+    // 存在するが、このリポジトリの登録済みワークツリーであると検証できないチェックアウトの削除は拒否する。
+    // `.git` リンクが無いと git の上方向探索が「外側の」リポジトリについて答え、detached プローブは false を返し、
+    // 未マージコミットのガードは飛ばされ、削除の fs.rm フォールバックがこのチェックアウトにしか無いコミットを破壊してしまう。
+    // 登録済みワークツリーのプローブ（common-dir + toplevel）はその状態で null を返すので fail-closed にする。
+    // 既に消えているディレクトリは、下の削除フローが扱う正当な no-op（branchSkipped）であって拒否ではない。
     const checkoutPresent = await raceWithAbort(signal, () =>
       fs
         .stat(worktreePath)
@@ -6033,6 +6674,9 @@ export class GitWorktreeService {
     // longer detached, but it never owned the slug-derived name either —
     // keying the delete off the current detached state alone would let a
     // pre-existing user `worktree-<slug>` be deleted once it merges.
+    // 削除「前に」チェックアウトが実際にいるブランチを取得しておく。その場でブランチ化した（「ここにブランチを作成」）
+    // セッションワークツリーはもう detached ではないが、スラッグ由来の名前を所有したこともない —
+    // 現在の detached 状態だけで削除を判断すると、ユーザーが元から持っていた `worktree-<slug>` がマージ後に削除されてしまう。
     const actualBranch = detached
       ? ''
       : await raceWithAbort(signal, () =>
@@ -6045,6 +6689,9 @@ export class GitWorktreeService {
     // unreachable. Refuse the removal itself when HEAD carries commits of
     // its own that no other ref reaches — the detached counterpart of the
     // named-branch protection. An explicit force delete opts out.
+    // detached なワークツリーには、安全な削除の拒否でコミット済みの作業を守ってくれるブランチが無い: 下の
+    // `git branch -d` は決して発火せず、チェックアウトを消すとエージェントのコミットが到達不能になる。HEAD が他のどの ref からも
+    // 到達できない独自のコミットを持つ場合は削除自体を拒否する — 名前付きブランチの保護の detached 版。明示的な強制削除で回避できる。
     if (
       options.deleteBranch &&
       !options.forceDeleteBranch &&
@@ -6079,6 +6726,12 @@ export class GitWorktreeService {
     // to its creator and must be kept — the current branch must not override
     // the recorded ownership (6890579653). The current-branch fallback only
     // applies when the caller did not record ownership at all.
+    // 名前付き作成はスラッグ ref の所有が証明できる（作成時に既存ブランチを拒否するため）。チェックアウトが後で
+    // 移動していても同様。明示的な `branchOwned: false`（サイドカーにスラッグブランチの記録が無い detached /
+    // その場ブランチ化のセッションワークツリー）は確定的: そのようなワークツリーはスラッグ ref を作っていないので、
+    // 後でユーザーが作った `worktree-<slug>` ブランチにその場で切り替えられていても、その ref は作成者のもので残さなければ
+    // ならない — 現在のブランチが記録された所有権を上書きしてはならない。現在のブランチによるフォールバックは、
+    // 呼び出し側が所有権を全く記録していない場合だけ適用される。
     const ownsSlugBranch =
       options.branchOwned === true ||
       (options.branchOwned === undefined && actualBranch === branchName);
@@ -6098,6 +6751,7 @@ export class GitWorktreeService {
 
     // A detached worktree (Codex-style managed session) has no branch to
     // delete; neither does a named worktree whose branch is already gone.
+    // detached なワークツリー（Codex 風の管理セッション）には削除するブランチが無い。ブランチが既に無い名前付きワークツリーも同様。
     if (!(await this.localBranchExists(branchName))) {
       return {
         success: true,
@@ -6109,6 +6763,8 @@ export class GitWorktreeService {
     // remove branches whose tip is not reachable from HEAD or any
     // upstream — preserving any commits the subagent made before
     // ending with a clean working tree.
+    // まず安全な（強制でない）削除を試みる。`git branch -d` は、先端が HEAD やどの upstream からも到達できない
+    // ブランチの削除を拒否する — サブエージェントがクリーンな作業ツリーで終わる前に行ったコミットを保護する。
     const git = await this.getGit();
     try {
       await git.branch(['-d', branchName]);
@@ -6123,6 +6779,9 @@ export class GitWorktreeService {
       // or because of a real failure (locked ref, permissions, disk
       // full). Log so the caller's "branch preserved" message can be
       // cross-referenced with a concrete reason.
+      // 拒否の理由は、ブランチが未マージのコミットを持つ（一般的なケース。下で `branchPreserved` を返して扱う）か、
+      // 本当の失敗（ロックされた ref、権限、ディスク満杯）のどちらか。呼び出し側の「ブランチを保持した」メッセージと
+      // 具体的な理由を照合できるようログを残す。
       debugLogger.warn(
         `removeUserWorktree: safe branch delete failed for ${branchName}: ${error}`,
       );
@@ -6140,6 +6799,8 @@ export class GitWorktreeService {
         // Best-effort: branch may have been deleted already, or may not
         // exist (a no-op). Still log because a true filesystem error
         // would otherwise be invisible.
+        // ベストエフォート: ブランチは既に削除済みか、存在しない（no-op）かもしれない。それでも、本当のファイルシステム
+        // エラーが見えなくならないようログを出す。
         debugLogger.warn(
           `removeUserWorktree: force branch delete failed for ${branchName}: ${error}`,
         );
@@ -6149,6 +6810,8 @@ export class GitWorktreeService {
     // Reached here when the branch had unmerged commits and the caller
     // did not opt into force-delete. Surface this so callers can leave
     // a note for the user.
+    // ここに来るのは、ブランチに未マージのコミットがあり、呼び出し側が強制削除を選ばなかった場合。
+    // 呼び出し側がユーザーへのメモを残せるよう、それを返す。
     return { success: true, branchPreserved: true, keptBranch: branchName };
   }
 
@@ -6162,6 +6825,17 @@ export class GitWorktreeService {
    * refuses the removal. Callers: the branch-worktree route cleanup and
    * the startup journal recovery, both passing the journal's
    * `carriedPaths` and `worktreeBranch !== ''` ownership.
+   *
+   * 日本語
+   * 準備済み（一度もアタッチされていない）ワークツリーを削除する。強制削除が安全なのは、ここで強制する呼び出し側の保証が
+   * 成り立つ場合だけ: マーカーが `expectedOwner` を示す（所有者 null なら存在しない）、HEAD が `expectedBaseCommit` から
+   * 一度も動いていない（エージェントのコミットが無い）、そして清浄性判定が免除するのは `carriedPaths` だけ — 作成時に
+   * 持ち越した正確なオーバーレイで、元チェックアウトがまだ保持しているもの。それ以外のファイルがあれば削除を拒否する。
+   * 呼び出し元: branch-worktree ルートの掃除と起動時のジャーナル復旧。どちらもジャーナルの `carriedPaths` と
+   * `worktreeBranch !== ''` による所有権を渡す。
+   *
+   * 【補足】検査は TOCTOU（検査と使用の間の競合）対策として 2 回ずつ行い、最後にパスの inode 同一性・マーカー所有者・
+   * チェックアウト位置を再確認してから `git worktree remove --force` する。
    */
   async removePreparedUserWorktree(
     slug: string,
@@ -6200,6 +6874,10 @@ export class GitWorktreeService {
       // `git worktree remove` treat as blocking content. The path-identity
       // check above proves this is the daemon-managed worktree, and the
       // anchored rule names only the daemon's own bookkeeping files.
+      // 清浄性判定の前に、中断された公開の最後のステップを完了させる: マーカーのリンクとコミット後の unlink の間で
+      // クラッシュすると、`.qwen-session`（とステージした兄弟ファイル）が info/exclude ルール無しの未追跡として残り、
+      // `git status` も `git worktree remove` もそれを阻害要因として扱う。上のパス同一性検査がこれが daemon 管理の
+      // ワークツリーであることを証明しており、ルート固定のルールは daemon 自身の管理ファイルだけを指す。
       await ensureWorktreeSessionMarkerExcluded(worktreePath);
       const markerMatches = async () => {
         if (expectedOwner === null) {
@@ -6217,6 +6895,10 @@ export class GitWorktreeService {
         // content. Removal unlinks names and never writes through the
         // inode, so that residue must still match its owner — refusing it
         // would make the crash residue impossible to clean up.
+        // 読み取り専用の所有者比較なので nlink の判定はしない（書き込み経路と違う）: 公開側の「リンクしてから unlink」は
+        // クラッシュ後にマーカーを恒久的に nlink 2 にするが、内容は完全で fsync 済み。削除は名前を unlink するだけで
+        // inode 越しに書き込むことはないので、その残骸もやはり所有者と一致しなければならない — 拒否すると
+        // クラッシュの残骸を掃除できなくなる。
         const markerStat = await fs.lstat(markerPath);
         if (!markerStat.isFile()) return false;
         const owner = await readWorktreeSessionMarker(worktreePath);
@@ -6243,6 +6925,7 @@ export class GitWorktreeService {
         ]);
         // A detached managed worktree reports 'HEAD'; a named one must
         // still sit on its own worktree-<slug> branch.
+        // detached な管理ワークツリーは 'HEAD' を報告する。名前付きのものは自分の worktree-<slug> ブランチにいなければならない。
         return (
           head.trim() === expectedBaseCommit &&
           (branch.trim() === 'HEAD' ||
@@ -6251,6 +6934,7 @@ export class GitWorktreeService {
       };
       // The worktree still sits at the base commit: named worktrees are
       // pinned by their branch ref, detached ones by HEAD itself.
+      // ワークツリーがまだ基点コミットにいる: 名前付きワークツリーはブランチ ref で、detached なものは HEAD 自体で固定される。
       const atBase = async () => {
         const branch = (
           await worktreeGit.revparse(['--abbrev-ref', 'HEAD'])
@@ -6307,11 +6991,18 @@ export class GitWorktreeService {
       // exempt — but ONLY the exact carried paths: any other file (a
       // nested marker-like name, a late-arriving ignored file) still
       // refuses the removal.
+      // 準備済みワークツリーは carryDirtyState 付きで作られ一度もアタッチされない: そのダーティな内容は持ち越した
+      // オーバーレイ（元チェックアウトがまだ保持している状態のコピー）であり、下の atBase / checkoutMatches 判定が
+      // コミットが追加されていないことを証明する。したがって素の清浄性判定はダーティな元に対して決して通らず、
+      // ワークツリーとジャーナルを永遠に取り残してしまう。オーバーレイは免除する — ただし正確な持ち越しパス「だけ」:
+      // それ以外のファイル（ネストしたマーカー風の名前、後から現れた ignored ファイル）があれば削除を拒否する。
       const exempt = new Set(carriedPaths ?? []);
       const isClean = async () => {
         // -z keeps raw bytes: line-based output C-quotes non-ASCII,
         // quotes, and newlines (core.quotepath), and the quoted form
         // would never match the raw carried paths in the exemption set.
+        // -z で生バイトを保つ: 行ベースの出力は非 ASCII・引用符・改行を C 形式でクォートし（core.quotepath）、
+        // クォートされた形は免除集合の生の持ち越しパスと決して一致しない。
         const status = await worktreeGit.raw([
           'status',
           '--porcelain',
@@ -6323,6 +7014,8 @@ export class GitWorktreeService {
           // The carry applies the stash without --index, so the overlay
           // never contains rename/copy records; one means the index was
           // touched inside this never-attached worktree. Refuse.
+          // 持ち越しは --index なしで stash を適用するので、オーバーレイにリネーム/コピーのレコードは決して含まれない。
+          // それがあれば、一度もアタッチされていないこのワークツリー内で index が操作されたということ。拒否する。
           if (entry[0] === 'R' || entry[0] === 'C') return false;
           if (!exempt.has(entry.slice(3))) return false;
         }
@@ -6332,6 +7025,8 @@ export class GitWorktreeService {
         // to "dir/", which never matches the file-level carried paths.
         // ls-files --others lists raw file-level paths, ignored ones
         // included — a late-arriving ignored file must still refuse.
+        // clean -ndx には -z 形式が無く、未追跡ディレクトリを "dir/" に畳むので、ファイル単位の持ち越しパスと一致しない。
+        // ls-files --others は ignored も含めて生のファイル単位のパスを列挙する — 後から現れた ignored ファイルでも拒否させる。
         const others = await worktreeGit.raw(['ls-files', '--others', '-z']);
         return others
           .split('\0')
@@ -6376,6 +7071,9 @@ export class GitWorktreeService {
       // base; the dirty content is the carried overlay, a copy of state
       // the source checkout still holds. git itself would refuse a dirty
       // tree without --force, stranding the worktree and its journal.
+      // 上の判定で所有権と、HEAD が基点から一度も動いていないことが証明された。ダーティな内容は持ち越したオーバーレイで、
+      // 元チェックアウトがまだ保持している状態のコピー。--force が無いと git 自身がダーティなツリーの削除を拒否し、
+      // ワークツリーとジャーナルが取り残される。
       await git.raw(['worktree', 'remove', worktreePath, '--force']);
       await this.removeCustomWorktreeExcludeRule(slug);
       await onWorktreeRemoved?.();
@@ -6392,6 +7090,8 @@ export class GitWorktreeService {
     }
   }
 
+  // 【補足】準備済みワークツリーが git に登録されているか（`worktree list --porcelain -z` で照合）。
+  // ジャーナル復旧時に、ワークツリーがまだ存在するかの判定に使われる【推測】。
   async isPreparedUserWorktreeRegistered(slug: string): Promise<boolean> {
     const expectedPath = path.resolve(this.getUserWorktreePath(slug));
     const output = await (
@@ -6406,6 +7106,7 @@ export class GitWorktreeService {
       );
   }
 
+  // 【補足】スラッグ由来ブランチ `worktree-<slug>` の先端コミット SHA を返す。ブランチが無ければ null。
   async getPreparedUserWorktreeBranchTip(slug: string): Promise<string | null> {
     const branchName = worktreeBranchForSlug(slug);
     const output = await (
@@ -6419,6 +7120,8 @@ export class GitWorktreeService {
     return output.trim() || null;
   }
 
+  // 【補足】準備済みワークツリー削除後のブランチ後始末。所有していて、かつ先端がまだ基点コミットのままなら
+  // `branch -d` で削除し、そうでなければ branchPreserved: true で残す。
   async finalizePreparedUserWorktreeBranch(
     slug: string,
     expectedBaseCommit: string,
@@ -6432,6 +7135,8 @@ export class GitWorktreeService {
       // A detached preparation never created the slug-derived branch: a
       // pre-existing ref of that name belongs to the user, even when its
       // tip happens to sit at the base commit.
+      // detached な準備ではスラッグ由来のブランチは作られていない: 同名の既存 ref は、先端がたまたま基点コミットに
+      // あってもユーザーのもの。
       if (!branchOwned) return { success: true };
       const branchTip = await this.getPreparedUserWorktreeBranchTip(slug);
       if (branchTip === null) return { success: true };
@@ -6456,6 +7161,8 @@ export class GitWorktreeService {
    * Whether the checkout at `worktreePath` is in detached HEAD. A missing
    * or unreadable checkout reads as not detached: the removal path then
    * fails or proceeds on its own filesystem merits.
+   * （`worktreePath` のチェックアウトが detached HEAD かどうか。存在しない/読めないチェックアウトは detached でないと
+   * みなす: その場合、削除経路はファイルシステムの状態に応じて失敗するか進む。）
    */
   private async isDetachedWorktree(worktreePath: string): Promise<boolean> {
     try {
@@ -6478,6 +7185,12 @@ export class GitWorktreeService {
    * same-named tag does not qualify the name as `heads/<name>` and break the
    * ownership comparison against the bare slug branch (same root cause as the
    * handoff trust-gate normalization).
+   *
+   * 日本語
+   * チェックアウトがいるブランチ（detached または読めない場合は ''）。読めないチェックアウトが '' を返すことで、
+   * 所有権に基づく削除は保守的なままになる: その代わりにブランチが削除されることはない。完全な ref を使うので、
+   * 同名のタグがあっても名前が `heads/<name>` と修飾されず、素のスラッグブランチとの所有権比較が壊れない
+   * （handoff の信頼判定の正規化と同じ根本原因）。
    */
   private async getWorktreeBranchName(worktreePath: string): Promise<string> {
     try {
@@ -6509,6 +7222,18 @@ export class GitWorktreeService {
    *
    * Fail-closed: returns `true` on any git error so the caller defaults
    * to preserving rather than destroying the worktree.
+   *
+   * 日本語
+   * ユーザーワークツリーのブランチの先端が自分自身からしか到達できないか — すなわち、他のどのローカルブランチや
+   * リモート ref も指していないコミットをブランチが持ち、ブランチを消すとそれらが黙って失われるか — を報告する。
+   * ワークツリーを削除すると、サブエージェントがコミットしたがマージも push もしていない作業を失うかを判断したい
+   * 呼び出し側が使う。
+   *
+   * 作成時の `baseCommit` があれば、その基点にいる（または基点より後ろの）detached HEAD はエージェントのコミットを
+   * 持たない — 基点自体がどのブランチからも到達できない場合（タグのチェックアウト、その後移動/削除されたブランチ）でも同様で、
+   * 到達可能性の検査だけではそれを未マージの作業と誤読してしまう。
+   *
+   * fail-closed: git エラー時は `true` を返し、呼び出し側が既定でワークツリーを破棄せず保持するようにする。
    */
   async hasUnmergedWorktreeCommits(
     slug: string,
@@ -6526,6 +7251,11 @@ export class GitWorktreeService {
       // and feat/x covering the tip means nothing is lost. When the
       // checkout is unreadable (already removed, etc.), fall back to the
       // slug ref below.
+      // 「削除」でコミットが失われるかを判定する。削除はチェックアウトのディレクトリと（所有していれば）スラッグ由来の
+      // ref worktree-<slug> を消すが、チェックアウトが切り替えたユーザーのブランチ（「ここにブランチを作成」、`git switch -c`）は
+      // 決して消さない。したがって到達可能性の検査から除外すべき ref はチェックアウトの現在のブランチではなくスラッグ ref:
+      // feat/x にいるチェックアウトは削除後も feat/x を残し、feat/x が先端をカバーしていれば何も失われない。
+      // チェックアウトが読めない場合（既に削除済みなど）は下のスラッグ ref にフォールバックする。
       let ownRef: string | null = null;
       let tipSha = '';
       try {
@@ -6537,6 +7267,8 @@ export class GitWorktreeService {
         // still at (or behind) its creation base added no commits, even
         // when the base is unreachable from any branch (a tag checkout, or
         // a branch since moved/deleted).
+        // 作成基点による近道はすべての形に適用される: 作成基点にいる（またはそれより後ろの）チェックアウトはコミットを
+        // 追加していない。基点がどのブランチからも到達できない場合（タグのチェックアウト、その後移動/削除されたブランチ）でも同様。
         if (baseCommit && tipSha) {
           if (tipSha === baseCommit) return false;
           const count = (
@@ -6551,6 +7283,7 @@ export class GitWorktreeService {
         }
       } catch {
         // Fall through to the branch-ref probe.
+        // ブランチ ref のプローブへ進む。
       }
       if (!tipSha) {
         tipSha = (await git.revparse([branchName])).trim();
@@ -6561,6 +7294,8 @@ export class GitWorktreeService {
       // or above the worktree's tip. If anything other than the slug ref
       // removal may delete appears, the commits are covered. A detached
       // HEAD has no own ref to exclude.
+      // 先端がワークツリーの先端以上（先端を含む）であるすべてのローカルブランチとリモート追跡 ref を列挙する。
+      // 削除で消えうるスラッグ ref 以外のものが現れれば、コミットはカバーされている。detached HEAD には除外すべき自分の ref は無い。
       const refs = (
         await git.raw([
           'for-each-ref',
@@ -6580,6 +7315,8 @@ export class GitWorktreeService {
       // problem can be diagnosed: without this, callers see the
       // conservative "has unmerged commits" reply with no clue about
       // the underlying git failure.
+      // fail-closed だが、壊れた ref ストアや権限の問題を診断できるようログを残す: これが無いと呼び出し側は、元の git 失敗の
+      // 手がかりなしに保守的な「未マージのコミットあり」という答えだけを見ることになる。
       debugLogger.warn(
         `hasUnmergedWorktreeCommits failed for slug ${slug}: ${error}`,
       );
@@ -6594,6 +7331,13 @@ export class GitWorktreeService {
    *
    * Fail-closed: returns `true` on any git error so the caller assumes the
    * worktree is dirty rather than risking data loss.
+   *
+   * 日本語
+   * ワークツリーに未コミットの追跡変更（ステージ済みまたは未ステージ）や未追跡ファイルがあるかを報告する。
+   * ユーザーの作業が進行中のとき `ExitWorktreeTool` が `remove` を拒否するために使う。
+   *
+   * fail-closed: git エラー時は `true` を返し、呼び出し側がデータ損失の危険を冒さずワークツリーをダーティとみなすようにする。
+   * 【補足】worktreeHasWork() と違い ignored ファイルや免除ルールは考慮しない、単純な判定。
    */
   async hasWorktreeChanges(worktreePath: string): Promise<boolean> {
     try {
@@ -6603,6 +7347,10 @@ export class GitWorktreeService {
       // simple-git's `.env('GIT_OPTIONAL_LOCKS', '0')`, whose two-arg form
       // *replaces* the child environment (dropping PATH/HOME and hiding the
       // global `core.excludesFile` / `safe.directory`).
+      // `--no-optional-locks` で読み取り時に index をリフレッシュして書き込むことを防ぎ、ツリーに含まれる
+      // `.git/hooks/post-index-change` が決して実行されず、プローブが純粋な読み取りのままになるようにする。
+      // このフラグは argv で渡す — simple-git の `.env('GIT_OPTIONAL_LOCKS', '0')` ではない。その 2 引数形式は子プロセスの
+      // 環境変数を「置き換えて」しまう（PATH/HOME が落ち、グローバルな `core.excludesFile` / `safe.directory` が見えなくなる）。
       const { stdout } = await execFileAsync(
         'git',
         [
@@ -6621,6 +7369,8 @@ export class GitWorktreeService {
       // Porcelain v1 emits one line per change (`XY path`); any line — tracked
       // (` M`), untracked (`??`), or conflicted (`UU`) — means the worktree is
       // not clean.
+      // porcelain v1 は変更ごとに 1 行（`XY path`）を出力する。追跡（` M`）、未追跡（`??`）、衝突（`UU`）の
+      // いずれの行があってもワークツリーはクリーンではない。
       return stdout.trim().length > 0;
     } catch {
       return true;
@@ -6630,6 +7380,7 @@ export class GitWorktreeService {
   /**
    * Counts uncommitted file changes in a worktree. Returns null if the
    * worktree can't be inspected (which the caller should treat as "dirty").
+   * （ワークツリーの未コミットのファイル変更数を数える。調べられない場合は null を返す（呼び出し側は「ダーティ」と扱うべき）。）
    */
   async countWorktreeChanges(
     worktreePath: string,
@@ -6657,6 +7408,9 @@ export class GitWorktreeService {
       // unstaged, renamed, or conflicted (`UU` and friends, which porcelain v1
       // emits as ordinary lines, so the mid-merge case the previous simple-git
       // enumeration already covered stays covered).
+      // porcelain v1: 各変更行は 2 文字の状態コードで始まる。`??` は未追跡、それ以外のコードはすべて追跡ファイルの変更 —
+      // ステージ済み、未ステージ、リネーム、衝突（`UU` など。porcelain v1 は通常の行として出力するので、以前の simple-git の
+      // 列挙でカバーされていたマージ途中のケースも引き続きカバーされる）。
       for (const line of stdout.split('\n')) {
         if (line.length === 0) continue;
         if (line.startsWith('??')) {

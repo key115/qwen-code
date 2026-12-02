@@ -65,10 +65,20 @@ import {
 import { backgroundFixHolding } from './autofix-pr-grants.js';
 import { getCurrentAgentId } from '../agents/runtime/agent-context.js';
 
+// 【補足】このファイルの役割:
+// - Jupyter ノートブック（.ipynb）のセル単位編集ツール「NotebookEdit」を定義する。
+//   置換（replace）・挿入（insert）・削除（delete）の 3 モードをサポートする。
+// - JSON の解析/直列化やセル ID 解決などの低レベル処理は packages/core/src/utils/notebook.ts に委譲する。
+// - 書き込み前に「このセッションでノートブックを全文読んだか（prior read）」をファイル読み取りキャッシュで
+//   確認し、読んでいない・読んだ後に変更された場合は拒否する（edit.ts と同じ思想。priorReadEnforcement.ts 参照）。
+// - ツールは packages/core/src/config/config.ts のツール登録で生成される。ModifiableDeclarativeTool を
+//   実装しているので、確認ダイアログでユーザーが外部エディタで提案内容を手直しできる（getModifyContext）。
 const debugLogger = createDebugLogger('NOTEBOOK_EDIT');
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列。
 export type NotebookEditMode = 'replace' | 'insert' | 'delete';
 
+// 【補足】LLM が渡すツール引数。スキーマは NotebookEditTool のコンストラクタにある。
 export interface NotebookEditToolParams {
   notebook_path: string;
   cell_id?: string;
@@ -79,16 +89,25 @@ export interface NotebookEditToolParams {
   /**
    * When false, do not create a session artifact for this edit. An artifact
    * the session already has for this path is still refreshed.
+   *
+   * 日本語
+   * false のとき、この編集についてセッションのアーティファクトを新規作成しない。
+   * セッションがこのパスのアーティファクトを既に持っている場合は、それは引き続き更新される。
    */
   record_as_artifact?: boolean;
 }
 
+// 【補足】ユーザーが確認ダイアログで内容を手直しした場合のメタデータ。
+// modifiedByUser: ユーザー編集の有無、aiProposedContent: AI が元々提案した内容（差分統計用）、
+// modifiedNotebookContent: ユーザーが最終的に確定したノートブック全文。
 interface NotebookEditModifyMetadata {
   modifiedByUser?: boolean;
   aiProposedContent?: string;
   modifiedNotebookContent?: string;
 }
 
+// 【補足】編集の計算結果。requiresReadAfterWrite が true の場合、書き込み後にキャッシュを無効化し、
+// 次の編集前に read_file での再読み込みを強制する（セル ID が安定でなく位置がずれる可能性があるため）。
 interface NotebookEditResult {
   updatedContent: string;
   editedCellId: string;
@@ -98,6 +117,7 @@ interface NotebookEditResult {
   requiresReadAfterWrite: boolean;
 }
 
+// 【補足】書き戻し時に元ファイルの BOM・文字コード・改行コードを保つための情報を加えたもの。
 interface PreparedNotebookEdit extends NotebookEditResult {
   originalContent: string;
   bom: boolean;
@@ -105,6 +125,8 @@ interface PreparedNotebookEdit extends NotebookEditResult {
   lineEnding: LineEnding;
 }
 
+// 【補足】事前読み取りチェックの結果。`ok` をタグにした判別可能ユニオン（discriminated union）で、
+// `if (!d.ok)` と書くと TypeScript が自動的にエラー側の型へ絞り込む（Java の sealed interface に近い）。
 type NotebookPriorReadDecision =
   | { ok: true }
   | {
@@ -114,6 +136,8 @@ type NotebookPriorReadDecision =
       displayMessage: string;
     };
 
+// 【補足】拒否理由をデバッグログに残してから、渡された拒否結果をそのまま返す小さなヘルパー。
+// `Exclude<..., { ok: true }>` はユニオンから ok:true 側を除いた型（= 失敗側のみ）。
 function rejectNotebookPriorRead(
   notebookPath: string,
   reason: string,
@@ -128,6 +152,8 @@ function rejectNotebookPriorRead(
   return decision;
 }
 
+// 【補足】ノートブック編集ロジック内部用の例外。ToolErrorType を保持し、prepareEdit() で
+// StructuredToolError に変換されてツール結果のエラー種別になる。
 class NotebookEditError extends Error {
   constructor(
     message: string,
@@ -158,6 +184,10 @@ function displayCellId(cell: NotebookCell | undefined, index: number): string {
   return cell ? getCellDisplayId(cell, index) : `cell-${index}`;
 }
 
+// 【補足】cell_id から対象セルの配列インデックスを求める。
+// - cell_id 省略: insert なら -1（先頭に挿入の意味）、それ以外はエラー。
+// - 表示上同じ ID が複数ある（曖昧）場合はエラーにして再読み込みを促す。
+// - 見つからなければ NOTEBOOK_CELL_NOT_FOUND。
 function resolveTargetIndex(
   notebook: ReturnType<typeof parseNotebook>,
   cellId: string | undefined,
@@ -209,6 +239,9 @@ function createNotebookCell(
   return cell;
 }
 
+// 【補足】ノートブック JSON 文字列に編集を適用し、新しい JSON 文字列などを返す純粋関数（ファイル I/O なし）。
+// prepareEdit()（実行・確認ダイアログ）と getModifyContext()（提案内容の生成）から呼ばれる。
+// 元ファイルの JSON 書式（インデント等）を inferNotebookJsonFormat で推定し、直列化時に再現して差分を最小化する。
 export function applyNotebookEdit(
   rawContent: string,
   params: NotebookEditToolParams,
@@ -236,6 +269,8 @@ export function applyNotebookEdit(
       'updatedContent' | 'requiresReadAfterWrite'
     >,
   ): NotebookEditResult => {
+    // 【補足】挿入/削除はセル位置をずらすため、編集前後ともに安定した実セル ID を持つ場合を除き、
+    // 再読み込みを必須にする（cell-N 形式のフォールバック ID がずれて誤編集するのを防ぐ）。
     const structuralEdit = mode === 'insert' || mode === 'delete';
     return {
       ...result,
@@ -303,6 +338,8 @@ export function applyNotebookEdit(
   }
 }
 
+// 【補足】ユーザーが確認ダイアログで手直ししたノートブック全文をそのまま採用する場合の結果を作る。
+// JSON として妥当かだけ検証し、セル ID が安定でなければ書き込み後の再読み込みを要求する。
 function prepareModifiedNotebookContent(
   originalContent: string,
   modifiedContent: string,
@@ -331,6 +368,15 @@ function prepareModifiedNotebookContent(
   };
 }
 
+// 【補足】「このセッションでノートブックを全文読んだか、その後変更されていないか」を検証する。
+// 判定はファイル読み取りキャッシュ（config.getFileReadCache()）に対する stat 比較で行う:
+//   - キャッシュ無効設定 → 常に OK
+//   - ファイルが無い → 新規扱いで OK（ただし expectExisting なら「読んだ後に消えた」エラー）
+//   - ディレクトリ/特殊ファイル → エラー
+//   - fresh かつ全文読み取り済み → OK
+//   - fresh だが切り詰め読み取り → 大きすぎてセル編集不可
+//   - stale（読んだ後に変更）/ unverifiable（inode=0 で同一性確認不可）/ 未読 → エラー
+// prepareEdit() で読み込み前後に 2 回、execute() の書き込み直前に 1 回呼ばれる（TOCTOU 対策）。
 async function checkPriorNotebookRead(
   config: Config,
   notebookPath: string,
@@ -431,6 +477,7 @@ async function checkPriorNotebookRead(
   });
 }
 
+// 【補足】1 回の NotebookEdit 呼び出し。既定の権限は常に 'ask'（AUTO_EDIT モード等で自動承認される）。
 class NotebookEditInvocation extends BaseToolInvocation<
   NotebookEditToolParams,
   ToolResult
@@ -465,10 +512,16 @@ class NotebookEditInvocation extends BaseToolInvocation<
    * A write into the worktree of a fix of /autofix-pr running in the
    * background, by anyone but its own agent, is the user's to approve: that
    * agent builds and runs what is there without asking.
+   *
+   * 日本語
+   * バックグラウンドで動いている /autofix-pr の修正用 worktree への書き込みは、その修正専用エージェント
+   * 以外が行う場合、ユーザーの承認が必要である。そのエージェントは worktree の中身を確認なしに
+   * ビルド・実行するためである。
    */
   override requiresUserInteraction(): boolean {
     return (
       // As written: resolved as the kernel will.
+      // 書かれたとおりのパスで判定する: カーネル（OS）が解決するのと同じように解決される。
       backgroundFixHolding(this.params.notebook_path, getCurrentAgentId()) !==
       undefined
     );
@@ -496,6 +549,7 @@ class NotebookEditInvocation extends BaseToolInvocation<
       originalContent: prepared.originalContent,
       newContent: prepared.updatedContent,
       onConfirm: async (outcome: ToolConfirmationOutcome) => {
+        // 【補足】「常に許可」が選ばれたらセッションを AUTO_EDIT（編集系ツールを自動承認）モードに切り替える。
         if (outcome === ToolConfirmationOutcome.ProceedAlways) {
           this.config.setApprovalMode(ApprovalMode.AUTO_EDIT);
         }
@@ -504,6 +558,10 @@ class NotebookEditInvocation extends BaseToolInvocation<
     return confirmationDetails;
   }
 
+  // 【補足】編集内容を計算する共通処理（確認ダイアログ用と実行用の両方から呼ばれる）。
+  // 手順: 1) 事前読み取りチェック → 2) ファイル読み込み（BOM/文字コード/改行コードも取得）
+  //   → 3) 読み込み後に再チェック（読み込み中の変更検出）
+  //   → 4) ユーザー手直し版があればそれを、無ければ applyNotebookEdit() の結果を返す。
   private async prepareEdit(
     abortSignal: AbortSignal,
   ): Promise<PreparedNotebookEdit> {
@@ -612,6 +670,9 @@ class NotebookEditInvocation extends BaseToolInvocation<
     // Scan the serialized notebook that will hit disk: a notebook under
     // .qwen/team-memory/ could otherwise carry credentials past the guard
     // that write-file.ts/edit.ts enforce. Block before any disk side effects.
+    // ディスクに書かれる直列化後のノートブックを検査する。そうしないと .qwen/team-memory/ 配下の
+    // ノートブックが、write-file.ts/edit.ts が強制しているガードをすり抜けて認証情報（シークレット）を
+    // 持ち込めてしまう。ディスクへの副作用が起きる前にブロックする。
     const teamMemoryError = checkTeamMemorySecrets(
       this.params.notebook_path,
       prepared.updatedContent,
@@ -635,7 +696,11 @@ class NotebookEditInvocation extends BaseToolInvocation<
           .trackEdit(this.params.notebook_path);
       } catch {
         // File history is best-effort; never block core tool operations.
+        // ファイル履歴は best-effort（できれば行う）であり、ツールの中核処理を決して妨げない。
       }
+
+      // 【補足】書き込み直前にもう一度事前読み取りチェックを行い、確認待ちの間に外部で
+      // 変更された場合の上書きを防ぐ。
 
       const writeDecision = await checkPriorNotebookRead(
         this.config,
@@ -664,6 +729,7 @@ class NotebookEditInvocation extends BaseToolInvocation<
         },
       });
 
+      // 【補足】AI による変更だけをコミット帰属（どの変更が AI 由来か）に記録する。ユーザー手直し時は記録しない。
       if (!this.modifyMetadata?.modifiedByUser) {
         CommitAttributionService.getInstance().recordEdit(
           this.params.notebook_path,
@@ -677,6 +743,8 @@ class NotebookEditInvocation extends BaseToolInvocation<
         const postWriteStats = fs.statSync(this.params.notebook_path);
         postWriteSizeBytes = postWriteStats.size;
         const cache = this.config.getFileReadCache();
+        // 【補足】再読み込み必須ならキャッシュを無効化（次の編集で prior read エラーになる）。
+        // そうでなければ「自分が書いた」ことを記録し、続けての編集を許す。
         if (prepared.requiresReadAfterWrite) {
           cache.invalidate(postWriteStats);
         } else {
@@ -687,6 +755,8 @@ class NotebookEditInvocation extends BaseToolInvocation<
       } catch (error) {
         // Non-fatal: the write succeeded. A subsequent read will re-stat and
         // refresh the cache if this best-effort cache update failed.
+        // 致命的ではない: 書き込み自体は成功している。この best-effort のキャッシュ更新が
+        // 失敗しても、次回の読み取りで再度 stat してキャッシュが更新される。
         debugLogger.warn(
           `[NotebookEdit] post-write cache update failed for ${this.params.notebook_path}: ${
             error instanceof Error ? error.message : String(error)
@@ -730,6 +800,8 @@ class NotebookEditInvocation extends BaseToolInvocation<
         diffStat,
       };
 
+      // 【補足】編集したファイルをセッションのアーティファクトとして記録する候補を作り、
+      // 新規記録の場合は LLM 向けメッセージにリマインダーを付ける。
       const artifact = buildWorkspaceArtifactCandidate(
         this.config,
         this.params.notebook_path,
@@ -770,6 +842,11 @@ class NotebookEditInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】NotebookEdit ツールの宣言クラス。
+// ユーザー手直しのメタデータは、確認フローで作られた新しい params オブジェクトと次の createInvocation() を
+// 結び付けるために 2 つの表で保持する:
+//   - modifyMetadataByParams: params オブジェクトの同一性で引く WeakMap（GC を妨げない）
+//   - modifyMetadataByKey: params が複製された場合に備え、内容の JSON 文字列をキーにした FIFO キュー
 export class NotebookEditTool
   extends BaseDeclarativeTool<NotebookEditToolParams, ToolResult>
   implements ModifiableDeclarativeTool<NotebookEditToolParams>
@@ -833,6 +910,7 @@ export class NotebookEditTool
   protected override validateToolParamValues(
     params: NotebookEditToolParams,
   ): string | null {
+    // 【補足】検証と同時にパスを正規化（前後空白除去・エスケープ解除）して params を書き換えている点に注意。
     params.notebook_path = unescapePath(params.notebook_path.trim());
 
     if (!params.notebook_path) {
@@ -873,6 +951,9 @@ export class NotebookEditTool
     // — so a team-memory write carrying a secret is rejected before scheduling.
     // execute() still scans the full serialized notebook, which catches secrets
     // split across cells that this single-cell check cannot.
+    // edit/write-file と揃えるため、検証時にもセルのソースを検査し、シークレットを含む
+    // team-memory への書き込みをスケジュール前に拒否する。execute() でも直列化後のノートブック全体を
+    // 検査するので、この単一セルの検査では見つけられない「複数セルにまたがるシークレット」も捕まえられる。
     if (typeof params.new_source === 'string') {
       const teamMemoryError = checkTeamMemorySecrets(
         params.notebook_path,
@@ -956,6 +1037,9 @@ export class NotebookEditTool
     }
   }
 
+  // 【補足】確認ダイアログで「外部エディタで編集」する機能（modifiable-tool.ts）のためのフック群を返す。
+  // 現在内容はパスごとにスナップショットして一貫させ、createUpdatedParams() でユーザー手直し版を
+  // メタデータとして記憶する。params 自体は複製するだけで内容は変えない（実際の内容はメタデータ側）。
   getModifyContext(
     _abortSignal: AbortSignal,
   ): ModifyContext<NotebookEditToolParams> {

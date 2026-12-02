@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Runtime（Kubernetes 上で動くマネージド実行環境）において、
+// CSI（Container Storage Interface）でマウントされたディスク上のファイルを扱う「CSI ファイルワーカー」
+// の HTTP サーバーを起動する。コントロールプレーン（ゲートウェイ側）から認証付き POST を受け、
+//   - context-attest / attest: ワーカーの身元・マウント状態の証明（attestation）
+//   - context: セッションのコンテキスト（作業ディレクトリ設定など）のインストール
+//   - history: ファイル編集履歴（スナップショット/バックアップ）の bind / prepare / snapshot
+//   - execute: read_file / write_file / edit ツールの実行
+//   - finalize / drain: ワーカー退役（retirement）時の凍結・後片付け
+// を処理する。呼び出し元は managed-runtime-attestation-worker.ts（boot 文書の種別が CSI ファイル
+// の場合に startManagedCsiFileWorker() を呼ぶ）。マウント検証は managed-csi-mount.ts、
+// 保存済み状態の読み戻しは managed-csi-native-readback.ts、ファイル操作の合成は
+// managed-csi-file-composer.ts が担当する。
+// 全体方針として「少しでも想定外なら throw → 409 で拒否」というフェイルクローズド設計になっている。
+
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { createServer } from 'node:http';
@@ -62,17 +76,30 @@ import {
   requireSavedCsiApplicationCut,
 } from './managed-csi-file-finalize-protocol.js';
 
+// 【補足】起動済みワーカーのハンドル。ready は待受ポート等を含む「準備完了」文書で、
+// 呼び出し元がコントロールプレーンへ報告する。close() でサーバー停止とリソース解放を行う。
 export interface ManagedCsiFileWorkerHandle {
   readonly ready: ManagedCsiFileReady;
   close(): Promise<void>;
 }
 
+// 【補足】このワーカーが受け入れるコンテキスト設定の識別子（ツール集合とポリシーのバージョン文字列の
+// SHA-256）。/context で渡された binding.contextConfigRef がこれと一致しなければ拒否する。
+// '\0' は 2 つの文字列の区切りで、連結の曖昧さ（"ab"+"c" と "a"+"bc"）を防ぐ。
 const CONFIG = `sha256:${createHash('sha256')
   .update('csi-files-retirement-tools/1\0csi-files-retirement-policy/1')
   .digest('hex')}`;
 
+// 【補足】履歴レスポンスが 64KiB 上限に収まらないことを表す専用エラー。
+// catch 側で instanceof 判定し、エラーコード managed_csi_history_capacity_exceeded に変換する。
 class HistoryCapacityError extends Error {}
 
+// 【補足】history の prepare を実行する「前」に、実行後のレスポンスが 64KiB 以内に収まるかを
+// 最悪ケースで見積もる関数。現在の観測結果 before を structuredClone（深いコピー）し、
+//   1. 新しい promptId ならスナップショットを 1 件追加（上限 100 件を超えるなら即 false）
+//   2. 追跡対象ファイルそれぞれに、最大長のバックアップ名・最大値の inode/サイズ等を詰めたエントリを追加
+//   3. JSON 化したバイト長 + 余裕 1024 バイトが 64KiB 以下かを判定
+// する。実際に書き込んでから溢れると巻き戻しが難しいため、事前に保守的に判定している。
 function historyFits(
   request: Record<string, unknown>,
   before: CsiFileHistoryObservation,
@@ -108,6 +135,7 @@ function historyFits(
   for (const file of tracked) {
     if (newPrompt || !Object.hasOwn(snapshot.trackedFileBackups, file)) {
       // Reserve the largest wire shapes before allocating any retained preimage.
+      // 保持するプリイメージ（変更前の内容）を確保する前に、通信上で最大となる形のエントリ分を予約しておく。
       const name = `${'f'.repeat(36)}@v${Number.MAX_SAFE_INTEGER}`;
       snapshot.trackedFileBackups[file] = {
         backupFileName: name,

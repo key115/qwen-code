@@ -34,8 +34,23 @@ import {
   parseToolResultManifestBytes,
 } from './managed-tool-result.js';
 
+// 【補足】このファイルの役割: マネージドセッションの resource（内容アドレスで保存された JSON/バイナリ）が
+// 内部で参照している「他の resource への参照（durable ref）」を列挙する。resource 間の依存グラフの辺を
+// 求めるためのもので、ジャーナルのスナップショット作成やセッションの書き出し時に、参照先の resource も
+// 漏れなく含める（到達可能性の計算）ために使われる。
+// 呼び出し元: local-managed-journal-snapshot.ts、local-managed-session-writer.ts。
+// 方針: スキーマで宣言された位置だけを辿り、ユーザー由来の不透明な JSON 内の ref らしき値は解釈しない
+// （任意データを誤って参照と見なして依存を偽装されないようにするため）。
+
 // Paths are the ref positions declared by each resource schema. Opaque input,
 // tool arguments/results, replyContext and message Parts are never traversed.
+//
+// 日本語
+// パスは各リソーススキーマが宣言した参照（ref）の位置。不透明な入力、ツールの引数/結果、
+// replyContext、メッセージの Parts は決して辿らない。
+// 【補足】パス記法: `.` で区切ってフィールドを辿り、`*` は配列の全要素を意味する
+// （例: 'segments.*.contentRef' は segments 配列の各要素の contentRef）。
+// キーは resource の kind（'managed-<domain>' など）。
 const RESOURCE_REF_PATHS: Readonly<Record<string, readonly string[]>> = {
   'managed-tool_stage': ['inputRef', 'permissionRef', 'resultRef'],
   'managed-history_maintenance': [
@@ -108,6 +123,8 @@ const RESOURCE_REF_PATHS: Readonly<Record<string, readonly string[]>> = {
   'managed-extension-contributions': ['parts.*'],
 };
 
+// 【補足】ハーネスのチェックポイント（'managed-checkpoint'）内で ref を持つ位置。
+// `as const` で各要素を文字列リテラル型の読み取り専用タプルとして固定している。
 const CHECKPOINT_REF_PATHS = [
   'resume.apiHistoryRef',
   'resume.fileHistoryRef',
@@ -130,6 +147,9 @@ const CHECKPOINT_REF_PATHS = [
   'output.mediaRefs.*',
 ] as const;
 
+// 【補足】value をパスに沿って再帰的に辿り、末端の値を durable ref として検証して集める。
+// null/undefined やオブジェクトでない途中値はスキップ（省略可能フィールドに対応）。
+// 末端が ref の形をしていなければ assertManagedSessionDurableRef が例外を投げる。
 function refsAtPaths(
   value: unknown,
   paths: readonly string[],
@@ -157,7 +177,13 @@ function refsAtPaths(
   return paths.flatMap((path) => visit(value, path.split('.')));
 }
 
-/** Complete schema-declared resource edges, without interpreting opaque JSON. */
+/** Complete schema-declared resource edges, without interpreting opaque JSON. （スキーマで宣言された resource 間の辺をすべて返す。不透明な JSON は解釈しない） */
+// 【補足】kind ごとの分岐:
+//   - メッセージチャンク / チェックポイント履歴ページ / チェックポイント（ページ化版と v1 版）
+//   - 'managed-input': チャネル入力の添付 → だめなら子エージェント起動エンベロープ → どちらでもなければ空
+//   - ホスト復旧用リソース / ツール結果マニフェスト
+//   - それ以外: ドメインレコード（'managed-<domain>'）なら previousRecordRef と宣言パスを辿る。
+//     file_history の schemaVersion 2 かつ特定プロファイルの場合は preparation 配下も辿る。
 export function managedSessionNestedResourceRefs(
   ref: ManagedSessionDurableRef,
   bytes: Buffer,
@@ -194,6 +220,7 @@ export function managedSessionNestedResourceRefs(
         ]);
       } catch {
         // Remaining input schemas contain text/inline data or opaque args.
+        // 残りの入力スキーマはテキスト/インラインデータか不透明な引数のみを含む（参照を持たない）。
         return [];
       }
     }

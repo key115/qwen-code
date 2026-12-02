@@ -25,6 +25,16 @@ import type {
 } from './managed-tool-result-store.js';
 import { LocalShellResultCapture } from './local-shell-result-capture.js';
 
+// 【補足】このファイルの役割: Shell ツール（run_shell_command）の実行結果（stdout/stderr のキャプチャ）を、
+// 元のマネージドセッションのジャーナルに「tool.receipt」イベントとして受理（admit）する。
+// 受理の前に、要求がこのセッション・このバインディング世代・コミット済みのチェックポイント・
+// 元の tool.intent と矛盾しないことを厳密に検証する（他セッションの結果の紛れ込みや改ざんを防ぐ）。
+// サブクラス: local-shell-result-session.ts / local-shell-stream-result-session.ts。
+// 主な利用元: packages/cli/src/serve/hosted-shell-publisher.ts、hosted-runtime-recovery.ts（復旧時）。
+// 典型的な流れ: prepare()（ID 確定とキャプチャ用 sink 作成）→ 実行・キャプチャ → accept()（受領記録）。
+
+// 【補足】キャプチャ要求。reference はモデルから見たツール呼び出し（promptId / callId / 引数ダイジェスト）、
+// capture はマネージドセッション側の識別（テナント・セッション・ターン・実行呼び出し ID・バインディング世代）。
 export interface LocalShellCaptureRequest {
   readonly reference: {
     readonly sessionId: string;
@@ -39,13 +49,15 @@ export interface LocalShellCaptureRequest {
     readonly executionCallId: string;
     readonly bindingGeneration: string;
     readonly capturePolicy: 'complete_required';
-    /** H3: the open-ended background family, admitted by its child_run record. */
+    /** H3: the open-ended background family, admitted by its child_run record. （H3: 終わりのないバックグラウンド系。child_run レコードによって受理される） */
     readonly background?: boolean;
-    /** H3: the same family for a Monitor watch, admitted by its monitor_run record. */
+    /** H3: the same family for a Monitor watch, admitted by its monitor_run record. （H3: Monitor の監視用の同系統。monitor_run レコードによって受理される） */
     readonly monitoring?: boolean;
   };
 }
 
+// 【補足】resource ストアに 'managed-tool-outcome' として保存する結果本体。
+// decision は 'committed'（完全キャプチャを履歴に反映）か 'blocked'（不完全なので履歴に結果を渡さない）。
 interface SavedOutcome {
   readonly version: 1;
   readonly identity: ToolResultExpectedIdentity;
@@ -53,6 +65,7 @@ interface SavedOutcome {
   readonly envelope: ToolResultEnvelope;
 }
 
+// 【補足】受理結果（レシート）。committed なら historyRevision に tool.receipt イベントのシーケンス番号が入る。
 export interface LocalShellReceipt {
   readonly executionCallId: string;
   readonly manifest: ManagedSessionDurableRef | null;
@@ -61,6 +74,7 @@ export interface LocalShellReceipt {
   readonly outcomeRef: ManagedSessionDurableRef;
 }
 
+// 【補足】参照の同値比較を JSON 文字列化で行う（キー順が同じ前提の簡易な構造比較）。
 function equalRef(
   left: ManagedSessionDurableRef | null,
   right: ManagedSessionDurableRef | null,
@@ -68,11 +82,18 @@ function equalRef(
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-/** Admits captured Shell results under their original Managed Session. */
+/** Admits captured Shell results under their original Managed Session. （キャプチャした Shell 結果を、元のマネージドセッションの下で受理する） */
 export class ManagedShellResultSession {
+  // 【補足】構築時点のアクティベーション（書き込み権のリース）を覚えておき、以後の書き込み前に
+  // 現在のアクティベーションと一致し、active かつ期限内であることを確認する（フェンシング）。
   private readonly activation: ManagedSession['activation'];
+  // 【補足】executionCallId → prepare 済み identity の JSON。同じ呼び出しに異なる ID が
+  // 二重に割り当てられないことと、accept 時に「この所有者が prepare したか」の確認に使う。
   private readonly prepared = new Map<string, string>();
 
+  // 【補足】bindingGeneration は 1〜2^63-1 の 10 進文字列（Java の long 範囲）であることを検証する。
+  // BigInt と `2n ** 63n` は任意精度整数リテラル（JS の number は 2^53 までしか正確でないため）。
+  // assertWriter は外部から渡される「まだ書き込み主体か」の非同期チェック。
   constructor(
     protected readonly session: ManagedSession,
     private readonly store: ToolResultSegmentStore,
@@ -103,12 +124,16 @@ export class ManagedShellResultSession {
     }
   }
 
+  // 【補足】非同期の assertWriter の前後でアクティベーションを確認し、await 中に失効した場合も検出する。
   async assertWritable(): Promise<void> {
     this.assertActivation();
     await this.assertWriter();
     this.assertActivation();
   }
 
+  // 【補足】キャプチャ開始前の準備。期待される identity を確定し、その identity に束縛された
+  // キャプチャ先（LocalShellResultCapture: stdout/stderr をセグメントとして保存する sink）を返す。
+  // modelCallId は既定でモデル側 callId と同じだが、ランタイム呼び出し ID が別の場合は異なる値が渡る。
   async prepare(
     request: LocalShellCaptureRequest,
     modelCallId = request.reference.callId,
@@ -128,6 +153,14 @@ export class ManagedShellResultSession {
     };
   }
 
+  // 【補足】検証の手順:
+  //   1. 要求のテナント・セッション・ランタイムセッション・バインディング世代・ポリシーが自分と一致するか。
+  //   2. チェックポイントが 'await_runtime' 段階で、該当ツール項目が in_progress の run_shell_command、
+  //      かつ functionCallId と引数ダイジェストが一致するか（復旧時 recovering はアクティベーション一致を緩和）。
+  //   3. 元の tool.intent イベントがチェックポイント範囲内に存在するか。
+  //   4. modelCallId と callId が異なる場合、ランタイムのバインディング対応が 'dispatch' 状態で一致するか。
+  //   5. 保存された元の引数を読み、ダイジェストが一致するか。
+  //   6. captureId を (セッションキー, executionCallId, 世代) の SHA-256 先頭 32 桁で決定的に生成する。
   private async prepareIdentity(
     request: LocalShellCaptureRequest,
     modelCallId: string,
@@ -263,6 +296,8 @@ export class ManagedShellResultSession {
     };
   }
 
+  // 【補足】既にコミット済みの tool.receipt があればそれを検証してレシートとして返す（無ければ null）。
+  // 再送・再試行時の冪等性を担保する入口。保存内容と identity・マニフェスト参照が食い違えば例外。
   async recorded(
     identity: ToolResultExpectedIdentity,
   ): Promise<LocalShellReceipt | null> {
@@ -304,6 +339,9 @@ export class ManagedShellResultSession {
     return this.acceptPrepared(identity, candidate, false);
   }
 
+  // 【補足】プロセス再起動後の復旧経路。結果を生産していたプロセスを失った前景 Shell 呼び出しを、
+  // 「キャンセル済み・blocked」の結果としてのみ受理する（それ以外の形は拒否）。
+  // 呼び出し元: packages/cli/src/serve/hosted-runtime-recovery.ts。
   async acceptRecoveredCancelled(
     request: LocalShellCaptureRequest,
     modelCallId: string,
@@ -330,6 +368,15 @@ export class ManagedShellResultSession {
     );
   }
 
+  // 【補足】受理の本体:
+  //   1. deliveryStatus が 'pending'（未確認）の結果だけを受け付ける。既存レシートがあれば同一内容か確認して返す。
+  //   2. prepare 済みの identity と一致することを確認。
+  //   3. マニフェストがあれば identity・状態・stdout/stderr の 2 ストリームが sealed であることを検証し、
+  //      各ストリームをセグメント単位で読み直して SHA-256 ダイジェストを再計算・照合する。
+  //   4. 完全なら 'committed'、そうでなければ 'blocked' として結果を resource に publish し、
+  //      appendExecutionEvent で tool.receipt イベントをジャーナルに追記する（シーケンス採番時にも
+  //      アクティベーションを再確認）。
+  //   5. 追記後に recorded() で読み直したレシートを返す。
   private async acceptPrepared(
     identity: ToolResultExpectedIdentity,
     candidate: ToolResultEnvelope,
@@ -416,6 +463,8 @@ export class ManagedShellResultSession {
           } else if (entry.byteLength === 0) {
             // A restored producer has no in-memory prefix. Range reads
             // verify its durable seal, including an empty sealed stream.
+            // 復元されたプロデューサーはメモリ上の prefix を持たない。範囲読み取りで永続化された封印
+            // （seal）を検証する。空の封印済みストリームも対象（長さ 0 の読み取りで確認する）。
             const read = await this.store.readRange({
               manifestRef,
               expectedIdentity: identity,

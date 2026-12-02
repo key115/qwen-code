@@ -9,13 +9,33 @@ import { isTranscriptArtifactRecord } from '../utils/transcript-records.js';
 
 export { selectActiveSideArtifactRecordUuids } from '../utils/transcript-records.js';
 
+// 【補足】このファイルの役割: セッションの「アーティファクト（artifact）」— ツール/フック/
+// クライアントが生成したファイル、リンク、HTML プレビュー、画像などの成果物 — を、トランスクリプト
+// （JSONL）内のシステムレコードとして永続化するためのデータ型・検証・再構築ロジック。
+// 永続化はイベントソーシング（event sourcing）方式:
+// - `session_artifact_event` レコード: 作成/更新/削除の差分（changes）を連番（sequence）付きで記録
+// - `session_artifact_snapshot` レコード: ある時点の全状態のスナップショット
+// SessionArtifactSnapshotAccumulator がこれらを先頭から順に適用して現在の状態を再構築する。
+// 主な利用箇所:
+// - packages/acp-bridge/src/sessionArtifacts.ts: 実行時のアーティファクトストア（ID 生成やメタデータ予算）
+// - packages/core/src/services/sessionService.ts: 復元時の再構築、フォーク時の ID 付け替え、件数サイドカー
+// - packages/core/src/services/session-transcript-reader.ts: トランスクリプト読み込み時の集計
+// 秘密情報（トークンや API キー）を含みそうな URL/メタデータは、復元やフォークで引き継がない
+// セキュリティ上のフィルタも持つ。
+
+// 【補足】永続化フォーマットのバージョン。`as const` で型を number ではなくリテラル型 2 にしている。
 export const SESSION_ARTIFACT_PERSISTENCE_VERSION = 2 as const;
+// 【補足】管理コピー（managed copy）のコンテンツ ID 形式: SHA-256（64 桁 16 進）+ '-' + 16 桁 16 進。
 const CONTENT_ID_PATTERN = /^[0-9a-f]{64}-[0-9a-f]{16}$/;
+// 【補足】予約メタデータキー。ワークスペース上のファイル内容の指紋（SHA-256・更新時刻・サイズ）や
+// 公開（published）コンテンツの SHA-256 を記録し、復元時にファイルが変わっていないか検証するのに使う。
 export const WORKSPACE_CONTENT_SHA256_METADATA_KEY = 'qwen.workspace.sha256';
 export const WORKSPACE_CONTENT_MTIME_MS_METADATA_KEY = 'qwen.workspace.mtimeMs';
 export const WORKSPACE_CONTENT_SIZE_BYTES_METADATA_KEY =
   'qwen.workspace.sizeBytes';
 export const PUBLISHED_CONTENT_SHA256_METADATA_KEY = 'qwen.published.sha256';
+// 【補足】以下は永続化データの各種上限（件数・文字数）。悪意ある/壊れたトランスクリプトで
+// メモリや表示が膨れ上がるのを防ぐ。上限を超えた分は切り捨てられる。
 export const MAX_PERSISTED_ARTIFACTS = 500;
 const MAX_PERSISTED_EVENT_CHANGES = 800;
 const MAX_PERSISTED_IDS = 500;
@@ -28,11 +48,18 @@ const MAX_PERSISTED_URL_CHARS = 2048;
 const MAX_PERSISTED_MIME_CHARS = 120;
 const MAX_PERSISTED_FIELD_CHARS = 200;
 const MAX_PERSISTED_TIMESTAMP_CHARS = 64;
+// 【補足】秘密のトークンらしき値を検出する正規表現。Bearer トークン、`sk-` で始まる API キー、
+// GitHub トークン（ghp_/gho_/ghu_/ghs_/ghr_/github_pat_）、40 桁以上の 16 進、48 文字以上の base64 風文字列。
 const SECRET_TOKEN_VALUE_PATTERN =
   /(?:^|\s)(?:bearer\s+\S{8,}|sk-[A-Za-z0-9_-]{12,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_/-]{12,}|[a-f0-9]{40,}|[A-Za-z0-9+/]{48,}={0,2})(?:$|\s)/i;
 
+// 【補足】保持方針: 'ephemeral'＝一時的（永続化・復元しない）、'restorable'＝セッション再開時に復元、
+// 'pinned'＝ユーザーがピン留めした（より強く保持する）もの。
 export type SessionArtifactRetention = 'ephemeral' | 'restorable' | 'pinned';
 
+// 【補足】以下は復元状態・警告・種類・保存先・生成元・ファイル状態を表す文字列リテラルのユニオン型群。
+// storage: 'workspace'＝作業ディレクトリ内のファイル、'external_url'＝外部 URL、
+// 'managed'＝管理領域にコピーしたもの、'published'＝公開済み（Web プレビューのスナップショット等）。
 export type SessionArtifactRestoreState =
   | 'live'
   | 'restored'
@@ -70,6 +97,7 @@ export type PersistedSessionArtifactStatus =
   | 'missing'
   | 'changed';
 
+// 【補足】管理領域に保存されたコンテンツのコピーへの参照（内容のハッシュとサイズ付き）。
 export interface SessionArtifactContentRef {
   kind: 'managed_copy';
   contentId: string;
@@ -78,6 +106,9 @@ export interface SessionArtifactContentRef {
   createdAt: string;
 }
 
+// 【補足】永続化されるアーティファクト 1 件。workspacePath / managedId / url のいずれかで
+// 実体を指す。clientRetained はクライアントが保持を要求したか、toolCallId/toolName/hookEventName/
+// clientId は生成元の追跡情報。
 export interface PersistedSessionArtifact {
   id: string;
   kind: PersistedSessionArtifactKind;
@@ -105,6 +136,16 @@ export interface PersistedSessionArtifact {
   clientId?: string;
 }
 
+// 【補足】アーティファクトが「Web プレビューのスナップショット」（artifact ツールが公開した HTML）で
+// あれば、そのスナップショット ID（UUID v4）を返す。条件をすべて満たさなければ undefined:
+// 1. managedId が `preview-<UUIDv4>` 形式
+// 2. kind='html'、storage='published'、metadata.artifactType='web_preview_snapshot'
+// 3. 公開コンテンツの SHA-256 メタデータが 64 桁 16 進
+// 4. 生成元が（指定されていれば）'artifact' ツール
+// 5. url が `file:` スキームで、ホスト・クエリ・フラグメント無し、パスが
+//    `/artifacts/snapshots/<id>/index.html` で終わる
+// 偽装されたレコードを復元時に信用しないための厳密な判定。
+// 呼び出し元: packages/acp-bridge/src/sessionArtifacts.ts、packages/core/src/tools/artifact/artifact-snapshots.ts など。
 export function getWebPreviewSnapshotId(
   artifact: Partial<PersistedSessionArtifact>,
 ): string | undefined {
@@ -148,11 +189,15 @@ export type SessionArtifactPersistedChangeAction =
   | 'updated'
   | 'removed';
 
+// 【補足】削除理由: 'explicit'＝ユーザー等による明示的削除（墓標 tombstone を残し再出現を防ぐ）、
+// 'eviction'＝上限超過による追い出し、'unpin_to_ephemeral'＝ピン解除で一時扱いに戻した
+// （sticky な一時扱いとして記録する）。
 export type SessionArtifactPersistedRemovalReason =
   | 'explicit'
   | 'eviction'
   | 'unpin_to_ephemeral';
 
+// 【補足】イベントレコード内の変更 1 件。
 export interface SessionArtifactPersistedChange {
   action: SessionArtifactPersistedChangeAction;
   artifactId: string;
@@ -160,6 +205,8 @@ export interface SessionArtifactPersistedChange {
   reason?: SessionArtifactPersistedRemovalReason;
 }
 
+// 【補足】`session_artifact_event` レコードの systemPayload。`typeof SESSION_ARTIFACT_PERSISTENCE_VERSION`
+// は「その定数の型」＝ リテラル型 2 を指す（値ではなく型の位置で使う typeof）。
 export interface SessionArtifactEventRecordPayload {
   v: typeof SESSION_ARTIFACT_PERSISTENCE_VERSION;
   sessionId: string;
@@ -170,10 +217,18 @@ export interface SessionArtifactEventRecordPayload {
    * the store so the summary sidecar can be refreshed without rebuilding the
    * journal. Derived and optional: older records omit it, and a fork remap
    * drops it because the forked session's count is unknown until its own
-   * store writes one. */
+   * store writes one.
+   * （このイベント後の、確定的な復元可能アーティファクト数。ストアが付与し、ジャーナルを
+   * 再構築せずに件数サイドカーを更新できるようにする。派生値でありオプショナル: 古いレコードには
+   * 無く、フォーク時の付け替えでは削除される。フォーク先セッションの件数は、そのセッション自身の
+   * ストアが書くまで不明だから。） */
   artifactCount?: number;
 }
 
+// 【補足】`session_artifact_snapshot` レコードの systemPayload。ある時点の全状態:
+// artifacts（有効なアーティファクト）、tombstonedIds（明示削除済み ID）、
+// stickyEphemeralIds（ピン解除で一時扱いに固定された ID）、markerArtifacts（それら印付き ID の
+// アーティファクト本体）。
 export interface SessionArtifactSnapshotRecordPayload {
   v: typeof SESSION_ARTIFACT_PERSISTENCE_VERSION;
   sessionId: string;
@@ -185,6 +240,7 @@ export interface SessionArtifactSnapshotRecordPayload {
   markerArtifacts?: PersistedSessionArtifact[];
 }
 
+// 【補足】ジャーナルを再構築した結果。warnings に破損・切り捨て等の警告文が入る。
 export interface RebuiltSessionArtifactSnapshot {
   v: typeof SESSION_ARTIFACT_PERSISTENCE_VERSION;
   sessionId: string;
@@ -196,6 +252,8 @@ export interface RebuiltSessionArtifactSnapshot {
   warnings: string[];
 }
 
+// 【補足】ChatRecord に「似た」最小限の形（全プロパティ unknown）。どんなオブジェクトでも
+// 受け取れるようにし、中身は検証関数で確認する（構造的型付け structural typing の活用）。
 export interface SessionArtifactChatRecordLike {
   type?: unknown;
   subtype?: unknown;
@@ -209,6 +267,8 @@ export function isSessionArtifactRecord(
   return isTranscriptArtifactRecord(record);
 }
 
+// 【補足】セッション ID と識別キーから決定的（同じ入力なら常に同じ）なアーティファクト ID を作る。
+// SHA-256 の先頭 16 桁（64 ビット）。同じファイル/URL を再登録しても ID が変わらないようにするため。
 export function stableSessionArtifactId(
   sessionId: string,
   identityKey: string,
@@ -219,6 +279,7 @@ export function stableSessionArtifactId(
     .slice(0, 16);
 }
 
+// 【補足】アーティファクトの実体を表す識別キー。優先順: ワークスペースパス > 管理 ID > URL。
 export function sessionArtifactIdentityKey(
   artifact: Pick<
     PersistedSessionArtifact,
@@ -231,6 +292,14 @@ export function sessionArtifactIdentityKey(
   return undefined;
 }
 
+// 【補足】アーティファクトのレコードを順に適用して現在状態を再構築する集計器。
+// session-transcript-reader.ts がトランスクリプトを 1 行ずつ読みながら add() を呼ぶ。
+// 状態:
+// - artifacts: 現在有効な（ephemeral 以外の）アーティファクト
+// - tombstonedIds: 明示的に削除された ID（墓標）
+// - stickyEphemeralIds: ピン解除で一時扱いに固定された ID
+// - markerArtifacts: 上記 2 種の印が付いた ID のアーティファクト本体（UI 表示や再判定用）
+// - sequence / lastSnapshotSequence: 最大の連番と、最後に適用したスナップショットの連番
 export class SessionArtifactSnapshotAccumulator {
   private readonly artifacts = new Map<string, PersistedSessionArtifact>();
   private readonly tombstonedIds = new Set<string>();
@@ -249,6 +318,11 @@ export class SessionArtifactSnapshotAccumulator {
     this.sessionId = fallbackSessionId;
   }
 
+  // 【補足】レコード 1 件を適用する。
+  // - スナップショット: 状態を全クリアしてスナップショットの内容で置き換える（ephemeral は除外）。
+  // - イベント: スナップショットの連番以下なら古いイベントとして警告して無視。それ以外は各変更を適用:
+  //   removed → 有効一覧から削除し、理由に応じて墓標/sticky 印/印付き本体を更新。
+  //   created/updated → 有効一覧に登録し、墓標・sticky 印・印付き本体を解除（再作成で復活）。
   add(record: SessionArtifactChatRecordLike): void {
     if (!isSessionArtifactRecord(record)) return;
     if (record.subtype === 'session_artifact_snapshot') {
@@ -329,6 +403,7 @@ export class SessionArtifactSnapshotAccumulator {
     }
   }
 
+  // 【補足】再構築結果を返す。有効なアーティファクトレコードを 1 件も見ていなければ undefined。
   finish(): RebuiltSessionArtifactSnapshot | undefined {
     if (!this.sawRecord || !this.sessionId) return undefined;
 
@@ -349,12 +424,18 @@ export class SessionArtifactSnapshotAccumulator {
   /**
    * Warnings collected even when no readable record produced a snapshot —
    * an all-refused journal still carries its damage warnings here.
+   *
+   * 日本語
+   * 読めるレコードが無くスナップショットが作られなかった場合でも集めた警告 —
+   * すべて拒否されたジャーナルも、その損傷の警告はここに残る。
    */
   warningList(): readonly string[] {
     return this.warnings;
   }
 }
 
+// 【補足】レコード配列から一括で再構築するヘルパー（sessionService.ts から利用）。
+// outWarnings を渡すと、スナップショットが作れなかった場合も含めて警告が追記される。
 export function rebuildSessionArtifactSnapshot(
   records: readonly SessionArtifactChatRecordLike[],
   fallbackSessionId?: string,
@@ -375,6 +456,14 @@ export function rebuildSessionArtifactSnapshot(
  * the derived sidecar seed so the two definitions cannot drift: a
  * narrower seed rule would flip the row's count between the seed and the
  * next durable event stamp for the session's life.
+ *
+ * 日本語
+ * Web プレビューのスナップショットではない、公開（published）された `file:` ロケータ。ブリッジは
+ * 復元時に、種類や ID に関係なくそれらをすべて URL 検証で拒否し（それらに対しては allowFile が
+ * false）、ペイロードの復元可能件数からも除外する。ブリッジの件数計算と派生サイドカーの初期値
+ * （seed）とで共有することで、2 つの定義がずれないようにしている: seed 側のルールが狭いと、
+ * そのセッションが続く限り、行の件数が seed の値と次の永続イベントで付与される値との間で
+ * 行ったり来たりしてしまう。
  */
 export function isNonSnapshotPublishedFileUrl(
   artifact: Partial<PersistedSessionArtifact>,
@@ -394,6 +483,13 @@ export function isNonSnapshotPublishedFileUrl(
  * The derived sidecar count must describe this set, not the raw rebuild —
  * otherwise a legacy journal over-counts the row for the session's life.
  * A real published web-preview snapshot stays counted.
+ *
+ * 日本語
+ * コールドオープン（セッションを新たに開く）時に実際に復元される集合: ephemeral でない
+ * アーティファクトから、ブリッジが復元時に捨てる「スナップショットでない公開 file ロケータ」を
+ * 除いたもの。派生サイドカーの件数は生の再構築結果ではなくこの集合を表さなければならない —
+ * さもないと、古い形式のジャーナルではそのセッションが続く限り行の件数が過大になる。
+ * 本物の公開済み Web プレビュースナップショットは件数に含めたまま。
  */
 export function isRestorablePersistedArtifact(
   artifact: PersistedSessionArtifact,
@@ -411,6 +507,13 @@ export function isRestorablePersistedArtifact(
  * record-level damage (stale sequences, malformed or truncated events,
  * discarded change entries) does not. Shared by the library mutation
  * guard and the load-time sidecar seed so both refuse the same journals.
+ *
+ * 日本語
+ * 再構築したスナップショットの警告が、そのジャーナルを派生書き込みの根拠として不適格にするか
+ * どうか。アーティファクト単位のスキップ（不正な形、大きすぎるメタデータ、id/title の欠落）は
+ * 残った連番の信頼性を損なわない。レコード単位の損傷（古い連番、不正または途中で切れたイベント、
+ * 捨てられた変更エントリ）は損なう。ライブラリの変更ガードとロード時のサイドカー初期化の両方で
+ * 共有し、同じジャーナルを拒否するようにしている。
  */
 export function hasDisqualifyingArtifactJournalWarning(
   warnings: readonly string[],
@@ -421,6 +524,9 @@ export function hasDisqualifyingArtifactJournalWarning(
       // 'skipped malformed artifact change': a discarded change entry is
       // record-level damage (the artifact it would create is missing from
       // the rebuild), unlike the id-interpolated per-artifact skips.
+      // アーティファクト単位の接頭辞判定で、変更単位の破棄 'skipped malformed artifact change' を
+      // 飲み込んではならない: 捨てられた変更エントリはレコード単位の損傷である（それが作るはずの
+      // アーティファクトが再構築結果から欠ける）。ID を埋め込んだアーティファクト単位のスキップとは違う。
       (!warning.startsWith('skipped malformed artifact ') ||
         warning === 'skipped malformed artifact change') &&
       !warning.startsWith('skipped oversized metadata for artifact ') &&
@@ -428,6 +534,14 @@ export function hasDisqualifyingArtifactJournalWarning(
   );
 }
 
+// 【補足】セッションをフォーク（複製）するとき、アーティファクトレコードのペイロードを新セッション用に
+// 書き換える（sessionService.ts のフォーク処理から、レコードごとに呼ばれる）。
+// - ID は新セッション ID を元に stableSessionArtifactId で再計算する（同じ実体なら同じ新 ID）。
+// - 秘密情報を含みそうなアーティファクト（fork-unsafe）は引き継がない。ただし後続の削除イベント等で
+//   参照される可能性があるので、ID の対応表（remappedArtifactIds）にはエントリを入れておく。
+// - remappedArtifactIds はレコードをまたいで共有される可変の Map（デフォルト引数で新規作成）で、
+//   旧 ID → 新 ID の対応を蓄積し、墓標 ID などの付け替えに使う。
+// - スナップショットでもイベントでもないペイロードはそのまま返す。
 export function remapSessionArtifactPayloadForFork(
   payload: unknown,
   sourceSessionId: string,
@@ -504,6 +618,11 @@ export function remapSessionArtifactPayloadForFork(
   // The source's restorable count does not survive the fork: fork-unsafe
   // artifacts are dropped and ids are remapped, so the forked session's
   // count is unknown until its own store stamps a fresh one.
+  // 元セッションの復元可能件数はフォーク先には引き継がれない: フォークに安全でないアーティファクトは
+  // 落とされ ID も付け替えられるので、フォーク先セッションの件数は、そのセッション自身のストアが
+  // 新しい値を付与するまで不明。
+  // 【補足】`artifactCount: _sourceArtifactCount` は分割代入でプロパティを取り除くためのイディオム
+  // （先頭の `_` は「使わない変数」を示す慣例）。
   const { artifactCount: _sourceArtifactCount, ...eventWithoutCount } = event;
   return {
     ...eventWithoutCount,
@@ -567,6 +686,7 @@ export function remapSessionArtifactPayloadForFork(
   } satisfies SessionArtifactEventRecordPayload;
 }
 
+// 【補足】フォークに安全なら新セッション用に書き換えたアーティファクトを、安全でなければ undefined を返す。
 function remapForkSafeSessionArtifactForFork(
   artifact: PersistedSessionArtifact,
   sourceSessionId: string,
@@ -576,6 +696,8 @@ function remapForkSafeSessionArtifactForFork(
   return remapSessionArtifactForFork(artifact, sourceSessionId, newSessionId);
 }
 
+// 【補足】引き継がない（fork-unsafe な）アーティファクトについても、安全な識別キーが得られれば
+// 旧 ID → 新 ID の対応だけを登録しておく（墓標 ID などを一貫して付け替えるため）。
 function seedForkArtifactIdRemap(
   artifact: PersistedSessionArtifact,
   newSessionId: string,
@@ -589,6 +711,8 @@ function seedForkArtifactIdRemap(
   );
 }
 
+// 【補足】sessionArtifactIdentityKey と同じだが、秘密情報を含みそうな URL はキーに使わない
+// （ハッシュ化されるとはいえ、秘密を含む文字列から ID を導出しないため【推測】）。
 function forkSafeSessionArtifactIdentityKey(
   artifact: Pick<
     PersistedSessionArtifact,
@@ -603,6 +727,7 @@ function forkSafeSessionArtifactIdentityKey(
   return undefined;
 }
 
+// 【補足】旧 ID を新 ID に変換する。対応表に無ければ `fork:<元セッション>:<旧ID>` から決定的に生成する。
 function remapArtifactIdForFork(
   artifactId: string,
   sourceSessionId: string,
@@ -618,6 +743,9 @@ function remapArtifactIdForFork(
   );
 }
 
+// 【補足】アーティファクト 1 件を新セッション用に複製する。ID を付け替え、pinned は restorable に
+// 格下げし（ピン留めは元セッションでのユーザー操作なので引き継がない【推測】）、元セッション固有の
+// contentRef（管理コピー）・expiresAt・clientId を削除する。
 function remapSessionArtifactForFork(
   artifact: PersistedSessionArtifact,
   sourceSessionId: string,
@@ -642,6 +770,8 @@ function remapSessionArtifactForFork(
   return next;
 }
 
+// 【補足】フォークしてよいか: メタデータに秘密らしき値が無く、URL が（Web プレビュー
+// スナップショットを除き）安全であること。
 function isForkSafeArtifact(artifact: PersistedSessionArtifact): boolean {
   if (artifact.metadata && hasRestoreUnsafeMetadata(artifact.metadata)) {
     return false;
@@ -656,6 +786,8 @@ function isForkSafeArtifact(artifact: PersistedSessionArtifact): boolean {
   return true;
 }
 
+// 【補足】メタデータが復元/フォークに危険か: 空キー・秘密らしきキー名（token, password 等）、
+// 有限でない数値、予約キー以外での秘密らしき文字列値があれば true。
 function hasRestoreUnsafeMetadata(
   metadata: Record<string, string | number | boolean | null>,
 ): boolean {
@@ -677,6 +809,12 @@ function hasRestoreUnsafeMetadata(
   return false;
 }
 
+// 【補足】URL が復元/フォークに危険か判定する。次のいずれかで true:
+// 1. URL として解析できない、または http/https 以外のスキーム
+// 2. ユーザー名/パスワードを含む（`https://user:pass@host`）
+// 3. クエリパラメータのキー名または値が秘密らしい（例: `?access_token=...`）
+// 4. パスのセグメント（URL デコード後）が秘密らしい値
+// 5. フラグメント（# 以降）が秘密らしい（OAuth の implicit flow ではトークンが # に入るため）
 function hasRestoreUnsafeUrl(value: string): boolean {
   let parsed: URL;
   try {
@@ -701,6 +839,7 @@ function hasRestoreUnsafeUrl(value: string): boolean {
       decodedSegment = decodeURIComponent(segment);
     } catch {
       // Keep scanning the raw segment if URL parsing accepted malformed escape.
+      // URL の解析が不正なエスケープを受け入れていた場合は、生のセグメントのまま走査を続ける。
     }
     if (isSecretLikeUrlValue(decodedSegment)) {
       return true;
@@ -717,6 +856,7 @@ function hasSecretLikeUrlFragment(fragment: string): boolean {
     candidates.add(decodeURIComponent(fragment));
   } catch {
     // Keep scanning the raw fragment if URL parsing accepted malformed escape.
+    // URL の解析が不正なエスケープを受け入れていた場合は、生のフラグメントのまま走査を続ける。
   }
   for (const candidate of candidates) {
     if (isSecretLikeText(candidate) || isSecretLikeUrlValue(candidate)) {
@@ -731,6 +871,8 @@ function hasSecretLikeUrlFragment(fragment: string): boolean {
   return false;
 }
 
+// 【補足】キー名などのテキストが秘密情報を示す単語を含むか。camelCase を kebab-case に変換してから
+// （例: accessToken → access-Token）、区切り文字で囲まれた token/secret/password/api-key 等を探す。
 function isSecretLikeText(value: string): boolean {
   const normalized = value.replace(/([a-z])([A-Z])/g, '$1-$2');
   return /(?:^|[-_.])(token|secret|password|passwd|pwd|cookie|authorization|credential|signature|sig|api[-_]?key|access[-_]?key)(?:$|[-_.=&#])/i.test(
@@ -742,12 +884,18 @@ function isSecretLikeUrlValue(value: string): boolean {
   return SECRET_TOKEN_VALUE_PATTERN.test(value.trim());
 }
 
+// 【補足】メタデータ値用の判定。URL 用より緩く、値「全体」が Bearer/sk-/GitHub トークン形式の場合のみ
+// true（ハッシュ値などの長い 16 進文字列は正当なメタデータであり得るため除外している）。
 function isSecretLikeMetadataValue(value: string): boolean {
   return /^(?:bearer\s+\S{8,}|sk-[A-Za-z0-9_-]{12,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_/-]{12,})$/i.test(
     value.trim(),
   );
 }
 
+// 【補足】スナップショットペイロードを検証・正規化する。致命的な不備（オブジェクトでない、バージョン
+// 不一致、artifacts 配列が無い、sessionId が無い）なら警告を追加して undefined。件数上限を超えた分は
+// 警告付きで切り捨て、各アーティファクトは normalizePersistedArtifact で個別に検証する。
+// 警告は呼び出し側から渡された配列（warnings）に push する（出力引数パターン）。
 export function normalizeSnapshotPayload(
   value: unknown,
   warnings: string[],
@@ -811,6 +959,7 @@ export function normalizeSnapshotPayload(
   };
 }
 
+// 【補足】イベントペイロードを検証・正規化する（方針は normalizeSnapshotPayload と同じ）。
 export function normalizeEventPayload(
   value: unknown,
   warnings: string[],
@@ -842,6 +991,8 @@ export function normalizeEventPayload(
   }
   // Derived summary hint: preserve silently when valid, drop when not. A
   // malformed count must never invalidate the authoritative journal record.
+  // 派生的な要約のヒント: 正しければ黙って保持し、不正なら捨てる。不正な件数が、正本である
+  // ジャーナルのレコードを無効にすることがあってはならない。
   const artifactCount = getNonNegativeInteger(value, 'artifactCount');
   return {
     v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
@@ -858,6 +1009,8 @@ export function normalizeEventPayload(
   };
 }
 
+// 【補足】変更 1 件を検証する。action が不正、または artifactId が（artifact.id からも）得られなければ破棄。
+// 不明な reason は黙って省略する。
 function normalizePersistedChange(
   value: unknown,
   warnings: string[],
@@ -891,6 +1044,9 @@ function normalizePersistedChange(
   };
 }
 
+// 【補足】アーティファクト 1 件を検証・正規化する。id と title は必須、kind/storage/source は
+// 許可リストの値でなければ破棄。status は不明なら 'missing'、retention は不明なら 'restorable' に
+// フォールバックする。文字列フィールドは上限文字数を超えると欠落扱い（undefined）になる。
 function normalizePersistedArtifact(
   value: unknown,
   warnings: string[],
@@ -1006,6 +1162,7 @@ function normalizePersistedArtifact(
   };
 }
 
+// 【補足】管理コピー参照を検証する。ID 形式・SHA-256 形式・サイズ・作成日時がすべて正しい場合のみ採用。
 function normalizeContentRef(
   value: unknown,
 ): SessionArtifactContentRef | undefined {
@@ -1031,6 +1188,13 @@ function normalizeContentRef(
   return { kind: 'managed_copy', contentId, sha256, sizeBytes, createdAt };
 }
 
+// 【補足】メタデータを検証・サニタイズする。エントリ単位で次を除外する:
+// - プロトタイプ汚染につながるキー（__proto__ 等）、120 文字超のキー
+// - 制御文字/不可視文字、HTML タグ・エンティティ・`javascript:`・危険な data URL・`onxxx=` 属性
+//   を含むキーや文字列値（UI 表示時の XSS 対策）
+// - 予約された指紋キーで形式が正しくないもの
+// 値はプリミティブ（null/string/number/boolean）のみ許可。結果が 4096 バイト（指紋キーを除く）を
+// 超えたらメタデータ全体を捨てる。
 function normalizeMetadata(
   value: unknown,
   warnings: string[],
@@ -1071,6 +1235,7 @@ function normalizeMetadata(
   return normalized;
 }
 
+// 【補足】プロトタイプ汚染（prototype pollution）の原因となり得るキーかどうか。
 export function isPrototypeMetadataKey(key: string): boolean {
   return key === '__proto__' || key === 'constructor' || key === 'prototype';
 }
@@ -1083,6 +1248,7 @@ export function isReservedWorkspaceMetadataKey(key: string): boolean {
   );
 }
 
+// 【補足】システムが採用する内容指紋キー（ワークスペース 3 種 + 公開 SHA-256）かどうか。
 export function isAdoptableContentFingerprintKey(key: string): boolean {
   return (
     isReservedWorkspaceMetadataKey(key) ||
@@ -1090,6 +1256,7 @@ export function isAdoptableContentFingerprintKey(key: string): boolean {
   );
 }
 
+// 【補足】C0 制御文字、DEL、ゼロ幅文字、行/段落区切り（U+2028/2029）、双方向テキスト制御、BOM を検出する。
 function hasControlCharacter(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
@@ -1109,6 +1276,8 @@ function hasControlCharacter(value: string): boolean {
   return false;
 }
 
+// 【補足】表示時に HTML/スクリプトとして解釈され得る文字列か（XSS 対策の簡易フィルタ）。
+// タグ開始 `<x`、HTML エンティティ、`javascript:`、HTML/JS/SVG の data URL、`onclick=` 等のイベント属性。
 function hasUnsafeDisplayPayload(value: string): boolean {
   return (
     /<\s*\/?[a-z!]|&(?:#[0-9]+|#x[0-9a-f]+|[a-z][a-z0-9]+);|javascript\s*:|data\s*:\s*(?:text\/(?:html|javascript)|application\/javascript|image\/svg\+xml)/i.test(
@@ -1117,6 +1286,9 @@ function hasUnsafeDisplayPayload(value: string): boolean {
   );
 }
 
+// 【補足】メタデータの JSON バイト数を数える。'persisted'（既定）ではシステムが付与する
+// 内容指紋エントリを除いて数え、ユーザー由来のメタデータだけが予算を消費するようにする。
+// 'user' は全エントリを数える。packages/acp-bridge/src/sessionArtifacts.ts からも利用される。
 export function metadataBudgetBytes(
   metadata: Record<string, string | number | boolean | null>,
   budget: 'user' | 'persisted' = 'persisted',
@@ -1132,6 +1304,8 @@ export function metadataBudgetBytes(
   return Buffer.byteLength(JSON.stringify(userMetadata), 'utf8');
 }
 
+// 【補足】ワークスペース指紋キーで、かつ値の形式が正しい（SHA-256 は 64 桁 16 進、mtime は有限数、
+// サイズは非負整数）エントリかどうか。
 export function isWorkspaceContentMetadataEntry(
   key: string,
   value: string | number | boolean | null,
@@ -1162,6 +1336,12 @@ export function isContentFingerprintMetadataEntry(
   );
 }
 
+// 【補足】以下は汎用の小さな検証ヘルパー群。
+// - normalizeLiteral: 値が許可リストに含まれればその値（型 T）を返す。`<T extends string>` は
+//   文字列の部分型に制約したジェネリクス（Java の `<T extends ...>` と同様）。
+// - getString: 指定キーの値が上限文字数以下の文字列なら返す。
+// - getStringArray: 文字列配列を取り出し、上限長を超える要素を除き、末尾から maxItems 件だけ残す。
+// - getNonNegativeInteger: 非負の安全な整数なら返す。
 function normalizeLiteral<T extends string>(
   value: unknown,
   allowed: readonly T[],

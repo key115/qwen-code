@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Session ごとのモデル利用統計（トークン数・
+// 呼び出し回数・カバレッジの欠落（gap）など）を集計し、ジャーナルの永続リソースとして
+// 公開（publish）する診断機能。
+// - enableManagedSessionDiagnostics は packages/cli/src/serve/hosted-harness-session/session-open.ts
+//   から Session を開く際に呼ばれ、ジャーナルを走査して統計を復元（restore）する。
+// - getManagedSessionDiagnostics は managed-session-record-sink.ts（turn.settled 時の
+//   統計公開）、managed-hook-activation.ts、packages/cli/src/serve/hosted-context-compression.ts から使われる。
+// - 集計ロジック自体は managed-model-statistics.ts、観測（observation）の発火は
+//   ../telemetry/model-observation.js の withModelObservationScope が担う。
 import { uiTelemetryService } from '../telemetry/uiTelemetry.js';
 import {
   withModelObservationScope,
@@ -31,18 +40,26 @@ import {
   type ManagedStatisticsBudget,
 } from './managed-model-statistics.js';
 
+// 【補足】authority（Session の書き手）→ 診断インスタンスの対応表。WeakMap なので
+// authority が GC されれば診断も自動的に解放される（Java の WeakHashMap に相当）。
+// `ManagedSession['authority']` はインデックスアクセス型で、ManagedSession の
+// authority プロパティの型を取り出している。
 const sessions = new WeakMap<
   ManagedSession['authority'],
   ManagedSessionDiagnostics
 >();
+// 【補足】新形式の統計リソースの kind 一覧。これに含まれない usageRef は旧形式（legacy）とみなす。
 const kinds = new Set<string>(Object.values(MANAGED_MODEL_STATISTICS_KINDS));
 
+// 【補足】診断が有効化されていなければ undefined を返す。呼び出し側は `?.` で無効時を許容する。
 export function getManagedSessionDiagnostics(
   authority: ManagedSession['authority'],
 ) {
   return sessions.get(authority);
 }
 
+// 【補足】冪等な有効化。restore 完了後に登録するので、復元中の Session に対して
+// getManagedSessionDiagnostics が未完成のインスタンスを返すことはない。
 export async function enableManagedSessionDiagnostics(
   session: ManagedSession,
 ): Promise<void> {
@@ -52,6 +69,12 @@ export async function enableManagedSessionDiagnostics(
   sessions.set(session.authority, diagnostics);
 }
 
+// 【補足】1 Session 分のモデル統計の状態保持クラス。主なフィールド:
+// - statistics: 現在の累積統計、revision: 公開済みスナップショットの版番号
+// - budget: ターン単位のトークン予算情報（ターン開始時の出力トークン数など）
+// - queue: serialCommit 用の直列化キュー（Promise チェーン）
+// - dirty: 未公開の変更があるか、observations: 観測イベント数（publish 中の競合検出用）
+// - mainContext: メインモデル呼び出しの直近コンテキスト（入力・キャッシュトークン数）
 export class ManagedSessionDiagnostics {
   private statistics = createManagedModelStatistics();
   private revision = 0;
@@ -63,6 +86,17 @@ export class ManagedSessionDiagnostics {
 
   constructor(private readonly session: ManagedSession) {}
 
+  // 【補足】コミット済みジャーナル全体から統計を復元する。手順:
+  //   1. history_maintenance ドメインのレコードを読み、v2 なら modelStatsRef を集める
+  //      （リソース読み込みは 8 件ずつ並列 = 同時 I/O 数の上限）
+  //   2. イベントを走査し、未完了のモデル試行（attempts）・未完了のターン（turns）・
+  //      統計リソース参照（refs）・旧形式の usageRef（legacy）を検出
+  //   3. 統計参照が無く旧形式も見つからない場合、assistant メッセージに
+  //      clientInitiatedSkills フラグが無ければ旧履歴（legacy）とみなす
+  //   4. 統計リソースを 8 件ずつ読み、最大の snapshotRevision のものを採用。
+  //      同じ revision で内容が異なれば矛盾として例外
+  //   5. 旧形式の usage から出力トークン総数を拾い、より大きい方を採用
+  //   6. 欠落（gap）を記録し、uiTelemetryService に出力トークンの基準値を戻す
   async restore(): Promise<void> {
     const events = this.session.authority.eventsInSequenceRange(
       1,
@@ -160,6 +194,8 @@ export class ManagedSessionDiagnostics {
         addModelStatisticsGap(this.statistics, 'unclosed_maintenance');
       }
     }
+    // 【補足】ここまでに記録した gap（unclosed_maintenance）を退避する。後で
+    // スナップショットに置き換えられた statistics にも再付与するため。
     const recoveryGaps = this.statistics.coverage.gaps;
     if (!legacy && refs.size === 0) {
       for (const event of events) {
@@ -221,6 +257,9 @@ export class ManagedSessionDiagnostics {
         }
       }
     }
+    // 【補足】末尾から最新の旧形式 usage（hosted/hook のモデル使用量）を 1 件だけ探し、
+    // 各モデルの candidates（出力）トークンを合計する。不正値は無視し、
+    // Number.MAX_SAFE_INTEGER で上限をかける（JS の number は倍精度浮動小数のため）。
     for (const event of [...events].reverse()) {
       if (event.kind !== 'model.attempt') continue;
       const ref = event.payload['usageRef'] as ManagedSessionDurableRef | null;
@@ -262,6 +301,7 @@ export class ManagedSessionDiagnostics {
     );
   }
 
+  // 【補足】予算情報を防御的コピーして保持する（呼び出し側の後続変更の影響を受けない）。
   setBudget(budget: ManagedStatisticsBudget | null): void {
     this.budget = budget
       ? {
@@ -277,6 +317,11 @@ export class ManagedSessionDiagnostics {
     return this.budget;
   }
 
+  // 【補足】operation の実行中に発生したモデル呼び出しの観測をこの Session の統計に
+  // 記録する。withModelObservationScope は AsyncLocalStorage（Node.js の非同期コンテキスト）で
+  // スコープを伝播させるので、operation が返す Promise 内の呼び出しも捕捉される。
+  // source が 'main' のときはメインのコンテキスト（入力/キャッシュトークン数）も更新する。
+  // 観測自体が失敗した場合は 'observation_error' の gap を記録する。
   run<T>(source: ModelObservationSource, operation: () => T): T {
     return withModelObservationScope(
       {
@@ -307,6 +352,10 @@ export class ManagedSessionDiagnostics {
     this.mainContext = context;
   }
 
+  // 【補足】コミット処理を 1 本の Promise チェーンに並べて直列実行する（Java の
+  // 単一スレッド Executor に近い）。失敗しても queue 自体は catch で継続させ、
+  // 未公開扱い（dirty）にして次回公開させる。呼び出し元には失敗をそのまま返す。
+  // managed-session-record-sink.ts の commitTurnSettled から使われる。
   serialCommit<T>(commit: () => Promise<T>): Promise<T> {
     const pending = this.queue.then(commit);
     this.queue = pending.catch(() => {
@@ -315,6 +364,10 @@ export class ManagedSessionDiagnostics {
     return pending;
   }
 
+  // 【補足】現在の統計を新しい revision のスナップショットとしてリソースストアへ
+  // 公開し、その永続参照（DurableRef）を返す。出力トークン総数は uiTelemetryService
+  // の値で上書きし、boundManagedModelStatistics でサイズを制限する。
+  // 公開中（await 中）に新しい観測があれば observations の差で検出し dirty を維持する。
   async publish(
     kind: string,
     route: object = {},
@@ -343,6 +396,10 @@ export class ManagedSessionDiagnostics {
     return ref;
   }
 
+  // 【補足】ターン完了時の代替公開: 未公開の変更（dirty）があるときだけスナップショットを
+  // 公開し、無ければ null。予算はこのターン（promptId=turnId）かつこの Session のもの
+  // だけを添付する。managed-session-record-sink.ts の commitTurnSettledOwned が
+  // turn.settled イベントの usageRef に使う。
   publishTurnFallback(
     turnId: string,
   ): Promise<ManagedSessionDurableRef | null> {

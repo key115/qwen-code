@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed セッションでのツール実行の「計測値」（実行時間・結果・
+// ファイル変更行数・モデル提案が改変されたか）を検証し、ジャーナルに `tool.measured` イベントとして記録する。
+// - recordManagedToolMeasurements は packages/cli/src/serve/hosted-workspace-tool-turn.ts と
+//   hosted-runtime-recovery.ts（復旧時の再記録）から呼ばれる。
+// - parseManagedToolMeasurementEvidence は http-managed-session-store.ts や
+//   packages/cli/src/serve/workspace-recovery-session.ts で保存済み証拠の検証に使われる。
+// - 計測値本体はリソースとして別途公開し、イベントには参照（measurementsRef）だけを載せる。
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { ManagedSession } from './managed-session-assembly.js';
@@ -20,6 +27,9 @@ import type { ChatRecord } from '../services/chatRecordingService.js';
 export const MANAGED_TOOL_MEASUREMENTS_KIND = 'managed-tool-measurements';
 export const MANAGED_TOOL_MEASUREMENTS_MAX_BYTES = 4096;
 
+// 【補足】ファイル系ツールの計測値。model* はモデルが提案した変更の行数、applied* は実際に適用された
+// 変更の行数。status: measured=計測済み、unchanged=適用結果が 0 行変更、unmeasured=適用行数を計測できなかった。
+// 型の `number | null` は Java の Integer（null 許容）に近い。
 export interface ManagedFileMeasurement {
   operation: 'read' | 'write' | 'edit';
   status: 'measured' | 'unchanged' | 'unmeasured';
@@ -41,6 +51,9 @@ export interface ManagedToolMeasurements {
   file: ManagedFileMeasurement | null;
 }
 
+// 【補足】永続化される計測証拠。invocationId はツール呼び出しの決定的 ID（SHA-256 hex）、
+// resultDigest は結果のダイジェスト、modelProposal はモデル提案の引数がそのまま実行されたか
+// （original）、ディスパッチ前に改変されたか（modified）、判定不能か（unknown）。
 export interface ManagedToolMeasurementEvidence {
   schemaVersion: 1;
   invocationId: string;
@@ -59,6 +72,8 @@ function invalid(): never {
   throw new ManagedSessionRecordError('Invalid Managed tool measurements.');
 }
 
+// 【補足】「閉じた」オブジェクト検証: プレーンオブジェクトで、キー集合が keys と完全一致することを要求する
+// （余計なキーも欠けたキーも許さない）。
 function closed(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalid();
   const record = value as Record<string, unknown>;
@@ -70,6 +85,13 @@ function count(value: unknown): boolean {
   return value === null || (Number.isSafeInteger(value) && Number(value) >= 0);
 }
 
+// 【補足】計測値の厳格な検証。file 部分の整合性ルール:
+// - file を持てるのは executionOutcome が success のときだけ。
+// - model* / applied* はそれぞれ追加・削除の両方 null か両方数値（ペアで揃う）。
+// - read 操作: status は measured で、行数はすべて null。
+// - unmeasured: applied* は null でなければならない。
+// - それ以外（measured/unchanged の write/edit）: 全行数が数値で、unchanged ⇔ applied が 0/0。
+// 検証後は structuredClone で入力と切り離したコピーを返す。
 export function parseManagedToolMeasurements(
   value: unknown,
 ): ManagedToolMeasurements {
@@ -133,6 +155,8 @@ export function parseManagedToolMeasurements(
   return structuredClone(body) as unknown as ManagedToolMeasurements;
 }
 
+// 【補足】保存されたバイト列（JSON）を計測証拠として検証する。4096 バイト上限、ID/ダイジェストが
+// 64 桁の小文字 hex、executionCallId が 1〜512 バイトで孤立サロゲート（不正 UTF-16）を含まないこと等を確認。
 export function parseManagedToolMeasurementEvidence(
   bytes: Buffer,
 ): ManagedToolMeasurementEvidence {
@@ -163,6 +187,8 @@ export function parseManagedToolMeasurementEvidence(
   return body as unknown as ManagedToolMeasurementEvidence;
 }
 
+// 【補足】`tool.measured` イベント追記時の冪等性キー（contentDigest）。同じ実行・同じ結果・同じ計測値なら
+// 同じダイジェストになるので、再試行で重複追記されたかどうかを判定できる。
 export function toolMeasurementCommitDigest(
   executionCallId: string,
   outcome: ManagedSessionDurableRef,
@@ -180,6 +206,13 @@ export function toolMeasurementCommitDigest(
     .digest('hex');
 }
 
+// 【補足】モデルが出した関数呼び出し（functionCall）の引数と、実際にディスパッチされた入力を比較する。
+// 1. ファイル書き込み系でなければ判定不要（unknown）。
+// 2. tool.intent の batchId から元のモデルメッセージ（`message:<batchId>` イベント）を探し、本文を読む。
+// 3. メッセージ中の ordinal 番目の functionCall を取り出す。
+// 4. inputRef（managed-tool-input）から実際に送った toolName / input を読む。
+// 5. ツール名が一致し、引数が深い等価なら original、違えば modified。
+// 権限確認時のユーザー編集などで引数が変わったかどうかの記録に使われる【推測】。
 async function modelProposal(
   session: ManagedSession,
   intent: ManagedSessionEvent,
@@ -220,7 +253,14 @@ async function modelProposal(
     : 'modified';
 }
 
-/** A separate source event preserves receipts already committed by v3 publication. */
+/** A separate source event preserves receipts already committed by v3 publication. （別個のソースイベントにすることで、v3 公開処理で既にコミットされたレシートを保持したままにできる） */
+// 【補足】処理の流れ:
+// 1. result が無ければ何もしない。
+// 2. コミット済みイベントから該当 executionCallId の tool.intent を探す。diagnosticsRef が無ければ
+//    （計測収集開始前に受理された実行）記録しない。
+// 3. 証拠ボディを組み立てて自己検証する。
+// 4. 既に tool.measured があれば内容が同一か確認するだけ（冪等。異なれば例外）。
+// 5. 無ければ計測値をリソースとして公開し、tool.measured イベントをジャーナルに追記する。
 export async function recordManagedToolMeasurements(
   session: ManagedSession,
   executionCallId: string,
@@ -239,6 +279,7 @@ export async function recordManagedToolMeasurements(
       event.payload['executionCallId'] === executionCallId,
   );
   // An execution admitted before collection started stays outside that window.
+  // 計測収集が始まる前に受理された実行は、その収集範囲の外に置いたままにする。
   if (!intent?.payload['diagnosticsRef']) return;
   const body: ManagedToolMeasurementEvidence = {
     schemaVersion: 1,
