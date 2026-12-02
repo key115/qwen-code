@@ -1,6 +1,17 @@
 /**
  * HTTP API wrapper for WeChat iLink Bot API.
+ *
+ * 日本語
+ * WeChat iLink Bot API の HTTP API ラッパー。
  */
+
+// 【補足】このファイルの役割: iLink Bot の各エンドポイント（getupdates / sendmessage / getconfig /
+// sendtyping / getuploadurl）と CDN アップロードを、型付きの関数として提供する低レベル層。
+// - すべて POST + JSON。共通処理は post()（タイムアウト・中断・エラー本文の解析）にまとめている。
+// - 送信系（sendMessage, getUploadUrl, uploadToCdn）は retryWithBackoff() で一時的な失敗を再試行する。
+// - 呼び出し元: monitor.ts（getUpdates）、send.ts（sendMessage/getUploadUrl/uploadToCdn）、
+//   WeixinAdapter.ts（getConfig/sendTyping）、login.ts（buildHeaders）。
+// `import type` は型だけを読み込む構文で、コンパイル後の JS からは消える（実行時の依存にならない）。
 
 import type {
   GetUpdatesReq,
@@ -13,14 +24,17 @@ import type {
 } from './types.js';
 
 // ── Error handling ────────────────────────────────────────────────
+// ── エラー処理 ──
 
-/** Structured error from WeChat iLink Bot API. */
+/** Structured error from WeChat iLink Bot API. （WeChat iLink Bot API の構造化エラー） */
+// 【補足】iLink は HTTP 200 でも本文の ret/errcode で失敗を返すことがあるため、HTTP ステータスと
+// API レベルのコードを両方保持する。WeixinAdapter.ts の画像送信失敗ログや isRetryableError() で参照される。
 export class WeixinApiError extends Error {
-  /** HTTP status code (0 if network/timeout error). */
+  /** HTTP status code (0 if network/timeout error). （HTTP ステータスコード。ネットワーク/タイムアウトエラーなら 0） */
   status: number;
-  /** API-level return code (ret field in response body). */
+  /** API-level return code (ret field in response body). （API レベルの戻りコード。レスポンス本文の ret フィールド） */
   ret?: number;
-  /** API-level error code (errcode field in response body). */
+  /** API-level error code (errcode field in response body). （API レベルのエラーコード。レスポンス本文の errcode フィールド） */
   errcode?: number;
 
   constructor(message: string, status: number, ret?: number, errcode?: number) {
@@ -32,28 +46,41 @@ export class WeixinApiError extends Error {
   }
 }
 
-/** Errors that are safe to retry (transient / network). */
+/** Errors that are safe to retry (transient / network). （再試行しても安全なエラー: 一時的なもの/ネットワーク系） */
+// 【補足】判定は上から順に評価され、最初に当てはまった条件で決まる。errcode の個別判定を ret の判定より
+// 先に置いているので、ret が非 0 でも errcode が -1/45011 なら再試行対象になる。
 function isRetryableError(err: unknown): boolean {
   if (err instanceof WeixinApiError) {
     // Session expired — not retryable (needs re-login)
+    // セッション期限切れ。再ログインが必要なので再試行しない
     if (err.errcode === -14) return false;
     // API-level transient errors (system busy, rate limit)
+    // API レベルの一時的なエラー（システム混雑、レート制限）
     if (err.errcode === -1 || err.errcode === 45011) return true;
     // ret field is used by getUploadUrl and other endpoints
+    // ret フィールドは getUploadUrl などのエンドポイントで使われる（非 0 は恒久的な失敗として扱う）
     if (err.ret !== undefined && err.ret !== 0) return false;
     // Client errors (4xx except 429) — not retryable
+    // クライアントエラー（429 を除く 4xx）は再試行しない
     if (err.status >= 400 && err.status < 500) return err.status === 429;
     // Server errors (5xx) or network errors (status 0) — retryable
+    // サーバーエラー（5xx）またはネットワークエラー（status 0）は再試行する
     return err.status === 0 || err.status >= 500;
   }
+  // 【補足】`err as NodeJS.ErrnoException` は型アサーション（Java のキャストに近いが実行時チェックはない）。
+  // Node のシステムエラーは code（'ECONNRESET' 等）を持つので、その有無で判定している。
   if (err instanceof TypeError || (err as NodeJS.ErrnoException).code) {
     // Network errors (fetch TypeError, ECONNRESET, ETIMEDOUT, etc.)
+    // ネットワークエラー（fetch の TypeError、ECONNRESET、ETIMEDOUT など）
     return true;
   }
   return false;
 }
 
-/** Exponential backoff retry wrapper. */
+/** Exponential backoff retry wrapper. （指数バックオフ（exponential backoff）による再試行ラッパー） */
+// 【補足】fn を最大 maxRetries + 1 回（初回 + 再試行 3 回）実行する。待ち時間は 1s → 2s → 4s と倍増する。
+// 再試行不可のエラー、または回数上限に達したら最後のエラーをそのまま投げる。
+// `<T>` はジェネリクス（Java と同様）。fn の戻り値の型がそのまま retryWithBackoff の戻り値の型になる。
 async function retryWithBackoff<T>(
   fn: (attempt: number) => Promise<T>,
   maxRetries = 3,
@@ -80,8 +107,14 @@ async function retryWithBackoff<T>(
 // iLink Bot API protocol version we are compatible with.
 // Used both in the request body (base_info.channel_version) and in the
 // iLink-App-ClientVersion header (encoded as 0x00MMNNPP).
+//
+// 日本語
+// 互換性のある iLink Bot API のプロトコルバージョン。
+// リクエスト本文（base_info.channel_version）と iLink-App-ClientVersion ヘッダー（0x00MMNNPP 形式に
+// エンコード）の両方で使う。
 const ILINK_PROTOCOL_VERSION = '2.1.3';
 
+// 【補足】"2.1.3" → (2<<16)|(1<<8)|3 = 0x00020103 = 131331 のように、各要素を 1 バイトずつ詰めた整数にする。
 function buildClientVersion(version: string): number {
   const parts = version.split('.').map((p) => parseInt(p, 10));
   const major = parts[0] ?? 0;
@@ -94,12 +127,16 @@ function baseInfo(): BaseInfo {
   return { channel_version: ILINK_PROTOCOL_VERSION };
 }
 
+// 【補足】X-WECHAT-UIN ヘッダー用に、ランダムな 4 バイトを Base64 化した値を毎回生成する。
+// crypto はグローバルの Web Crypto API（node:crypto の import ではない）。
 function randomUin(): string {
   const buf = new Uint8Array(4);
   crypto.getRandomValues(buf);
   return btoa(String.fromCharCode(...buf));
 }
 
+// 【補足】全リクエスト共通の HTTP ヘッダーを組み立てる。token があれば Bot トークンで認証する
+// （ログイン前の QR コード取得では token なしで呼ばれる: login.ts）。
 export function buildHeaders(token?: string): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',

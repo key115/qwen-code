@@ -1,6 +1,18 @@
 import { buildSessionPathname } from '../utils/sessionPath';
 import { clearSplitSessions } from '../utils/splitUrl';
 
+// 【補足】このファイルの役割: Web Shell（ブラウザ側 UI）が接続する daemon（`qwen serve` が
+// 起動するローカル/リモートのサーバー）の「接続先オリジン」と「認証トークン」を扱うユーティリティ群。
+// - URL の `?daemon=` / `?fanout=` から接続先を読み取り、許可できるオリジンかを検証する。
+// - `#token=` / `?token=` / sessionStorage / 親フレームの postMessage からトークンを取得・保存する。
+// - 別 daemon への切り替え（navigateToDaemon）で URL を組み立て直してページ遷移する。
+// 主な利用元: client/main.tsx（起動時のトークン取得・URL 掃除）、client/App.tsx、
+// client/config/daemon-target.tsx、client/config/remote-connections.ts、remote-workspace-add.ts。
+// 【補足】`typeof window === 'undefined'` のガードが多いのは、SSR やテスト環境など
+// ブラウザの window が存在しない場所から呼ばれても例外を投げずに既定値へ縮退させるため。
+
+// 【補足】URL の `?daemon=` で指定された接続先オリジンを返す。未指定・不正なら空文字
+// （= ページ自身のオリジンの daemon を使う、という意味で呼び出し側が扱う）。
 export function getDaemonBaseUrl(): string {
   if (typeof window === 'undefined') {
     return '';
@@ -16,6 +28,14 @@ export function getDaemonBaseUrl(): string {
  * #13727): the served CSP covers exactly the `daemon` + `fanout` set, so a
  * focused-host switch inside that set never reloads the document. The page
  * origin is dropped — `'self'` already covers it.
+ *
+ * 日本語
+ * 繰り返し指定された `?fanout=` の値を検証し、daemon オリジンの配列にしたもの。fanout パラメータは
+ * このページが同時に接続するホスト群を表す（マルチ daemon ビュー、#13727）。配信される CSP
+ * （Content Security Policy）はちょうど `daemon` + `fanout` の集合をカバーするので、その集合内で
+ * フォーカス中のホストを切り替えてもドキュメントの再読み込みは発生しない。ページ自身のオリジンは
+ * 除外する（`'self'` がすでにカバーしているため）。
+ * 【補足】Set で重複を除いてから配列化している。呼び出し元は client/config/host-fanout.ts など。
  */
 export function getFanoutOrigins(): string[] {
   if (typeof window === 'undefined') return [];
@@ -35,6 +55,14 @@ export function getFanoutOrigins(): string[] {
  * CSP (the header is fixed at load) — it keeps the NEXT load in sync, so the
  * host set stays covered without a reload. A newly-connected host therefore
  * navigates once before it can be used; every switch after that is in-app.
+ *
+ * 日本語
+ * URL の `fanout` パラメータを `origins` とちょうど一致するように書き換え、他のパラメータはすべて
+ * 保持する。`replaceState` のみを使う: これで「現在の」ドキュメントの CSP を広げることはできない
+ * （ヘッダーは読み込み時に確定している）が、「次の」読み込みと同期させるので、再読み込み後も
+ * ホスト集合がカバーされ続ける。したがって新しく接続したホストは使えるようになるまでに一度だけ
+ * ページ遷移が必要で、それ以降の切り替えはすべてアプリ内で完結する。
+ * 【補足】集合が既に一致していれば何もしない（不要な history 更新を避ける）。
  */
 export function syncFanoutParams(origins: readonly string[]): void {
   if (typeof window === 'undefined') return;
@@ -54,6 +82,8 @@ export function syncFanoutParams(origins: readonly string[]): void {
   window.history.replaceState(window.history.state, '', url);
 }
 
+// 【補足】ホスト名がループバック（localhost / ::1 / 127.x.x.x）かを判定する。
+// 127.0.0.0/8 全体を 4 オクテットの数字チェックで判定している。
 function isLoopbackHostname(hostname: string): boolean {
   const ipv4 = hostname.split('.');
   return (
@@ -75,6 +105,14 @@ function isLoopbackHostname(hostname: string): boolean {
  * page host is not loopback, and an explicit `?daemon=` naming another origin
  * is treated as remote even when that origin is loopback too — the shell cannot
  * prove a same-machine pair from a different origin.
+ *
+ * 日本語
+ * ホストローカルな機能（同じマシンのファイル操作など）を提供してよいかどうか。このページが
+ * ループバックホストから配信され、かつシェルが別の daemon オリジンを向いていない場合にのみ true。
+ * 「ブラウザと daemon が同じマシン上にある」よりも意図的に狭い条件で、その問いを同一オリジンの
+ * 形で判定している。転送されたループバック daemon に接続するリモートブラウザは、ページのホストが
+ * ループバックでないので除外される。また、別オリジンを指す明示的な `?daemon=` は、そのオリジンが
+ * ループバックであってもリモート扱いにする — 異なるオリジンからは同一マシンであることを証明できない。
  */
 export function isLocalDaemon(): boolean {
   if (typeof window === 'undefined') return false;
@@ -91,6 +129,15 @@ export function isLocalDaemon(): boolean {
  * computer" promise. Keyed on the daemon's identity relative to the page —
  * never on loopback-ness — so the documented same-origin SSH-tunnel
  * deployment keeps working.
+ *
+ * 日本語
+ * 接続中の daemon がページ自身のオリジンかどうか。これはブラウザローカルのファイルブリッジ
+ * （file bridge）の利用可否を決める: `?daemon=` をループバック以外にも広げたことで、すべての利用箇所
+ * からクロスオリジンの接続先に到達できるようになった。クライアント側のディレクトリをリモート
+ * daemon に渡すのは、ブリッジの「ファイルはあなたのコンピューターに留まる」という約束に反する。
+ * ループバックかどうかではなく、ページに対する daemon の同一性で判定するので、ドキュメント化
+ * された同一オリジンの SSH トンネル構成は引き続き動作する。
+ * 【補足】`baseUrl` が空・undefined ならページのオリジンとみなす。URL として解釈できなければ false。
  */
 export function isPageOriginDaemon(baseUrl: string | undefined): boolean {
   if (typeof window === 'undefined') return false;

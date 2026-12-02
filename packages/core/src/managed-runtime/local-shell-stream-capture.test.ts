@@ -23,6 +23,19 @@ import type { ToolResultSegmentStore } from './managed-tool-result-store.js';
 import { LocalManagedSessionResourceStore } from './managed-session-resources.js';
 import { LocalShellStreamCapture } from './local-shell-stream-capture.js';
 
+// 【補足】このファイルの役割: local-shell-stream-capture.ts の LocalShellStreamCapture（バックグラウンド Shell /
+// Monitor の出力を、実行中も読めるよう「セグメント → ページ → マニフェスト改訂」として逐次公開する sink）の
+// 単体テスト。セグメントストアはメモリ上のテストダブル、リソースストアは実ファイルの
+// LocalManagedSessionResourceStore を包んだラッパーを使い、公開の保留・拒否・失敗を自在に注入する。
+// 主な検証項目:
+//   - マニフェスト改訂番号が 1 ずつ進み、各改訂が前の版の正当な後継（successor / chain link）であること
+//   - ページのカーソル（firstOrdinal / offset）の連続性、終了時の seal 済み記述子
+//   - 並行するフラッシュ・改訂の直列化（途中に割り込んだセグメントは新ページへ）
+//   - ストレージ失敗・サイズ上限の「ラッチ」（一度壊れたら以後は劣化状態を正直に報告する）と、失われた
+//     バイトが公開物に混入しないこと
+//   - revisionPerSegment（ワーカー系統）での「開いたページを育てる」挙動
+
+// 【補足】テスト用のセッションキーと、afterEach で削除する一時ディレクトリの集合。
 const sessionKey = {
   tenantId: 'tenant-1',
   workspaceId: 'workspace-1',
@@ -37,6 +50,14 @@ afterEach(async () => {
   temporaryDirectories.clear();
 });
 
+// 【補足】テスト装置（rig）の状態と操作。
+//   captured: テスト対象のキャプチャ。segments / sealed / pages / manifests: ストアに渡された内容の記録。
+//   failManifestPublishesAfter: マニフェスト公開がこの回数を超えたら失敗させる。
+//   refuseSegments: 以後のセグメント公開と seal を常に conflict で拒否する。
+//   refusePagePublishes: ページ公開を指定回数だけ失敗させる。
+//   refuseSegmentCalls: セグメント公開を指定回数だけ conflict で拒否する（一時的な競合の再現）。
+//   hold/release...: 最初の stderr ページ公開／最初のマニフェスト公開を途中で止め、解放するまで待たせる
+//   （...Seen は「止めた地点に到達した」ことを知らせる Promise）。並行処理の競合を決定的に再現するため。
 interface Rig {
   captured: LocalShellStreamCapture;
   readonly segments: Array<{
@@ -72,6 +93,15 @@ const IDENTITY = {
   revision: 1,
 } as const;
 
+// 【補足】テスト装置を組み立てる。手順:
+//   1. 実ファイルの LocalManagedSessionResourceStore（real）を作る。
+//   2. 保留用の Promise を用意する。resolve 関数を外側の変数に取り出しておき、後から手動で解決する
+//      （Java の CountDownLatch のような「ゲート」として使う）。
+//   3. resources: real を包み、マニフェスト/ページ公開の失敗注入・保留・記録を行うラッパー。
+//   4. store: セグメントストアのテストダブル。実データは保存せず、受け取ったセグメントを記録して
+//      ok レシートを返す（拒否フラグが立っていれば conflict を返す）。prefix / readRange は固定値。
+//   5. これらを使って LocalShellStreamCapture を生成する（既定は 1 ページ 512 セグメント）。
+// captured は生成前に参照されないので、一旦 `null as unknown as ...` で型を満たしておく。
 async function rig(
   options: { segmentsPerPage?: number; revisionPerSegment?: boolean } = {},
 ): Promise<Rig> {
@@ -191,6 +221,8 @@ async function rig(
         streamId: typed.streamId,
         // The class hands a subarray view of its reused buffer; a real store
         // persists bytes, so the double copies before remembering.
+        // クラスは再利用するバッファの subarray ビューを渡してくる。本物のストアはバイト列を永続化するので、
+        // このテストダブルも記録する前にコピーする（コピーしないと後の書き込みで内容が変わってしまう）。
         bytes: Buffer.from(typed.bytes),
       });
       return Promise.resolve<ToolResultStoreOutcome<ToolResultSegmentReceipt>>({
@@ -259,6 +291,8 @@ async function rig(
 }
 
 describe('LocalShellStreamCapture', () => {
+  // 【補足】open() が最初のマニフェスト（改訂 1）を公開すること、その内容が「実行状態 unknown・
+  // キャプチャ pending・両ストリーム open」であることを検証する。実行中から読み手が参照できる起点になる。
   it('publishes the open manifest as revision 1 with open streams', async () => {
     const r = await rig();
     const ref = await r.captured.open();
@@ -278,6 +312,9 @@ describe('LocalShellStreamCapture', () => {
     expect(r.manifests).toHaveLength(1);
   });
 
+  // 【補足】1 ページ 2 セグメントの設定で 2MiB を書くと、2 セグメント → 1 ページが公開され、
+  // マニフェストは 1（open）→ 2（ページ公開）→ 3（確定）と 1 ずつ進み、各版が前の版の後継であることを検証する。
+  // 最終版は success / complete / exitCode 0 で、stdout は 2 セグメント、stderr は 0 セグメントで seal される。
   it('publishes each page with the next revision and never rewinds', async () => {
     const r = await rig({ segmentsPerPage: 2 });
     await r.captured.open();
@@ -326,6 +363,10 @@ describe('LocalShellStreamCapture', () => {
   it('seals the tail page before publishing its revision', async () => {
     // A tail flush that closes the page at end time must publish the sealed
     // descriptor: the descriptor of an ended stream may never change again.
+    // 終了時にページを閉じる末尾フラッシュは、seal 済みの記述子を公開しなければならない:
+    // 終了したストリームの記述子は二度と変わってはならないため。
+    // 【補足】1MiB + 16 バイト（境界を少し越える）を書いて finish('stdout') した直後の版で、stdout が
+    // sealed・欠落範囲なしになっていること、以降の版もすべて正当な後継であることを検証する。
     const r = await rig({ segmentsPerPage: 2 });
     await r.captured.open();
     r.captured.setStarted(1);
@@ -357,6 +398,13 @@ describe('LocalShellStreamCapture', () => {
     // arriving in that window must begin a fresh pending page — folding it
     // into the in-flight page would count it into accounting the page does
     // not carry; the frozen descriptor never has to learn that broken.
+    // マニフェスト改訂は両ストリームをフラッシュするので、改訂側の await が、フラッシュされるストリーム自身の
+    // キューでの追記と時間的に重なることがある。その隙間に届いたセグメントは新しい保留ページを始めなければ
+    // ならない — 処理中のページに混ぜると、そのページが持たない集計（バイト数・ダイジェスト）に数えてしまう。
+    // 凍結された記述子は、そのような壊れ方を後から知る必要が決して無いようにする。
+    // 【補足】手順: stdout・stderr に 1MiB ずつ書く → 最初の stderr ページ公開を保留 → finish('stdout') が
+    // 改訂のために stderr をフラッシュし、保留地点で止まる → その間に stderr へ 1MiB 追記 → 保留解除。
+    // 結果: 最初の stderr ページはセグメント 2 だけを含み、追記分（3）は次のページに入り、壊れた扱いにならない。
     const r = await rig({ segmentsPerPage: 10 });
     await r.captured.open();
     r.captured.setStarted(1);
@@ -369,6 +417,8 @@ describe('LocalShellStreamCapture', () => {
     const finishingOut = r.captured.finish('stdout', true);
     // finish('stdout') revises the manifest, which flushes stderr's first
     // pending page; the hold stops at the flush's own publish await.
+    // finish('stdout') はマニフェストを改訂し、その際に stderr の最初の保留ページをフラッシュする。
+    // 保留はそのフラッシュ自身の公開 await の地点で止まる。
     await r.firstStderrPageSeen;
     await r.captured.write('stderr', mib(3));
     r.releaseFirstStderrPage();

@@ -36,7 +36,7 @@ export interface SessionWorkflowProjection {
    * （グラフ上の各実行）が自前で索引を作り直さず、この 1 回分の構築結果を再利用できるようにする。
    */
   taskIndex: TaskExecutionIndex;
-  // 【補足】todo ID → todo。
+  // 【補足】todo ID から todo 本体を引く対応表。
   todosById: ReadonlyMap<string, TodoItem>;
   // 【補足】エージェントタスク ID → それを起動したツール呼び出し（サブエージェント起動ツール）。
   toolsByTaskId: ReadonlyMap<string, ACPToolCall>;

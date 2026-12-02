@@ -742,7 +742,8 @@ class AcpSubagentExecutor implements SubagentExecutor {
   }
 
   // 【補足】外部入力（ユーザーからの追加メッセージなど）だけで新しいターンを実行する。
-  // inputPrompt() で ACP のテキストブロックに変換し、emitInputs() でトランスクリプトに記録する。
+  // inputPrompt() で ACP のテキストブロックに変換し、runTurn() に inputs として渡す。
+  // トランスクリプトへの記録（emitInputs()）は runTurn() 内で、予算チェック後・送信直前に行われる。
   async executeExternalInputs(
     inputs: AgentExternalInput[],
     signal?: AbortSignal,

@@ -355,6 +355,8 @@ export async function setLanguageAsync(
   // 言語と辞書は同時に切り替える。新しい言語を取得できるのに `t()` が古い文言を返すと、
   // 呼び出し側は誤った辞書を使って読み上げの重複排除状態を初期化し、
   // 辞書の切り替え後に会話全体がもう一度読み上げられる。
+  // 【補足】ここでの「呼び出し側（reader）」は主に packages/cli/src/ui/opentui/screen-reader-presentation.ts の
+  // スクリーンリーダー向け読み上げ処理で、getCurrentLanguage() の変化を見て重複排除状態を作り直す。
   currentLanguage = resolved;
   translations = loaded;
 }
@@ -416,7 +418,8 @@ export function ta(key: string): string[] {
   return [];
 }
 
-// 【補足】起動時の i18n 初期化。packages/cli/src/core/initializer.ts の initializeApp() から呼ばれる。
+// 【補足】起動時の i18n 初期化。packages/cli/src/core/initializer.ts の initializeApp() のほか、
+// packages/cli/src/llm.tsx や一部のサブコマンド（commands/update.ts、commands/extensions/list.ts）から呼ばれる。
 // lang 省略時は 'auto'（システム言語の自動判定）。
 export async function initializeI18n(
   lang?: SupportedLanguage | 'auto',
@@ -436,8 +439,8 @@ export function resolveLanguageSetting(
   settingsLanguage?: string,
 ): SupportedLanguage | 'auto' {
   // 【補足】優先順: 環境変数 QWEN_CODE_LANG → 設定（general.language）→ 'auto'。
-  // `||` なので空文字列も「未指定」として次の候補に進む。`as` は型アサーション（検証はしない。
-  // 不正な値は後段の resolveLanguage() / resolveSupportedLanguage() で吸収される）。
+  // `||` なので空文字列も「未指定」として次の候補に進む。`as` は型アサーション（検証はしない）。
+  // 未対応の値は resolveLanguage() でもそのまま残るが、辞書が見つからず空になるため実質的に英語表示になる。
   return (process.env['QWEN_CODE_LANG'] || settingsLanguage || 'auto') as
     | SupportedLanguage
     | 'auto';

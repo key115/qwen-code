@@ -29,7 +29,8 @@ import { reportChatRecordingFailureToAdapter } from '../nonInteractive/chat-reco
 // （--json-fd で指定した fd、または --json-file で指定したファイル/FIFO）にも書き出す。
 // JSON 化そのものはヘッドレスモード用の StreamJsonOutputAdapter（../nonInteractive/io/）を再利用する。
 // 生成元: packages/cli/src/ui/startInteractiveUI.tsx、packages/cli/src/ui/opentui/opentui-runtime.ts。
-// 利用側: ui/hooks/use-llm-stream.ts（ストリーム・ツール結果）、ui/AppContainer.tsx（権限確認）。
+// 利用側: ui/hooks/use-llm-stream.ts（ストリーム・ツール結果）、ui/AppContainer.tsx（権限確認）、
+// OpenTUI 版では ui/opentui/live-session.ts（ストリーム・ツール結果・権限確認）。
 // 設計方針: 出力先の異常（読み手の切断、バッファ溢れ等）で TUI 本体を壊さないよう、
 // 失敗したら例外を投げずに自分自身を無効化（active=false）して以後の出力をすべて捨てる。
 const debugLogger = createDebugLogger('DUAL_OUTPUT');
@@ -188,6 +189,7 @@ export class DualOutputBridge {
       // O_NONBLOCK なら openSync は即座に戻る。まだ読み手が接続していない場合（ENXIO）は、
       // 下の catch ブロックで O_RDWR を使って再試行する。
       // 【補足】通常ファイルが既に存在する場合もここで開ける（存在しなければ ENOENT → 新規作成）。
+      // O_TRUNC を付けていないため、既存ファイルの内容は切り詰められず先頭から上書きされる。
       try {
         const fd = openSync(
           target.filePath,
@@ -379,7 +381,7 @@ export class DualOutputBridge {
    * 日本語
    * `can_use_tool` の権限リクエストを送出し、外部の利用者がツール呼び出しを承認/拒否できるようにする。
    * {@link emitControlResponse} と対になる。
-   * 【補足】ui/AppContainer.tsx がツール実行の確認待ちになったときに呼ぶ。
+   * 【補足】ui/AppContainer.tsx（OpenTUI 版では ui/opentui/live-session.ts）がツール実行の確認待ちになったときに呼ぶ。
    */
   emitPermissionRequest(
     requestId: string,
@@ -479,7 +481,8 @@ export class DualOutputBridge {
     }
   }
 
-  // 【補足】終了処理。startInteractiveUI.tsx の終了時に `await dualOutputBridge?.shutdown()` で呼ばれる。
+  // 【補足】終了処理。startInteractiveUI.tsx（OpenTUI 版では opentui-runtime.ts）の終了時に
+  // `await dualOutputBridge?.shutdown()` で呼ばれる。
   // 1. 記録失敗イベントの購読を解除
   // 2. まだ有効なら session_end を送出
   // 3. active=false にして以後の送出を止める

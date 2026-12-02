@@ -305,25 +305,36 @@ export function useAgentChatEntry({
   >;
   onSubmit: Submit;
   onError: (message: string) => void;
-  /** Offered as the picker's last item: open the New agent page. */
+  /** Offered as the picker's last item: open the New agent page. （ピッカーの最後の項目として提示: 新規エージェントページを開く） */
   onCreateAgent?: () => void;
-  /** The session the chat shows; only its pending @-mentions are returned. */
+  /** The session the chat shows; only its pending @-mentions are returned. （チャットが表示しているセッション。そのセッションの保留中 @メンションだけを返す） */
   sessionId?: string;
   /**
    * {@link recordedAgentMentionTexts} of that session's transcript, memoized:
    * a pending @-mention is dropped once its record shows up here.
+   *
+   * 日本語
+   * そのセッションのトランスクリプトに対する {@link recordedAgentMentionTexts} の結果（メモ化済み）。
+   * 保留中の @メンションは、その記録がここに現れた時点で取り除かれる。
    */
   recordedMentionTexts?: readonly string[];
   /**
    * The caller's translator. App calls this hook above its I18nProvider, where
    * useI18n() would hand back the default that echoes keys.
+   *
+   * 日本語
+   * 呼び出し側の翻訳関数。App はこのフックを I18nProvider より上（外側）で呼ぶため、そこで useI18n() を
+   * 使うとキーをそのまま返す既定の翻訳関数が返ってしまう。
    */
   t: ReturnType<typeof useI18n>['t'];
 }) {
   // Read through a ref so a new handler each render keeps `providers` stable.
+  // ref 経由で読むことで、描画ごとに新しいハンドラーが来ても `providers` の参照を安定させる。
   const createAgentRef = useRef(onCreateAgent);
   createAgentRef.current = onCreateAgent;
   const canCreateAgent = onCreateAgent !== undefined;
+  // 【補足】名簿キャッシュ。api（どのクライアントで取ったか）・at（取得時刻）・Promise 本体を持つ。
+  // Promise ごとキャッシュするので、同時に複数回呼ばれても HTTP リクエストは 1 回にまとまる。
   const roster = useRef<
     | { api: unknown; at: number; agents: Promise<WorkspaceAgentSummaryView[]> }
     | undefined
@@ -342,8 +353,11 @@ export function useAgentChatEntry({
   const activeApi = useRef(api);
   activeApi.current = api;
   // Names known so far, so a typed @query can be claimed without waiting.
+  // これまでに分かっている名前。入力中の @クエリを待たずに自プロバイダーの担当と主張できるようにする。
   const agentNames = useRef<string[]>([]);
   const squadNames = useRef<string[]>([]);
+  // 【補足】busy は同期的な二重送信防止（ref なので即時反映）、pending は UI 表示用の状態。
+  // submission は送信の世代番号で、api 切替や再送で古い非同期処理の結果を無視するために使う。
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
   const submission = useRef(0);
@@ -355,6 +369,7 @@ export function useAgentChatEntry({
   const recordedMentions = useRef({ sessionId, texts: recordedMentionTexts });
   recordedMentions.current = { sessionId, texts: recordedMentionTexts };
   // A record landed: its echo goes, so the message is never shown twice.
+  // 記録が届いたら仮表示を消す。これでメッセージが二重に表示されることはない。
   useEffect(() => {
     setPendingMentions((current) => {
       const next = current.filter(
@@ -377,6 +392,13 @@ export function useAgentChatEntry({
   // The composer receives these straight as props, so both identities have to
   // survive re-renders: `atProviders` feeds a memoized ChatEditor comparison
   // and `submit` a memoized onSubmit prop.
+  //
+  // 日本語
+  // 入力欄（composer）はこれらを props として直接受け取るので、どちらも再描画をまたいで同一参照で
+  // なければならない。`atProviders` はメモ化された ChatEditor の比較に、`submit` はメモ化された
+  // onSubmit prop に使われる。
+  // 【補足】listAgents の流れ: TTL 内で同じ api ならキャッシュ済み Promise を返す → そうでなければ取得し、
+  // 成功時に agentNames を更新（その間に新しい取得が始まっていれば無視）、失敗時はキャッシュを消して次回再取得。
   const listAgents = useCallback(() => {
     if (!api) return Promise.resolve([]);
     const cached = roster.current;
@@ -399,6 +421,8 @@ export function useAgentChatEntry({
     return agents;
   }, [api]);
   // Squads, cached like the roster. A daemon without squad routes has none.
+  // 小隊も名簿と同様にキャッシュする。小隊ルートの無いデーモンでは空。
+  // 【補足】こちらは失敗時も空配列に解決する（reject しない）ので、送信処理は小隊なしとして続行できる。
   const listSquads = useCallback((): Promise<SessionSquadView[]> => {
     if (!api?.listSquads) return Promise.resolve([]);
     const cached = squadRoster.current;
@@ -418,6 +442,9 @@ export function useAgentChatEntry({
     return squads;
   }, [api]);
   // Load the roster up front so the first typed @name already resolves.
+  // 最初に入力した @name がすでに解決できるよう、名簿を先に読み込んでおく。
+  // 【補足】api が変わる（ワークスペース切替など）と listAgents/listSquads も変わりこのエフェクトが再実行され、
+  // 世代番号を進めて進行中の送信を無効化し、状態をリセットする。
   useEffect(() => {
     submission.current += 1;
     busy.current = false;
@@ -427,6 +454,10 @@ export function useAgentChatEntry({
     listAgents().catch(() => {});
     void listSquads();
   }, [listAgents, listSquads]);
+  // 【補足】@ ピッカーへの候補プロバイダー。claimsTypedQuery は入力中のクエリが既知の名前の接頭辞なら
+  // このプロバイダーが担当すると主張する（同期判定のため ref の名前リストを使う）。search は
+  // エージェント → 小隊 → 「新規エージェント」の順に候補を返す。`as const` は 'mask' を string ではなく
+  // リテラル型として扱わせ、型の期待（'mask' | ...）に合わせるため。
   const providers = useMemo<WebShellAtProvider[]>(
     () =>
       api
@@ -453,8 +484,11 @@ export function useAgentChatEntry({
                     label: agent.name,
                     // "Program · Runtime", as on the Agents page.
                     // A local agent can run Claude Code or Codex too.
+                    // 「プログラム · ランタイム」の形式（Agents ページと同じ）。
+                    // ローカルのエージェントも Claude Code や Codex を実行できる。
                     subtitle: `${programLabel(agent.execution?.provider)} · ${
                       // An older daemon sends no runtime: it runs here.
+                      // 古いデーモンは runtime を送らない: その場合はこのマシンで動く。
                       !agent.runtime || agent.runtime.kind === 'local'
                         ? t('collab.agent.thisComputer')
                         : agent.runtime.label
@@ -471,6 +505,7 @@ export function useAgentChatEntry({
                     id: `squad:${squad.id}`,
                     label: squad.name,
                     // "Leader alice · 2 member(s)".
+                    // 「リーダー alice · メンバー 2 名」のような表示。
                     subtitle: t('collab.squad.summary', {
                       leader: squad.leaderName ?? '—',
                       count: squad.members.length,
@@ -496,6 +531,7 @@ export function useAgentChatEntry({
     [api, listAgents, listSquads, canCreateAgent, t],
   );
   // Read through refs so a new callback each render keeps `submit` stable.
+  // ref 経由で読むことで、描画ごとに新しいコールバックが来ても `submit` の参照を安定させる。
   const ensureSessionRef = useRef(ensureSession);
   ensureSessionRef.current = ensureSession;
   const sessionApiForRef = useRef(sessionApiFor);
@@ -505,9 +541,24 @@ export function useAgentChatEntry({
   // The last post whose outcome is unknown (it threw). A retry of the same
   // text in the same session reuses its clientMessageId, so the daemon
   // replays the record instead of writing and running it twice.
+  //
+  // 日本語
+  // 結果が不明な（例外が投げられた）最後の投稿。同じセッションで同じテキストを再送するときは
+  // その clientMessageId を再利用するので、デーモンは記録を二重に書いて二重実行する代わりに既存の記録を再生する。
+  // 【補足】ネットワーク切断などで「サーバーには届いたが応答を受け取れなかった」場合の二重実行を防ぐ冪等性の仕組み。
   const unsettledMention = useRef<
     { sessionId: string; text: string; clientMessageId: string } | undefined
   >(undefined);
+  // 【補足】送信処理の全体の流れ:
+  // 1. @トークンが無い、または API が使えない → 通常の onSubmit に委譲。
+  // 2. 処理中なら false を返して送信を拒否（入力欄の下書きは残る）。
+  // 3. 非同期で名簿・小隊を取得し、どれにも解決しなければ通常送信に回す（commit で下書きを確定）。
+  // 4. 添付ファイルがあればエラー（メンションはテキストのみ対応）。
+  // 5. ensureSession でセッションを確保し（新規チャットなら作成）、別ワークスペースなら別ルートを使う。
+  // 6. clientMessageId を決めて mention() を投稿。成功したら commit で入力欄を確定・クリア。
+  // 7. deferred なら保留中メンションに追加、squadError があればエラー表示。
+  // 8. finally でセッション解放と busy/pending の解除。
+  // 同期的な戻り値は常に false（入力欄は自分ではクリアせず、成功時に commit で確定させる）。
   const submit = useCallback<Submit>(
     (text, images, files, commit, metadata) => {
       const tokens = mentionTokens(text);
@@ -522,6 +573,8 @@ export function useAgentChatEntry({
         try {
           // No roster (collaboration off here, or the daemon unreachable)
           // means no agent can be addressed: send it as an ordinary message.
+          // 名簿が無い（ここでは協調機能が無効、またはデーモンに届かない）ならどのエージェントも宛先にできない:
+          // 通常のメッセージとして送る。
           const [agents, squads] = await Promise.all([
             listAgents().catch((): WorkspaceAgentSummaryView[] => []),
             listSquads(),
@@ -548,6 +601,8 @@ export function useAgentChatEntry({
           }
           // TODO(multi-agent): the mention route carries text only (plan
           // §8-6); attachments on an @-mention are refused until it does.
+          // TODO(multi-agent): メンションのルートはテキストしか運ばない（計画書 §8-6）。対応するまでは
+          // @メンションへの添付を拒否する。
           if (images?.length || files?.length)
             throw new Error(t('collab.mention.noAttachments'));
           // The agents answer inside this chat session, so a new chat gets
@@ -555,6 +610,12 @@ export function useAgentChatEntry({
           // Creating the session can re-key this hook (the composer's
           // workspace settles on the new session's), so no staleness check
           // from here on: the message belongs to the session just created.
+          //
+          // 日本語
+          // エージェントはこのチャットセッション内で応答するので、新しいチャットは最初のプロンプトと全く同じように
+          // まずセッションを得る。セッションを作るとこのフックのキーが変わりうる（入力欄のワークスペースが新しい
+          // セッションのものに確定する）ため、ここから先は古さ（staleness）のチェックをしない:
+          // メッセージは今作ったセッションに属する。
           const ensured = await ensureSessionRef.current();
           if (
             ensured &&
@@ -564,6 +625,8 @@ export function useAgentChatEntry({
           ) {
             // Overload pause was already surfaced by ensureSession; keep the
             // draft without throwing a contradictory collab.mention.noSession.
+            // 過負荷による一時停止はすでに ensureSession が表示している。矛盾する collab.mention.noSession
+            // を投げずに下書きを残す。
             return;
           }
           const target: AgentMentionSession | undefined =
@@ -579,6 +642,11 @@ export function useAgentChatEntry({
           // session in that workspace: its routes are the ones that know it.
           // The server re-resolves the names against that workspace's roster
           // and refuses a message that names none of its agents.
+          //
+          // 日本語
+          // ワークスペース選択が別の場所を指していた新しいチャットは、そのワークスペースにセッションを作った:
+          // そのセッションを知っているのはそちらのルート。サーバーはそのワークスペースの名簿で名前を解決し直し、
+          // どのエージェントも指していないメッセージは拒否する。
           const otherWorkspace =
             target.workspaceCwd && target.workspaceCwd !== cwd
               ? target.workspaceCwd
@@ -595,6 +663,7 @@ export function useAgentChatEntry({
           const targetSessionId = target.sessionId;
           // Counted before posting, so a record that lands quickly is still
           // the one that settles this message.
+          // 投稿前に数えておく。そうすれば素早く届いた記録も、このメッセージを確定させる記録として扱える。
           const shown = recordedMentions.current;
           const recordedBefore =
             (shown.sessionId === targetSessionId
@@ -617,6 +686,8 @@ export function useAgentChatEntry({
           };
           // The daemon records the @-mention and streams it back as a user
           // message, live and on replay alike, so there is no local echo...
+          // デーモンは @メンションを記録し、ライブでも再生（replay）でもユーザーメッセージとしてストリームで
+          // 返してくるので、ローカルでの仮表示（echo）はしない…
           const result = await routes.mention(targetSessionId, {
             text,
             clientMessageId,
@@ -627,6 +698,12 @@ export function useAgentChatEntry({
           // to settle, and the message is shown as pending until it lands.
           // TODO(multi-agent): matched by text; the live record does not
           // carry the post's clientMessageId to match on.
+          //
+          // 日本語
+          // …ただしメインモデルのターンが実行中の場合は別: 記録はそのターンが落ち着くのを待つので、
+          // 記録が届くまでメッセージを保留中として表示する。
+          // TODO(multi-agent): テキストで照合している。ライブの記録には照合に使える投稿時の
+          // clientMessageId が含まれていないため。
           if (result?.deferred) {
             setPendingMentions((current) => [
               ...current,
@@ -639,6 +716,7 @@ export function useAgentChatEntry({
             ]);
           }
           // Posted, but a squad in it could not start (its leader cannot run).
+          // 投稿はできたが、含まれる小隊が開始できなかった（リーダーが実行できない）。
           if (result?.squadError) onErrorRef.current(result.squadError);
         } catch (error) {
           onErrorRef.current(
@@ -647,6 +725,8 @@ export function useAgentChatEntry({
         } finally {
           // After the mention settles (or fails): releasing earlier would
           // let the daemon close the idle session before the post lands.
+          // メンションが確定（または失敗）した後に解放する。早く解放すると、投稿が届く前にデーモンが
+          // アイドルなセッションを閉じてしまう。
           releaseDetachedSession?.();
           if (submission.current === submissionId) {
             busy.current = false;

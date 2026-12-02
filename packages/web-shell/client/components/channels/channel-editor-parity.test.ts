@@ -63,6 +63,9 @@ const descriptor: DaemonChannelTypeDescriptor = {
   fields: management.fields,
 };
 
+// 【補足】非推奨の prWatchEvents に関するケース表。どの組み合わせでもクライアント・デーモンとも
+// エラーにしない（デーモンは警告するだけ）ことを固定する。`as const` で各値をリテラル型として扱わせる
+// （Java の定数配列と違い、型レベルでも値が固定される）。
 const CASES = [
   {
     name: 'delivery off with a selection',
@@ -94,6 +97,9 @@ const CASES = [
   },
 ] as const;
 
+// 【補足】it.each は表の各行でテストを 1 本ずつ生成する（'$name' は行の name で置換される）。
+// 手順: (1) 保存済みインスタンスを想定した config を作る、(2) そこからエディタの下書き（draft）を作って
+// クライアント検証、(3) 同じ config をデーモン側 validateConfig に通し、両者の結論を比べる。
 describe('deprecated prWatchEvents parity (editor mirror vs daemon authority)', () => {
   it.each(CASES)('$name', ({ events, delivery, code, daemon }) => {
     const config = {
@@ -129,6 +135,8 @@ describe('deprecated prWatchEvents parity (editor mirror vs daemon authority)', 
   });
 });
 
+// 【補足】requireBoundWatch（バインド済みセッションのウォッチを必須にするゲート）のケース表。
+// ゲートを有効にするなら deliverToBoundSessions も有効でなければならない、という依存ルールを検証する。
 const REQUIRE_BOUND_WATCH_CASES = [
   {
     name: 'gate on with delivery off',
@@ -191,6 +199,8 @@ describe('requireBoundWatch rule parity (editor mirror vs daemon authority)', ()
   );
 });
 
+// 【補足】リポジトリフィルタ（allowlist / blocklist / off）のケース表。有効なモードでは owner/repo 形式の
+// エントリが 1 件以上必要で、off のときは古いリストが残っていても検証しない、というルールを突き合わせる。
 const REPO_FILTER_CASES = [
   {
     name: 'active allowlist with an empty list',
@@ -270,6 +280,8 @@ describe('repository filter rule parity (editor mirror vs daemon authority)', ()
     }
   });
 
+  // 【補足】ユーザーが PR の URL を貼り付けても、エディタが owner/repo（小文字化）に正規化してから保存し、
+  // その結果をデーモン側も受け入れることを検証する。
   it('shortens pasted URLs before the daemon authority sees them', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'parity',
@@ -296,6 +308,8 @@ describe('repository filter rule parity (editor mirror vs daemon authority)', ()
     expect(management.validateConfig?.(config)).toBeUndefined();
   });
 
+  // 【補足】GitHub Enterprise Server（GHES、baseUrl が独自ホスト）の URL を貼り付けた場合も、
+  // 同様に owner/repo に正規化され、デーモン側も受け入れることを検証する。
   it('binds a GHES paste through the editor and the daemon authority', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'parity',
@@ -327,6 +341,8 @@ describe('repository filter rule parity (editor mirror vs daemon authority)', ()
   });
 });
 
+// 【補足】既定値が true の真偽値フィールド（prCommentWatch）が、UI で保存しても勝手に false に
+// ならないこと、かつ明示的に保存された false は維持されることを検証する。
 describe('default-on boolean fields survive a UI save', () => {
   const instanceWith = (
     config: Record<string, unknown>,
@@ -377,6 +393,8 @@ if (!emailManagement) {
 
 // it.each([]) would register no cases and report a green suite, so the sweep
 // fails loudly instead of silently covering nothing.
+// it.each([]) だとケースが 1 つも登録されずスイートが緑と報告されてしまうので、何も検証しないまま
+// 黙って通るのではなく、ここで大きな音を立てて失敗させる。
 const emailRequiredFields = emailPlugin.requiredConfigFields;
 if (!emailRequiredFields?.length) {
   throw new Error(
@@ -391,7 +409,11 @@ const emailDescriptor: DaemonChannelTypeDescriptor = {
   fields: emailManagement.fields,
 };
 
+// 【補足】Email チャネル（packages/channels/email）の本物のプラグイン定義と、エディタの投影
+// （フォーム上の表現と保存リクエスト）が一致するかの検証群。Email は個人宛て（private）専用チャネル。
 describe('Email parity (real plugin vs editor projection)', () => {
+  // 【補足】必須項目をすべて埋めた新規 Email チャネルの下書きを作るヘルパー。
+  // パスワードは secrets に「replace（置き換え）」操作として入れる（平文の値はデーモン側で保存される）。
   function emailDraft() {
     const draft = createChannelEditorDraft(emailDescriptor);
     draft.name = 'agent-mail';
@@ -415,6 +437,10 @@ describe('Email parity (real plugin vs editor projection)', () => {
    * The store applies secret updates into the config and only then validates,
    * so the authority must see the resolved secrets rather than the wire shape
    * the editor submits.
+   *
+   * 日本語
+   * ストア（デーモン側の保存処理）はシークレットの更新を config に適用してから検証するので、
+   * authority（validateConfig）にはエディタが送る通信上の形ではなく、解決済みのシークレットを見せる必要がある。
    */
   function resolveSecrets(
     config: Record<string, unknown>,
@@ -426,6 +452,8 @@ describe('Email parity (real plugin vs editor projection)', () => {
     };
   }
 
+  // 【補足】本物の Email プラグインが Web シェルで管理可能なプラットフォームとして認識され、
+  // かつ private 専用（グループ設定を持たない）として扱われることを検証する。
   it('admits the real plugin as a private-only manageable platform', () => {
     expect(isChannelPlatformAvailable(emailDescriptor)).toBe(true);
     expect(isPrivateOnlyChannelType(emailDescriptor.type)).toBe(true);
@@ -444,11 +472,14 @@ describe('Email parity (real plugin vs editor projection)', () => {
     ]);
     // The registry injects `groupPolicy` precisely because the plugin does not
     // declare it. If that ever changes, the private-only handling needs a look.
+    // レジストリが `groupPolicy` を注入するのは、まさにプラグインがそれを宣言していないから。
+    // もしそれが変わったら、private 専用の扱いを見直す必要がある。
     expect(
       emailManagement.fields.some((field) => field.key === 'groupPolicy'),
     ).toBe(false);
   });
 
+  // 【補足】正しく埋めた下書きはクライアント検証を通り、生成された config をプラグイン側も受け入れること。
   it('builds a configuration the plugin authority accepts', () => {
     const draft = emailDraft();
     expect(validateChannelEditorDraft(emailDescriptor, draft, [])).toEqual({});
@@ -467,6 +498,10 @@ describe('Email parity (real plugin vs editor projection)', () => {
     // assignField() writes an explicit boolean, so a draft seeded false would
     // persist imapSecure:false and drop the mailbox to STARTTLS on 143/587.
     // The plugin really declares these defaults, so this is a live pin.
+    // assignField() は明示的な真偽値を書き込むので、下書きが false で初期化されると imapSecure:false が
+    // 保存され、メールボックスが 143/587 番ポートの STARTTLS に落ちてしまう。プラグインは実際にこれらの
+    // 既定値を宣言しているので、これは本物の定義に対する固定（ピン留め）になっている。
+    // 【補足】implicit TLS（993/465 番ポートで最初から TLS 接続）が既定であることの検証。
     const draft = emailDraft();
     expect(draft.values['imapSecure']).toBe(true);
     expect(draft.values['smtpSecure']).toBe(true);
@@ -486,6 +521,8 @@ describe('Email parity (real plugin vs editor projection)', () => {
   it('does not flip implicit TLS off when editing an unrelated field', () => {
     // A channel configured through settings.json omits the switches and runs
     // on the documented 993/465 defaults; opening it must not rewrite them.
+    // settings.json で設定されたチャネルはこれらのスイッチを省略し、ドキュメント記載の 993/465 の既定値で
+    // 動いている。エディタで開いただけでそれを書き換えてはならない。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'agent-mail',
       config: {
@@ -521,6 +558,8 @@ describe('Email parity (real plugin vs editor projection)', () => {
   it('keeps an explicitly stored STARTTLS choice on an unrelated save', () => {
     // The default-seeding must not override a deliberate false: a mailbox
     // configured for STARTTLS (143/587) stays that way after an unrelated edit.
+    // 既定値による初期化が意図的な false を上書きしてはならない: STARTTLS（143/587）で設定された
+    // メールボックスは、無関係な編集の後もそのままでなければならない。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'agent-mail',
       config: {
@@ -562,6 +601,10 @@ describe('Email parity (real plugin vs editor projection)', () => {
     // declared `maximum` the editor let them through and the save failed with
     // only a banner. The literals pin the descriptor against the runtime so
     // the two cannot drift apart.
+    // ランタイム（email の config.ts）はこれらの最大値を超える値を拒否する。descriptor に `maximum` が
+    // 宣言されていないとエディタは値を通してしまい、保存がバナー表示だけで失敗していた。ここのリテラル値が
+    // descriptor をランタイムに固定するので、両者がずれることはない。
+    // 【補足】各キーについて、最大値 +1 は 'outOfRange' エラー、最大値ちょうどはエラー無し、を確かめる境界値テスト。
     const expected: Record<string, number> = {
       imapPort: 65535,
       smtpPort: 65535,
@@ -575,6 +618,8 @@ describe('Email parity (real plugin vs editor projection)', () => {
       // `maximum` lives only on the number variant of the descriptor union;
       // narrow by kind so the bound is read from the right shape (and a field
       // that stops being numeric fails here rather than silently skipping).
+      // `maximum` は descriptor のユニオン型のうち number 型の variant にしか存在しない。kind で絞り込んで
+      // 正しい形から上限を読む（数値でなくなったフィールドは黙ってスキップされず、ここで失敗する）。
       expect(field?.kind).toBe('number');
       expect(field?.kind === 'number' ? field.maximum : undefined).toBe(max);
 
@@ -592,6 +637,9 @@ describe('Email parity (real plugin vs editor projection)', () => {
     }
   });
 
+  // 【補足】プラグインが宣言する必須フィールド（requiredConfigFields）を 1 つずつ空にし、クライアントは
+  // 'required' エラーを、デーモン側も Email を含むエラーメッセージを返すこと（両者が一致すること）を検証する。
+  // '%s' は各ケースのキー名で置換される。
   it.each(emailRequiredFields)(
     'agrees with the authority when %s is missing',
     (key) => {
@@ -613,6 +661,7 @@ describe('Email parity (real plugin vs editor projection)', () => {
       );
       const resolved = resolveSecrets(config);
       // The secret itself is what went missing, so do not restore it here.
+      // 欠けているのはシークレットそのものなので、ここで復元してはならない。
       if (key === 'imapPassword' || key === 'smtpPassword') {
         delete resolved[key];
       }
@@ -620,6 +669,8 @@ describe('Email parity (real plugin vs editor projection)', () => {
     },
   );
 
+  // 【補足】エディタの選択肢に無い privatePolicy 'pairing' が送られた場合、デーモン側が拒否することを検証する
+  // （エディタの選択肢 disabled/allowlist/open は上のテストで固定済み）。
   it('lets the authority reject a pairing policy the editor cannot offer', () => {
     const draft = emailDraft();
     draft.values['privatePolicy'] = 'pairing';

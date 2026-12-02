@@ -19,6 +19,18 @@ import {
 } from '../utils/errors.js';
 import type { CompletionBehavior } from '../services/executionLifecycleService.js';
 
+// 【補足】このファイルの役割: バックグラウンドで動くサブエージェント（Agent タスク）の状態を、
+// セッションのトランスクリプト用ディレクトリ配下に JSON ファイル（`<…>/<sessionId>/subagents/task-<taskId>.json`）
+// として永続化する小さなストア。CRUD 相当の関数群を提供する。
+// 主な呼び出し元:
+//   - src/agents/subagent-tool.ts / local-agent-runner.ts（起動時に registerAgentTask）
+//   - src/agents/run-agent.ts（進行・完了時に updateAgentTaskRecord / completeAgentTaskRecord）
+//   - packages/harness/cli/src/utils/subagentResume.ts（セッション再開時に reconcileAgentTaskRecords）
+// 方針: ファイルへのアクセス権が無い環境（読み取り専用ディスク等）では例外にせず警告して
+// 「永続化なし」で動作を続ける（warnFileAccessDegraded）。それ以外のエラーは呼び出し元へ投げる。
+
+// 【補足】タスクの状態。ユニオン型（文字列リテラル型の列挙）で、Java の enum に近い役割を持つ。
+// 'interrupted' は、所有プロセスが終了したまま 'running' で残ったタスクを再開時に補正したときの状態。
 export type AgentTaskStatus =
   | 'running'
   | 'completed'
@@ -32,7 +44,7 @@ export interface AgentTaskRecord {
   executionId?: number;
   agentId: string;
   agentType: string;
-  /** Agent 首次启动时解析出的模型。 */
+  /** Agent 首次启动时解析出的模型。 （Agent の初回起動時に解決されたモデル。） */
   resolvedModel?: string;
   description: string;
   invocationName?: string;
@@ -50,6 +62,8 @@ export interface AgentTaskRecord {
   completedAt?: number;
 }
 
+// 【補足】registerAgentTask の引数。projectRoot は文字列（プロジェクトルート）か、
+// セッショントランスクリプトのパスを持つオブジェクト（SubagentArtifactContext）で、保存先の決定に使う。
 export interface RegisterAgentTaskParams {
   projectRoot: SubagentArtifactContext;
   sessionId: string;
@@ -69,6 +83,8 @@ export interface RegisterAgentTaskParams {
   summary?: string;
 }
 
+// 【補足】更新用の型。`Omit<T, K>` で識別子・作成日時など不変の項目を除き、
+// `Partial<T>` で残りをすべて省略可能にしている（部分更新用 DTO のイメージ）。
 type AgentTaskRecordUpdate = Partial<
   Omit<
     AgentTaskRecord,
@@ -95,6 +111,7 @@ function warnPersistenceUnavailable(
   warnFileAccessDegraded('agent.task', operation, targetPath, error);
 }
 
+// 【補足】レコードを JSON で書き込む（ディレクトリが無ければ作成）。権限エラーのみ握りつぶして警告する。
 async function writeRecord(
   projectRoot: SubagentArtifactContext,
   sessionId: string,
@@ -116,6 +133,7 @@ async function writeRecord(
   }
 }
 
+// 【補足】新しいタスクを 'running' 状態で登録し、作成したレコードを返す。
 export async function registerAgentTask(
   params: RegisterAgentTaskParams,
 ): Promise<AgentTaskRecord> {
@@ -144,6 +162,7 @@ export async function registerAgentTask(
   return record;
 }
 
+// 【補足】1 件読み込む。ファイルが無い（ENOENT）か権限エラーなら null を返す。
 export async function readAgentTaskRecord(
   projectRoot: SubagentArtifactContext,
   sessionId: string,
@@ -165,6 +184,8 @@ export async function readAgentTaskRecord(
   }
 }
 
+// 【補足】既存レコードを読み、スプレッド構文（`...`）で上書きマージして書き戻す（読み→変更→書きの
+// 単純な方式で、排他制御はしない）。レコードが無ければ null を返し、新規作成はしない。
 export async function updateAgentTaskRecord(
   projectRoot: SubagentArtifactContext,
   sessionId: string,
@@ -185,6 +206,7 @@ export async function updateAgentTaskRecord(
   return next;
 }
 
+// 【補足】完了扱いにする。status 未指定なら 'completed'（failed/cancelled 等も指定可）とし、completedAt を記録する。
 export async function completeAgentTaskRecord(
   projectRoot: SubagentArtifactContext,
   sessionId: string,
@@ -214,6 +236,9 @@ export async function deleteAgentTaskRecord(
   }
 }
 
+// 【補足】セッションの全タスクレコードを読み込み、作成日時の昇順で返す。
+// ファイル名 `task-<id>.json` から taskId を取り出し、Promise.all で並列に読み込む。
+// `(record): record is AgentTaskRecord => …` は型ガード（type predicate）で、filter 後の配列から null を除いた型にする。
 export async function loadAgentTaskRecords(
   projectRoot: SubagentArtifactContext,
   sessionId: string,
@@ -248,6 +273,10 @@ export async function loadAgentTaskRecords(
     .sort((left, right) => left.createdAt - right.createdAt);
 }
 
+// 【補足】セッション再開時の整合処理。'running' のまま残っているが、実行 ID（executionId）が
+// もう ExecutionLifecycleService 上で生きていないレコードは、所有プロセスが落ちたとみなして
+// 'interrupted' として完了させる。executionId が無いものや実行中のものはそのまま返す。
+// 呼び出し元: packages/harness/cli/src/utils/subagentResume.ts。
 export async function reconcileAgentTaskRecords(
   projectRoot: SubagentArtifactContext,
   sessionId: string,

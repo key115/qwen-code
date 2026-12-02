@@ -28,8 +28,9 @@ const PROVIDER_ID = 'qwen-oauth' as DeviceFlowProviderId;
 // registry emits its `started` event and the event sink fans it out.
 // `start` が即座に解決する最小限のプロバイダー（本物の IdP＝認証基盤には接続しない）。
 // これによりレジストリが `started` イベントを発行し、イベントシンクがそれをファンアウトする。
-// 【補足】brandSecret() は deviceCode を「秘密値」としてブランド型に包むヘルパー
-// （ログ等にうっかり出さないための型上の印）。`as DeviceFlowProviderId` も同様にブランド型への型アサーション。
+// 【補足】brandSecret() は deviceCode を「秘密値」ラッパー（BrandedSecret）に包むヘルパー。
+// toString() が '[redacted]' を返すので、ログ等にうっかり値が出ない。
+// なお上の `as DeviceFlowProviderId` は文字列をリテラル型ユニオン（'qwen-oauth'）として扱うための型アサーション。
 function fakeProvider(): DeviceFlowProvider {
   return {
     providerId: PROVIDER_ID,
@@ -65,10 +66,12 @@ describe('createDeviceFlowRegistry device-flow event fan-out', () => {
 
   afterEach(() => {
     // Clear the registry's poll timer so the fake `pending` poll doesn't leak.
+    // レジストリのポーリングタイマーを止め、偽の `pending` ポーリングがテスト後に残り続けないようにする。
     dispose?.();
     dispose = undefined;
   });
 
+  // 【補足】resolveEventBridges が [a, b] を返すとき、start() で発生した started イベントが両方に届くこと。
   it('fans a device-flow event out to every resolved bridge', async () => {
     const a = fakeBridge();
     const b = fakeBridge();
@@ -88,6 +91,8 @@ describe('createDeviceFlowRegistry device-flow event fan-out', () => {
     }
   });
 
+  // 【補足】ブリッジ a が例外を投げても b には配信され、start() 自体は reject せず、
+  // a の失敗内容は stderr に記録されること（ベストエフォート配信。1 つの失敗が他やレジストリの状態遷移を止めない）。
   it('keeps delivering to the other bridges when one throws', async () => {
     const a = fakeBridge();
     a.publishWorkspaceEvent.mockImplementation(() => {
@@ -102,6 +107,7 @@ describe('createDeviceFlowRegistry device-flow event fan-out', () => {
     dispose = () => deviceFlowRegistry.dispose();
 
     // Must not reject even though bridge A throws (best-effort fan-out).
+    // ブリッジ A が例外を投げても reject してはならない（ベストエフォートのファンアウト）。
     await deviceFlowRegistry.start({ providerId: PROVIDER_ID });
 
     expect(a.publishWorkspaceEvent).toHaveBeenCalled();
@@ -113,6 +119,7 @@ describe('createDeviceFlowRegistry device-flow event fan-out', () => {
     );
   });
 
+  // 【補足】resolveEventBridges を省略した場合は、従来どおり単一の bridge にだけ配信されること（後方互換）。
   it('falls back to the single bridge when no resolver is provided', async () => {
     const only = fakeBridge();
     const { deviceFlowRegistry } = createDeviceFlowRegistry({

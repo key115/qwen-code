@@ -9,6 +9,21 @@
 // throwaway repositories, the a1 body parsing is exercised through its
 // exported pure functions, and the exec layer runs through the
 // setA1ExecForTest seam.
+//
+// 日本語
+// このパッケージでは `vi.mock('node:child_process')` で差し替えが効かない（git-branch-ops.test.ts 参照）。
+// そのため、検出処理は使い捨てのリポジトリに対して本物の git バイナリで実行し、a1 の出力本体の解析は
+// export された純関数を通して検証し、実行（exec）層は setA1ExecForTest という差し替え口（seam）経由で動かす。
+//
+// 【補足】このファイルの役割: ./aone-mrs.ts（Aone＝Alibaba 社内コードホスティング上の MR を、社内 CLI `a1` で
+// 取得するバックエンド）の単体テスト。aone-mrs.ts は packages/cli/src/serve/routes/session-pr-backfill.ts と
+// ./session-pr-refresh.ts から使われ、セッションに紐付く PR/MR の状態を補完・更新する。
+// describe ごとの検証対象:
+//   - mapAoneMrState: Aone の状態文字列 → サイドカー（セッションの PR 紐付け保存ファイル）の語彙
+//   - resolveAoneWorkspaceRepo: git の origin から Aone リポジトリかどうかを判定
+//   - parseAoneMrListPage / parseAoneMrView: a1 の JSON 出力の解析と不正値の拒否
+//   - the a1 exec layer: エラー契約・ENOENT の扱い・バージョン下限・ページング・引数（argv）
+//   - isAoneDetailUrlForRepo: 保存済み URL が「このリポジトリのこの MR」を指すかの同一性判定
 
 import { execSync } from 'node:child_process';
 import * as fsp from 'node:fs/promises';
@@ -32,6 +47,8 @@ import {
   viewAoneMergeRequest,
 } from './aone-mrs.js';
 
+// 【補足】Aone の MR 状態（merged/closed/opened/reopened/accepted）を、サイドカーが使う 3 値
+// （merged / closed / open）に写像する。大文字小文字は区別せず、未知・未指定は open 扱い。
 describe('mapAoneMrState', () => {
   it('maps the probed Aone states onto the sidecar vocabulary', () => {
     expect(mapAoneMrState('merged')).toBe('merged');
@@ -39,12 +56,15 @@ describe('mapAoneMrState', () => {
     expect(mapAoneMrState('opened')).toBe('open');
     expect(mapAoneMrState('reopened')).toBe('open');
     // Approved-but-unmerged is still open.
+    // 承認済み（accepted）でも未マージならまだ open。
     expect(mapAoneMrState('accepted')).toBe('open');
     expect(mapAoneMrState(undefined)).toBe('open');
     expect(mapAoneMrState('MERGED')).toBe('merged');
   });
 });
 
+// 【補足】一時ディレクトリに `git init` した使い捨てリポジトリを毎回作り、origin リモートの URL を変えて
+// 「Aone リポジトリとして検出されるか（repoPath と gitRoot が返るか）／undefined になるか」を確認する。
 describe('resolveAoneWorkspaceRepo', () => {
   let repo: string;
 
@@ -57,6 +77,7 @@ describe('resolveAoneWorkspaceRepo', () => {
     await fsp.rm(repo, { recursive: true, force: true });
   });
 
+  // 【補足】scp 形式（git@host:group/project.git）の origin から、`.git` を除いたグループ付きパスを得る。
   it('resolves the full group path of an scp-style Aone origin', async () => {
     execSync(
       'git remote add origin git@gitlab.alibaba-inc.com:jspt/agentic_coding.git',
@@ -67,6 +88,7 @@ describe('resolveAoneWorkspaceRepo', () => {
     expect(resolved?.gitRoot).toBe(path.resolve(repo));
   });
 
+  // 【補足】HTTPS 形式でサブグループが入れ子（group/sub/project）でも、途中のセグメントを落とさない。
   it('keeps nested-group segments intact', async () => {
     execSync(
       'git remote add origin https://gitlab.alibaba-inc.com/group/sub/project.git',
@@ -81,6 +103,10 @@ describe('resolveAoneWorkspaceRepo', () => {
     // is canonical-only so such a workspace keeps the gh path instead of
     // being displaced onto a1 (which authenticates against real Aone and
     // would either fail every read or serve an unrelated same-path repo).
+    // `*.alibaba-inc.com` は GitHub Enterprise（GHE）のインスタンス名にも使われる。検出は正規の Aone ホストに
+    // 限定しているので、そのようなワークスペースは a1 側へ奪われず gh（GitHub）側の経路に残る
+    // （a1 は本物の Aone に対して認証するため、すべての読み取りが失敗するか、同じパスの無関係な
+    // リポジトリを返してしまう）。
     execSync('git remote add origin git@ghe.alibaba-inc.com:team/project.git', {
       cwd: repo,
       stdio: 'pipe',
@@ -88,6 +114,8 @@ describe('resolveAoneWorkspaceRepo', () => {
     expect(await resolveAoneWorkspaceRepo(repo)).toBeUndefined();
   });
 
+  // 【補足】第 2 引数の env に GIT_DIR が紛れ込んでいても（デーモンを git フック内から起動した場合など）、
+  // core の gitEnv() で無害化されて、検査対象のリポジトリ自身の origin が読まれることを確認する。
   it('sanitizes the origin probe env like every sibling git spawn', async () => {
     execSync(
       'git remote add origin git@gitlab.alibaba-inc.com:jspt/agentic_coding.git',
@@ -95,6 +123,8 @@ describe('resolveAoneWorkspaceRepo', () => {
     );
     // A second repo with a GitHub origin: an inherited GIT_DIR would
     // resolve the probe against it and detection would return undefined.
+    // GitHub の origin を持つ 2 つ目の（おとりの）リポジトリ: 継承された GIT_DIR が効いてしまうと、
+    // プローブがそちらに対して解決され、検出は undefined を返してしまう。
     const decoy = await fsp.mkdtemp(path.join(os.tmpdir(), 'qwen-aone-dec-'));
     try {
       execSync('git init', { cwd: decoy, stdio: 'pipe' });
@@ -111,6 +141,8 @@ describe('resolveAoneWorkspaceRepo', () => {
     }
   });
 
+  // 【補足】以下 3 つは「Aone ではない」ケース: GitHub の origin、origin 未設定、git 管理外のディレクトリ。
+  // いずれも例外ではなく undefined を返し、呼び出し側は GitHub 経路や処理スキップに縮退する。
   it('returns undefined for GitHub origins', async () => {
     execSync('git remote add origin git@github.com:o/r.git', {
       cwd: repo,
@@ -132,6 +164,7 @@ describe('resolveAoneWorkspaceRepo', () => {
     }
   });
 
+  // 【補足】ワークスペースの cwd がリポジトリのサブディレクトリでも、上位へ辿って git ルートを見つける。
   it('finds the repository root from a nested workspace cwd', async () => {
     execSync(
       'git remote add origin git@gitlab.alibaba-inc.com:jspt/agentic_coding.git',
@@ -146,6 +179,9 @@ describe('resolveAoneWorkspaceRepo', () => {
 
   // POSIX-only like the sibling fake-binary suites: the shim is a shebang
   // script, which Windows does not run through execFile's PATH lookup.
+  // 偽バイナリを使う兄弟のテスト群と同様に POSIX 専用: シム（shim＝差し替え用の偽 git）は
+  // シバン（#!）付きスクリプトであり、Windows では execFile の PATH 探索経由で実行されないため。
+  // 【補足】it.runIf(条件) は条件が true のときだけ実行するテスト（false ならスキップ扱い）。
   it.runIf(process.platform !== 'win32')(
     'carries the injected probe budget to the origin spawn',
     async () => {
@@ -154,6 +190,12 @@ describe('resolveAoneWorkspaceRepo', () => {
       // shim that answers later than the injected budget. Inlining the
       // parameter back to GIT_ORIGIN_TIMEOUT_MS lets the first call resolve
       // — the silent regression that returns the macOS-nightly flake.
+      // ここでは exec のオプションをモック越しに観測できない（ファイル冒頭参照）ので、タイムアウト予算を
+      // その効果で観測できるようにする: 注入した予算より遅れて応答する偽の git を使う。
+      // もし引数を GIT_ORIGIN_TIMEOUT_MS に直書きし戻すと 1 回目の呼び出しが解決してしまう —
+      // それが macOS の夜間ビルドの不安定（flake）を再発させる、気付きにくい退行である。
+      // 【補足】偽 git は 1 秒後に origin URL を出力する。予算 100ms ならタイムアウトして undefined、
+      // 予算 15 秒なら検出に成功する。PATH の先頭に binDir を置いて本物の git より先に見つかるようにする。
       const binDir = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-aone-bin-'),
       );
@@ -179,13 +221,18 @@ describe('resolveAoneWorkspaceRepo', () => {
   );
 });
 
+// 【補足】`a1 repo mr list --format json` の 1 ページ分（配列）を、{ number, headRefName, state } の
+// 軽量な形に変換する純関数のテスト。
 describe('parseAoneMrListPage', () => {
+  // 【補足】a1 の一覧エントリを模したテストデータを作るヘルパー。overrides で一部を上書きする。
   function mrEntry(id: number, overrides: Record<string, unknown> = {}) {
     return {
       id,
       // Deliberately distinct from the global id: `number` must map from
       // Aone's global `id`, never the project-local `iid` (the codereview
       // URL and `mr view` both key on the global one).
+      // 意図的にグローバル id とずらしている: `number` は Aone のグローバル `id` から写像すべきで、
+      // プロジェクト内連番の `iid` を使ってはならない（codereview の URL も `mr view` もグローバル id をキーにする）。
       iid: id + 1000,
       state: 'opened',
       sourceBranch: `feature/${id}`,
@@ -207,6 +254,8 @@ describe('parseAoneMrListPage', () => {
     ]);
   });
 
+  // 【補足】id が数値でない・0・小数・要素が null のものは読み飛ばし、sourceBranch が文字列でなければ
+  // headRefName は空文字、未知の state は open にする（1 件の不正でページ全体を捨てない）。
   it('skips malformed entries', () => {
     const entries = parseAoneMrListPage([
       mrEntry(1),
@@ -222,6 +271,7 @@ describe('parseAoneMrListPage', () => {
     ]);
   });
 
+  // 【補足】一方、本体が配列でない（想定外の出力形式）ならページ全体が信用できないので AoneCommandError。
   it('refuses a non-array body', () => {
     expect(() => parseAoneMrListPage({ unexpected: true })).toThrow(
       AoneCommandError,
@@ -229,6 +279,8 @@ describe('parseAoneMrListPage', () => {
   });
 });
 
+// 【補足】`a1 repo mr view <id> --format json` の出力（{ mergeRequest: {...} }）から、
+// { number, url（detailUrl）, state } を取り出す純関数のテスト。URL はサイドカーに永続化されるため厳しく検証する。
 describe('parseAoneMrView', () => {
   const DETAIL_URL =
     'https://code.alibaba-inc.com/jspt/agentic_coding/codereview/26430560';
@@ -251,6 +303,7 @@ describe('parseAoneMrView', () => {
     });
   });
 
+  // 【補足】空の detailUrl や `javascript:` スキーム（UI でリンクとして描画された場合の XSS の温床）は拒否する。
   it('refuses a view without a usable detailUrl', () => {
     expect(() =>
       parseAoneMrView({ mergeRequest: { state: 'opened', detailUrl: '' } }, 1),
@@ -268,6 +321,10 @@ describe('parseAoneMrView', () => {
     // or carries a control character, so persisting either from an a1
     // answer would lose the session ALL of its bindings. The view must
     // degrade to "unresolved this run" instead.
+    // isValidSessionPr は、1 つでも URL が上限長を超えるか制御文字を含むと、リスト「全体」を拒否する。
+    // そのため a1 の応答からそのどちらかを永続化すると、セッションはすべてのバインディングを失う。
+    // view は代わりに「今回の実行では未解決」へ縮退しなければならない。
+    // 【補足】2 つ目の例は CRLF（\r\n）を含む URL で、ヘッダーインジェクション的な偽装行の混入を想定している。
     const oversized = `https://code.alibaba-inc.com/g/p/codereview/1${'x'.repeat(SESSION_PR_URL_MAX_LENGTH)}`;
     expect(() =>
       parseAoneMrView(
@@ -289,6 +346,7 @@ describe('parseAoneMrView', () => {
     ).toThrow(AoneCommandError);
   });
 
+  // 【補足】mergeRequest キーが無い・本体が null といった想定外の形も AoneCommandError で拒否する。
   it('refuses a body without mergeRequest', () => {
     expect(() => parseAoneMrView({}, 1)).toThrow(AoneCommandError);
     expect(() => parseAoneMrView(null, 1)).toThrow(AoneCommandError);

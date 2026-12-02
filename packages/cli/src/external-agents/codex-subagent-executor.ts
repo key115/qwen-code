@@ -88,7 +88,8 @@ async function runCodex(
   signal: AbortSignal,
 ): Promise<string> {
   if (signal.aborted) throw new CodexInterruption(AgentTerminateMode.CANCELLED);
-  // 【補足】子プロセスに渡す環境変数。sanitizeChildEnv() で機密・不要な変数を除いたうえで、
+  // 【補足】子プロセスに渡す環境変数。sanitizeChildEnv()（packages/core/src/utils/sanitize-child-env.ts）で
+  // qwen-code 内部用の機密環境変数を除いたうえで、
   // Codex のスレッド ID、Claude Code 実行中を示す変数、NODE_OPTIONS（親の Node 設定）を引き継がないよう削除する。
   // 引き継ぐと Codex が自分を入れ子実行と誤認したり、親のデバッグ設定などが混入したりするため【推測】。
   const env = sanitizeChildEnv(process.env);
@@ -130,7 +131,7 @@ async function runCodex(
   let terminal = false;
   let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
   // 【補足】状態変数: finalAnswer は phase が 'final_answer' の応答、unphasedAnswer は phase の無い応答
-  // （古い Codex 向けの予備）。terminal は turn/completed を受け取りターンが終わったことを表す。
+  // （phase を付けない Codex 向けの予備【推測】）。terminal は turn/completed を受け取りターンが終わったことを表す。
   // 次の 2 つは「外から resolve/reject できる Promise」（Deferred パターン）。
   // - failure: どこかで fail() が呼ばれると reject される。run() と Promise.race して異常を即座に伝える
   // - completed: turn/completed 通知で resolve される
@@ -427,7 +428,7 @@ async function runCodex(
 // core 側のサブエージェント実行基盤からは、通常の（プロセス内の）サブエージェントと同じように扱われ、
 // START / ROUND_TEXT / FINISH などのイベントを AgentEventEmitter 経由で UI・記録へ流す。
 // Codex は 1 回きりの実行なので、継続入力（executeExternalInputs / setExternalMessageProvider）は拒否する。
-// トークン数などの統計は Codex から取得できないため 0 で報告する。
+// トークン数・ツール呼び出し数などの統計は 0 で報告する（Codex から取得していないため【推測】）。
 class CodexSubagentExecutor implements SubagentExecutor {
   readonly continuationBlockedReason =
     'Codex agents are one-shot: start a new Agent task instead of sending messages or resuming.';

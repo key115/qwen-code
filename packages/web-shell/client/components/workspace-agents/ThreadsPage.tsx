@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Agents ページの表示部分（プレゼンテーション層）。3 つのビューを切り替えて表示する:
+//   - agents:  ワークスペースのエージェント（ロスター）カード一覧。メンション・設定変更・共有・一時停止・引退。
+//   - squads:  スクワッド（エージェントのチーム）一覧。./squads-section.tsx に委譲。
+//   - runtime: エージェントが実行されるランタイム（このコンピューター / 参加した他のコンピューター）一覧。
+// データ取得や書き込みは行わず、すべて props のコールバック経由で ./agents-route.tsx（AgentsRoute）に任せる。
+// ランタイムの追加・置き換えは ./add-runtime-dialog.tsx、エージェント共有（A2A）は ./share-agent-dialog.tsx のダイアログを使う。
+// 【補足】ファイル名の「Threads」は、以前のスレッド機能時代の名残（中身は現在 Agents ページ）。【推測】
 import { useI18n } from '../../i18n';
 import {
   AddRuntimeDialog,
@@ -59,6 +66,12 @@ import styles from './ThreadsPage.module.css';
 /**
  * A change to one agent's configuration. Absent leaves a field alone; `null`
  * clears the override and returns the agent to what its definition says.
+ *
+ * 日本語
+ * 1 つのエージェントの設定変更（差分）。フィールドが無ければその項目は変更しない。`null` は上書き設定を
+ * 消して、エージェント定義に書かれた値へ戻す。
+ * 【補足】「undefined（変更なし）」と「null（クリア）」を区別する、PATCH リクエスト向けの典型的な型設計。
+ * execution は判別可能ユニオン: mode 'local'（このコンピューターで実行）/ 'managed-host'（指定ランタイムで実行）。
  */
 export interface AgentConfigPatch {
   description?: string | null;
@@ -70,7 +83,7 @@ export interface AgentConfigPatch {
   execution?:
     | {
         mode: 'local';
-        /** Program on this computer; Qwen Code when absent. */
+        /** Program on this computer; Qwen Code when absent. （このコンピューター上で使うプログラム。未指定なら Qwen Code） */
         provider?: AgentProgramView;
       }
     | {
@@ -80,11 +93,13 @@ export interface AgentConfigPatch {
       };
 }
 
+// 【補足】ThreadsPage の props。オプショナルなコールバックは「未指定ならその UI（ボタン・メニュー項目）を出さない」
+// という意味を持つ（古いデーモンで API が無い場合など）。
 export interface ThreadsPageProps {
   onConnectRemoteHost?: (
     input: ConnectExistingInput,
   ) => Promise<RuntimeJoinOutcome>;
-  /** Joins this daemon to another coordinator as one of its runtimes. */
+  /** Joins this daemon to another coordinator as one of its runtimes. （このデーモンを、別のコーディネーターのランタイムの 1 つとして参加させる） */
   onJoinCoordinator?: (
     input: JoinCoordinatorInput,
   ) => Promise<RuntimeJoinOutcome>;
@@ -95,6 +110,9 @@ export interface ThreadsPageProps {
   /**
    * Puts `@name ` into the chat composer. Absent hides the agent card's
    * mention button.
+   *
+   * 日本語
+   * チャット入力欄に `@name ` を入れる。未指定ならエージェントカードのメンションボタンを隠す。
    */
   onMentionAgent?: (name: string) => void;
   onDeleteAgent: (agentId: string) => void;
@@ -102,11 +120,11 @@ export interface ThreadsPageProps {
   onUpdateAgent?: (agentId: string, patch: AgentConfigPatch) => void;
   onOpenAgentBuilder?: (hostId?: string) => void;
   onOpenDefinitions?: () => void;
-  /** Issues a single-use join token for the Add runtime dialog. */
+  /** Issues a single-use join token for the Add runtime dialog. （「ランタイムを追加」ダイアログ用に、1 回限りの参加トークンを発行する） */
   onCreateJoinToken?: (supersedesHostId?: string) => Promise<JoinToken>;
   onRemoveRuntime?: (hostId: string) => void;
   hostServerUrl?: string;
-  /** A2A shares of one agent; absent hides Share. */
+  /** A2A shares of one agent; absent hides Share. （1 つのエージェントの A2A（Agent-to-Agent）共有。未指定なら「共有」を隠す） */
   shares?: {
     create: (agentId: string) => Promise<AgentShare>;
     list: (agentId: string) => Promise<AgentShareSummary[]>;
@@ -115,38 +133,45 @@ export interface ThreadsPageProps {
   /**
    * The workspace's squads and their actions. Absent (a daemon without squad
    * routes, or not loaded yet) shows the Squads view empty, with no New squad.
+   *
+   * 日本語
+   * ワークスペースのスクワッドとその操作。未指定（スクワッドのルートを持たないデーモン、または未読み込み）の場合、
+   * スクワッド画面は空で表示され、「新規スクワッド」ボタンも出ない。
+   * 【補足】`Pick<T, K>` は型 T からプロパティ K だけを抜き出すユーティリティ型。
    */
   squads?: Pick<
     SquadsSectionProps,
     'squads' | 'onCreate' | 'onUpdate' | 'onRetire'
   >;
   pending?: boolean;
-  /** A join or remote connect from a runtime dialog is in flight. */
+  /** A join or remote connect from a runtime dialog is in flight. （ランタイムダイアログからの参加またはリモート接続が進行中） */
   connecting?: boolean;
 }
 
+// 【補足】ロスターに表示する 1 エージェント分の情報（デーモンの listAgents 応答をそのまま使う）。
 export interface WorkspaceAgentSummaryView {
   id: string;
   name: string;
   description?: string;
   color?: string;
-  /** Definition supplying the persona. Absent uses the workspace default. */
+  /** Definition supplying the persona. Absent uses the workspace default. （ペルソナを提供するエージェント定義。未指定ならワークスペースの既定） */
   agentType?: string;
   model?: string;
-  /** What this identity is told on top of its definition's prompt. */
+  /** What this identity is told on top of its definition's prompt. （定義のプロンプトに加えて、このエージェントに与える追加指示） */
   instructions?: string;
   maxConcurrentRuns?: number;
   execution?: AgentConfigPatch['execution'];
   enabled: boolean;
   status: 'offline' | 'idle' | 'working' | 'error';
-  /** Absent from a daemon older than runtimes; that agent runs here. */
+  /** Absent from a daemon older than runtimes; that agent runs here. （ランタイム機能より古いデーモンでは無い。その場合エージェントはこのコンピューターで実行される） */
   runtime?: WorkspaceAgentRuntimeView;
-  /** Set once the identity is retired: it keeps its posts and takes no work. */
+  /** Set once the identity is retired: it keeps its posts and takes no work. （引退したときに設定される: 過去の投稿は残るが、新しい仕事は受けない） */
   retiredAt?: number;
-  /** Queued session-agent runs waiting for this agent. */
+  /** Queued session-agent runs waiting for this agent. （このエージェントを待っているキュー内のセッションエージェント実行数） */
   waiting: number;
 }
 
+// 【補足】ランタイム（エージェントの実行場所）1 件分の情報。各種カウントはデーモンが報告した場合のみ存在する。
 export interface WorkspaceAgentRuntimeView {
   id: string;
   kind: 'local' | 'external';
@@ -155,6 +180,10 @@ export interface WorkspaceAgentRuntimeView {
   /**
    * Program ids (`qwen` | `claude` | `codex`) the runtime reported it can run,
    * the local daemon included (from its program probe). None means Qwen Code.
+   *
+   * 日本語
+   * ランタイムが実行可能と報告したプログラム ID（`qwen` | `claude` | `codex`）。ローカルデーモンも含む
+   * （プログラムの検出結果から）。無ければ Qwen Code のみ。
    */
   programs?: readonly string[];
   status: 'online' | 'offline';
@@ -167,8 +196,10 @@ export interface WorkspaceAgentRuntimeView {
   queuedTaskCount?: number;
 }
 
+// 【補足】ページ内で切り替えるビューの種類。
 export type AgentWorkspaceView = 'agents' | 'squads' | 'runtime';
 
+// 【補足】新規エージェント作成時の入力。./threads-api.ts の createAgent() の引数型として使われる。
 export interface NewWorkspaceAgent {
   name: string;
   description?: string;
@@ -179,6 +210,7 @@ export interface NewWorkspaceAgent {
   execution?: AgentConfigPatch['execution'];
 }
 
+// 【補足】翻訳キー（collab.agentStatus.*）を持つ既知のステータス。未知の値はそのまま表示する。
 const AGENT_STATUSES = new Set([
   'online',
   'idle',
@@ -192,6 +224,10 @@ const AGENT_STATUSES = new Set([
  * agents run on.
  * Agents are addressed by @-mention in a chat session; this page only manages
  * who they are and where they run.
+ *
+ * 日本語
+ * Agents ページ: ワークスペースのエージェントロスター、そのスクワッド、エージェントが実行されるランタイム。
+ * エージェントはチャットセッションで @メンションによって呼び出す。このページは「誰か」と「どこで実行するか」の管理だけを行う。
  */
 export function ThreadsPage({
   agents,
@@ -215,6 +251,10 @@ export function ThreadsPage({
   connecting = false,
 }: ThreadsPageProps) {
   const runtimeEntries = runtimes ?? [];
+  // 【補足】ローカル UI 状態:
+  // - configuring: 設定フォームを開いているエージェント ID と、フォーム上で選択中の実行ランタイム ID 一覧。
+  // - addingRuntime / replacingRuntime: ランタイム追加ダイアログの開閉と、置き換え対象。
+  // - sharing: 共有ダイアログの対象エージェント。creatingSquad: 新規スクワッドフォームの表示。
   const [configuring, setConfiguring] = useState<{
     id: string;
     hostIds: string[];
@@ -232,9 +272,15 @@ export function ThreadsPage({
       ? t('collab.agent.thisComputer')
       : entry.label;
   // "Program · Runtime": what the agent runs as, then where.
+  // 「プログラム · ランタイム」: エージェントが何として動くか、次にどこで動くか。
   const agentPlace = (agent: WorkspaceAgentSummaryView) =>
     `${programLabel(agent.execution?.provider)} · ${hostLabel(agent.runtime)}`;
 
+  // 【補足】設定フォームの送信処理（エージェント ID を受け取り、submit ハンドラーを返すカリー化関数）。
+  // 1. FormData からフォームの値を読み、空欄は null（=上書きをクリア）に変換する。
+  // 2. チェックされた実行ランタイム（executionHostId）が現在の設定と異なる場合だけ execution を送る。
+  //    ランタイムを選べば 'managed-host'、何も選ばなければ 'local'。
+  // 3. 現在のプログラム（provider）は、移動先が対応している場合に限り引き継ぐ。
   const submitConfig =
     (agentId: string) => (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
@@ -245,6 +291,7 @@ export function ThreadsPage({
         // A field emptied on purpose clears the override rather than being
         // ignored, which is the difference between "no opinion" and "back to
         // the definition".
+        // わざと空にした欄は無視せず上書きをクリアする。これが「特に指定なし」と「定義の値に戻す」の違いになる。
         return value === '' ? null : value;
       };
       const runs = String(data.get('maxConcurrentRuns') ?? '').trim();
@@ -261,6 +308,7 @@ export function ThreadsPage({
         hostIds.some((hostId) => !currentHostIds.includes(hostId));
       // Moving an agent keeps the program it is bound to, wherever the new
       // place offers it.
+      // エージェントを移動しても、移動先がそのプログラムを提供していれば、紐づいたプログラムを維持する。
       const currentProgram = current?.execution?.provider;
       const localRuntime = runtimeEntries.find(
         (entry) => entry.kind === 'local',
@@ -294,6 +342,7 @@ export function ThreadsPage({
       setConfiguring(undefined);
     };
 
+  // 【補足】ビュー切り替え時は、開いている設定フォームと新規スクワッドフォームを閉じる。
   const openView = (next: AgentWorkspaceView) => {
     onViewChange(next);
     setConfiguring(undefined);
@@ -303,6 +352,10 @@ export function ThreadsPage({
   // Shared by the add and replace dialogs. Creating an agent leaves this
   // page, so it waits while a join or remote connect runs: the dialog that
   // sent it would be unmounted, and its result lost.
+  // 追加ダイアログと置き換えダイアログで共有する props。エージェント作成はこのページを離れるので、
+  // 参加やリモート接続の実行中は待たせる（onCreateAgentOn を渡さない）: そうしないと、それを送った
+  // ダイアログがアンマウントされ、結果が失われてしまう。
+  // 【補足】onCreateJoinToken が無い（古いデーモン）場合は undefined となり、ダイアログ自体を描画しない。
   const runtimeDialogProps = onCreateJoinToken
     ? {
         serverUrl: hostServerUrl ?? '',
@@ -325,6 +378,16 @@ export function ThreadsPage({
 
   // Laid out as the role templates view it swaps with: title and actions,
   // the view switch where that page has its filter, then the list.
+  // 入れ替わりで表示されるロールテンプレート画面と同じレイアウト: タイトルと操作ボタン、
+  // そのページでフィルターがある位置にビュー切り替え、その後に一覧。
+  // 以下は JSX 内の既存コメントの訳:
+  // - 「Why the page's actions are disabled…」: ページの操作が無効になっている理由を、無効な間ずっと表示する:
+  //   参加には 1 分半、リモート接続には 2 分かかることがある。
+  // - 「One instance for adding…」: 追加用のダイアログは 1 インスタンスにし、途中の置き換えダイアログによって
+  //   再マウントされないようにする: 送信した参加とその結果がそのインスタンスに残るように。
+  // 【補足】置き換えダイアログは key に対象ランタイム ID を使い、対象が変わるたびに状態をリセットする。
+  // 引退（削除）とランタイム削除は window.confirm で確認してから実行する。
+  // 実行中・待機ありのエージェントは引退できない（メニュー項目を disabled）。
   return (
     <div className="flex w-full flex-col gap-6">
       <div className="flex items-start justify-between gap-4">

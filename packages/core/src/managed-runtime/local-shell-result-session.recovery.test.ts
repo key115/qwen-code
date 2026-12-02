@@ -30,6 +30,20 @@ import {
 } from './resource-tool-result-store.js';
 import type { ToolResultEnvelope } from './managed-tool-result.js';
 
+// 【補足】このファイルの役割: managed-shell-result-session.ts の ManagedShellResultSession.acceptRecoveredCancelled()
+// （プロセス再起動後の復旧経路）のテスト。結果を生産していたプロセスを失ったフォアグラウンド Shell 呼び出しを、
+// 新しいアクティベーション（activation）の下で「キャンセル済み・blocked」の結果としてだけ受理できることを検証する。
+// 本番での呼び出し元は packages/cli/src/serve/hosted-runtime-recovery.ts。
+// 検証の観点:
+//   - 通常の prepare() は新アクティベーションでは拒否されたまま（復旧経路だけが緩い条件を許す）。
+//   - マニフェスト無し（producer_lost）のキャンセルは blocked、完全なマニフェスト付きは committed で受理される。
+//   - キャプチャの破損・seal 欠落・別ターンのマニフェスト・別実行の intent・リース/アクティベーション喪失は拒否。
+//   - 応答喪失後の再試行では、既存の受理結果（tool.receipt）をそのまま返し、再書き込みしない。
+//   - キャンセル以外（success / error）や pending の結果は拒否する。
+// いずれの拒否でも tool.receipt イベントが 1 件も書かれないこと（receipts() が 0 件）を確認している。
+
+// 【補足】afterEach で後始末する対象の記録。leaseReleased はテスト内でリースを解放済みかどうか
+// （解放済みなら二重解放を避け、authority.close() の失敗も無視する）。
 const fixtures: Array<{
   root: string;
   session: ManagedSession;
@@ -53,6 +67,17 @@ afterEach(async () => {
   resetManagedRuntimeDispatchGatesForTest();
 });
 
+// 【補足】「Shell 実行中にプロセスが落ち、新しいアクティベーションで再開した」状態を組み立てるヘルパー。手順:
+//   1. 書き込みリースを取得し、新規マネージドセッションを開いてハーネスを実行可能にする。
+//   2. run_shell_command の tool.intent イベントを追記し、ランタイム待ち（await_runtime）のバッチを
+//      コミットする。foreignIntent=true なら intent の executionCallId を別物にする（不整合の再現）。
+//   3. キャプチャ用の耐久リソースストア（durable）を、一時ディレクトリへのファイル書き込みで簡易実装する
+//      （'wx' で排他作成し、既存なら内容が同じ場合のみ許可）。
+//   4. 既定の候補結果は「キャンセル・マニフェスト無し・producer_lost・blocked」。complete=true なら
+//      実際に prepare → sink へ 'hello' を書き → finalize して、完全なマニフェスト付きの候補を作る。
+//   5. replaceActivation() でアクティベーションを入れ替える（epoch が増える）。チェックポイントは元の
+//      アクティベーションのまま runnable であることを確認する。
+//   6. 新しいストア（freshStore）で受理側（admission）を作る。receipts() はこの実行の tool.receipt を列挙する。
 async function fixture(
   options: { complete?: boolean; foreignIntent?: boolean } = {},
 ) {
@@ -302,6 +327,10 @@ async function fixture(
   };
 }
 
+// 【補足】新アクティベーションでは通常の prepare() は「not committed」で拒否されること（条件を緩めていない）、
+// 一方で acceptRecoveredCancelled() はマニフェスト無しのキャンセルを blocked として受理することを検証する。
+// 保存された結果資源の中身（decision・identity・envelope）と、ジャーナルに tool.receipt がちょうど 1 件
+// 書かれ、その toolOutcomeRef が返却値の outcomeRef と一致することも確認する。
 it('recovers a null-manifest cancellation under a new activation without relaxing ordinary prepare', async () => {
   const f = await fixture();
   await expect(f.admission.prepare(f.request, f.modelCallId)).rejects.toThrow(
@@ -352,6 +381,9 @@ it('recovers a null-manifest cancellation under a new activation without relaxin
   await f.freshStore.close();
 });
 
+// 【補足】完全なマニフェスト付きの候補は、新しいストア経由で stdout（5 バイト）と空の stderr（0 バイト）の
+// 両方を readRange で読み直して検証したうえで committed として受理されることを検証する
+// （readRange をスパイして、実際に両ストリームが照合されたことを確認している）。
 it('admits a real complete manifest through a fresh store, verifying nonempty stdout and empty stderr seals', async () => {
   const f = await fixture({ complete: true });
   const range = vi.spyOn(f.freshStore, 'readRange');
@@ -380,6 +412,9 @@ it('admits a real complete manifest through a fresh store, verifying nonempty st
   await f.freshStore.close();
 });
 
+// 【補足】キャプチャ資源を壊した場合（stdout セグメントの改ざん、stdout の seal 削除、空 stderr の seal 削除）に
+// 受理が拒否され、レシートが書かれないことを検証する。資源 ID は ResourceToolResultSegmentStore が
+// [captureId, stream, ordinal|'seal'] の SHA-256 から決定的に作るので、テスト側でも同じ式で場所を特定できる。
 it.each([
   'corrupt stdout',
   'missing stdout seal',
@@ -413,6 +448,8 @@ it.each([
   await f.freshStore.close();
 });
 
+// 【補足】正しく保存されたマニフェストでも、turnId が別ターンを指していれば「元の呼び出しに束縛されていない」
+// として拒否されることを検証する（他のターンの結果を流用させない）。
 it('refuses a correctly stored manifest naming a foreign Turn', async () => {
   const f = await fixture({ complete: true });
   const manifest = JSON.parse(
@@ -432,6 +469,7 @@ it('refuses a correctly stored manifest naming a foreign Turn', async () => {
   await f.freshStore.close();
 });
 
+// 【補足】ジャーナル上の tool.intent が別の executionCallId のものしか無い場合、「intent is missing」で拒否される。
 it('refuses an intent belonging to a different execution', async () => {
   const f = await fixture({ foreignIntent: true });
   await expect(
@@ -441,6 +479,8 @@ it('refuses an intent belonging to a different execution', async () => {
   await f.freshStore.close();
 });
 
+// 【補足】現在の書き込みリースを解放した後は、復旧受理も拒否されることを検証する（書き込み主体でないプロセスが
+// レシートを書かないため）。
 it('refuses after the actual current writer lease is released', async () => {
   const f = await fixture();
   await f.lease.release();
@@ -452,6 +492,7 @@ it('refuses after the actual current writer lease is released', async () => {
   await f.freshStore.close();
 });
 
+// 【補足】元の intent が正しくても、現在のアクティベーションを解放済みなら「no longer writable」で拒否される。
 it('refuses a released current activation even when the original intent is valid', async () => {
   const f = await fixture();
   await f.session.releaseActivation();
@@ -462,6 +503,9 @@ it('refuses a released current activation even when the original intent is valid
   await f.freshStore.close();
 });
 
+// 【補足】一度受理した後、応答が失われて（別のストア・別の受理インスタンスで）再試行した場合を検証する。
+// 候補（candidate）を undefined にしても、記録済みの元のレシートがそのまま返り、コミット番号は進まず、
+// レシートは 1 件のまま、セッション資源・キャプチャ資源への publish は一切呼ばれない（再書き込みしない）。
 it('returns the original durable receipt on a lost-reply retry without rewriting it', async () => {
   const f = await fixture();
   const receipt = await f.admission.acceptRecoveredCancelled(
@@ -491,6 +535,8 @@ it('returns the original durable receipt on a lost-reply retry without rewriting
   await fresh.close();
 });
 
+// 【補足】復旧経路が受け付けるのはキャンセル結果だけ。executionStatus が success / error の候補は
+// 「not a blocked cancellation」で拒否される（生産プロセスを失った結果を成功扱いにしない）。
 it.each(['success', 'error'] as const)(
   'refuses a recovered %s result without producing a cancellation receipt',
   async (executionStatus) => {
@@ -506,6 +552,7 @@ it.each(['success', 'error'] as const)(
   },
 );
 
+// 【補足】deliveryStatus が 'blocked' でなく 'pending' の候補も、復旧用のキャンセル結果ではないので拒否される。
 it('refuses an unacknowledged recovered result without producing a cancellation receipt', async () => {
   const f = await fixture();
   await expect(

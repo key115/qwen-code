@@ -14,12 +14,23 @@ import type {
   DaemonWeixinLoginFlow,
 } from '@qwen-code/sdk/daemon';
 
+// 【補足】このファイルの役割: WeixinLoginPanel.tsx（WeChat（微信）アカウントの QR ログイン・再ログイン・
+// ログアウトを行うパネル。ChannelEditorDialog.tsx 内に表示）の単体テスト。
+// - api（status/start/poll/cancel/revoke）は vi.fn のモックで注入する。本番では ./weixin-auth-api.ts の関数群を
+//   ChannelsManagerPage.tsx が束ねて渡す。
+// - 偽タイマーで 1.5 秒（POLL_INTERVAL_MS = 1500）間隔のポーリングを進める（advanceTimersByTimeAsync(1600) は
+//   「1 回分のポーリングが発火して Promise も解決するまで進める」の意）。
+// - 主な観点: ログイン状態ごとの表示、QR/リンク表示と安全性、ポーリングの継続・停止、期限切れ・エラー時の
+//   再試行導線、ログアウトと古い読み取りの競合、アンマウント時のフローのキャンセル、i18n（英語・中国語）。
+// 【補足】IS_REACT_ACT_ENVIRONMENT は React に「テストの act() 環境である」と知らせるフラグ。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 const { formatDateTime } = await import('../../utils/formatDateTime');
 const { WeixinLoginPanel } = await import('./WeixinLoginPanel');
 const { I18nProvider, getTranslator } = await import('../../i18n');
 
+// 【補足】テスト用の固定データ。LOGGED_OUT = 未ログイン、LOGGED_IN = ログイン済み（ユーザー ID と保存時刻あり）、
+// WAITING = スキャン待ちのログインフロー（qrText はターミナル用の文字 QR、qrcodeUrl は QR の元 URL）。
 const LOGGED_OUT: DaemonWeixinAccountStatus = {
   enabled: true,
   configured: false,
@@ -47,6 +58,8 @@ function buttonByText(text: string): HTMLButtonElement | undefined {
   );
 }
 
+// 【補足】パネルを描画するヘルパー。各 API は分割代入のデフォルト値で既定のモックになり、
+// テストごとに必要なものだけ差し替える。戻り値で使ったモックを返し、呼び出しを検証できるようにする。
 async function renderPanel({
   status = vi.fn().mockResolvedValue(LOGGED_OUT),
   start = vi.fn().mockResolvedValue(WAITING),
@@ -87,6 +100,7 @@ afterEach(() => {
 });
 
 describe('WeixinLoginPanel', () => {
+  // 【補足】未ログイン時は「Not logged in」とログインボタンだけを表示し、QR やログアウトボタンは出さないこと。
   it('shows the logged-out state with a login action and no QR', async () => {
     const { status } = await renderPanel();
 
@@ -97,6 +111,8 @@ describe('WeixinLoginPanel', () => {
     expect(buttonByText('Log out')).toBeUndefined();
   });
 
+  // 【補足】ログイン済みならユーザー ID・ログイン時刻（ロケール形式）・「稼働中のチャネルは前のアカウントの
+  // まま」という注意と、再ログイン・ログアウトボタンを表示すること。
   it('shows the logged-in account with relogin and logout actions', async () => {
     await renderPanel({ status: vi.fn().mockResolvedValue(LOGGED_IN) });
 
@@ -105,6 +121,9 @@ describe('WeixinLoginPanel', () => {
     // Formatted for the reader's locale, not the raw UTC stamp the daemon
     // stores. The absence assertion is the load-bearing one: it reds if the
     // formatter is dropped, and it does not depend on the runner's timezone.
+    // デーモンが保存している生の UTC タイムスタンプではなく、読み手のロケール形式で表示されること。
+    // 重要なのは「含まれない」ことの検証のほう: フォーマッタが外されると失敗し、しかもテスト実行環境の
+    // タイムゾーンに依存しない。
     expect(container.textContent).toContain(
       `Logged in at ${formatDateTime(LOGGED_IN.savedAt!)}`,
     );
@@ -117,6 +136,8 @@ describe('WeixinLoginPanel', () => {
     expect(buttonByText('Log in with QR code')).toBeUndefined();
   });
 
+  // 【補足】status が undefined（デーモンにこの API ルートが無い＝古いデーモン等）なら「非対応」を表示し、
+  // 操作ボタンを出さないこと。
   it('renders the unsupported hint when the daemon has no route', async () => {
     await renderPanel({ status: vi.fn().mockResolvedValue(undefined) });
 
@@ -131,6 +152,9 @@ describe('WeixinLoginPanel', () => {
     // The status read has no `allowed` guard, so a daemon that disposed these
     // routes still answers 200 — with `enabled: false`. A login button there
     // could only 404, and `enabled` would otherwise be a field nothing reads.
+    // 状態取得には `allowed` ガードが無いので、これらのルートを破棄（dispose）したデーモンでも 200 を返す
+    // ——ただし `enabled: false` で。そこでログインボタンを出しても 404 になるだけであり、そうしなければ
+    // `enabled` は誰も読まないフィールドになってしまう。
     await renderPanel({
       status: vi.fn().mockResolvedValue({ enabled: false, configured: true }),
     });
@@ -142,6 +166,7 @@ describe('WeixinLoginPanel', () => {
     expect(buttonByText('Log in with QR code')).toBeUndefined();
   });
 
+  // 【補足】ログインボタンでフローを開始し、文字 QR（qrText）を <pre> に表示すること。
   it('starts a flow and renders the QR block', async () => {
     const { start } = await renderPanel();
 

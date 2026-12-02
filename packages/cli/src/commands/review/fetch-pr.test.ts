@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen review fetch-pr` サブコマンド（./fetch-pr.ts）の単体テスト。
+// fetch-pr は /review スキルの Step 1 で LLM が実行し、PR の取得・ワークツリー作成・差分の取得・
+// チャンク分割計画（plan）の JSON レポート書き出しを 1 回で行う。このテストは主に次を検証する:
+//   - classifyHeavy（./lib/heavy.ts）: 大幅に書き換えられた「重い」ファイルの判定
+//   - コマンドハンドラ（fetchPrCommand.handler）が書き出すレポートの内容（fetchedAt/host、締め切り予算、
+//     prebuild、リース（lease）によるロック、--since による増分レビュー、--resume など）
+//   - 引数・PR メタデータ（baseRefName 等）に対するセキュリティ上の拒否（コマンドインジェクション対策）
+//   - countDiffChangedLines / computeDiffStats / isEmptyDiff / resolveIncrementalAnchor 等の純粋関数
+// node:fs・node:child_process・gh/git ラッパーをすべてモック化し、実際のファイル書き込みや
+// git/gh 実行を行わずに「どの順でどの副作用が起きるか」「レポートに何が書かれるか」を観測する。
+// 【補足】afterEach / afterAll は vitest から import していないが、packages/cli/vitest.config.ts の
+// `globals: true` 設定によりグローバルとして使える。
+
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import type { Argv, CommandModule } from 'yargs';
@@ -46,9 +59,17 @@ import { operatorReviewSettings } from './lib/review-settings.js';
 import { makeDiff } from './lib/test-utils.js';
 import { requiredAgents } from './lib/roster.js';
 
+// 【補足】classifyHeavy（./lib/heavy.ts）は、1 ファイルが「重い（heavy）」書き換えかを判定する。
+// heavy と判定されたファイルには、チャンク単位のレビューに加えて、ファイル全体の不変条件（invariant）を
+// 確認するエージェントが追加で割り当てられる【推測】。判定に使う主な値:
+//   rewriteRatio = changedLines / fileLines（小数第 2 位に丸めて報告）
+//   preLines（変更前の行数）が十分大きいこと、binary でないこと、kind が 'source' であること。
+// 以下のテストは実際の PR の数値を使って、閾値（比率 0.40、量の閾値、既存ファイルの最小行数 300）の境界を固定する。
 describe('classifyHeavy', () => {
+  // 既存ファイルの大幅な書き換え（比率 0.65）は heavy と判定されることを確認。
   it('flags a substantially rewritten existing file', () => {
     // PR #6457's QQChannel.ts: 1551 -> 2643 lines, 1714 changed.
+    // PR #6457 の QQChannel.ts: 1551 行 → 2643 行、変更 1714 行。
     const r = classifyHeavy({
       preLines: 1551,
       fileLines: 2643,
@@ -63,6 +84,11 @@ describe('classifyHeavy', () => {
   it('does NOT flag a brand-new file, whose ratio is 1.0 by definition', () => {
     // A new file is not a *rewrite*, and its chunk agents already own every
     // line of it. PR #6457 added events.test.ts (1535 lines) this way.
+    //
+    // 日本語
+    // 新規ファイルは「書き換え」ではなく、そのすべての行はすでにチャンク担当エージェントが受け持っている。
+    // PR #6457 は events.test.ts（1535 行）をこの形で追加した。
+    // 【補足】preLines: 0（変更前に存在しない）なら比率が 1.0 でも heavy にしないことを検証する。
     const r = classifyHeavy({
       preLines: 0,
       fileLines: 1535,
@@ -77,6 +103,10 @@ describe('classifyHeavy', () => {
   it('does NOT flag a small file even at a high ratio', () => {
     // types.ts: 42 -> 113 lines, 75 changed. Ratio 0.66, but a chunk agent
     // holds the whole thing; a whole-file invariant pass adds nothing.
+    //
+    // 日本語
+    // types.ts: 42 行 → 113 行、変更 75 行。比率は 0.66 だが、1 つのチャンク担当エージェントが
+    // ファイル全体を把握できるので、ファイル全体の不変条件チェックを追加しても得るものがない。
     const r = classifyHeavy({
       preLines: 42,
       fileLines: 113,
@@ -90,6 +120,7 @@ describe('classifyHeavy', () => {
 
   it('does NOT flag a big file with a modest edit', () => {
     // send.test.ts: 1787 -> 2170 lines, 449 changed. Ratio 0.21.
+    // send.test.ts: 1787 行 → 2170 行、変更 449 行。比率 0.21（大きいファイルへの控えめな編集は heavy ではない）。
     expect(
       classifyHeavy({
         preLines: 1787,
@@ -104,6 +135,10 @@ describe('classifyHeavy', () => {
   it('flags a very large edit even when the ratio stays low', () => {
     // 900 changed lines in a 6000-line file: ratio 0.15, but the edit is big
     // enough that its new lines interact across the file.
+    //
+    // 日本語
+    // 6000 行のファイルで 900 行の変更: 比率は 0.15 だが、編集量が大きいので新しい行同士が
+    // ファイル全体にわたって相互作用しうる（比率とは別の「量」の閾値で heavy になる）。
     const r = classifyHeavy({
       preLines: 5800,
       fileLines: 6000,
@@ -119,6 +154,11 @@ describe('classifyHeavy', () => {
     // `preLines` is derived as `fileLines - added + removed`, not measured with
     // `git show <base>:<newpath>` — that path does not exist at the base for a
     // rename, would report 0, and would classify a wholesale rewrite as light.
+    //
+    // 日本語
+    // `preLines` は `git show <base>:<newpath>` で測るのではなく `fileLines - added + removed` で導出する。
+    // リネームの場合、そのパスは base に存在しないので 0 と報告され、全面的な書き換えを
+    // 「軽い」と誤判定してしまうためである。
     const fileLines = 2000;
     const added = 1400;
     const removed = 900;
@@ -134,6 +174,7 @@ describe('classifyHeavy', () => {
     expect(r.heavy).toBe(true);
   });
 
+  // バイナリファイルは行単位のレビューができないため、変更量にかかわらず heavy にしない。
   it('never flags a binary blob', () => {
     expect(
       classifyHeavy({
@@ -150,6 +191,10 @@ describe('classifyHeavy', () => {
     // 900 changed lines clears the volume threshold, but the invariant agents
     // are told to read the post-change file — and there isn't one. Launching
     // three of them against nothing is pure waste.
+    //
+    // 日本語
+    // 変更 900 行は量の閾値を超えるが、不変条件エージェントは変更後のファイルを読むよう指示されており、
+    // 削除されたファイルにはそれが存在しない。存在しないものに対して 3 体も起動するのはまったくの無駄である。
     const r = classifyHeavy({
       preLines: 900,
       fileLines: 0,
@@ -165,6 +210,12 @@ describe('classifyHeavy', () => {
     // The invariant checklist is about a long-lived stateful object. A heavily
     // rewritten test file has no fields, timers, or error taxonomy to check,
     // and three whole-file agents on it would be spent for nothing.
+    //
+    // 日本語
+    // 不変条件のチェックリストは、長く生存する状態を持つオブジェクトを対象にしている。
+    // 大幅に書き換えられたテストファイルには確認すべきフィールド・タイマー・エラー分類がなく、
+    // ファイル全体を見るエージェント 3 体を割り当てても無駄になる。
+    // 【補足】`as const` は Java にない構文で、リテラル型（'source' 等）と readonly を保ったまま推論させる。
     const heavyShape = {
       preLines: 1800,
       fileLines: 2600,
@@ -188,11 +239,16 @@ describe('classifyHeavy', () => {
     expect(classifyHeavy({ ...base, changedLines: 400 }).heavy).toBe(true);
     // 399/1000 = 0.399 — below the 0.40 threshold, even though it *reports*
     // as 0.4. Rounding before comparing would wrongly flag it.
+    //
+    // 日本語
+    // 399/1000 = 0.399 は、報告値としては 0.4 になるが閾値 0.40 を下回る。
+    // 比較の前に丸めると誤って heavy にしてしまう。
     const just_under = classifyHeavy({ ...base, changedLines: 399 });
     expect(just_under.rewriteRatio).toBe(0.4);
     expect(just_under.heavy).toBe(false);
   });
 
+  // 変更前の行数（preLines）が 300 未満なら heavy にしない境界（299 → false, 300 → true）を固定する。
   it('requires the file to have existed at a real size', () => {
     expect(
       classifyHeavy({
@@ -215,7 +271,10 @@ describe('classifyHeavy', () => {
   });
 });
 
+// 【補足】yargs の builder 関数が必要なオプションを登録しているかを、Argv のスタブで確認する。
+// スタブは option() の呼び出し名を記録し、メソッドチェーンのため自分自身を返す。
 describe('fetchPrCommand builder', () => {
+  // GitHub Enterprise 向けのホスト指定（--host）がプロンプトの文章ではなく CLI フラグとして登録されていること。
   it('registers --host so Enterprise routing is a flag, not a prose instruction', () => {
     const opts: string[] = [];
     const stub = {
@@ -229,6 +288,10 @@ describe('fetchPrCommand builder', () => {
     expect(opts).toContain('host');
     // The incremental anchor is a flag too — SKILL Step 1 passes it, so a
     // dropped registration would break every incremental review at parse time.
+    //
+    // 日本語
+    // 増分レビューの起点（アンカー、--since）もフラグである。SKILL の Step 1 がこれを渡すので、
+    // 登録が抜けるとすべての増分レビューが引数解析の時点で壊れる。
     expect(opts).toContain('since');
   });
 });
@@ -242,8 +305,22 @@ describe('fetchPrCommand builder', () => {
 // indistinguishable from its all-clear state is the one property worth a test.
 // The run is steered down the lightest real path: merge-base unresolvable, so
 // no diff capture, an empty plan, and the report write is the observable.
+//
+// 日本語
+// cleanup のバイパス監査（bypass-audit）契約のうち「生成側（producer）」の半分。
+//
+// `cleanup` はこのレポートから `fetchedAt` / `host` を読み戻す。リファクタリングでどちらかが
+// 落ちると `readAuditWindow` はスキップを返し、監査は「問題なし」のときと見分けのつかない出力のまま
+// 無効になってしまう。「オフ状態」と「異常なし状態」が区別できない仕掛け線（tripwire）こそ、
+// テストする価値のある性質である。
+// 実行は実在する最も軽い経路に誘導する: merge-base が解決できないので差分取得はなく、plan は空で、
+// 観測対象はレポートの書き込みになる。
 // ---------------------------------------------------------------------------
 
+// 【補足】vi.hoisted() は、ファイル先頭へ巻き上げ（hoist）られる vi.mock() のファクトリから参照できるよう、
+// モック関数群を import より前に初期化するための仕組み。ここで作った vi.fn() を下の各 vi.mock() と
+// 各テストの両方から使い、実装の差し替え（mockImplementation 等）や呼び出し履歴の検査を行う。
+// 既定値は「何も存在しない（ENOENT）」「merge-base なし」「git 出力なし」という最も軽い経路になる。
 const producerMocks = vi.hoisted(() => ({
   mkdirSync: vi.fn(),
   writeFileSync: vi.fn(),
@@ -252,12 +329,17 @@ const producerMocks = vi.hoisted(() => ({
   }),
   // Same fail-closed default as readFileSync: the widening's reader gates
   // on lstat BEFORE it reads, and a path nothing serves does not exist.
+  // readFileSync と同じく安全側（fail-closed）の既定値: 範囲拡張（widening）の読み取り処理は読む前に
+  // lstat で確認するので、どのモックも応答しないパスは「存在しない」扱いになる。
   lstatSync: vi.fn((_path?: unknown): { isFile: () => boolean } => {
     throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
   }),
   // Identity by default: this fixture's filesystem holds no symlinks, so a
   // path's real location IS its lexical one and the widening reader's
   // containment passes. A test that wants an ESCAPE steers it per path.
+  // 既定では恒等写像: このフィクスチャのファイルシステムにはシンボリックリンクがないので、実パスは
+  // 字面上のパスそのものとなり、範囲拡張の読み取りの包含チェック（containment）は通る。
+  // 外への脱出（ESCAPE）を試したいテストは、パスごとにこれを差し替える。
   realpathSync: vi.fn((path?: unknown): string => String(path)),
   gh: vi.fn(),
   git: vi.fn(),
@@ -269,6 +351,10 @@ const producerMocks = vi.hoisted(() => ({
   // in beforeEach) can only produce exit 0 and the DEFINITIVE no (exit 1),
   // so a test that wants a git-surface-unavailable shape — an exit-128
   // fatal, a timeout kill's null status — overrides this.
+  // 終了ステータスを返す git プローブ（gitProbe）専用の vi.fn。beforeEach で設定する既定の対応付けは
+  // 終了コード 0 と「確定的な否（exit 1）」しか作れないので、git 自体が使えない状況
+  // （exit 128 の致命的エラーや、タイムアウトで kill されて status が null になる場合）を試したい
+  // テストはこれを上書きする。
   gitExit: vi.fn(),
   statSync: vi.fn((path?: unknown): { mtimeMs: number } | undefined =>
     String(path).endsWith('-fetch.json') ||
@@ -285,12 +371,17 @@ const producerMocks = vi.hoisted(() => ({
   ),
   // Defaults to the REAL implementation (captured by the module mock below);
   // a test overrides it only to force the partition-failure path.
+  // 既定では本物の実装（下のモジュールモックで取得したもの）を呼ぶ。
+  // テストがこれを上書きするのは、分割（partition）失敗の経路を強制したいときだけ。
   buildDiffPlan: vi.fn(),
   actualBuildDiffPlan: undefined as unknown as (...a: unknown[]) => unknown,
   writeStderrLine: vi.fn(),
   // Admits by default, which is what the real one answers for every checkout
   // outside a review temp dir — the shape all but one of these tests are in.
   // The ordering test steers it to a refusal; nothing else touches it.
+  // 既定では受け入れる（null を返す）。これは本物の実装がレビュー用一時ディレクトリの外にある
+  // すべてのチェックアウトに対して返す値であり、1 つを除く全テストがこの状態にある。
+  // 順序を検証するテストだけが拒否を返すよう誘導し、それ以外は触れない。
   untrustedRepositoryFrom: vi.fn((..._args: unknown[]): string | null => null),
   // The prebuild runs Agent 7's real build-test against the plan just
   // written; stubbed here because this suite's fs is a mock and the wiring —
@@ -298,10 +389,20 @@ const producerMocks = vi.hoisted(() => ({
   // The cover gate beside it is exercised here but owned by prebuild.test.ts;
   // default-covered so the wiring tests run the prebuild they set the env
   // for, overridable for the skip path.
+  // prebuild は、書き出したばかりの plan に対して Agent 7 の本物の build-test を実行する。
+  // このスイートの fs はモックなのでスタブ化しており、契約として検証するのは配線
+  // （いつ実行するか、何に対してか、plan に何が残るか）である。
+  // 隣のカバー判定（prebuildCovered）もここで動くが、その所有者は prebuild.test.ts。
+  // 既定は「カバーあり」として、環境変数を設定した配線テストが prebuild を実際に走らせるようにし、
+  // スキップ経路のテストだけ上書きする。
   prebuildCovered: vi.fn(() => true),
   prebuildWorktree: vi.fn(),
 }));
 
+// 【補足】node:fs を部分モック化する。ESM では `import fs from 'node:fs'`（default）と
+// `import { readFileSync } from 'node:fs'`（名前付き）の両方の経路があるため、両方に同じモックを入れる。
+// statSync は fetch レポート系のパスだけ固定の mtime を返し、それ以外は本物にフォールバックする
+// （statSyncThroughMock）。function 宣言は巻き上げられるので return より後に書いても参照できる。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -344,6 +445,8 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
   // The settings fallback announces through the SAFE writer; this mock is a
   // partial one, so an export it does not list is a load-time failure for
   // every test in the file.
+  // 設定のフォールバック処理は SAFE 版の書き込み関数で通知する。このモックは部分的なものなので、
+  // ここに列挙していないエクスポートがあると、このファイルの全テストが読み込み時に失敗する。
   writeStderrLineSafe: producerMocks.writeStderrLine,
 }));
 
@@ -360,6 +463,8 @@ vi.mock('../../services/review-worktree-lease.js', () => {
     readReviewWorktreeLease,
     // The found-at variant the held-lease refusal uses: delegate so the
     // `mockReturnValueOnce` steering above reaches both.
+    // リース保持中の拒否処理が使う「見つかった場所」付きの版。上の readReviewWorktreeLease に委譲し、
+    // テストでの `mockReturnValueOnce` による誘導が両方に届くようにする。
     readReviewWorktreeLeaseAt: (repositoryRoot: string, target: string) => {
       const lease = readReviewWorktreeLease(repositoryRoot, target);
       return lease
@@ -375,6 +480,8 @@ vi.mock('../../services/review-worktree-lease.js', () => {
   };
 });
 
+// 【補足】gh（GitHub CLI）ラッパーと git ラッパーをモック化し、外部プロセスを一切起動しない。
+// gh() の戻り値（PR メタデータの JSON）は各テストの beforeEach / 本体で設定する。
 vi.mock('./lib/gh.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./lib/gh.js')>();
   return {
@@ -398,6 +505,9 @@ vi.mock('./lib/git.js', () => ({
 // PARTIAL: only the launch-directory gate is steered. The rest of this module
 // — `sanitizedGitEnv`, `untrustedGitfile` — has to stay real, because the
 // worktree gate is one of the things the report-assembly path exercises.
+// 部分モック: 誘導するのは起動ディレクトリの判定（untrustedRepositoryFrom）だけ。
+// このモジュールの残り（`sanitizedGitEnv`, `untrustedGitfile`）は本物のままにする必要がある。
+// ワークツリーの判定は、レポート組み立て経路が実際に通る処理の 1 つだからである。
 vi.mock('./lib/worktree.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./lib/worktree.js')>()),
   untrustedRepositoryFrom: producerMocks.untrustedRepositoryFrom,
@@ -410,9 +520,14 @@ vi.mock('./lib/merge-base.js', () => ({
 // The ledger append is the wiring under test here, not the ledger itself
 // (run-ledger.test.ts owns that): a silently unwritten ledger would make a
 // later --resume find no prior sessions and re-run everything.
+// ここで検証するのは台帳（ledger）への追記という配線であり、台帳そのものではない
+// （それは run-ledger.test.ts が担当）。台帳が黙って書かれないと、後の --resume が過去のセッションを
+// 見つけられず、すべてを再実行してしまう。
 vi.mock('./lib/run-ledger.js', async (importOriginal) => {
   // Take RESUME_MAX from the real module: hardcoding it here made the
   // production constant unfalsifiable — changing it shipped this suite green.
+  // RESUME_MAX は本物のモジュールから取る。ここにハードコードすると本番の定数を変えても
+  // このスイートが緑のまま通ってしまい、反証不能になっていた。
   const actual = await importOriginal<typeof import('./lib/run-ledger.js')>();
   return {
     ...actual,
@@ -433,6 +548,9 @@ vi.mock('./lib/run-ledger.js', async (importOriginal) => {
 // The budget-hygiene branch runs in these tests; unmocked it performs REAL
 // filesystem deletes against the hardcoded report path's record dir, and
 // nothing could observe whether it ran.
+// 予算の後片付け（budget-hygiene）分岐はこれらのテスト中に実行される。モックしないと、
+// ハードコードされたレポートパスの記録ディレクトリに対して本物のファイル削除を行ってしまい、
+// しかも実行されたかどうかを観測できない。
 vi.mock('./lib/deadline.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./lib/deadline.js')>();
   // Spread the real module so `DEADLINE_ENV` and the real deadline/round-cap
@@ -440,6 +558,12 @@ vi.mock('./lib/deadline.js', async (importOriginal) => {
   // budget-hygiene calls the resume suite asserts on. `hasReviewDeadline`
   // stays real — it reads `DEADLINE_ENV`, which is unset in the resume tests,
   // so it returns false there anyway.
+  //
+  // 日本語
+  // 本物のモジュールを展開（spread）して、`DEADLINE_ENV` と、レポート組み立てスイートが通る本物の
+  // 締め切り/ラウンド上限の配線をそのまま使う。スタブにするのは、resume スイートが検証する
+  // 予算後片付けの呼び出しだけ。`hasReviewDeadline` は本物のまま。これは `DEADLINE_ENV` を読むが、
+  // resume のテストでは未設定なので、いずれにせよ false を返す。
   return {
     ...actual,
     readBudgetStop: vi.fn(() => null),
@@ -447,6 +571,8 @@ vi.mock('./lib/deadline.js', async (importOriginal) => {
     clearRoundStamps: vi.fn(),
   };
 });
+// 【補足】buildDiffPlan は本物の実装を producerMocks.actualBuildDiffPlan に保存し、モック側は
+// beforeEach でそれへ委譲する。普段は本物どおりに動き、特定のテストだけ失敗を注入できる。
 vi.mock('./lib/diff-plan.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./lib/diff-plan.js')>();
   producerMocks.actualBuildDiffPlan = actual.buildDiffPlan as (
@@ -457,6 +583,8 @@ vi.mock('./lib/diff-plan.js', async (importOriginal) => {
 vi.mock('./lib/prebuild.js', async (importOriginal) => {
   // `prebuildRequested` stays real: the env gate — and its refusal of a
   // .env-sourced value — is what the wiring tests below exercise.
+  // `prebuildRequested` は本物のまま。環境変数による判定と、.env 由来の値を拒否する挙動こそ、
+  // 下の配線テストが検証する対象だからである。
   const actual = await importOriginal<typeof import('./lib/prebuild.js')>();
   return {
     ...actual,
@@ -473,6 +601,16 @@ vi.mock('./lib/prebuild.js', async (importOriginal) => {
 // stub — so the scrub must cover the whole file, not one describe (R5-1).
 // The prebuild describe re-sets the variable for the tests that are about
 // it: its describe-level beforeEach runs after this file-level one.
+//
+// 日本語
+// この PR 自身が CI のレビューセッションに組み込む環境変数のオプトイン（opt-in）の影響を受けないようにする
+// （密閉性 hermetic の確保）。マージ後は、すべてのレビューセッションのシェルが QWEN_REVIEW_PREBUILD=1 を
+// 継承する。このファイル内でハンドラを動かすすべてのスイートは、本物の環境変数判定
+// （prebuild モジュールのモックは prebuildRequested を本物のまま残す）を通過したあと、中身のない
+// prebuildWorktree スタブを呼び出してしまう。だから環境変数の除去は 1 つの describe ではなく
+// ファイル全体に適用しなければならない（R5-1）。
+// prebuild の describe は、それに関するテストのために変数を設定し直す。describe レベルの beforeEach は
+// このファイルレベルの beforeEach の後に実行されるからである。
 const ambientPrebuild = process.env['QWEN_REVIEW_PREBUILD'];
 beforeEach(() => {
   delete process.env['QWEN_REVIEW_PREBUILD'];
@@ -485,6 +623,10 @@ afterAll(() => {
   }
 });
 
+// 【補足】ここから下は fetchPrCommand.handler を実際に呼び出し、書き出された JSON レポート
+// （/tmp/fetch-report.json への writeFileSync の引数）を解析して検証する大きなスイート。
+// 各テストは producerMocks の挙動（gh のメタデータ、merge-base、git の出力など）を差し替えて
+// 特定の経路に誘導する。
 describe('fetch-pr report assembly', () => {
   const savedEnv: {
     sessionId?: string;
@@ -499,6 +641,12 @@ describe('fetch-pr report assembly', () => {
     // the default. Re-assert the defaults (no prior report → ENOENT, no
     // merge base → no diff) here so every test starts from a known state
     // regardless of order.
+    //
+    // 日本語
+    // clearAllMocks は呼び出し履歴はリセットするが実装はリセットしない。そのため、前のテストが設定した
+    // mockReturnValue が既定値を前提とするテストに漏れ出してしまう。ここで既定値
+    // （過去のレポートなし → ENOENT、merge base なし → 差分なし）を設定し直し、実行順序に関係なく
+    // すべてのテストが既知の状態から始まるようにする。
     producerMocks.readFileSync.mockImplementation(() => {
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     });
@@ -513,6 +661,8 @@ describe('fetch-pr report assembly', () => {
     producerMocks.gitOpt.mockImplementation(() => null);
     // The default exit-status mapping, expressed over gitOpt: a null answer
     // is the DEFINITIVE no (exit 1), which is what these fixtures mean.
+    // 既定の終了ステータス対応付けを gitOpt の上に表現する: null の応答は「確定的な否」（exit 1）であり、
+    // これらのフィクスチャが意図しているのはそれである。
     producerMocks.gitExit.mockImplementation((...args: string[]) => {
       const out = producerMocks.gitOpt(...args);
       return { out, status: out === null ? 1 : 0 };
@@ -527,6 +677,8 @@ describe('fetch-pr report assembly', () => {
     );
     // Same reason as the rest: an implementation set by one test (the
     // ENOSPC case) survives clearAllMocks and would fail every later one.
+    // 他と同じ理由: あるテスト（ENOSPC のケース）が設定した実装は clearAllMocks 後も残り、
+    // それ以降のすべてのテストを失敗させてしまう。
     producerMocks.writeFileSync.mockImplementation(() => undefined);
     producerMocks.gh.mockReturnValue(
       JSON.stringify({
@@ -544,6 +696,9 @@ describe('fetch-pr report assembly', () => {
     // fetch-pr refuses to run without the lease identity (a lease-less run
     // would build the review state with no lock against concurrent
     // sessions), so every path this suite drives starts registered.
+    // fetch-pr はリースの識別情報（セッション ID / プロンプト ID）なしでは実行を拒否する
+    // （リースなしの実行は、並行するセッションに対するロックがないままレビュー状態を構築してしまうため）。
+    // そこでこのスイートが通すすべての経路は、識別情報が登録された状態から始める。
     savedEnv.sessionId = process.env['QWEN_CODE_SESSION_ID'];
     savedEnv.promptId = process.env['QWEN_CODE_PROMPT_ID'];
     savedEnv.automatic = process.env['QWEN_REVIEW_AUTOMATIC'];
@@ -576,9 +731,21 @@ describe('fetch-pr report assembly', () => {
    * certified the anchor before it can be about anything else. Supplied by
    * default here rather than repeated in thirty call sites; the tests that
    * are ABOUT the gate pass their own `sinceModel` and set their own env.
+   *
+   * 日本語
+   * これらのフィクスチャが実行時に名乗る識別情報で、同一モデル判定（same-model gate）の両側に使う。
+   *
+   * `--since` のアンカーは、`--since-model` が実行中の識別情報と一致する場合にのみ使われる。
+   * したがって祖先関係やスコープについてのテストは、まず「誰がアンカーを認証したか」で
+   * 一致していなければ何も検証できない。30 箇所の呼び出しで繰り返す代わりにここで既定値として与え、
+   * 判定そのものを検証するテストは自分で `sinceModel` を渡し、環境変数も自分で設定する。
    */
   const CERTIFIER = 'fixture-model@1a2b3c4d';
 
+  // 【補足】reportFor: テストの中心となるヘルパー。既定の引数（PR #42, acme/widgets, 出力先
+  // /tmp/fetch-report.json）に extraArgs を上書きしてハンドラを実行し、最後に書かれたレポートを
+  // JSON.parse して返す。--since 指定時に sinceModel が無ければ CERTIFIER を補う。
+  // QWEN_CODE_MODEL_IDENTITY は try/finally で必ず元に戻す（他テストへの環境変数の漏れ防止）。
   async function reportFor(extraArgs: Record<string, unknown>) {
     const handler = fetchPrCommand.handler;
     if (!handler) throw new Error('fetch-pr handler missing');
@@ -607,6 +774,8 @@ describe('fetch-pr report assembly', () => {
     }
     // findLast, not find: a test that drives two rounds must read the report
     // the SECOND one wrote, or it asserts against the first round's state.
+    // find ではなく findLast を使う: 2 ラウンドを実行するテストは 2 回目が書いたレポートを読まないと、
+    // 1 回目のラウンドの状態に対して検証してしまう。
     const call = producerMocks.writeFileSync.mock.calls.findLast(
       ([path]: unknown[]) => path === '/tmp/fetch-report.json',
     );
@@ -614,7 +783,7 @@ describe('fetch-pr report assembly', () => {
     return JSON.parse(String(call[1]));
   }
 
-  /** What `publish()` actually wrote to the diff file, or null. */
+  /** What `publish()` actually wrote to the diff file, or null. （`publish()` が差分ファイルに実際に書いた内容。無ければ null） */
   function writtenDiff(): string | null {
     const call = producerMocks.writeFileSync.mock.calls.findLast(
       ([path]: unknown[]) => String(path).endsWith('diff.txt'),
@@ -622,6 +791,7 @@ describe('fetch-pr report assembly', () => {
     return call ? String(call[1]) : null;
   }
 
+  // 【補足】cleanup 監査契約の生成側: fetchedAt が解析可能な実時刻であり、Enterprise でなければ host が null。
   it('stamps fetchedAt as a real timestamp and host as null off-Enterprise', async () => {
     const before = Date.now();
     const report = await reportFor({});
@@ -641,6 +811,13 @@ describe('fetch-pr report assembly', () => {
     // cost a lease write, a `cleanStale`, a worktree, or a diff — every one
     // of them lands under it. The suite's fs is a mock, so the link is what
     // `lstat` reports for the two in-repo components.
+    //
+    // 日本語
+    // 入口のガードが最初に実行される: リダイレクトされたスクラッチディレクトリ（.qwen/tmp がシンボリックリンク）
+    // のせいで、リースの書き込み、`cleanStale`、ワークツリー、差分のいずれも発生してはならない。
+    // どれもそのディレクトリの下に置かれるからである。このスイートの fs はモックなので、
+    // リンクはリポジトリ内の 2 つの構成要素（.qwen と .qwen/tmp）に対する `lstat` の結果として表現する。
+    // 【補足】シンボリックリンク攻撃で、レビュー用ファイルの書き込み先をリポジトリ外へ逸らされるのを防ぐ検証。
     producerMocks.lstatSync.mockImplementation((path?: unknown) => {
       const p = String(path);
       if (p === join('.qwen', 'tmp')) {
@@ -677,6 +854,8 @@ describe('fetch-pr report assembly', () => {
   it('withholds the cache candidate when the runtime published no identity', async () => {
     // A merge base, so the candidate block runs at all (the suite's default
     // is a base-less fetch, which never records pairs).
+    // merge base を与えて、キャッシュ候補（cache candidate）のブロックがそもそも実行されるようにする
+    // （このスイートの既定は base なしの取得で、その場合はペアを記録しない）。
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: 'b'.repeat(40),
       baseFetchFailed: false,
@@ -690,6 +869,12 @@ describe('fetch-pr report assembly', () => {
     // is a mock, so the real atomic write may have no directory to land in)
     // — and never withholds for the identity. The absence below is then the
     // guard's doing and not the fixture's.
+    //
+    // 日本語
+    // まず対照実験: フィクスチャの識別情報のもとではブロックが実行される。候補を書くか、書けなかった旨を
+    // 伝える（このスイートの fs はモックなので、本物のアトミック書き込みの書き込み先ディレクトリが
+    // 無いかもしれない）。いずれにせよ識別情報を理由に保留することはない。
+    // これにより、下で候補が無いことがフィクスチャのせいではなくガードの働きだと言える。
     producerMocks.writeStderrLine.mockClear();
     const control = await reportFor({});
     expect(
@@ -702,6 +887,12 @@ describe('fetch-pr report assembly', () => {
     // would send Step 8 into a refusal with no branch, losing the round's
     // ledger with it. Withheld at the source, the absent field routes the
     // round to the hand-written fallback, which omits `lastModelId`.
+    //
+    // 日本語
+    // 空の識別情報は決して一致しない。判定は不一致と読み、`cache-commit` はそれを拒否する。
+    // そのため候補を通知すると Step 8 を分岐のない拒否に送り込み、そのラウンドの台帳まで失われる。
+    // 発生源で保留すれば、フィールドが無いことでラウンドは `lastModelId` を省いた手書きの
+    // フォールバックに回される。
     const savedModel = process.env['QWEN_CODE_MODEL'];
     process.env['QWEN_CODE_MODEL'] = '';
     try {
@@ -736,6 +927,7 @@ describe('fetch-pr report assembly', () => {
       expect('reviewModelId' in report).toBe(false);
       expect(said()).toContain('published no model identity');
       // …and nothing was attempted: the withholding is at the source.
+      // …そして書き込みも試みられていない: 保留は発生源で行われている。
       expect(said()).not.toContain('could not write the cache candidate');
     } finally {
       if (savedModel === undefined) delete process.env['QWEN_CODE_MODEL'];
@@ -747,6 +939,12 @@ describe('fetch-pr report assembly', () => {
     // The base ref is server-controlled and reaches git's argv through the
     // base fetch — a dash-leading name (`--upload-pack=<payload>` is
     // creatable by full-refname push) must die here, never inside git.
+    //
+    // 日本語
+    // base ref はサーバー（GitHub）側が決める値で、base の fetch を通じて git の引数（argv）に渡る。
+    // ダッシュで始まる名前（`--upload-pack=<payload>` は完全な ref 名での push で作成できる）は、
+    // git の内部ではなくここで止めなければならない。
+    // 【補足】ブランチ名を git のオプションとして解釈させる「引数インジェクション」攻撃への対策を検証する。
     producerMocks.gh.mockReturnValue(
       JSON.stringify({
         headRefName: 'feat/x',
@@ -772,6 +970,8 @@ describe('fetch-pr report assembly', () => {
     // `--` ends option parsing, but a leading `+` or `src:dst` shape still
     // parses as a (force) refspec after it — same channels as
     // aone.fetchDiff's target guard.
+    // `--` でオプション解析は終わるが、先頭の `+` や `src:dst` の形はその後でも（強制）refspec として
+    // 解釈される。aone.fetchDiff のターゲットガードと同じ経路を塞ぐ。
     for (const baseRefName of ['+main', '+main:victim', 'src:dst']) {
       producerMocks.gh.mockReturnValue(
         JSON.stringify({
@@ -793,6 +993,9 @@ describe('fetch-pr report assembly', () => {
     // `HEAD` fetches silently and merge-bases through the stale clone-time
     // symref; `main^` rev-parses to the WRONG base under a misdescribing
     // warning; the empty string degrades to a garbled diff-less fallback.
+    // `HEAD` は黙って fetch され、clone 時点の古いシンボリック ref 経由で merge-base を取ってしまう。
+    // `main^` は誤解を招く警告のもとで誤った base に解決される。空文字列は、差分のない壊れた
+    // フォールバックに劣化する。
     for (const baseRefName of ['HEAD', 'main^', 'main~1', '']) {
       producerMocks.gh.mockReturnValue(
         JSON.stringify({
@@ -817,6 +1020,13 @@ describe('fetch-pr report assembly', () => {
     // metadata stage. Case-insensitively: on case-insensitive filesystems
     // (macOS/Windows defaults) `.git/fetch_head` folds onto the
     // `.git/FETCH_HEAD` the immediately-preceding fetch wrote.
+    //
+    // 日本語
+    // `FETCH_HEAD` は直前に fetch した PR の head に解決されるので、merge-base(head, head) となり、
+    // 全範囲のメタデータの隣に「空の差分」ができてしまう。`ORIG_HEAD` は任意の祖先に解決される。
+    // 形式上は正しいが黙って誤るので、メタデータの段階で拒否する。大文字小文字は区別しない:
+    // 大文字小文字を区別しないファイルシステム（macOS/Windows の既定）では、`.git/fetch_head` が
+    // 直前の fetch が書いた `.git/FETCH_HEAD` と同一視されるためである。
     for (const baseRefName of [
       'FETCH_HEAD',
       'ORIG_HEAD',
@@ -827,6 +1037,8 @@ describe('fetch-pr report assembly', () => {
       // Legal branch names (check-ref-format --branch accepts them) that
       // resolve qualified refs the server controls as fetch/merge-base
       // arguments — refused like the pseudo-refs.
+      // ブランチ名としては正当（check-ref-format --branch が受け入れる）だが、fetch/merge-base の引数として
+      // サーバーが制御する完全修飾 ref に解決されてしまう名前。疑似 ref と同様に拒否する。
       'refs/heads/main',
       'refs/remotes/origin/HEAD',
     ]) {
@@ -853,6 +1065,13 @@ describe('fetch-pr report assembly', () => {
     // reviewer's LOCAL tag: a wrong-base diff with baseFetchFailed falsely
     // false. The probe requires the tracking ref, so the tag-only shape
     // lands in the DISCLOSED state instead.
+    //
+    // 日本語
+    // リモートで v1.0 がタグとしてしか存在しない場合、`git fetch origin -- v1.0` は FETCH_HEAD だけを
+    // 書いて終了コード 0 で終わる。fetch は「成功」するのに追跡 ref（tracking ref）は存在せず、
+    // 素の名前へのフォールバックはレビュアーのローカルタグに対して merge-base を取ってしまう。
+    // つまり base を誤った差分なのに baseFetchFailed が誤って false になる。プローブは追跡 ref の存在を
+    // 必須とするので、タグのみの形は代わりに「開示された（baseFetchFailed=true）」状態に落ちる。
     producerMocks.gh.mockReturnValue(
       JSON.stringify({
         headRefName: 'feat/x',

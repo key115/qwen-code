@@ -462,6 +462,19 @@ export function joinCoordinatorWith(
  * show up. The dialog notices the new runtime through the same roster poll
  * that updates the Runtime tab, so it flips from waiting to connected by
  * itself (the Tailscale/Vercel "add device" pattern).
+ *
+ * 日本語
+ * 「ランタイムを追加」: 別のマシンに 1 行のコマンドを渡し、それが現れるのを待つ。ダイアログは Runtime タブを
+ * 更新するのと同じロスターのポーリングで新しいランタイムに気付くので、自動的に「待機中」から「接続済み」へ
+ * 切り替わる（Tailscale や Vercel の「デバイス追加」パターン）。
+ *
+ * 【補足】replacementTarget を渡すと「既存ランタイムの置き換え」モードになり、方法タブは出さずコマンド方式のみとなる。
+ * 主な状態:
+ *   - method: 表示中の方法タブ（command / existing / join）
+ *   - join / watch: 発行した参加トークンと、新ランタイム出現の待機状態
+ *   - joined: このデーモンが参加したコーディネーター（join 方式の成功結果）
+ *   - errors / notSaved: フォームごとのエラーと、接続設定を保存できなかった旨の通知
+ *   - inFlight / busy: 送信中フラグ（ref は同期的な二重送信防止、state は描画用）
  */
 export function AddRuntimeDialog({
   open,
@@ -476,14 +489,14 @@ export function AddRuntimeDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** The coordinator address this page talks to; the link's default. */
+  /** The coordinator address this page talks to; the link's default. （このページが通信しているコーディネーターのアドレス。リンクの既定値） */
   serverUrl: string;
   runtimes: readonly RuntimeSummary[];
   onCreateJoinToken: (supersedesHostId?: string) => Promise<JoinToken>;
   onConnectExisting?: (
     input: ConnectExistingInput,
   ) => Promise<RuntimeJoinOutcome>;
-  /** Joins THIS daemon to another coordinator; absent hides that entry. */
+  /** Joins THIS daemon to another coordinator; absent hides that entry. （このデーモン自身を別のコーディネーターに参加させる。未指定ならその項目を隠す） */
   onJoinCoordinator?: (
     input: JoinCoordinatorInput,
   ) => Promise<RuntimeJoinOutcome>;
@@ -498,11 +511,15 @@ export function AddRuntimeDialog({
   const [joinToken, setJoinToken] = useState('');
   // The link a kept token was sent with: it is kept for that link's retry
   // only, never carried to another coordinator.
+  // 保持しているトークンを送ったときのリンク: トークンはそのリンクへの再試行のためだけに保持し、
+  // 別のコーディネーターへ持ち越すことは決してない。
   const [keptTokenLink, setKeptTokenLink] = useState<string>();
   const [joinAllowHttp, setJoinAllowHttp] = useState(false);
   // The coordinator this daemon joined, once it accepted.
+  // このデーモンが参加したコーディネーター（受理された後に設定される）。
   const [joined, setJoined] = useState<string>();
   const joinTarget = useMemo(() => parseJoinLink(joinLink), [joinLink]);
+  // 【補足】join 方式はコールバックが渡されたときだけタブに出す。
   const methods: ReadonlyArray<'command' | 'existing' | 'join'> =
     onJoinCoordinator
       ? ['command', 'existing', 'join']
@@ -513,6 +530,9 @@ export function AddRuntimeDialog({
   // What went wrong, kept with the form whose attempt it was (a join command
   // or a join), and shown only while that form is on screen. `joinSent`: the
   // join's came back from a join that was sent, not from checking the form.
+  // 何が失敗したかを、その試行を行ったフォーム（参加コマンド または 参加）ごとに保持し、そのフォームが
+  // 画面にある間だけ表示する。`joinSent`: join のエラーが、フォームの検証ではなく実際に送信した参加から返ったものか。
+  // 【補足】setError は指定したフォームのエラーだけを更新するヘルパー（message 省略でクリア）。
   const [errors, setErrors] = useState<{
     command?: string;
     join?: string;
@@ -534,6 +554,10 @@ export function AddRuntimeDialog({
   // and the remote (`there`, from the address-and-token form, shown under
   // that form, and on the remote's connected result). An attempt replaces
   // only its own, and a close drops only what was on screen.
+  // 参加したコンピューターが接続設定を保存できなかった理由。マシンごとに 1 つ: このマシン（`here`。参加フォーム由来で、
+  // 参加済みの結果に表示され、`hereRecorded` はその参加の再実行が通るかを示す）とリモート（`there`。アドレスと
+  // トークンのフォーム由来で、そのフォームの下とリモートの接続済み結果に表示される）。試行は自分の分だけを置き換え、
+  // ダイアログを閉じると画面に表示されていた分だけを破棄する。
   const [notSaved, setNotSaved] = useState<{
     here?: string;
     there?: string;
@@ -543,12 +567,18 @@ export function AddRuntimeDialog({
   // same tick (a double Enter) sees it before `busy` re-renders. Closing
   // does not cancel the request, so it stays in flight, the dialog stays busy
   // if it is reopened, and its result shows when it settles.
+  // 参加または接続のリクエストが進行中であることを同期的に読むためのもの: 同じティック内の 2 回目の送信
+  // （Enter の二度押し）でも、`busy` の再描画を待たずにこれを見られる。閉じてもリクエストはキャンセルされないので、
+  // 進行中のままで、再度開いてもダイアログは busy のままになり、完了時に結果が表示される。
+  // 【補足】useState の更新は次の描画まで反映されないため、即時判定には useRef を使うのが定石。
   const inFlight = useRef(false);
   const [busy, setBusy] = useState(false);
+  // 【補足】残り時間・経過秒数の表示用の現在時刻。待機中だけ 1 秒ごとに更新する（下の useEffect）。
   const [now, setNow] = useState(() => Date.now());
   const replacementHostId = replacementTarget?.id;
 
   // New runtimes, in roster order: a computer that enrolls is listed last.
+  // 新規ランタイム（ロスターの順序）: 参加したコンピューターは末尾に並ぶ。
   const fresh = useMemo(
     () =>
       watch
@@ -561,6 +591,7 @@ export function AddRuntimeDialog({
         : [],
     [runtimes, watch],
   );
+  // 【補足】「接続済み」と表示するランタイム。置き換えモードでは findReplacementRuntime() で判定する。
   const connected = useMemo(() => {
     if (!watch) return undefined;
     if (replacementHostId) {
@@ -575,25 +606,33 @@ export function AddRuntimeDialog({
     // for. Otherwise the first listed, as before: a computer that enrolls
     // is listed last, so a result on screen stays when another one enrolls
     // meanwhile.
+    // そのリモートだけを待っている場合、他のコンピューターは待っている対象ではない。それ以外は従来どおり
+    // 最初に並んでいるもの: 参加したコンピューターは末尾に並ぶので、その間に別のものが参加しても
+    // 画面上の結果は変わらない。
     return awaitsRemote(watch) && !join
       ? fresh.find((runtime) => isWatchedRemote(watch, runtime))
       : fresh[0];
   }, [replacementHostId, runtimes, watch, join, fresh]);
   // Whose the connected result is: the remote's carries its notice.
+  // 接続済みの結果が誰のものか: リモートのものなら、その通知（notSaved.there）を伴う。
   const connectedRemote =
     watch !== undefined &&
     connected !== undefined &&
     isWatchedRemote(watch, connected);
   // A connected result waits while a request is in flight: it would replace
   // the form that sent it, and its Create-agent button leave the page.
+  // リクエスト進行中は接続済みの結果を表示しない: 表示するとそれを送ったフォームを置き換えてしまい、
+  // その「エージェント作成」ボタンでページを離れてしまうため。
   const showsConnected = connected !== undefined && !busy;
   const waiting = open && watch !== undefined && !showsConnected;
+  // 【補足】待機中だけ 1 秒間隔のタイマーを動かし、クリーンアップ関数で停止する（useEffect の戻り値）。
   useEffect(() => {
     if (!waiting) return;
     const timer = setInterval(() => setNow(Date.now()), 1_000);
     return () => clearInterval(timer);
   }, [waiting]);
 
+  // 【補足】参加トークンとアドレスから表示用コマンドを生成。アドレスが不正なら undefined（表示しない）。
   const commands = useMemo(() => {
     if (!join) return undefined;
     try {
@@ -603,6 +642,8 @@ export function AddRuntimeDialog({
     }
   }, [address, join]);
 
+  // 【補足】「コマンドを生成」ボタンの処理: アドレス検証 → 参加トークン発行 → 待機開始。
+  // known は、置き換えモードでは（オフライン含む）全ランタイム、通常はオンラインのランタイム。
   const generate = async () => {
     setBusy(true);
     setError('command');
@@ -615,6 +656,8 @@ export function AddRuntimeDialog({
           ? new Set(runtimes.map((runtime) => runtime.id))
           : onlineIds(runtimes),
         // A remote connected from the other form that has not shown up yet.
+        // もう一方のフォームから接続したリモートで、まだ現れていないもの（待機対象として引き継ぐ）。
+        // 【補足】`previous!` の `!` は非 null アサーション（awaitsRemote が true なら previous は存在する）。
         ...(awaitsRemote(previous) ? { remote: previous!.remote } : {}),
       }));
     } catch (cause) {
@@ -627,6 +670,11 @@ export function AddRuntimeDialog({
     }
   };
 
+  // 【補足】「アドレスとトークン」フォームの送信処理:
+  //   1. 二重送信を inFlight で防ぎ、ブラウザ標準のフォーム送信（ページ遷移）を preventDefault で止める。
+  //   2. FormData で非制御（uncontrolled）入力欄の値を読み取り、onConnectExisting を呼ぶ。
+  //   3. 成功したら、そのリモートの出現を待つ watch を設定する（同じワークスペースのランタイムが既にオンラインなら mayBeOnline）。
+  //   4. 保存失敗（saveError）があれば notSaved.there に記録する。
   const submitExisting = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!onConnectExisting || inFlight.current) return;
@@ -636,6 +684,8 @@ export function AddRuntimeDialog({
     setNotSaved((current) => ({ ...current, there: undefined }));
     // The coordinator keeps one enrollment token, and a remote connect
     // issues its own: a join command created before may no longer work.
+    // コーディネーターは参加用トークンを 1 つしか保持せず、リモート接続は独自のトークンを発行する:
+    // そのため、以前に作った参加コマンドはもう使えないかもしれない（だから破棄する）。
     setJoin(undefined);
     const known = onlineIds(runtimes);
     try {
@@ -674,11 +724,16 @@ export function AddRuntimeDialog({
     }
   };
 
+  // 【補足】「コーディネーターに参加」フォームの送信処理:
+  //   1. 前回の通知をクリアし、リンクと HTTP 許可をクライアント側で事前検証する。
+  //   2. onJoinCoordinator を呼び、成功したら joined を設定してトークン入力欄を空にする。
+  //   3. 失敗時は、トークン拒否ならトークンを破棄、デーモンに届いた失敗ならそのリンク用にトークンを保持する。
   const submitJoin = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!onJoinCoordinator || inFlight.current) return;
     // A new join replaces the previous one's notice, even one stopped by
     // validation.
+    // 新しい参加は、前回の参加の通知を置き換える（検証で止まった場合でも）。
     setNotSaved((current) => ({
       ...current,
       here: undefined,
@@ -690,6 +745,7 @@ export function AddRuntimeDialog({
     }
     // The daemon would refuse it before using the token: say so here, where
     // the token can stay.
+    // デーモンはトークンを使う前にこれを拒否するはず: トークンを入力欄に残したまま、ここで伝える。
     if (!joinAllowHttp && refusesPlainHttp(joinTarget.serverUrl)) {
       setError('join', t('collab.runtime.joinNeedsHttp'));
       return;
@@ -720,6 +776,11 @@ export function AddRuntimeDialog({
       // link it was sent with; only one the coordinator refused is dropped.
       // A failure that never reached the daemon sent nothing: the token is
       // the user's own, unbound, and survives any link edit.
+      // 同じトークンを再送すると、失敗した参加の続き（応答が失われた、または最初のハートビートが失敗した）を
+      // 引き継げるので、送信先のリンク用にトークンを保持する。コーディネーターが拒否したものだけを破棄する。
+      // デーモンに届かなかった失敗は何も送っていない: そのトークンはユーザー自身のもので、どのリンクにも
+      // 紐づいておらず、リンクを編集しても残る。
+      // 【補足】TimeoutError / TypeError（fetch のネットワークエラー）はタイムアウト用の文言で表示する。
       if (isRefusedJoinToken(cause)) {
         setJoinToken('');
         setKeptTokenLink(undefined);
@@ -730,7 +791,7 @@ export function AddRuntimeDialog({
       setError(
         'join',
         name === 'TimeoutError' || name === 'TypeError'
-          ? // With what the browser said, in case it was something else.
+          ? // With what the browser said, in case it was something else. （別の原因だった場合に備え、ブラウザが返したメッセージも添える）
             t('collab.runtime.joinTimedOut', {
               error: (cause as Error).message,
             })
@@ -745,14 +806,18 @@ export function AddRuntimeDialog({
     }
   };
 
+  // 【補足】参加トークンの残り有効時間（分、切り上げ）。
   const minutesLeft = join
     ? Math.max(0, Math.ceil((join.expiresAt - now) / 60_000))
     : 0;
   // An expired link is no use to copy; offer a new one instead.
+  // 期限切れのリンクはコピーしても無意味なので、代わりに新しいものを発行できるようにする。
   const live = join && minutesLeft > 0 ? join : undefined;
   // `here` belongs to the joined result, `there` to its form and to the
   // remote's connected result: the joined result takes the dialog over
   // first.
+  // `here` は参加済みの結果に、`there` はそのフォームとリモートの接続済み結果に属する:
+  // 参加済みの結果が最優先でダイアログを占有する。
   const shownHere = joined !== undefined ? notSaved.here : undefined;
   const shownThere =
     !joined && (showsConnected ? connectedRemote : method === 'existing')
@@ -762,10 +827,13 @@ export function AddRuntimeDialog({
   // form (a join that failed after a tab switch keeps it for when its form
   // is back). Over a connected result, the join's, said to be the join's:
   // hidden there, it would go with the page once Create agent on… is used.
+  // どのエラーを画面に出すか: 参加済みの結果の上には出さず、別のフォームの下にも出さない（タブ切替後に失敗した
+  // 参加のエラーは、そのフォームに戻ったときのために保持する）。接続済みの結果の上では、参加のエラーを
+  // 「参加のエラー」と明示して出す: そこで隠すと「…でエージェント作成」を使った時点でページごと失われるため。
   const shownErrorOf: 'command' | 'join' | undefined = joined
     ? undefined
     : showsConnected
-      ? // Not one from checking the form: what it points at is not there.
+      ? // Not one from checking the form: what it points at is not there. （フォーム検証由来のエラーは除く: 指し示すフォームが画面に無いため）
         errors.join !== undefined && errors.joinSent
         ? 'join'
         : undefined
@@ -780,13 +848,19 @@ export function AddRuntimeDialog({
         : errors[shownErrorOf];
   // Once a machine has joined, the next opening starts over, so a second
   // one can be added.
+  // 一度マシンが参加したら、次に開いたときは最初からやり直す。これで 2 台目を追加できる。
+  // 【補足】close はダイアログの開閉ハンドラー（next=false で閉じる）。閉じるときに、まだ待つべきもの
+  // （リモート / 参加コマンドのコンピューター）があれば watch を残し、表示済みのエラーと通知だけを破棄する。
   const close = (next: boolean) => {
     // A joined result is shown over a connected one, which then stays for
     // the next opening.
+    // 参加済みの結果は接続済みの結果より優先して表示され、その場合接続済みの結果は次に開くときまで残る。
     if (!next && showsConnected && !joined) {
       // What the wait still waits for: the remote, when this is another
       // computer, and a join command's computer, when this is the remote
       // and the command still works or another computer came meanwhile.
+      // 待機がまだ待っているもの: これが別のコンピューターならリモート、これがリモートで、かつ
+      // コマンドがまだ有効か、その間に別のコンピューターが来ていれば、参加コマンドのコンピューター。
       const remoteLeft = awaitsRemote(watch) && !connectedRemote;
       const commandLeft =
         connectedRemote &&
@@ -821,6 +895,12 @@ export function AddRuntimeDialog({
     onOpenChange(next);
   };
 
+  // 【補足】描画: ヘッダー → 置き換え時の注意 → 結果表示（参加済み / 接続済み）または方法タブとフォーム →
+  // 保存失敗の通知 → エラー → フッターのボタン。
+  // 以下は JSX 内の既存コメントの訳:
+  // - 「One track as wide as the dialog…」: ダイアログと同じ幅のトラック 1 本にする。長いコマンドやトークンは
+  //   ダイアログを画面外まで広げるのではなく、その中で切り詰めなければならない。
+  // - 「The typed token is not echoed…」: 入力されたトークンは、コピー可能な行にエコーしない。
   return (
     <Dialog open={open} onOpenChange={close}>
       {/* One track as wide as the dialog: long commands and tokens must
@@ -992,6 +1072,9 @@ export function AddRuntimeDialog({
               // other, carrying a typed token into a visible field. Both are
               // read-only while a request is in flight, so what it answers is
               // about the fields on screen.
+              // join フォームにも下のフォームと同様に専用の key を付ける: 両者は同じ位置にあるので、
+              // そうしないと React が片方の入力欄をもう一方に再利用し、入力したトークンが見える欄に
+              // 持ち越されてしまう。リクエスト進行中はどちらも読み取り専用なので、応答は画面上の欄の内容に対応する。
               <form
                 key="join-coordinator"
                 id="join-coordinator"
@@ -1014,6 +1097,8 @@ export function AddRuntimeDialog({
                       // A token kept from a failed join belongs to the link
                       // it was sent with; another coordinator must not
                       // receive it.
+                      // 失敗した参加から保持しているトークンは、送信時のリンクに属する。
+                      // 別のコーディネーターに渡ってはならない（リンクが変わったらトークンを消す）。
                       if (
                         keptTokenLink !== undefined &&
                         link !== keptTokenLink
@@ -1040,6 +1125,7 @@ export function AddRuntimeDialog({
                     onChange={(event) => {
                       // A typed token is the user's own, not one kept from
                       // a failed join.
+                      // 入力されたトークンはユーザー自身のもので、失敗した参加から保持したものではない。
                       setKeptTokenLink(undefined);
                       setJoinToken(event.target.value);
                     }}
@@ -1196,6 +1282,7 @@ export function AddRuntimeDialog({
   );
 }
 
+// 【補足】アドレスからホスト名を取り出す。不正なアドレスなら ''（例外を投げない版の coordinatorUrl）。
 function safeHost(address: string): string {
   try {
     return coordinatorUrl(address).hostname;

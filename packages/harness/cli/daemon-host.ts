@@ -7,6 +7,19 @@
 
 /**
  * daemon 宿主的内部接缝。
+ *
+ * 日本語
+ * デーモン（daemon）ホスト用の内部的な接合部（seam）。
+ * 【補足】このファイルの役割: package.json の exports "./daemon-host" の実体。
+ * 製品側のデーモン（常駐プロセス。複数のセッション＝スレッドを管理し、ワーカープロセスを起動して
+ * SDK/Web クライアントと通信する）が、CLI 内部の部品を組み合わせるために必要なものを再公開する。
+ * 主なグループ:
+ *   1. CLI 引数・環境変数・権限モードの正規化（config/、session/permissionMode）
+ *   2. スレッドマネージャー（src/thread-manager/）のセッション ID 引数解析・エラー型・フェーズログ
+ *   3. デーモン向け MCP 管理サービス（DaemonMcpService）と、その結果型
+ *   4. SDK メモリ / スキル進化（skill evolution）の設定解析
+ *   5. 終了処理（gracefulExit 等）や SdkServer、ルートコマンドの雛形生成
+ * 「内部」とあるとおり、一般公開 API ではなくホスト実装向けの境界。
  */
 
 export type { CliArgs } from './src/config/config.js';
@@ -102,7 +115,7 @@ export {
 export type { SdkSkillEvolutionConfig } from './src/sdkSkillEvolution.js';
 export { collectActiveSkillEvolutionContext } from './src/services/skillEvolutionContext.js';
 
-/** Host-injected MCP helpers the product daemon composes. */
+/** Host-injected MCP helpers the product daemon composes. （製品デーモンが組み立てに使う、ホストから注入される MCP 用ヘルパー） */
 export type { LoadedSettings } from './src/config/settings.js';
 export { getSettingsResolveOptions } from './src/config/settings.js';
 export { skipInvalidMcpServerConfigs } from './src/config/settingsCompatibility.js';
@@ -124,6 +137,8 @@ export {
 } from './src/session/buildSessionModelList.js';
 
 /** 插件校验依赖整棵插件管理链，保持按需加载，避免 daemon 空闲期付这份模块图。 */
+// 日本語訳: プラグインの検証はプラグイン管理の依存チェーン全体に依存するため、必要時に読み込む形にして、
+// デーモンのアイドル中にこのモジュールグラフ分の読み込みコスト（メモリ・起動時間）を払わないようにする。
 export async function loadDaemonPluginValidation() {
   return import('@qwen-code/core/plugin-management');
 }
@@ -140,6 +155,12 @@ export { SdkServer, type SdkServerParams } from './src/sdk/sdkServer.js';
 /**
  * 延迟加载整棵命令树：daemon 入口与 session 参数解析共用同一份 root option 事实源，
  * 但只有真正创建 worker argv 模板时才付命令树的加载代价。
+ *
+ * 日本語
+ * コマンドツリー全体を遅延読み込みする: デーモンのエントリーとセッション引数の解析は、ルートオプションの
+ * 「唯一の事実源（single source of truth）」として同じコマンド定義を共有するが、
+ * コマンドツリーの読み込みコストは、ワーカープロセス用の argv テンプレートを実際に作るときにだけ払う。
+ * 【補足】src/commands/index.ts の createCommand() が Commander のルートコマンドを生成する。
  */
 export async function createRootCommandTemplate() {
   const { createCommand } = await import('./src/commands/index.js');
@@ -147,11 +168,14 @@ export async function createRootCommandTemplate() {
 }
 
 // Native tools and hooks used by the product session binding.
+// 製品のセッション結合（binding）で使う、ネイティブのツールとフック。
 export { PresentFilesTool } from './src/session/artifacts/presentFilesTool.js';
 export { PRESENT_FILES_TOOL_NAME } from './src/session/artifacts/artifactProtocol.js';
 export { parseContextWindowControlValue } from './src/session/contextWindow.js';
 export { attachSessionHookEvents } from './src/thread-manager/thread-session/turn/sessionHookEvents.js';
 export type { HistoryItemWithoutId } from './src/ui/types.js';
 
+// 【補足】設定ホームディレクトリ（~/.qwen 相当）の初期化と、--config-dir フラグの事前適用。
+// 他の設定読み込みより先に実行する必要がある（src/startup/runCli.ts でも同様の順序で使われる）。
 export { initializeSessionConfigHome } from './src/startup/sessionConfigHome.js';
 export { applyConfigDirFlagFromArgv } from './src/config/configDirFlag.js';

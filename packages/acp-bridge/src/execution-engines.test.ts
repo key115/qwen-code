@@ -6025,6 +6025,8 @@ describe('workspace change propagation', () => {
     await turn;
   });
 
+  // 【補足】欠けている変更が 1 つだけなら、その遅れた確認応答で隔離が解除（'cleared'）され、同じチャネルで
+  // 次のプロンプトや新規作成ができる（チャネルは作り直されない）ことを検証する。
   it('clears the quarantine when the only missing change is acknowledged late', async () => {
     let answer!: (value: Record<string, unknown>) => void;
     const running = deferred<void>();
@@ -6085,6 +6087,8 @@ describe('workspace change propagation', () => {
     expect(p.managedFactory).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】権限変更の隔離が早期解除されたら、権限フェンスも外れ、既存セッション・解除後に作ったセッションの
+  // どちらでもゴールターンが cancel されないことを検証する。
   it('lifts the permission fence when the quarantine ends early', async () => {
     const side = deferred<Record<string, unknown>>();
     let answer!: (value: Record<string, unknown>) => void;
@@ -6108,6 +6112,7 @@ describe('workspace change propagation', () => {
     const managed = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
     await p.bridge.preheat();
     // Answering a side question, so not settled and kept by the drain.
+    // サイド質問に回答中なので決着しておらず、排出（drain）でも残される。
     const question = p.bridge.generateSessionBtw(managed.sessionId, 'first');
     await expect(
       p.bridge.invokeWorkspaceCommand('qwen/permissions/setRules', denyRule, {
@@ -6117,6 +6122,7 @@ describe('workspace change propagation', () => {
     answer({ v: 1, revision: 1, acknowledged: true });
     await vi.waitFor(() => expect(quarantine.named('cleared')).toHaveLength(1));
     // A session created on the channel afterwards is not fenced either.
+    // その後チャネル上で作られたセッションもフェンスされない。
     const fresh = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
     for (const sessionId of [managed.sessionId, fresh.sessionId]) {
@@ -6131,6 +6137,7 @@ describe('workspace change propagation', () => {
     await question;
   });
 
+  // 【補足】別の原因（作成の決着遅延）で始まった隔離は、その後のワークスペース変更の確認応答では解除されないことを検証する。
   it('never ends a quarantine that began for another cause', async () => {
     vi.useFakeTimers();
     const abandoned = deferred<NewSessionResponse>();
@@ -6170,6 +6177,7 @@ describe('workspace change propagation', () => {
     await vi.advanceTimersByTimeAsync(0);
     await abandonCreationPastGrace(p.bridge, 30);
     // The late creation settles, so only the episode still holds the channel.
+    // 遅れていた作成は決着するので、チャネルを隔離に留めているのは隔離エピソード（一度始まった隔離）だけになる。
     abandoned.resolve({ sessionId: 'managed-late', ...receipt('managed') });
     await flushWithoutTime();
 
@@ -6193,6 +6201,9 @@ describe('workspace change propagation', () => {
     await turn;
   });
 
+  // 【補足】後始末失敗と権限変更の未確認応答の両方で隔離されている場合、権限変更が遅れて確認応答されれば
+  // 権限フェンスは外れる（バックグラウンド報告が受け付けられるようになる）が、後始末失敗という別の原因が残るので
+  // 隔離自体は解除されないことを検証する。
   it('lifts the permission fence when another cause keeps the quarantine', async () => {
     let answer!: (value: Record<string, unknown>) => void;
     const quarantine = recordQuarantineEvents();
@@ -6221,6 +6232,7 @@ describe('workspace change propagation', () => {
     const { sessionId } = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
     await p.bridge.preheat();
     // A running background shell keeps the session from settling.
+    // 実行中のバックグラウンドシェルが、セッションの決着を妨げる。
     await reportActiveWork(p.managed, 1, [
       {
         sessionId,
@@ -6251,6 +6263,9 @@ describe('workspace change propagation', () => {
 
     // The engine applies the rule late: its report may settle, while the
     // failed cleanup still holds the channel.
+    //
+    // 日本語
+    // エンジンが遅れてルールを適用する: その報告は決着してよくなるが、失敗した後始末がまだチャネルを隔離に留める。
     answer({ v: 1, revision: 1, acknowledged: true });
     await settleRealTime();
     await expect(report('notification-2')).resolves.toEqual({
@@ -6265,6 +6280,7 @@ describe('workspace change propagation', () => {
     });
   });
 
+  // 【補足】排出期限に達して終了処理が始まったチャネルは、その後に確認応答が届いても隔離を解除しない（終了を取り消さない）ことを検証する。
   it('never ends the quarantine of a channel that is already terminating', async () => {
     const running = deferred<void>();
     const exiting = deferred<void>();
@@ -6308,6 +6324,7 @@ describe('workspace change propagation', () => {
         ),
       ).rejects.toBeInstanceOf(WorkspaceChangePartiallyAppliedError);
       // The deadline starts termination; the child is slow to exit.
+      // 期限で終了処理が始まるが、子はなかなか終了しない。
       await vi.waitFor(() =>
         expect(quarantine.named('deadline')).toHaveLength(1),
       );
@@ -6321,6 +6338,9 @@ describe('workspace change propagation', () => {
     }
   });
 
+  // 【補足】ワークスペース再読み込み（workspaceReload）が legacy でタイムアウトし、legacy が作り直された場合、
+  // 変更は新しい legacy（ワークスペース制御の後継で、起動時にディスクから最新設定を読む）には送らず、
+  // managed にだけ 'settings' 変更として送ること、managed が確認応答したので結果は元の BridgeTimeoutError のままであることを検証する。
   it('never sends the change to a Legacy channel that replaced workspace control', async () => {
     const hung = deferred<void>();
     const exiting = deferred<void>();
@@ -6355,6 +6375,7 @@ describe('workspace change propagation', () => {
         )
         .catch((error: unknown) => error);
       // The timed-out Legacy child is exiting; a replacement starts meanwhile.
+      // タイムアウトした Legacy の子は終了中で、その間に代わりの子が起動する。
       await vi.waitFor(() =>
         expect(p.bridge.isWorkspaceControlLive?.()).toBe(false),
       );
@@ -6362,6 +6383,7 @@ describe('workspace change propagation', () => {
       exiting.resolve();
 
       // Managed acknowledged, so the Legacy timeout comes back unchanged.
+      // Managed は確認応答したので、Legacy のタイムアウトがそのまま返る（部分適用エラーには変わらない）。
       expect(await reload).toBeInstanceOf(BridgeTimeoutError);
       expect(p.channels.legacy).toHaveLength(2);
       expect(changes(p.channels.legacy[1])).toEqual([]);
@@ -6376,6 +6398,8 @@ describe('workspace change propagation', () => {
     }
   });
 
+  // 【補足】変更の配信中にエンジンの子が終了（クラッシュ）した場合は、未確認応答ではなく「決着済み」と数え
+  // （終了した子に古い設定のセッションは残らないため）、次の作成では新しい子が起動されることを検証する。
   it('counts an engine that exits during delivery as settled', async () => {
     const p: ReturnType<typeof restartable> = restartable(
       {},
@@ -6407,6 +6431,8 @@ describe('workspace change propagation', () => {
     expect(p.channels.managed).toHaveLength(2);
   });
 
+  // 【補足】変更を確認応答しなかったチャネルは、セッションが決着していれば即座に閉じて退役し、
+  // その後の作成では新しい managed の子が起動される（新しい子は最新設定で起動する）ことを検証する。
   it('retires an unacknowledged channel once its sessions settle', async () => {
     const p = restartable(
       {},
@@ -6432,6 +6458,9 @@ describe('workspace change propagation', () => {
     expect(p.channels.managed).toHaveLength(2);
   });
 
+  // 【補足】ワークスペース制御（legacy）が起動していないとき、ワークスペースコマンド自体は SessionNotFoundError になり
+  // legacy を起動しないが、すでにディスク上にある変更として managed へは 'settings' 変更を送ること、
+  // その際セッションの承認モードのガード（captureSessionApprovalModeGuard）が無効化されることを検証する。
   it('sends a change already on disk to other engines when workspace control is not live', async () => {
     const p = paired(
       {},
@@ -6461,6 +6490,8 @@ describe('workspace change propagation', () => {
     expect(p.legacyFactory).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペース停止の進行中は、変更コマンドを WorkspaceDrainingError で拒否し、どのエンジンにも
+  // 変更や cancel を送らない（停止処理と競合させない）ことを検証する。
   it('leaves every engine alone when a workspace stop is in progress', async () => {
     const closing = deferred<void>();
     const p = restartable(

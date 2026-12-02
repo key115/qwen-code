@@ -145,6 +145,17 @@ import {
 import { createAgentTeamHookCoordinator } from './teams/agent-team-hook-coordinator.js';
 import { deriveTeammateIdleSummary } from './teams/agent-team-main-delivery.js';
 
+// 【補足】このファイルの役割: ローカルサブエージェント 1 回分の「ライフサイクル全体」を管理する runAgent()。
+// 主な呼び出し元: agents/subagent-tool.ts（Agent ツールの実行）と agents/local-agent-runner.ts の
+// runLocalAgentInvocation()。runAgent() は次を担う:
+//   1. モデル決定（resolveAgentModel）・worktree 隔離（git worktree を作って作業ディレクトリを分ける）
+//   2. ツールレジストリ／システムプロンプト構築（agent-setup.ts）、フロントマターのフック登録
+//   3. 通常パスなら run-subagent.ts の runSubagent()、fork パスなら core/forkedAgent.ts の runForkedAgent() を実行
+//   4. 進捗（ProgressTracker）・SDK イベント（task_started/progress/notification）の送出
+//   5. サイドチェーン・トランスクリプトとメタデータの保存、タイムアウト、SubagentStop フック
+//   6. 終了理由（AgentTerminateMode）の決定、結果のツール結果（ToolResult）への変換、worktree の後始末
+// ファイル前半はその補助関数（テキスト抽出、worktree 名生成、モデル解決、進捗計算など）。
+
 /**
  * Extract text from the last assistant message that contains text blocks.
  *
@@ -153,6 +164,15 @@ import { deriveTeammateIdleSummary } from './teams/agent-team-main-delivery.js';
  * message in the array is typically a single `tool_use` block. This function
  * walks backward to find the most recent assistant message that has text
  * content — this is the subagent's final answer, not intermediate reasoning.
+ *
+ * 日本語
+ * テキストブロックを含む最後のアシスタントメッセージからテキストを取り出す。
+ *
+ * 注意: agent-loop.ts の `splitAssistantMessage()` は、1 回の API 応答を
+ * コンテンツブロックごとに N 個の AssistantMessage に分割する。そのため配列の最後の
+ * メッセージは通常 `tool_use` ブロック 1 つだけになる。この関数は末尾から遡って、
+ * テキストを持つ最新のアシスタントメッセージを探す。それが途中の推論ではなく
+ * サブエージェントの最終回答である。
  */
 function extractLastAssistantText(messages: Message[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -168,6 +188,9 @@ function extractLastAssistantText(messages: Message[]): string {
   return '';
 }
 
+// 【補足】まだ結果が返っていないツール呼び出し ID の集合を更新する。
+// assistant の tool_use で追加し、user の tool_result で削除する。中断時に「実行中だったツール」を
+// 特定するのに使う【推測】。
 function updateInProgressToolUseIds(
   event: QueryEvent,
   unresolvedIds: Set<string>,
@@ -186,6 +209,7 @@ function updateInProgressToolUseIds(
   }
 }
 
+// 【補足】アシスタントメッセージ中の tool_use ブロックの総数（＝ツール呼び出し回数）を数える。
 function countToolUseBlocks(messages: Message[]): number {
   let total = 0;
   for (const message of messages) {
@@ -197,6 +221,9 @@ function countToolUseBlocks(messages: Message[]): number {
   return total;
 }
 
+// 【補足】ツール実行器の完了ステータスを、UI のアクティビティ表示用ステータスに変換する。
+// 戻り値型 Exclude<X, 'running'> は X から 'running' を除いたユニオン型。
+// default 節の `never` 代入は網羅性チェック: 列挙値が増えて case 漏れがあればコンパイルエラーになる。
 function mapCompletedToolCallStatus(
   status:
     | CoreToolCallStatus.Success
@@ -217,6 +244,8 @@ function mapCompletedToolCallStatus(
   }
 }
 
+// 【補足】完了したツール呼び出しの表示名と説明文を求める。ツール実体が持つ値を優先し、
+// 無ければツール名と引数から算出したメタデータを使う。
 function getCompletedToolDisplay(
   toolCall: {
     status:
@@ -247,8 +276,12 @@ function getCompletedToolDisplay(
   };
 }
 
+// 【補足】runAgent() の引数。主に subagent-tool.ts の AgentInvocation と local-agent-runner.ts が組み立てる。
+// 重要なもの: definition（エージェント定義）、context（親の AgentLoopContext）、agentArgs（プロンプト等の入力）、
+// tracker（進捗表示）、signal（中断）、taskId/agentId（タスク登録・トランスクリプトのキー）、
+// isForkPath（fork 実行か）、cwdOverride/isolationOverride（作業ディレクトリ／worktree 隔離の上書き）。
 export interface RunAgentParams {
-  /** Internal completion observer, scoped to the directly launching call. */
+  /** Internal completion observer, scoped to the directly launching call. （直接起動した呼び出しに限定された、内部用の完了オブザーバー。） */
   onExtensionResult?: (
     record: Readonly<Partial<ExtensionExecutionRawRecord>>,
   ) => void;
@@ -268,9 +301,9 @@ export interface RunAgentParams {
   isolationOverride?: string;
   modelOverride?: string;
   querySelection?: RunSubagentParams['querySelection'];
-  /** Effective model of the parent request that initiated this invocation. */
+  /** Effective model of the parent request that initiated this invocation. （この呼び出しを開始した親リクエストの実効モデル。） */
   parentModel?: string;
-  /** 已解析的模型，用于保证任务登记与实际执行一致。 */
+  /** 已解析的模型，用于保证任务登记与实际执行一致。 （解決済みのモデル。タスク登録時と実際の実行時でモデルを一致させるために使う。） */
   resolvedModel?: string;
   isForkPath: boolean;
   parentToolUseId?: string;
@@ -283,14 +316,19 @@ export interface RunAgentParams {
    * publishes it before an asynchronous launch returns so consumers observe
    * registration before the launch result; direct runAgent callers keep the
    * existing behavior by default.
+   *
+   * 日本語
+   * runAgent 自身が task_started を送出するかどうか。AgentInvocation は非同期起動の結果を
+   * 返す前にそれを送出するので、利用側は起動結果より先に登録を観測できる。
+   * runAgent を直接呼ぶ側は、既定で従来どおりの挙動になる。
    */
   emitSdkTaskStarted?: boolean;
   emitSdkTaskNotification?: boolean;
-  /** Prior runtime history and durable sidechain leaf for a continued agent. */
+  /** Prior runtime history and durable sidechain leaf for a continued agent. （継続実行するエージェントの、過去のランタイム履歴と永続化済みサイドチェーンの末端。） */
   resumeState?: AgentResumeState;
-  /** Inject the one-time team_context attachment for a teammate's first turn. */
+  /** Inject the one-time team_context attachment for a teammate's first turn. （チームメイトの最初のターンに一度だけ team_context 添付を注入する。） */
   includeTeammateContext?: boolean;
-  /** Keep the persisted task active when a teammate finishes one model turn. */
+  /** Keep the persisted task active when a teammate finishes one model turn. （チームメイトがモデルの 1 ターンを終えても、永続化したタスクをアクティブのまま保つ。） */
   preserveTaskOnTeammateIdle?: boolean;
   additionalTools?: AnyDeclarativeTool[];
   toolConstraints?: AgentToolConstraints;
@@ -298,36 +336,50 @@ export interface RunAgentParams {
    * Whether the subagent's isolated Scheduler should subscribe to global MCP
    * progress. High fan-out workflow agents do not surface per-MCP progress and
    * pass false to avoid transient listener bursts on coreEvents.
+   *
+   * 日本語
+   * サブエージェントの隔離された Scheduler が、グローバルな MCP 進捗を購読するかどうか。
+   * 大量に並列起動（high fan-out）されるワークフローエージェントは MCP ごとの進捗を表示しないため、
+   * coreEvents に一時的にリスナーが大量登録されるのを避ける目的で false を渡す。
    */
   subscribeMcpProgress?: boolean;
   /**
    * Parent agent's requestSetId, passed from ToolUseContext.
    * Used for subagent request grouping without AsyncLocalStorage.
+   *
+   * 日本語
+   * 親エージェントの requestSetId。ToolUseContext から渡される。
+   * AsyncLocalStorage を使わずにサブエージェントのリクエストをグループ化するために使う。
    */
   parentRequestSetId?: string;
-  /** Opaque SDK context inherited from the parent query. */
+  /** Opaque SDK context inherited from the parent query. （親クエリから引き継ぐ、中身を解釈しない SDK コンテキスト。） */
   customContext?: Readonly<Record<string, string>>;
-  /** Read-only owner correlation captured by the invocation boundary. */
+  /** Read-only owner correlation captured by the invocation boundary. （呼び出し境界で取得した、読み取り専用の所有者（オーナー）対応付け情報。） */
   ownerAgentId?: string;
-  /** Whether the invocation was launched asynchronously. */
+  /** Whether the invocation was launched asynchronously. （呼び出しが非同期（バックグラウンド）で起動されたかどうか。） */
   runInBackground?: boolean;
   /**
    * Parent agent's BusinessInfo (read-only), passed from ToolUseContext.
    * Used for subagent lifecycle inheritance without AsyncLocalStorage.
+   *
+   * 日本語
+   * 親エージェントの BusinessInfo（読み取り専用）。ToolUseContext から渡される。
+   * AsyncLocalStorage を使わずにサブエージェントのライフサイクル情報を引き継ぐために使う。
    */
   parentBusinessInfo?: Readonly<BusinessInfo>;
-  /** Internal owner metadata for nested tool executions. */
+  /** Internal owner metadata for nested tool executions. （入れ子のツール実行のための内部オーナー情報。） */
   internalExecutionOwner?: InternalExecutionOwner;
 }
 
+// 【補足】中断・終了したサブエージェントを続きから再開（resume）するための状態。
 export interface AgentResumeState {
-  /** Runtime messages that must be supplied before the next agent prompt. */
+  /** Runtime messages that must be supplied before the next agent prompt. （次のエージェントへのプロンプトより前に渡す必要があるランタイムメッセージ。） */
   messages: Message[];
-  /** Durable sidechain leaf that the next transcript record must extend. */
+  /** Durable sidechain leaf that the next transcript record must extend. （次のトランスクリプト記録が続きとして伸ばすべき、永続化済みサイドチェーンの末端。） */
   transcriptLeafUuid?: string;
 }
 
-/** Derives resume state from a restored subagent transcript, if there is one. */
+/** Derives resume state from a restored subagent transcript, if there is one. （復元したサブエージェントのトランスクリプトがあれば、そこから再開状態を作る。） */
 export function toAgentResumeState(
   transcript: LoadedSubagentTranscript | null | undefined,
 ): AgentResumeState | undefined {
@@ -339,6 +391,8 @@ export function toAgentResumeState(
     : undefined;
 }
 
+// 【補足】runAgent() の戻り値。finalResult は最終回答テキスト、terminateReason は終了理由、
+// toolResult は親エージェントの LLM に返すツール結果そのもの。
 export interface RunAgentResult {
   taskId: string;
   agentId: string;
@@ -357,6 +411,10 @@ export interface RunAgentResult {
   toolResult: ToolResult;
 }
 
+// 【補足】クエリループの終了理由（Terminal.reason）を AgentTerminateMode に写像する。
+// - abort / repeated_tool_call_denied: タイムアウト用シグナルだけが中断されていれば TIMEOUT、それ以外は ABORTED
+// - error → ERROR、max_turns → MAX_TURNS、正常終了（end_turn）や未定義 → undefined（＝特別な終了理由なし）
+// default の checkExhaustive() は未知の値に対する網羅性チェック。
 function mapTerminalReasonToAgentTerminateMode(
   terminalReason: Terminal['reason'] | undefined,
   signal: AbortSignal,
@@ -380,6 +438,8 @@ function mapTerminalReasonToAgentTerminateMode(
   }
 }
 
+// 【補足】表示用の短い要約。呼び出し名 → 説明 → 定義名の順で、空でない最初のものを使う。
+// `||` は空文字も偽とみなすため、空文字のときに次の候補へ進む（`??` との違いに注意）。
 function getInvocationSummary(
   invocationName: string | undefined,
   description: string,
@@ -388,6 +448,8 @@ function getInvocationSummary(
   return invocationName?.trim() || description.trim() || definition.name;
 }
 
+// 【補足】隔離方式を決める。呼び出し時の上書き 'worktree' / 'default' があれば優先し、
+// 無ければエージェント定義の isolation を使う。
 function resolveIsolation(
   definition: LocalAgentDefinition,
   isolationOverride?: string,
@@ -401,6 +463,9 @@ function resolveIsolation(
   return definition.isolation;
 }
 
+// 【補足】エージェント用 git worktree の名前（slug）を作る。形式は `agent-<種別>-<8桁の16進>`。
+// 全体が MAX_WORKTREE_SLUG_LENGTH に収まるよう種別部分を切り詰める。
+// 例: ('Explore', 'a1b2c3d4e5f6...') → 'agent-Explore-<agentId末尾の16進8桁>'
 export function buildAgentWorktreeSlug(
   agentType: string,
   agentId: string,
@@ -418,6 +483,8 @@ export function buildAgentWorktreeSlug(
   return `${prefix}${name}-${suffix}`;
 }
 
+// 【補足】ファイル名・ブランチ名として安全な文字（英数字 . _ -）以外を '-' に置換し、連続する '-' を畳み、
+// 先頭・末尾の記号を除く。'.' や '..'（パス・トラバーサルの危険）や空になった場合は 'agent' を使う。
 function sanitizeWorktreeSlugPart(value: string): string {
   const slug = value
     .trim()
@@ -427,12 +494,22 @@ function sanitizeWorktreeSlugPart(value: string): string {
   return slug && slug !== '.' && slug !== '..' ? slug : 'agent';
 }
 
+// 【補足】agentId 末尾に 8 桁以上の 16 進があればその末尾 8 桁、無ければ agentId の SHA-256 先頭 8 桁を使う。
 function agentWorktreeSuffix(agentId: string): string {
   const hexSuffix = agentId.match(/[0-9a-f]{8,}$/i)?.[0];
   if (hexSuffix) return hexSuffix.slice(-8).toLowerCase();
   return createHash('sha256').update(agentId).digest('hex').slice(0, 8);
 }
 
+// 【補足】サブエージェントが使うモデルを決める。優先順位:
+//   1. definition.pinToParentModel（fork など）→ 親のモデル
+//   2. 環境変数 ENV_SUBAGENT_MODEL（'inherit' 以外）
+//   3. 呼び出し時の modelOverride（'inherit' なら親のモデル）
+//   4. エージェント定義の modelConfig.model（未指定または 'inherit' なら親のモデル）
+// 「親のモデル」は parentModel → 直近リクエストのスナップショット → アクティブモデル → 設定モデル →
+// 有効な既定モデル → 'auto' の順で、最初に見つかったものを使う。
+// 表示名などは resolveConfiguredAgentModel() で正式なキーに変換し、見つからなければ指定値をそのまま使う。
+// 呼び出し元: agents/subagent-tool.ts、agents/local-agent-runner.ts、および本ファイルの runAgent()。
 export async function resolveAgentModel(
   context: AgentLoopContext,
   definition: LocalAgentDefinition,
@@ -460,6 +537,8 @@ export async function resolveAgentModel(
 
   // A fork is the same agent with inherited context, so it also inherits the
   // parent model. Ignore invocation, definition, and subagent-env overrides.
+  // fork は文脈を引き継いだ同じエージェントなので、親のモデルも引き継ぐ。
+  // 呼び出し時・定義・サブエージェント用環境変数による上書きはすべて無視する。
   if (definition.pinToParentModel) {
     return resolveParentModel();
   }
@@ -486,12 +565,15 @@ export async function resolveAgentModel(
 
   // Resolve display names before execution. Unknown keys still reach provider
   // validation; an explicit model must never silently inherit the parent model.
+  // 実行前に表示名を解決する。未知のキーはそのままプロバイダー側の検証に回す。
+  // 明示されたモデルが、黙って親のモデルに置き換わることがあってはならない。
   return (
     (await resolveConfiguredAgentModel(manager, definitionModel))?.key ??
     definitionModel
   );
 }
 
+// 【補足】SDK の task_progress イベントに載せる進捗の集計状態。
 interface TaskProgressState {
   lastToolName?: string;
   lastToolDescription?: string;
@@ -500,6 +582,8 @@ interface TaskProgressState {
   startedAt: number;
 }
 
+// 【補足】ツール名と入力引数から、そのツール呼び出しの説明文（例: 読んでいるファイル名など）を作る。
+// 入力が不正で build() が例外を投げても進捗表示を壊さないよう、catch して undefined を返す。
 function getToolActivityDescription(
   toolRegistry: AgentLoopContext['toolRegistry'],
   toolName: string | undefined,

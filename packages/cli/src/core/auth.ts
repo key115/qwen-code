@@ -80,7 +80,7 @@ export async function performInitialAuth(
     logAuth(config, authEvent);
   } catch (e) {
     // 【補足】サブスクリプションのセッション期限切れはエラー表示せず null を返す
-    // （再サインインは UI 側の通常フローに任せる）。
+    // （再サインインは UI 側の通常フローに任せる【推測】）。
     if (
       authType === AuthType.QWEN_SUBSCRIPTION &&
       isSubscriptionSessionExpired(e)

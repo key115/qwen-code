@@ -22,8 +22,8 @@ import { initializeI18n, resolveLanguageSetting } from '../i18n/index.js';
 // 【補足】このファイルの役割: React（Ink）UI を描画する前に行う起動時初期化のまとめ役。
 // i18n の初期化 → 初回認証（./auth.ts の performInitialAuth）→ テーマ検証（./theme.ts）→
 // IDE 接続（connectIdeForStartup）の順に実行し、その結果を InitializationResult として返す。
-// 主な呼び出し元: packages/cli/src/llm.tsx の initializeApp() 呼び出し、
-// packages/cli/src/startup/startup-prefetch.ts（IDE 接続を描画後に遅延実行する経路）。
+// 主な呼び出し元: packages/cli/src/llm.tsx（initializeApp() を呼ぶ）、
+// packages/cli/src/startup/startup-prefetch.ts（connectIdeForStartup() だけを描画後に遅延実行する経路）。
 
 // 【補足】initializeApp() の結果。UI 側はこれを見て認証ダイアログやエラー表示を決める。
 // - authError: 初回認証のエラーメッセージ（成功・未実施なら null）

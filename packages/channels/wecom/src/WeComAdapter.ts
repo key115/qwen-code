@@ -1,3 +1,17 @@
+// 【補足】このファイルの役割: 従来（Legacy）経路の WeCom チャネル WeComChannel（channelType 'wecom'）。
+// WeCom の「インテリジェントボット（智能机器人）」用公式 SDK（@wecom/aibot-node-sdk）の WebSocket で
+// メッセージを受信し、ChannelBase（packages/channels/base/src/ChannelBase.ts）を通してエージェントに渡し、
+// 応答を markdown（必要なら画像）で返信する。
+// 主な構成:
+// - 接続管理: openClient()（認証待ち・タイムアウト）、サーバーの kick や無通信時の再接続
+//   （reconnectAfterKick() の指数バックオフ、活動監視 watchdog、SDK 再接続のフォールバック）
+// - 受信: onMessage() で重複排除・preflight（許可判定）・添付ファイルのダウンロード → processInbound()
+// - 添付: 一時ディレクトリへの保存と、プロンプト終了時の後片付け（メッセージ/セッション単位の対応表）
+// - 送信: sendAttributedMessage() で markdown を分割送信し、[IMAGE: path] マーカーの画像をアップロード送信
+// - セキュリティ: 受信メディア URL の SSRF 対策（私的 IP の拒否、DNS 解決結果の固定）、送信画像のパス制限、
+//   エラーログ中の秘密情報のマスク
+// 生成元: index.ts の plugin.createChannel()（packages/cli/src/commands/channel/runtime.ts から呼ばれる）。
+// マネージド経路版は managed-wecom-adapter.ts。
 import { constants, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { open, writeFile } from 'node:fs/promises';
 import { request as httpsRequest } from 'node:https';
@@ -23,6 +37,7 @@ import type {
   Envelope,
 } from '@qwen-code/channel-base';
 
+// 【補足】WeCom が扱うメディア種別のユニオン型（文字列リテラルの列挙。Java の enum に近い用途）。
 type WeComMediaType = 'image' | 'file' | 'voice' | 'video';
 
 interface WeComConfig {
@@ -38,6 +53,9 @@ interface WeComClientOptions {
   logger?: WeComLogger;
 }
 
+// 【補足】SDK の WSClient のうち、このファイルが使う部分だけを抜き出した最小インターフェース。
+// 実際の SDK 型に直接依存せず、テストで差し替えやすくするためのもの【推測】。
+// `off?(...)` はメソッド自体が省略可能であることを表す（呼ぶときは `client.off?.(...)`）。
 interface WeComClient {
   connect(): unknown;
   disconnect(): void;
@@ -62,10 +80,13 @@ interface WeComLogger {
   error(message: string, ...args: unknown[]): void;
 }
 
+// 【補足】SDK の WSClient クラスを、上の WeComClient を返すコンストラクタ型として扱うための二段キャスト
+// （`as unknown as T` は互換性の無い型同士を強制的に変換する TypeScript の常套句）。
 const ClientCtor = WSClient as unknown as new (
   options: WeComClientOptions,
 ) => WeComClient;
 
+// 【補足】購読する SDK のメッセージイベント名。`as const` で読み取り専用のタプル（リテラル型の配列）にする。
 const MESSAGE_EVENTS = [
   'message.text',
   'message.image',
@@ -75,6 +96,7 @@ const MESSAGE_EVENTS = [
   'message.video',
 ] as const;
 
+// 【補足】エラーをログ出力するときに '[REDACTED]' に置き換えるキー名（formatSdkError() で使用）。
 const SENSITIVE_ERROR_FIELDS = new Set([
   'secret',
   'aeskey',
@@ -82,6 +104,15 @@ const SENSITIVE_ERROR_FIELDS = new Set([
   'password',
   'authorization',
 ]);
+// 【補足】各種定数:
+// - DEDUP_TTL_MS: 同じ msgid を重複とみなす期間（5 分）
+// - MAX_MEDIA_BYTES: 送受信するメディアの上限（20 MiB）
+// - MARKDOWN_*: markdown 1 メッセージの分割目標（3800 バイト）と絶対上限（20,000 バイト）
+// - AUTHENTICATION_TIMEOUT_MS: 接続後の認証完了を待つ上限（30 秒）
+// - KICK_RECONNECT_*: kick 後の再接続。1 サイクル最大 3 回（1 秒から倍々で待機）、失敗したら 5 分後に
+//   次のサイクル、3 サイクル失敗したら 15 分後。再接続成功から 60 秒安定したら試行回数をリセット
+// - DISCONNECT_RECONNECT_FALLBACK_MS: SDK 自身の再接続が 30 秒以内に回復しなければアダプター側で再接続
+// - ACTIVITY_*: 60 秒ごとに監視し、5 分間 SDK からの活動が無ければ接続が死んでいるとみなして再接続
 const DEDUP_TTL_MS = 5 * 60 * 1000;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const MARKDOWN_CHUNK_BYTES = 3800;
@@ -97,6 +128,14 @@ const DISCONNECT_RECONNECT_FALLBACK_MS = 30_000;
 const ACTIVITY_WATCHDOG_INTERVAL_MS = 60_000;
 const ACTIVITY_STALE_MS = 5 * 60_000;
 
+// 【補足】従来経路の WeCom チャネル本体。主なフィールド:
+// - client / connectingClient / connecting / authentication: 接続済み・接続中のクライアントと、その待機中の Promise
+// - seenMessages / inFlightMessages: 重複排除（処理済み msgid → 時刻、処理中の msgid）
+// - attachment*: 添付ファイル用一時ディレクトリの対応表（メッセージ・セッション・ルート別）。
+//   プロンプトの終了やバッファ破棄のタイミングで確実に削除するために複数の索引を持つ
+// - disconnectGeneration: disconnect() のたびに増える世代番号。古い接続由来の非同期処理を無効化する
+// - kickReconnect* / reconnectingAfterKick / pendingKickReconnect: kick 後の再接続の状態
+// - dedupTimer / activityWatchdog / disconnectReconnectFallback: 定期処理・監視用のタイマー
 export class WeComChannel extends ChannelBase {
   private readonly wecom: WeComConfig;
   private client?: WeComClient;
@@ -142,6 +181,8 @@ export class WeComChannel extends ChannelBase {
     this.wecom = parseWeComConfig(name, config);
   }
 
+  // 【補足】接続（冪等）。接続済みなら何もせず、接続中ならその Promise を共有する。
+  // 実処理は openClient()。ChannelBase の起動処理や reconnectAfterKick() から呼ばれる。
   async connect(): Promise<void> {
     if (this.client) return;
     if (this.connecting) return this.connecting;
@@ -155,6 +196,14 @@ export class WeComChannel extends ChannelBase {
     }
   }
 
+  // 【補足】SDK クライアントを生成して接続・認証まで行う。手順:
+  //   1. WSClient を生成し、メッセージ/エラー/切断/kick のハンドラーを登録
+  //      （各ハンドラーは生成時の世代 connectionGeneration と比較し、古い接続のイベントを無視する）
+  //   2. waitForAuthentication() で 'authenticated' イベントを待ちつつ client.connect() を呼ぶ
+  //   3. 認証完了なら this.client に設定し、活動監視を開始。途中で別の接続に置き換えられていたら失敗
+  //   4. 失敗時はハンドラーを外してクライアントを切断し、例外を再送出
+  //   5. 重複排除の掃除タイマー（60 秒ごと）を初回のみ開始
+  // 認証前に届いたメッセージは捨てる（認証済みのボットとして受け付けたものだけを処理するため）。
   private async openClient(): Promise<void> {
     const options: WeComClientOptions = {
       botId: this.wecom.botId,
@@ -231,6 +280,9 @@ export class WeComChannel extends ChannelBase {
     const authentication = waitForAuthentication(client);
     this.authentication = authentication;
     try {
+      // 【補足】下の await より先に reject された場合の「未処理の Promise 拒否」警告を防ぐための空 catch。
+      // 実際のエラーは Promise.all 側で受け取る。
+      // SDK の connect() は Promise を返す版と返さない版があり得るので isPromiseLike() で分岐する。
       authentication.promise.catch(() => {});
       const connected = client.connect();
       const connectedPromise = isPromiseLike(connected)
@@ -256,6 +308,7 @@ export class WeComChannel extends ChannelBase {
         this.detachClientHandlers(client, handlers);
       } catch {
         // cleanup must not mask the original connection error
+        // 後片付けの失敗で元の接続エラーを覆い隠してはならない
       }
       if (this.connectingClient === client) this.connectingClient = undefined;
       if (this.authentication === authentication)
@@ -264,6 +317,7 @@ export class WeComChannel extends ChannelBase {
         client.disconnect();
       } catch {
         // cleanup must not mask the original connection error
+        // 後片付けの失敗で元の接続エラーを覆い隠してはならない
       }
       throw err;
     }
@@ -274,6 +328,9 @@ export class WeComChannel extends ChannelBase {
     process.stderr.write(`[WeCom:${this.name}] Connected via smart bot.\n`);
   }
 
+  // 【補足】完全な切断。世代を進めて進行中の再接続・ダウンロードを無効化し、全タイマーを止め、
+  // 重複排除の記録と添付の一時ディレクトリを消してからクライアントを切断する。
+  // kick 後の再接続で使う disconnectClientOnly() は、クライアントだけを切る点が異なる。
   disconnect(): void {
     this.disconnectGeneration += 1;
     this.kickReconnectAttempts = 0;
@@ -300,10 +357,13 @@ export class WeComChannel extends ChannelBase {
     process.stderr.write(`[WeCom:${this.name}] Disconnected.\n`);
   }
 
+  // 【補足】能動送信（スケジュールタスク等のボット起点の送信）に対応する。
   override supportsProactiveSend(): boolean {
     return true;
   }
 
+  // 【補足】ChannelBase から呼ばれる送信口。sendThreadMessage() は送信元ラベル（sourceLabel）付きの
+  // 送信用で、WeCom にはスレッドが無いので threadId は無視する。どちらも sendAttributedMessage() に委譲。
   async sendMessage(chatId: string, text: string): Promise<void> {
     await this.sendAttributedMessage(chatId, text);
   }
@@ -317,6 +377,12 @@ export class WeComChannel extends ChannelBase {
     await this.sendAttributedMessage(chatId, text, sourceLabel);
   }
 
+  // 【補足】実際の送信処理。手順:
+  //   1. 本文から [IMAGE: パス] マーカーを取り除き、画像のリストを得る（コードブロック内は対象外）
+  //   2. 送信元ラベルがあれば markdown エスケープして先頭行に付ける
+  //   3. markdown を UTF-8 バイト数で分割し、順に sendMessage で送る
+  //   4. 画像はファイルを読み（許可ディレクトリ内に限る）、uploadMedia → sendMediaMessage で送る。
+  //      画像の失敗は個別にログへ記録し、テキストの送信結果には影響させない
   private async sendAttributedMessage(
     chatId: string,
     text: string,
@@ -392,6 +458,16 @@ export class WeComChannel extends ChannelBase {
     }
   }
 
+  // 【補足】受信メッセージ 1 件の処理。手順:
+  //   1. SDK のペイロードから body を取り出し、msgid・送信者・チャット種別・chatId を読む
+  //      （1 対 1 チャットでは chatid が無いことがあるので送信者 ID で代用）
+  //   2. msgid で重複排除（処理中・処理済みなら捨てる）
+  //   3. テキスト・引用（quote）から Envelope（ChannelBase に渡す受信メッセージの共通形式）を組み立てる
+  //   4. preflightInbound()（許可判定など）を通ったら、processPreflightedInbound() のコールバック内で
+  //      添付をダウンロードして Envelope に付け、processInbound() でエージェントへ渡す
+  //   5. 処理開始前に失敗したら重複排除の記録を消して再受信を許す。finally で処理中フラグと
+  //      （バッファに保留されていなければ）添付の一時ディレクトリを片付ける
+  // connectionGeneration は受信時の接続世代で、ダウンロード中に切断されたら処理をやめるために使う。
   private async onMessage(
     payload: unknown,
     connectionGeneration: number,
@@ -454,6 +530,8 @@ export class WeComChannel extends ChannelBase {
       isGroup,
       // WeCom only delivers group callbacks when the intelligent robot is
       // mentioned, so each delivered group message is already mention-scoped.
+      // WeCom はインテリジェントボットがメンションされたときにしかグループのコールバックを届けないので、
+      // 届いたグループメッセージはすべて既にメンション済みとみなせる。
       isMentioned: true,
       isReplyToBot:
         getString(getRecord(quote, 'from'), 'userid') === this.wecom.botId,
@@ -528,6 +606,11 @@ export class WeComChannel extends ChannelBase {
     }
   }
 
+  // 【補足】受信メッセージ（引用含む）に含まれるメディアをダウンロードして Attachment の配列に追加する。
+  // 画像は Base64 にしてメモリ上で渡し、それ以外（ファイル・音声・動画）は OS の一時ディレクトリ
+  // （tmpdir()/channel-files/<UUID>/）に 0o600 で保存してパスを渡す。保存先は rememberAttachmentDir() で
+  // 記録し、後でプロンプト終了時に削除する。各段階で接続世代を確認し、切断後は処理をやめる。
+  // 1 件のダウンロード失敗はログに残して読み飛ばす。
   private async downloadAttachments(
     body: Record<string, unknown>,
     attachments: Attachment[] = [],
@@ -598,6 +681,13 @@ export class WeComChannel extends ChannelBase {
     return attachments;
   }
 
+  // 【補足】以下 4 つは ChannelBase のプロンプトのライフサイクルフックのオーバーライドで、
+  // 添付ファイルの一時ディレクトリの寿命を管理するために使う:
+  // - onPromptBuffered: メッセージが実行中ターンの後ろに保留された → ディレクトリを消さずセッションに紐付ける
+  // - onPromptStart: ターン開始 → メッセージのディレクトリをセッションに紐付ける
+  // - onPromptBufferDrained: 保留中の複数メッセージが 1 ターンにまとめられた → 最後の ID に全 ID を対応付ける
+  // - onPromptBufferDropped: 保留中のメッセージが破棄された → そのディレクトリを削除
+  // - onPromptEnd: ターン終了 → 対応するディレクトリを削除（まとめられたものは全メッセージ分）
   protected override onPromptBuffered(
     _chatId: string,
     sessionId: string,
@@ -666,6 +756,8 @@ export class WeComChannel extends ChannelBase {
     this.cleanupAttachmentDirsForMessage(messageId);
   }
 
+  // 【補足】ここから添付ディレクトリの対応表を操作するヘルパー群。
+  // messageId が分かればメッセージ単位、無ければルート（送信者・チャット）単位で記録する。
   private rememberAttachmentDir(
     dir: string,
     messageId?: string,
@@ -816,6 +908,10 @@ export class WeComChannel extends ChannelBase {
     // still hand-duplicate SessionRouter's key shapes there, so a change to
     // those shapes must be applied here too or an attachment lookup silently
     // misses the route that stored it.
+    // この switch は SessionRouter.routingKey と同じ形をなぞっており、添付ディレクトリが、それを所有する
+    // ルートと同じキーで記録されるようにしている。共通テンプレート（singleScopeRoutingKey）を使うのは
+    // `single` だけで、`thread`・`chat_thread`・`user` は SessionRouter のキーの形を手作業で複製している。
+    // そのためそれらの形を変更したらここにも反映しないと、添付の検索が保存したルートを黙って取り逃がす。
     switch (this.config.sessionScope) {
       case 'thread':
         return `${this.name}:${threadId || chatId}`;
@@ -845,6 +941,8 @@ export class WeComChannel extends ChannelBase {
     if (this.clientHandlers === handlers) this.clientHandlers = undefined;
   }
 
+  // 【補足】SDK クライアントだけを切断する（重複排除や添付の状態は残す）。認証待ちがあれば err で中断する。
+  // disconnect() と reconnectAfterKick() から呼ばれる。
   private disconnectClientOnly(err: Error): void {
     const client = this.client ?? this.connectingClient;
     this.authentication?.cancel(err);
@@ -881,6 +979,8 @@ export class WeComChannel extends ChannelBase {
     this.activityWatchdog = undefined;
   }
 
+  // 【補足】活動監視（watchdog）。SDK からのイベント（メッセージ・エラー・切断など）が 5 分間無ければ、
+  // ハートビートが止まったなど接続が黙って死んでいるとみなし、アダプター側で再接続する。
   private startActivityWatchdog(disconnectGeneration: number): void {
     this.clearActivityWatchdog();
     this.activityWatchdog = setInterval(() => {
@@ -901,6 +1001,9 @@ export class WeComChannel extends ChannelBase {
     this.activityWatchdog.unref?.();
   }
 
+  // 【補足】WebSocket 切断時、通常は SDK が自動再接続する。30 秒経っても同じクライアントのまま
+  // 回復していなければ（タイマーが解除されていなければ）、アダプター側の再接続処理に切り替える保険。
+  // 回復後にメッセージを受信するとタイマーは clearDisconnectReconnectFallback() で解除される。
   private scheduleDisconnectReconnectFallback(
     reason: unknown,
     client: WeComClient,
@@ -922,6 +1025,16 @@ export class WeComChannel extends ChannelBase {
     this.disconnectReconnectFallback.unref?.();
   }
 
+  // 【補足】kick（サーバーからの強制切断）・活動監視・SDK 再接続失敗のいずれかを契機とした再接続。
+  // 手順:
+  //   1. 既に再接続中なら pendingKickReconnect を立てて終了（終わった後にもう一度行う）
+  //   2. 現在のクライアントを切断し、進行中の connect() の決着を待つ
+  //   3. 最大 3 回、1 秒・2 秒・4 秒と待って connect() を試す（指数バックオフ）。世代が変わったら中止
+  //   4. 成功したら回数をリセットし、60 秒後に試行サイクル数もリセットする
+  //   5. 全滅したら 5 分後（3 サイクル連続失敗なら 15 分後）に再試行を予約
+  //   6. finally で、待機中に新たな kick が来ていて未接続なら再度開始
+  // 【注意】マネージド経路（managed-wecom-deps.ts）は kick を致命的として再接続しないが、
+  // こちらの従来経路は再接続する。
   private async reconnectAfterKick(
     reason: unknown,
     reconnectReason = 'server kick',
@@ -1061,6 +1174,8 @@ export class WeComChannel extends ChannelBase {
     this.kickReconnectRetry.unref?.();
   }
 
+  // 【補足】reconnectAfterKick() を待たずに開始する入口（イベントハンドラーやタイマーから呼ばれる）。
+  // 想定外の例外で失敗した場合も、15 分後の再試行を予約して接続を諦めないようにする。
   private startKickReconnect(
     reason: unknown,
     reconnectReason = 'server kick',
@@ -1096,6 +1211,9 @@ export class WeComChannel extends ChannelBase {
   }
 }
 
+// 【補足】SDK の 'authenticated' イベントを待つ Promise と、それを外から中断する cancel() を返す。
+// エラーイベント・kick・30 秒タイムアウトのいずれかで reject する。finish() が 1 回だけ決着させ、
+// タイマーと一時リスナーを必ず解除する（settled フラグで二重決着を防ぐ）。
 function waitForAuthentication(client: WeComClient): {
   promise: Promise<void>;
   cancel(err?: Error): void;
@@ -1149,6 +1267,8 @@ function waitForAuthentication(client: WeComClient): {
   };
 }
 
+// 【補足】Promise に時間制限を付けるジェネリック関数（`<T>` は Java のジェネリクスと同様の型パラメーター）。
+// 時間内に決着しなければ message のエラーで reject する。元の Promise 自体は中断されない点に注意。
 function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
@@ -1201,6 +1321,9 @@ function formatDisconnectReason(reason: unknown): string {
   return sanitizeLogText(text, 120);
 }
 
+// 【補足】SDK から来る様々な形のエラー（Error、WeCom API の { errcode, errmsg }、WebSocket の
+// CloseEvent 風 { code, reason, wasClean }、その他のオブジェクト）をログ用の 1 行文字列にする。
+// secret/token 等の秘密情報はマスクする（redactSensitiveErrorText()、SENSITIVE_ERROR_FIELDS）。
 function formatSdkError(err: unknown): string {
   if (err instanceof Error) return err.message;
   const record = asRecord(err);
@@ -1236,11 +1359,13 @@ function formatSdkError(err: unknown): string {
       );
     } catch {
       // Fall through to String below.
+      // 下の String(err) にフォールスルーする（循環参照などで JSON 化できない場合）。
     }
   }
   return String(err);
 }
 
+// 【補足】文字列中の `secret=...` や `"token": "..."` のような「キー: 値」の値部分を '[REDACTED]' に置き換える。
 function redactSensitiveErrorText(text: string): string {
   return text.replace(
     /(["']?(?:secret|aeskey|token|password|authorization)["']?\s*[:=]\s*)(["']?)[^"',\s}]+(\2)/giu,
@@ -1257,6 +1382,8 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
+// 【補足】設定から botId・secret（必須）と wsUrl（任意、wss:// のみ）を読み取って検証する。
+// コンストラクタから呼ばれ、不正なら例外でチャネル生成を失敗させる。
 function parseWeComConfig(
   name: string,
   config: ChannelConfig & Record<string, unknown>,
@@ -1311,6 +1438,7 @@ function createWeComLogger(name: string): WeComLogger {
   };
 }
 
+// 【補足】SDK のイベントペイロードは { body: {...} } の形の場合と body 自体の場合があるので両方に対応する。
 function extractBody(payload: unknown): Record<string, unknown> | undefined {
   const raw = asRecord(payload);
   if (!raw) return undefined;
@@ -1323,6 +1451,9 @@ function getLogMessageId(payload: unknown): string {
   return sanitizeLogText(getString(body, 'msgid') || '(no id)', 100);
 }
 
+// 【補足】メッセージ本文のテキストを取り出す。mixed（テキストと画像の混在）は text/voice 要素を改行で連結、
+// 音声は WeCom による文字起こし（voice.content）を使い、メディアだけのものは '(image)' などの
+// プレースホルダーにする。引用（quote）にも同じ関数を使う。
 function extractText(body: Record<string, unknown>): string {
   const msgType = getString(body, 'msgtype');
   if (msgType === 'mixed') {
@@ -1368,6 +1499,8 @@ function extractQuoteText(
   return extractText(quote) || undefined;
 }
 
+// 【補足】Envelope の text が「ユーザーが入力した文字」ではなくアダプターが入れたプレースホルダーかどうか。
+// true なら Envelope に syntheticText: true を付け、ChannelBase がグループ履歴に引用しないなどの扱いをする。
 function isSyntheticMediaText(
   body: Record<string, unknown>,
   text: string,
@@ -1380,6 +1513,8 @@ function isSyntheticMediaText(
     // A transcript is the user's own words, so it stays gated on the
     // configured prefix; a voice note without one carries only the
     // `(voice)` placeholder.
+    // 文字起こしはユーザー自身の言葉なので、設定されたプレフィックスによる判定の対象のままにする。
+    // 文字起こしの無い音声メッセージは `(voice)` というプレースホルダーしか持たない。
     return !getString(getRecord(body, 'voice'), 'content');
   }
   return msgType === 'mixed' && text.length === 0;
@@ -1392,6 +1527,9 @@ interface InboundMediaRef {
   fileName?: string;
 }
 
+// 【補足】受信メッセージからダウンロード対象のメディア（URL と復号用 aeskey）を集める。
+// mixed の各要素、単独の image/file/video/voice、引用（quote）を再帰的に見る（深さは 3 まで）。
+// 同じ URL は seenUrls で 1 回だけにする。
 function collectInboundMediaRefs(
   body: Record<string, unknown>,
   depth = 0,
@@ -1441,6 +1579,10 @@ interface OutboundMediaMarker {
   path: string;
 }
 
+// 【補足】送信テキストから `[IMAGE: パス]` マーカーを抽出して取り除く。エージェントが画像を送りたいときに
+// 本文へ埋め込む約束事。コードブロック・インラインコード・インデントされたコード内のマーカーは
+// 例示である可能性が高いので対象外（findCodeRanges() で範囲を求める）。
+// 後ろから削除することで、前方の位置（インデックス）がずれないようにしている。
 function parseOutboundMediaMarkers(text: string): {
   cleanedText: string;
   media: OutboundMediaMarker[];
@@ -1471,6 +1613,9 @@ function parseOutboundMediaMarkers(text: string): {
   };
 }
 
+// 【補足】markdown のコード部分の [開始, 終了) 範囲を求める。対象は ``` / ~~~ のフェンス（閉じていなければ末尾まで）、
+// バッククォートのインラインコード、4 スペースまたはタブでインデントされた行。
+// `Array<[number, number]>` はタプル（固定長・要素ごとに型が決まった配列）の配列。
 function findCodeRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
   let fenceStart: number | undefined;
@@ -1518,6 +1663,8 @@ function isWeComMediaType(value: string | undefined): value is WeComMediaType {
   );
 }
 
+// 【補足】markdown を UTF-8 バイト数基準で分割し、各チャンクの先頭に prefix（送信元ラベル）を付ける。
+// prefix の分だけ上限を減らしてから共通の splitMarkdown()（packages/channels/base/src/markdown-chunks.ts）に渡す。
 function splitMarkdownChunks(text: string, prefix = ''): string[] {
   if (!text) return [];
   const overhead = Buffer.byteLength(prefix, 'utf8');
@@ -1538,6 +1685,11 @@ function escapeWeComMarkdown(value: string): string {
   return value.replace(/([\\`*_{}[\]()#+\-.!|>])/gu, '\\$1');
 }
 
+// 【補足】送信する画像ファイルを安全に読み込む。セキュリティ上の制限:
+// - realpath でシンボリックリンクを解決したうえで、tmpdir()/channel-files 配下にあることを確認
+//   （エージェントがマーカーで任意のファイル、例えば秘密鍵などを外部に送れないようにする）
+// - O_NOFOLLOW で開く（確認後にシンボリックリンクへ差し替える競合状態への対策）
+// - 通常ファイルであること、20 MiB 以下であること
 async function readOutboundMedia(
   rawPath: string,
   cwd: string,
@@ -1584,6 +1736,8 @@ function ensureDirectoryRealpath(path: string): string {
   }
 }
 
+// 【補足】filePath が dir の内側にあるか判定する。Windows 形式のパスなら win32、それ以外は posix の
+// path 実装で相対パスを計算し、'..' で始まらず絶対パスでもなければ内側とみなす。
 function isInsideDir(filePath: string, dir: string): boolean {
   const windowsStyle = /^[a-zA-Z]:[\\/]/.test(filePath);
   const pathImpl = windowsStyle ? win32 : posix;
@@ -1594,10 +1748,16 @@ function isInsideDir(filePath: string, dir: string): boolean {
   );
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。safe が true なら追加情報なし、false なら reason を持つ。
+// `if (!result.safe)` の後では result.reason にアクセスできる（TypeScript が型を絞り込む）。
 type SafeInboundMediaUrlResult =
   | { safe: true }
   | { safe: false; reason: string };
 
+// 【補足】受信メディアの URL がダウンロードしてよい安全なものか判定する（SSRF（サーバーサイドリクエスト
+// フォージェリ）対策）。HTTPS のみ、URL 内の認証情報なし、localhost/.local/ドット無しのホスト名は不可、
+// IP アドレスなら公開アドレスのみ、ホスト名なら DNS で解決した全アドレスが公開アドレスであること。
+// 実際の接続時にも safePublicLookup で再確認する（DNS の再解決で私的 IP に変わる DNS rebinding 対策）。
 async function isSafeInboundMediaUrl(
   rawUrl: string,
 ): Promise<SafeInboundMediaUrlResult> {
@@ -1660,6 +1820,9 @@ async function downloadInboundMedia(
   }
   // Intentionally bypass WSClient.downloadFile(): its axios path follows
   // redirects, lacks a byte cap, and does not pin resolved public IPs.
+  // 意図的に WSClient.downloadFile() を使わない: その axios 経路はリダイレクトに追従し、
+  // バイト数の上限が無く、解決した公開 IP に固定（pin）しないため。
+  // 【補足】aeskey があれば SDK の decryptFile() でダウンロード内容を復号する（WeCom のメディアは暗号化されている）。
   const downloaded = await guardedHttpsDownload(ref.url);
   return {
     buffer: ref.aesKey
@@ -1671,6 +1834,13 @@ async function downloadInboundMedia(
   };
 }
 
+// 【補足】安全策付きの HTTPS ダウンロード。
+// - lookup に safePublicLookup を渡し、実際に接続する IP も公開アドレスに限定する
+// - 3xx リダイレクトは拒否、2xx 以外はエラー
+// - Content-Length と実際の受信量の両方で 20 MiB の上限を確認
+// - 無通信 10 秒、全体 60 秒のタイムアウト
+// - 応答の Content-Disposition からファイル名を取り出す
+// finish() で 1 回だけ決着させる（settled フラグ）。
 function guardedHttpsDownload(
   rawUrl: string,
 ): Promise<{ buffer: Buffer; filename?: string }> {
@@ -1760,6 +1930,8 @@ function guardedHttpsDownload(
   });
 }
 
+// 【補足】Node.js の https.request に渡す独自の DNS 解決関数。解決結果に私的アドレスが 1 つでもあれば
+// エラーにする。options.all の有無で戻り値の形（全レコード / 先頭の 1 件）が変わる Node の仕様に合わせている。
 const safePublicLookup: LookupFunction = (hostname, options, callback) => {
   lookup(hostname, { all: true })
     .then((records) => {
@@ -1805,6 +1977,8 @@ function getHeaderValue(
   return value;
 }
 
+// 【補足】Content-Disposition ヘッダーからファイル名を取り出す。RFC 5987 形式の
+// `filename*=UTF-8''...`（パーセントエンコード）を優先し、無ければ通常の `filename="..."` を使う。
 function parseContentDispositionFileName(headers: IncomingHttpHeaders): {
   filename?: string;
 } {
@@ -1822,6 +1996,11 @@ function parseContentDispositionFileName(headers: IncomingHttpHeaders): {
   return plain ? { filename: plain } : {};
 }
 
+// 【補足】IP アドレスが公開（グローバル）アドレスかどうか。IPv4 は isPublicIpv4() で判定。
+// IPv6 は、IPv4 を埋め込んだ形式（IPv4 射影 ::ffff:x.x.x.x、6to4 2002::/16、Teredo 2001:0::/32、
+// NAT64 64:ff9b::/96 など）なら中の IPv4 で判定し、それ以外は未指定・ループバック・ユニークローカル（fc00::/7）・
+// マルチキャスト（ff00::/8）・廃棄用（100::/64）・ドキュメント用（2001:db8::/32）・リンクローカル（fe80::/10）
+// などを拒否する。私的ネットワークへの迂回を防ぐため、表記揺れも展開して判定する。
 function isPublicIpAddress(address: string): boolean {
   const host = address.toLowerCase().replace(/^\[|\]$/g, '');
   const ipVersion = isIP(host);
@@ -1895,6 +2074,8 @@ function parseMappedIpv4(host: string): number[] | undefined {
   return [high >> 8, high & 0xff, low >> 8, low & 0xff];
 }
 
+// 【補足】IPv6 アドレスに埋め込まれた IPv4 アドレスを取り出す（射影・互換・6to4・Teredo・NAT64）。
+// Teredo（2001:0::/32）ではクライアントの IPv4 がビット反転（XOR 0xffff）して格納されている。
 function parseEmbeddedIpv4(host: string): number[] | undefined {
   const mapped = parseMappedIpv4(host);
   if (mapped) return mapped;
@@ -1934,6 +2115,7 @@ function parseEmbeddedIpv4(host: string): number[] | undefined {
   return undefined;
 }
 
+// 【補足】IPv6 の省略表記（'::'）や末尾の IPv4 表記を展開し、16 ビット × 8 グループの数値配列にする。
 function expandIpv6Groups(host: string): number[] | undefined {
   const normalized = normalizeIpv6DottedSuffix(host);
   if (!normalized) return undefined;
@@ -1991,6 +2173,10 @@ function parseHexGroup(value: string | undefined): number | undefined {
   return parsed >= 0 && parsed <= 0xffff ? parsed : undefined;
 }
 
+// 【補足】IPv4 の公開アドレス判定。0/8・10/8（私的）・127/8（ループバック）・100.64/10（CGNAT）・
+// 169.254/16（リンクローカル）・172.16/12・192.168/16（私的）・ドキュメント用や予約済み範囲・
+// 224 以上（マルチキャスト・予約）を拒否する。
+// `const [a = 0, b = 0, c = 0] = parts;` は既定値付きの配列の分割代入。
 function isPublicIpv4(parts: number[]): boolean {
   const [a = 0, b = 0, c = 0] = parts;
   return !(
@@ -2019,6 +2205,8 @@ function extractMediaId(value: unknown): string | undefined {
   );
 }
 
+// 【補足】ファイル先頭のマジックナンバーで画像形式（PNG/GIF/WebP/JPEG）を判定する。
+// 拡張子や送信側の申告を信用せず、実際の中身から MIME タイプを決めるため。
 function detectImageMime(data: Buffer): string {
   if (
     data[0] === 0x89 &&
@@ -2060,11 +2248,14 @@ function mediaTypeToMime(type: WeComMediaType): string {
   }
 }
 
+// 【補足】ファイル名を安全化する。basename でディレクトリ部分を除き（パストラバーサル対策）、NUL を除去、
+// 文字・数字・. _ - 以外を '_' に置換し、先頭のドット（隠しファイルや '..'）を '_' に置き換える。
 function sanitizeFileName(name: string | undefined): string {
   const base = basename(name || '').replace(/\0/g, '');
   return base.replace(/[^\p{L}\p{N}._-]/gu, '_').replace(/^\.+/, '_');
 }
 
+// 【補足】以下は unknown 型の JSON を安全に読むための小さなヘルパー（型が違えば空値を返し、例外を投げない）。
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)

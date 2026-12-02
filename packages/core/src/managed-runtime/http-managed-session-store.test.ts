@@ -6631,6 +6631,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】stopLocal() は送信中の更新の完了を待って合流し、封印せずにローカルだけ停止することを検証。
+  // 停止後は書き込み・close が「locally stopped」で拒否され、更新も再開しないが、
+  // ステージ済みリソースはまだ読める（失われない）。
   it('stops locally by joining renewal without sealing or losing staged resources', async () => {
     vi.useFakeTimers();
     const server = new FakeManagedSessionStore();
@@ -6687,6 +6690,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】送信中の更新と seal が競合した場合、更新の完了後に更新タイマーを再開せず、
+  // seal 完了で writerSealed になることを検証（封印後に更新が走らない）。
   it('does not restart renewal while an in-flight renewal races sealing', async () => {
     vi.useFakeTimers();
     const server = new FakeManagedSessionStore();
@@ -6746,6 +6751,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】seal の受領証が不正（世代不一致・状態が SEALED でない・不正 JSON）なら封印済み扱いにせず、
+  // 後の close() でやり直せる（2 回目で SEALED になる）ことを検証。
   it.each(['mismatched generation', 'unsealed state', 'invalid JSON'])(
     'keeps the external writer unsealed after a seal receipt with %s',
     async (failure) => {
@@ -6802,6 +6809,13 @@ describe('HTTP Managed Session store', () => {
   // would seal the journal out from under the freshly re-attached session.
   // The grant simply lapses; a later close() still retries the seal, which
   // the backend accepts without a live lease.
+  //
+  // 日本語
+  // R1-38 の回帰テスト: close 時の seal が失敗しても、グラントを更新サイクルに残してはならない。
+  // バックエンドはリース有効中の同一資格情報による再取得に同じライター世代を再発行する
+  // （ManagedSessionStore.acquireWriter の replay 分岐）ので、更新を続ける古いクライアントが、
+  // 新たに再接続したセッションの足元でジャーナルを封印してしまう。グラントは単に失効させる。
+  // 後の close() は seal を再試行し、バックエンドは有効なリース無しでもそれを受け付ける。
   it('lets a same-credential re-attach keep writing after a close-time seal failure', async () => {
     vi.useFakeTimers();
     const server = new FakeManagedSessionStore();
@@ -6832,11 +6846,16 @@ describe('HTTP Managed Session store', () => {
       // the failed close's cadence surviving; the later assertions cannot
       // see it, because both stores share one writer identity (review round
       // 2, R2-10).
+      // この時間帯のライターは `first` だけなので、ここで更新が起きれば失敗した close の更新サイクルが
+      // 生き残っているということ。後のアサーションでは両ストアが 1 つのライター ID を共有するため
+      // それを見分けられない（レビュー第 2 回、R2-10）。
       await vi.advanceTimersByTimeAsync(60_000);
       expect(server.renewCount).toBe(1);
 
       // The broker redrives the attach with byte-identical credentials; the
       // backend replays the live lease and hands over the same generation.
+      // ブローカーがバイト単位で同一の資格情報で接続をやり直す。バックエンドは有効なリースを
+      // リプレイし、同じ世代を引き渡す。
       const secondJournal = await second.journalStore.open({
         sessionKey: SESSION_KEY,
       });
@@ -6844,6 +6863,8 @@ describe('HTTP Managed Session store', () => {
 
       // No renewal cadence survives the failed close: nothing seals the
       // journal from the stale client while the re-attached one works.
+      // 失敗した close の後に更新サイクルは残らない。再接続した側が作業している間に、
+      // 古いクライアントがジャーナルを封印することはない。
       await vi.advanceTimersByTimeAsync(400_000);
       expect(server.sealCount).toBe(1);
       expect(server.state).toBe('ACTIVE');
@@ -6851,6 +6872,8 @@ describe('HTTP Managed Session store', () => {
 
       // The lapsed grant stays sealable by its own writer, so a caller that
       // retries close() still converges the journal to SEALED.
+      // 失効したグラントは自身のライターによってまだ封印可能なので、close() を再試行する呼び出し元は
+      // ジャーナルを最終的に SEALED へ収束させられる。
       await first.close();
       expect(firstJournal.writerSealed).toBe(true);
       expect(server.state).toBe('SEALED');
@@ -6861,6 +6884,9 @@ describe('HTTP Managed Session store', () => {
       vi.useRealTimers();
     }
   });
+  // 【補足】封印後に到着した更新がストアにフェンス（409）されても、それを未処理の reject
+  // （unhandledRejection）として漏らさず内部で握りつぶすことを検証。process.on でグローバルな
+  // unhandledRejection イベントを監視している。
   it('swallows a renewal the Store fences after its writer sealed', async () => {
     vi.useFakeTimers();
     const server = new FakeManagedSessionStore();
@@ -6908,6 +6934,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】以下はリトライ方針のテスト群。読み取り（GET /restore）は、通信エラー（TypeError）と
+  // 一時的 5xx を合わせて最大 3 回まで試行し、3 回目で成功すればそのまま読めることを検証。
   it('retries journal reads through a transport failure and a transient 5xx', async () => {
     const server = new FakeManagedSessionStore();
     const failures = [
@@ -6945,6 +6973,7 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】500/502/503/504 のいずれも一時的エラーとして扱い、2 回失敗しても 3 回目で回復することを検証。
   it.each([500, 502, 503, 504])(
     'recovers a journal read through two transient %i answers',
     async (status) => {
@@ -6984,6 +7013,9 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】一時的エラーが続いて 3 回とも失敗したら、最後の応答の status・remoteCode・details を持つ
+  // HttpError を投げ、メッセージにパスと試行回数（failed after 3 attempts）を含めることを検証。
+  // read() を 3 回呼ぶので fetch は合計 9 回になる。
   it('answers the last consecutive transient read failure with the path and attempt count', async () => {
     const server = new FakeManagedSessionStore();
     const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
@@ -7025,6 +7057,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】テナントガード競合（tenant_guard_contended）は通常の試行上限（3 回）とは別枠で、
+  // 1 リクエストの時間予算内なら上限を超えてリトライする（ここでは 6 回目で成功）ことを検証。
   it('keeps retrying a contended tenant guard past the attempt cap within one request budget', async () => {
     const server = new FakeManagedSessionStore();
     let contended = 5;
@@ -7061,6 +7095,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ガード競合のリトライを使った後でも、通常の一時エラー用のリトライ枠は残っていること、
+  // さらにバックオフ時間はガード分を含む総試行回数ではなく一時エラーの回数で伸びることを（経過時間で）検証。
   it('keeps the transient retry allowance after spending guard retries', async () => {
     const server = new FakeManagedSessionStore();
     let contended = 4;
@@ -7106,12 +7142,17 @@ describe('HTTP Managed Session store', () => {
       // Scaling the transient backoff by the total attempt count instead
       // would sleep ~1.0 s and ~1.2 s there, about 3.3 s in all (#13800
       // R2-6).
+      // 250ms のガード待ちが 4 回、その後一時エラーのバックオフが 1 段目・2 段目（約 200ms と約 400ms）で
+      // 合計約 1.7 秒。もし一時エラーのバックオフを総試行回数で伸ばすと、そこでそれぞれ約 1.0 秒と約 1.2 秒
+      // 待ち、全体で約 3.3 秒になってしまう（#13800 R2-6）。
       expect(elapsedMs).toBeLessThan(2_600);
     } finally {
       await stores.close();
     }
   });
 
+  // 【補足】通常はリトライしない POST（/recovery:block）でも、ガード競合はストアがロールバック済み
+  // （何も適用されていない）と分かっているので安全にリトライできる、ということを検証。
   it('retries a contended guard on a non-retryable POST because the store rolled it back', async () => {
     const server = new FakeManagedSessionStore();
     let contended = 4;
@@ -7152,6 +7193,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】イベント取り込み（/events:ingest。ストリーミング出力のバッチ送信）がライター束縛付きで送られ、
+  // カーソル不一致の 409 では details.cursor を返すこと、封印後は通常のバッチは拒否されるが
+  // 駐車マーカー（end: 'parked'）だけは送れることを検証。
   it('pushes ingest batches as the writer and allows only the park marker after the seal', async () => {
     const server = new FakeManagedSessionStore();
     const ingested: Array<Record<string, unknown>> = [];
@@ -7225,6 +7269,8 @@ describe('HTTP Managed Session store', () => {
     expect(ingested.at(-1)).toMatchObject({ end: 'parked' });
   });
 
+  // 【補足】ガード競合が続く場合は、リクエストのタイムアウト（1.5 秒）付近で諦めることを検証。
+  // 早すぎる打ち切りも検出できるよう、下限（1.2 秒以上）も確認している。
   it('gives up on a persistently contended guard at the request deadline', async () => {
     const server = new FakeManagedSessionStore();
     const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
@@ -7256,6 +7302,8 @@ describe('HTTP Managed Session store', () => {
       // The guard retries run until less than one 250 ms pause of the
       // 1 500 ms budget remains, so the give-up lands at about 1 250 ms:
       // pin it from below too, or a client that quits early stays green.
+      // ガード・リトライは 1500ms の予算のうち 250ms の待ち 1 回分未満しか残らなくなるまで続くので、
+      // 諦めるのは約 1250ms 時点。下からも固定しておかないと、早く諦めるクライアントでもテストが通ってしまう。
       expect(Date.now() - started).toBeGreaterThanOrEqual(1_200);
       expect(Date.now() - started).toBeLessThan(1_500 + 1_000);
       expect(
@@ -7268,6 +7316,7 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】通信エラーが 3 回続いた場合は TransportError として、パスと試行回数入りのメッセージで失敗することを検証。
   it('answers the last consecutive transport failure with the path and attempt count', async () => {
     const server = new FakeManagedSessionStore();
     const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
@@ -7303,6 +7352,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】200 応答の本文がストリーム途中で切れた（ReadableStream が error）読み取りも、
+  // 通信エラーとしてリトライすることを検証。
   it('retries a journal read whose response body drops mid-stream', async () => {
     const server = new FakeManagedSessionStore();
     let dropped = true;
@@ -7350,6 +7401,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】リソース（バイナリ）読み取りでも、途中切断した本文をリトライし、2 回目で完全なバイトを返すことを検証。
+  // ここでは偽サーバーを使わず、acquire / seal / resources だけに応答する最小の fetch を用意している。
   it('retries a resource read whose response body drops mid-stream', async () => {
     const bytes = Buffer.from('{"captured":true}');
     const ref = {
@@ -7429,6 +7482,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】応答が永遠に返らない（abort されるまで待つ）読み取りが、requestTimeoutMs（60ms）程度で
+  // 打ち切られ、全体として 1 タイムアウト分を大きく超えて待たないことを検証。
   it('blocks a wedged read for no longer than one requestTimeoutMs', async () => {
     const server = new FakeManagedSessionStore();
     const fetchFn = vi.fn<typeof fetch>((input, init) =>
@@ -7464,6 +7519,9 @@ describe('HTTP Managed Session store', () => {
       // deadline-boundary guard races the libuv timer, so a sub-millisecond
       // early abort can add one doomed ~1ms attempt plus backoff; bound the
       // result by the guarantee, not an exact count.
+      // 1 回の固まった読み取りは 1 タイムアウト付近で決着すべきで、3 回分かかってはならない。
+      // 期限境界のガードは libuv のタイマーと競合するので、1ms 未満早い中断で、必ず失敗する ~1ms の試行と
+      // バックオフが 1 回分増えることがある。正確な回数ではなく保証している範囲で結果を縛る。
       expect(elapsed).toBeLessThan(900);
       const restores = fetchFn.mock.calls.filter(([input]) =>
         requestUrl(input).includes('/restore?'),
@@ -7475,6 +7533,7 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】404 のような明確な拒否ステータスの読み取りはリトライしない（1 回のみ）ことを検証。
   it('does not retry a read answered with a refusal status', async () => {
     const server = new FakeManagedSessionStore();
     const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
@@ -7508,6 +7567,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】冪等なリース更新は送信途中の通信エラーでリトライするが、状態を変える書き込み系 POST
+  // （/recovery:block など）は二重適用の恐れがあるので通信エラーでリトライしないことを検証。
   it('retries a lease renewal dropped mid-flight but never a commit', async () => {
     const server = new FakeManagedSessionStore();
     let dropRenew = true;
@@ -7558,6 +7619,12 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】Stage H（拡張レコード: monitor_run・MCP 設定・フック登録/実行）の統合テスト。
+  // 1. レコード本文の中でだけ参照されるリソース（引数・カタログ・メッセージ・プラン）が、レコードと一緒に
+  //    コミットの resources に同梱され、無関係な孤児リソースは送られないこと。
+  // 2. コミット済み内容から組み立てた読み取り専用スナップショットで、それらを（チャンク part も含め）読めること。
+  // 3. 別ライター（harness-b）で再オープンしたとき、タスクビュー・拡張レコード・参照先リソースが
+  //    コールドに復元でき、孤児リソースは 404 になること。
   it('commits the resources a Stage H record names and rebuilds it cold', async () => {
     const server = new FakeManagedSessionStore();
     const open = await createSessionOpener(server);
@@ -7603,6 +7670,7 @@ describe('HTTP Managed Session store', () => {
       { class: 'trusted_entry' },
     );
     // The args are named only inside the body, and still travel with it.
+    // 引数リソースは本文の中でしか参照されていないが、それでも本文と一緒に送られる。
     expect(server.commits.at(-1)?.['resources']).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -7877,6 +7945,11 @@ describe('HTTP Managed Session store', () => {
   it('writes the Stage H transactions that the Java store replays', async () => {
     // ManagedSessionStoreIntegrationTest sends these requests to the Java
     // Session store, which must accept them and project the same tasks.
+    // ManagedSessionStoreIntegrationTest（Java 側）はこれらのリクエストを Java の Session Store に送り、
+    // Store はそれを受け入れて同じタスクを投影（project）できなければならない。
+    // 【補足】TypeScript と Java の契約をそろえるゴールデン（期待値固定）テスト。ID と時刻を固定して
+    // 決定的なコミット列を作り、フィクスチャ JSON と完全一致を確認する。環境変数 QWEN_WRITE_GOLDEN=1 で
+    // 実行するとフィクスチャを再生成する。
     const fixture = new URL(
       './contracts/managed-extension-journal-v1.fixtures.json',
       import.meta.url,
@@ -7963,6 +8036,8 @@ describe('HTTP Managed Session store', () => {
       vi.setSystemTime(1_790_000_001_000);
       // The second revision also queues a notification, so its transaction
       // holds the record event, the input and the wake.
+      // 2 番目のリビジョンは通知もキューに積むので、そのトランザクションにはレコードイベント・入力・
+      // wake（起床）が含まれる。
       await session.authority.commitExtensionRecord(
         command('monitor-1:2'),
         {
@@ -7997,6 +8072,8 @@ describe('HTTP Managed Session store', () => {
       // A free-form cancel target names the five ref fields in a json
       // position: the writer must not collect it, and the oracle below
       // answers from the writer's own contract, so the two cannot drift.
+      // 自由形式のキャンセル対象は json 位置に 5 つの参照フィールドを持つ。ライターはそれを収集しては
+      // ならず、下のオラクルはライター自身の契約から答えるので、両者がずれることはない。
       await session.authority.appendExecutionEvent(
         {
           operation: 'requestCancel',
@@ -8042,6 +8119,10 @@ describe('HTTP Managed Session store', () => {
       // regenerating the golden cannot launder a ref-collection regression
       // into a pass. One-directional by design: resources also carries the
       // transitive closure of refs nested inside resource bodies.
+      // コミット自身のレコードが宣言するすべての参照は、そのコミットの resources に含まれていなければならない。
+      // これはフィクスチャではなくライターの出力を読むので、ゴールデンを再生成しても参照収集の退行を
+      // 合格にすり替えることはできない。意図的に一方向のみ: resources にはリソース本文内に入れ子になった
+      // 参照の推移的閉包（transitive closure）も含まれる。
       for (const commit of written.commits) {
         const declared = refsDeclaredBy(String(commit['recordBytesBase64']));
         const shipped = new Set(
@@ -8060,6 +8141,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】cancel.requested の target（自由形式 json）に参照と同じ形の値があっても、
+  // スキーマで宣言された位置ではないので収集せず、resources が空のままコミットされることを検証。
   it('commits a cancel.requested whose free-form target names the five ref fields', async () => {
     const server = new FakeManagedSessionStore();
     const { session } = await bootStoresAndSession(server);
@@ -8067,6 +8150,8 @@ describe('HTTP Managed Session store', () => {
       // The target is a well-formed ref in a free-form json position: only a
       // harvester that collects refs beyond the schema-declared positions
       // would ship it, and this assertion fails on exactly that widening.
+      // target は自由形式の json 位置にある正しい形の参照。スキーマ宣言位置以外の参照まで集める収集器だけが
+      // これを送ってしまい、このアサーションはまさにその拡大で失敗する。
       const outcomeRef = await session.resources.publish(
         'managed-tool-outcome',
         Buffer.from('{}', 'utf8'),
@@ -8102,6 +8187,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】既存トランスクリプトの上で再オープンする場合のヘッダーが参照する「ベース・トランスクリプト証明
+  // （baseTranscriptProof）」が、定義・ルートスナップショットと合わせて genesis コミットに同梱される
+  // （resources が 3 件）ことを検証。
   it('commits the base transcript proof a reopen-over-existing-transcript header names', async () => {
     const server = new FakeManagedSessionStore();
     const stores = createHttpManagedSessionStores({
@@ -8131,6 +8219,8 @@ describe('HTTP Managed Session store', () => {
       // A replacement writer adopting a sealed session reopens over the base
       // transcript and its header names the proof; no writer in this repo
       // emits one yet, so the genesis records are written by hand.
+      // 封印済みセッションを引き継ぐ交代ライターは、ベース・トランスクリプトの上で再オープンし、そのヘッダーが
+      // 証明を参照する。このリポジトリのライターはまだそれを出力しないので、genesis レコードは手書きする。
       await journal.appendTransaction([
         {
           uuid: 'record-engine',
@@ -8182,12 +8272,16 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ブロックされたシェル実行の受領証（resultRef が null）でも、受領証の resources にだけ載っている
+  // マニフェストがコミットに同梱されることを検証。
   it('commits the manifest a blocked tool receipt carries only in its resources', async () => {
     const server = new FakeManagedSessionStore();
     const { session } = await bootStoresAndSession(server);
     try {
       // A blocked Shell capture commits its receipt with resultRef null, so
       // the manifest reaches the store only through the receipt's resources.
+      // ブロックされたシェルのキャプチャは resultRef を null として受領証をコミットするので、
+      // マニフェストがストアに届く経路は受領証の resources だけである。
       const outcomeRef = await session.resources.publish(
         'managed-tool-outcome',
         Buffer.from('{}', 'utf8'),
@@ -8237,6 +8331,10 @@ describe('HTTP Managed Session store', () => {
     // envelopes the store never uploaded. The read-side walk drops the
     // dangling page ref instead of ruling the whole snapshot corrupt —
     // remove the tolerance and the construction below throws.
+    // 閉包の辺（manifest → page）が導入される前にコミットされたマニフェストは、ストアにアップロードされて
+    // いないページ・エンベロープを参照している。読み取り側の走査は、スナップショット全体を破損と判定せず、
+    // ぶら下がったページ参照を落とす。この許容を外すと、下のスナップショット構築が例外を投げる。
+    // 【補足】後方互換（旧形式データの読み取り）を守るための回帰テスト。
     const server = new FakeManagedSessionStore();
     const { session } = await bootStoresAndSession(server);
     try {
@@ -8326,6 +8424,8 @@ describe('HTTP Managed Session store', () => {
       );
       // Build the snapshot rows exactly the way the writer shipped them,
       // then drop the page body — the pre-closure-edge shape.
+      // ライターが送ったとおりにスナップショットの行を組み立て、その後ページ本文を落とす
+      // （閉包の辺が導入される前の形）。
       const transactions = server.commits.map((commit, index) => ({
         ...commit,
         journalRevision: index + 1,
@@ -8383,12 +8483,16 @@ describe('HTTP Managed Session store', () => {
       );
       // Reading the absent page honestly reports its absence; the load
       // just no longer condemns the entire snapshot for it.
+      // 欠けたページを読むと正直に不在を報告する。ただ、ロード時にそれを理由にスナップショット全体を
+      // 不正と判定しなくなっただけ。
       await expect(snapshot.resources.read(pageRef)).rejects.toThrow(
         'snapshot resource is missing.',
       );
       // The tolerance is page-scoped: the manifest itself is a direct
       // reference of the receipt event, so dropping it is condemned by the
       // direct-reference guard before the walk ever runs.
+      // 許容はページに限定される。マニフェスト自体は受領証イベントの直接参照なので、それを落とすと
+      // 走査が始まる前に直接参照のガードによって不正と判定される。
       expect(() =>
         readOnlyManagedSessionSnapshot({
           ...snapshotInput,
@@ -8402,11 +8506,16 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】上のページ版と同じく、旧形式の拡張バンドルが未アップロードの contributions を参照していても
+  // スナップショットを検査（読み取り）できることを検証する後方互換テスト。
   it('still inspects a snapshot whose bundle names an unstaged contributions child (R3-1)', async () => {
     // A bundle committed before the contributions closure edge shipped names
     // a contributions child the store never uploaded. The read-side walk drops
     // the dangling contributions ref instead of ruling the whole snapshot
     // corrupt — remove the tolerance and the construction below throws.
+    // contributions の閉包の辺が導入される前にコミットされたバンドルは、ストアにアップロードされていない
+    // contributions 子リソースを参照している。読み取り側の走査は、スナップショット全体を破損と判定せず、
+    // ぶら下がった contributions 参照を落とす。この許容を外すと、下の構築が例外を投げる。
     const server = new FakeManagedSessionStore();
     const { session } = await bootStoresAndSession(server);
     try {
@@ -8451,6 +8560,8 @@ describe('HTTP Managed Session store', () => {
       );
       // Build the snapshot rows exactly the way the writer shipped them,
       // then drop the contributions body — the pre-closure-edge shape.
+      // ライターが送ったとおりにスナップショットの行を組み立て、その後 contributions 本文を落とす
+      // （閉包の辺が導入される前の形）。
       const transactions = server.commits.map((commit, index) => ({
         ...commit,
         journalRevision: index + 1,
@@ -8508,12 +8619,16 @@ describe('HTTP Managed Session store', () => {
       );
       // Reading the absent contributions honestly reports its absence; the
       // load just no longer condemns the entire snapshot for it.
+      // 欠けた contributions を読むと正直に不在を報告する。ただ、ロード時にそれを理由にスナップショット
+      // 全体を不正と判定しなくなっただけ。
       await expect(snapshot.resources.read(contributionsRef)).rejects.toThrow(
         'snapshot resource is missing.',
       );
       // The tolerance is contributions-scoped: the bundle itself is a direct
       // reference of the receipt event, so dropping it is condemned by the
       // direct-reference guard before the walk ever runs.
+      // 許容は contributions に限定される。バンドル自体は受領証イベントの直接参照なので、それを落とすと
+      // 走査が始まる前に直接参照のガードによって不正と判定される。
       expect(() =>
         readOnlyManagedSessionSnapshot({
           ...snapshotInput,
@@ -8532,6 +8647,9 @@ describe('HTTP Managed Session store', () => {
     // whose closure reaches a legacy bundle must not abort on the bundle's
     // never-uploaded contributions child. Remove the skip and this throws
     // 'Resource not found.' instead of resolving.
+    // 読み取り側の許容に対応するコミット側の対策: 閉包が旧形式（legacy）バンドルに到達する後のコミットは、
+    // そのバンドルの一度もアップロードされていない contributions 子リソースで中断してはならない。
+    // スキップを外すと、成功する代わりに「Resource not found.」を投げる。
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
     try {
@@ -8576,11 +8694,15 @@ describe('HTTP Managed Session store', () => {
       );
       // Simulate the pre-closure-edge shape: the persisted bundle names a
       // contributions child the store never uploaded.
+      // 閉包の辺が導入される前の形を再現する: 永続化済みのバンドルが、ストアにアップロードされていない
+      // contributions 子リソースを参照している。
       (
         server as unknown as { resources: Map<string, unknown> }
       ).resources.delete(contributionsRef.resourceId);
       // A later commit whose closure reaches the legacy bundle resolves and
       // keeps the bundle in the census; the absent child is dropped, not fatal.
+      // 閉包が旧形式バンドルに到達する後のコミットは成功し、バンドルは集計（census）に残る。
+      // 欠けた子リソースは落とされるだけで、致命的エラーにはならない。
       const census = await (
         stores.resourceStore as unknown as {
           commitResources(
@@ -8600,6 +8722,9 @@ describe('HTTP Managed Session store', () => {
     // Entrance 1: pre-edge snapshots hold the contributions manifest but never
     // its part rows. The inspection walk must degrade the absent part, not
     // condemn the snapshot; a directly declared missing ref stays fatal.
+    // 入口 1: 辺の導入前のスナップショットは contributions マニフェストを持つが、その part 行は持たない。
+    // 検査の走査は欠けた part を（不在として）格下げ扱いにし、スナップショットを不正と判定してはならない。
+    // 直接宣言された参照の欠落は引き続き致命的。
     const server = new FakeManagedSessionStore();
     const { session } = await bootStoresAndSession(server);
     try {
@@ -8693,6 +8818,7 @@ describe('HTTP Managed Session store', () => {
         resources,
       };
       // Drop only the part body — the manifest and bundle remain.
+      // part の本文だけを落とす（マニフェストとバンドルは残る）。
       const snapshot = readOnlyManagedSessionSnapshot({
         ...snapshotInput,
         resources: snapshotInput.resources.filter(
@@ -8714,6 +8840,9 @@ describe('HTTP Managed Session store', () => {
     // Entrance 2: hosted-extension-session re-publishes the active bundle on
     // every apply, so the bundle is STAGED while its legacy contributions child
     // was never uploaded. The staged arm must degrade the absent child too.
+    // 入口 2: hosted-extension-session は apply のたびにアクティブなバンドルを公開し直すので、バンドルは
+    // ステージ（STAGED）状態なのに、その旧形式の contributions 子リソースは一度もアップロードされていない。
+    // ステージ済みの分岐でも、欠けた子リソースを格下げ扱いにしなければならない。
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
     try {
@@ -8725,6 +8854,7 @@ describe('HTTP Managed Session store', () => {
         digest: 'a'.repeat(64),
       };
       // Stage the bundle naming the absent child; do not commit it first.
+      // 欠けた子を参照するバンドルをステージする。先にコミットはしない。
       const bundleRef = await stores.resourceStore.publish(
         'managed-extension-config-bundle',
         Buffer.from(

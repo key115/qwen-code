@@ -368,11 +368,8 @@ function LiveRun({
     run.permission && run.permission.requestId !== answered
       ? run.permission
       : undefined;
-  // 【補足】下の JSX 内コメントの訳:
-  // - 「Steps and tokens …」: ステップ一覧とトークン数は、記録済み返信と同じ控えめなブロックに表示する。
-  //   記録が届く前後でカードの見た目が変わらないようにするため。
-  // - 「Finished, but its record waits …」: 終了したが、記録はメインの応答が落ち着くまで待っている。
-  //   その後、記録がこのカードと置き換わる。
+  // 【補足】下の JSX 内コメント「Steps and tokens …」の訳: ステップ一覧とトークン数は、記録済み返信と
+  // 同じ控えめなブロックに表示する。記録が届く前後でカードの見た目が変わらないようにするため。
   return (
     <div
       className={`${assistantStyles.message} ${styles.run}`}
@@ -458,6 +455,7 @@ function LiveRun({
       {terminal && run.recorded === false && !run.retryable && (
         // Finished, but its record waits for the main reply to settle; the
         // record then replaces this card.
+        // 終了したが、記録はメインの応答が落ち着くまで待っている。その後、記録がこのカードと置き換わる。
         <div className={styles.pendingRecord} data-testid="agent-run-pending">
           {t('collab.run.pendingRecord')}
         </div>

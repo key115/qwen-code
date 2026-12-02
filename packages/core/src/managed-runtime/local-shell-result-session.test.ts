@@ -27,6 +27,16 @@ import type {
   ToolResultSegmentStore,
 } from './managed-tool-result-store.js';
 
+// 【補足】このファイルの役割: local-shell-result-session.ts の LocalShellResultSession（ローカル writer で動く
+// マネージドセッション向けの Shell 結果受理クラス）を、1 本の長いシナリオで検証する結合テスト。
+// 流れ: セッション作成 → 1 ターン完了 → run_shell_command の intent とランタイム待ちを記録 →
+// prepare() で sink を得て 100MiB を書く → accept() で受理（tool.receipt をコミット）→
+// ハーネスのチェックポイントを results_ready に進める → 別プロセス（local-shell-result-session.test-helper.ts）
+// から読み取り専用で末尾 5 バイトを読み出せることを確認する。
+// 途中で「未 seal の拒否」「チェックポイント書き込み失敗後の recover()」「冪等な再受理と内容違いの拒否」も確かめる。
+
+// 【補足】テスト用のセッションキーと、ツール引数 {"command":"printf hello"} の SHA-256（ランタイム待ちの
+// inputDigest と prepare 時の argsDigest の照合に使う）。
 const sessionKey = {
   tenantId: 'tenant-a',
   workspaceId: 'workspace-a',
@@ -42,6 +52,8 @@ afterEach(async () => {
 });
 
 describe('local Shell result Session receipt', () => {
+  // 【補足】100MiB の Shell 出力を 1 回だけコミットし、別プロセスから元の末尾を読み出せることを検証する。
+  // 各段階の確認内容は以下の【補足】を参照。大量データと子プロセス起動のためタイムアウトは 120 秒。
   it('commits 100 MiB once and reopens its original tail in another process', async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-shell-session-'),
@@ -79,9 +91,11 @@ describe('local Shell result Session receipt', () => {
       lease,
       sessionKey,
     });
+    // 【補足】try の外（別プロセスでの読み出し）でも使うため、マニフェスト参照と期待 ID を外側の変数に保持する。
     let manifestRef: ManagedSessionDurableRef | null = null;
     let capturedIdentity: ToolResultExpectedIdentity | null = null;
     try {
+      // 【補足】準備 1: 最初のターン（turn-a）を完了させ、次のターンを受け付けられるチェックポイントにする。
       const harness = createManagedHarnessHandle(session);
       await harness.ensureRunnable();
       const turnResult = await session.resources.publish(
@@ -129,6 +143,8 @@ describe('local Shell result Session receipt', () => {
         },
         { class: 'harness', activation: session.activation },
       );
+      // 【補足】準備 2: run_shell_command のツール呼び出し意図（tool.intent）を記録し、ハーネスを
+      // 「ランタイムの結果待ち（await_runtime）」状態にする。prepare() はこの状態と引数ダイジェストを照合する。
       const definitionRef = await session.resources.publish(
         'managed-tool-definition',
         Buffer.from('{}'),
@@ -205,6 +221,7 @@ describe('local Shell result Session receipt', () => {
           capturePolicy: 'complete_required',
         },
       } as const;
+      // 【補足】ランタイムセッション ID が違う要求は「Session or binding」の不一致で拒否される。
       await expect(
         coordinator.prepare({
           ...captureRequest,
@@ -214,6 +231,7 @@ describe('local Shell result Session receipt', () => {
           },
         }),
       ).rejects.toThrow(/Session or binding/);
+      // 【補足】正しい要求で prepare し、得た sink（LocalShellResultCapture）に 1MiB×100 を書いて finalize する。
       const { identity, sink } = await coordinator.prepare(captureRequest);
       capturedIdentity = identity;
       sink.setStarted(42);
@@ -235,6 +253,8 @@ describe('local Shell result Session receipt', () => {
       });
       const envelope = await sink.finalize('success', ['hello']);
       manifestRef = envelope.capture?.manifest ?? null;
+      // 【補足】prefix() が常に sealed: false を返すように細工したストアでは、complete を名乗る結果でも
+      // 「not sealed」として受理を拒否されることを確認する（ストアの実状態と結果の主張を照合している）。
       const unsealedStore: ToolResultSegmentStore = {
         publish: (request) => store.publish(request),
         seal: (request) => store.seal(request),
@@ -258,6 +278,11 @@ describe('local Shell result Session receipt', () => {
       await expect(unsealed.accept(identity, envelope)).rejects.toThrow(
         /not sealed/,
       );
+      // 【補足】受理（tool.receipt のコミット）は成功したが、その後のチェックポイント更新
+      // （resolveAwaitRuntime）が失敗した状況を作る。private フィールド harness を Reflect.get で取り出して
+      // スパイしている。この時点ではチェックポイントは await_runtime のまま、レシートは committed で記録済み。
+      // recover() を呼ぶと記録済みレシートを元にチェックポイントを results_ready へ進め直せる。
+      // 最後に、同じ結果の再 accept は同じレシートを返し（冪等）、内容が違えば「conflicts」で拒否される。
       const coordinatorHarness = Reflect.get(
         coordinator,
         'harness',
@@ -299,6 +324,8 @@ describe('local Shell result Session receipt', () => {
       await session.releaseActivation();
       await session.authority.close();
     }
+    // 【補足】セッションを閉じてリース等を解放した後、別プロセスを fork してストアを読み取り専用で開かせ、
+    // 100MiB の末尾 5 バイトが元のデータ（0x91）のまま読めることを IPC 経由で確認する。
     expect(manifestRef).not.toBeNull();
     expect(capturedIdentity).not.toBeNull();
     const helper = fileURLToPath(
@@ -337,6 +364,7 @@ describe('local Shell result Session receipt', () => {
   }, 120_000);
 });
 
+// 【補足】権威（authority）へのコマンド記述子を作るヘルパー。contentDigest はテスト用の固定値。
 function command(operation: string, commandId: string) {
   return {
     operation,
@@ -346,6 +374,8 @@ function command(operation: string, commandId: string) {
   };
 }
 
+// 【補足】セッション作成時の定義・ルートスナップショット用の資源参照を作るヘルパー。実際には公開せず、
+// 空データ（byteLength 0、空文字列の SHA-256）を指す参照オブジェクトだけを返す。
 async function resource(kind: string) {
   return {
     resourceId: `resource-${kind}`,
