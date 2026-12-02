@@ -28,6 +28,14 @@
 // run が 2 ではなく 3 を使うのと同じ考え方。
 // リポジトリ外や Git が使えない場合は他の検査と同様、終了コード 1 で停止する。
 
+// 【補足】このファイルの役割: `qwen review match-remote --owner --repo [--host] [--group-path]` の実装。
+// packages/cli/src/commands/review.ts で yargs サブコマンドとして登録され、
+// /review スキル（packages/core/src/skills/bundled/review/SKILL.md の Step 1）から呼ばれる。
+// 実際の照合ロジック（URL 解析・ホスト同一視・要素単位の完全一致）は lib/remote-match.ts の matchRemotes() にあり、
+// このファイルは Git の実行、ホストの決定、結果の標準出力と終了コードへの変換だけを担う。
+// 終了コードのまとめ: 0=一意に一致 / 1=Git 実行不能 / 6=一致なし（軽量モード）/ 7=複数一致（停止）。
+// process.exit() ではなく process.exitCode を設定して return するのは、出力のフラッシュを待ってから終了させるため【推測】。
+
 import type { CommandModule } from 'yargs';
 import { resolveGhHost } from './lib/gh.js';
 import { git } from './lib/git.js';
@@ -37,6 +45,8 @@ import {
   writeStderrLineSafe,
 } from '../../utils/stdioHelpers.js';
 
+// 【補足】runMatchRemote() の入力。`host?:` の `?` はオプショナルプロパティ（undefined を許す）で、
+// Java のオーバーロードや null 許容フィールドの代わりに使われる。
 interface MatchRemoteArgs {
   owner: string;
   repo: string;
@@ -55,6 +65,12 @@ interface MatchRemoteArgs {
   groupPath?: string;
 }
 
+// 【補足】処理の流れ:
+//   1. git rev-parse で Git が使えるか確認（失敗なら exit 1）
+//   2. --host → GH_HOST → github.com の順でホストを決定
+//   3. `git remote -v` の出力を matchRemotes() に渡して一致するリモート名を得る
+//   4. 一致数に応じて標準出力と終了コードを設定（0 / 6 / 7）
+// 戻り値は void で、結果はすべて標準出力・標準エラー・process.exitCode で伝える。
 export function runMatchRemote(args: MatchRemoteArgs): void {
   // The gate is "git works here", not "this is a work tree": a bare clone
   // (mirror/CI-style checkout) serves the whole flow — `git remote -v`,
@@ -82,6 +98,8 @@ export function runMatchRemote(args: MatchRemoteArgs): void {
   // resolveGhHost leaves the default to the caller; the matcher's
   // comparison needs a concrete host.
   // resolveGhHost は既定のホストを呼び出し元に任せるが、照合には具体的なホストが必要。
+  // 【補足】`??`（Null 合体演算子）は左辺が null/undefined のときだけ右辺を使う。
+  // Java の Objects.requireNonNullElse(a, b) に近い。
   const host = resolveGhHost(args.host) ?? 'github.com';
 
   let remoteV: string;
@@ -123,6 +141,7 @@ export function runMatchRemote(args: MatchRemoteArgs): void {
     return;
   }
 
+  // 【補足】ここに来るのは 2 件以上一致した場合。候補をすべて出力し、選ばずに exit 7 で止める。
   for (const name of matched) {
     writeStdoutLine(name);
   }
@@ -133,6 +152,8 @@ export function runMatchRemote(args: MatchRemoteArgs): void {
   process.exitCode = 7;
 }
 
+// 【補足】yargs のコマンド定義。オプション名 `group-path` はケバブケースのため、
+// handler では argv['group-path'] として取り出し、runMatchRemote() の groupPath に詰め替えている。
 export const matchRemoteCommand: CommandModule = {
   command: 'match-remote',
   describe:

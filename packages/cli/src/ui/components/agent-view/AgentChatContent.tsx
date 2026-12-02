@@ -506,6 +506,11 @@ export const AgentChatContent = ({
   // 右クリックメニュー表示中はフォーカスを持たない（スクロールキーを奪わない）。
   // TextSelectionController（マウスでのテキスト選択）と ContentMouseController（リンククリック・
   // 右クリックメニュー）を併せてマウントする。
+  // （下の JSX コメント「SGR mouse tracking is armed…」の訳）SGR マウストラッキングは上の
+  // ScrollableList が有効化し、端末からマウス操作を奪う。トラッキングで失われる機能＝OSC 8
+  // リンクのクリックと右クリックのコンテキストメニューを取り戻すコントローラーを、MainContent の
+  // VP 経路と同様にマウントする。メニュー自体は、このタブの上位にある DefaultAppLayout の共有
+  // <ContextMenuOverlay /> が描画する。
   if (useVirtualScroll) {
     return (
       <>
@@ -546,12 +551,7 @@ export const AgentChatContent = ({
             back what tracking costs — OSC 8 link clicks and the right-click
             context menu — exactly as MainContent does on its VP path. The
             menu itself is painted by the shared <ContextMenuOverlay /> in
-            DefaultAppLayout, which sits above this tab.
-            （SGR マウストラッキングは上の ScrollableList が有効化し、端末からマウス操作を
-            奪う。トラッキングで失われる機能＝OSC 8 リンクのクリックと右クリックのコンテキスト
-            メニューを取り戻すコントローラーを、MainContent の VP 経路と同様にマウントする。
-            メニュー自体は、このタブの上位にある DefaultAppLayout の共有
-            <ContextMenuOverlay /> が描画する。） */}
+            DefaultAppLayout, which sits above this tab. */}
         <ContentMouseController
           isActive={!dialogsVisible && !embeddedShellFocused}
           getViewportRect={() => scrollRef.current?.getViewportRect() ?? null}
@@ -565,15 +565,19 @@ export const AgentChatContent = ({
 
   // 【補足】従来経路（useTerminalBuffer: false）。確定済み項目は <Static> で一度だけ端末に
   // 書き出し（以後は再描画しない）、pending 項目とスピナーはその下のライブ領域で毎回描画する。
+  // （下の JSX コメントの訳）
+  // - 「Committed message history…」: 確定済みメッセージ履歴。key に historyRemountKey を含める。
+  //   refreshStatic() が端末をクリアするとこのキーが更新され、Static が再マウントされて
+  //   クリア後の画面に全項目を再出力する。
+  // - 「Live area…」: ライブ領域＝確認待ちまたは実行中のツールグループ。確認ダイアログを
+  //   操作可能にするため Static の外に置く必要がある。
+  // - 「Spinner」: 実行中スピナー。
   return (
     <Box flexDirection="column">
       {/* Committed message history.
           key includes historyRemountKey: when refreshStatic() clears the
           terminal it bumps the key, forcing Static to remount and re-emit
-          all items on the cleared screen.
-          （確定済みメッセージ履歴。key に historyRemountKey を含める。refreshStatic() が
-          端末をクリアするとこのキーが更新され、Static が再マウントされてクリア後の画面に
-          全項目を再出力する。） */}
+          all items on the cleared screen. */}
       <Static
         key={`agent-${instanceKey}-${historyRemountKey}`}
         items={[
@@ -601,9 +605,7 @@ export const AgentChatContent = ({
       </Static>
 
       {/* Live area — tool groups awaiting confirmation or still executing.
-          Must remain outside Static so confirmation dialogs are interactive.
-          （ライブ領域: 確認待ちまたは実行中のツールグループ。確認ダイアログを操作可能にするため
-          Static の外に置く必要がある。） */}
+          Must remain outside Static so confirmation dialogs are interactive. */}
       {pendingItems.map((item) => (
         <HistoryItemDisplay
           key={item.id}
@@ -621,7 +623,7 @@ export const AgentChatContent = ({
         />
       ))}
 
-      {/* Spinner （実行中スピナー） */}
+      {/* Spinner */}
       {isRunning && (
         <Box marginX={2} marginTop={1}>
           <RespondingSpinner />

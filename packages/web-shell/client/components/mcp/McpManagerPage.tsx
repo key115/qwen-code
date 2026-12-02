@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: Web Shell の「MCP サーバー管理」画面（McpManagerPage）。
+// MCP（Model Context Protocol: LLM に外部ツール/リソースを提供する仕組み）サーバーについて、
+// 一覧表示・検索/絞り込み・詳細（ツール/リソース）表示・追加/編集/削除・有効化/無効化・再接続・
+// OAuth 認証などを、デーモン（qwen serve）の API を通して行う。
+// - データ取得/操作は daemon-react-sdk の useMcp()（実体は client/daemon/workspace/hooks/useDaemonMcp.ts）経由。
+// - 呼び出し元: client/App.tsx（単独ページ表示）と components/plugins/PluginManagerPage.tsx（埋め込み表示: embedded）。
+// - 表示部品は ./McpDetails.tsx。マネージド環境向けの別実装は ../managed/ManagedMcpManagerPage.tsx。
+// 画面は「サーバー一覧 → サーバー詳細（概要/ツール/リソースのタブ）→ ツール/リソース詳細」の 3 階層。
 import {
   useCallback,
   useEffect,
@@ -96,6 +104,13 @@ import {
   McpServerCard,
 } from './McpDetails';
 
+// 【補足】型エイリアス群。
+// - McpStatus: loadMcpStatus() が返す Promise の中身の型。Awaited<ReturnType<...>> で
+//   「関数の戻り値型の Promise を剥がした型」を取り出している（Java には無い型レベル演算）。
+// - T: i18n の翻訳関数 t の型。ヘルパー関数に t を渡すために使う。
+// - SourceFilter / McpSettingsScope: 文字列リテラルのユニオン型（Java の enum に近い役割）。
+// - DEFAULT_MCP_SERVER_CONFIG: 追加ダイアログの初期 JSON（stdio 型サーバーの雛形）。
+// - McpServerAction: サーバーに対して実行できる操作（メニュー項目）の ID と表示ラベル。
 type McpStatus = Awaited<ReturnType<DaemonWorkspaceActions['loadMcpStatus']>>;
 type T = ReturnType<typeof useI18n>['t'];
 type SourceFilter = 'all' | 'user' | 'workspace' | 'extension';
@@ -114,6 +129,11 @@ type McpServerAction = {
   label: string;
 };
 
+// 【補足】props の意味:
+// - message: チャット内の MCP ステータスメッセージ（../messages/McpStatusMessage）から開いた場合の初期データ。
+// - onClose: 単独表示時の「戻る」。embedded: プラグイン管理画面に埋め込まれた場合のナビゲーション連携。
+// - workspaceCwd: 対象ワークスペースのディレクトリ。未指定なら現在のワークスペース。
+// - workspaceControl: 埋め込み時にパンくずの右側へ表示する任意の UI（ワークスペース切替など）。
 interface McpManagerPageProps {
   message?: SerializedMcpStatusMessage;
   onClose: () => void;
@@ -122,6 +142,10 @@ interface McpManagerPageProps {
   workspaceControl?: ReactNode;
 }
 
+// 【補足】サーバー設定がどこ由来か（ユーザー設定 / ワークスペース設定 / 拡張機能 / プロジェクトの .mcp.json）を判定する。
+// 新しいデーモンは configOrigin を返すが、古いデーモンは source / removable しか返さないため、
+// それらから推定するフォールバック（後方互換）になっている。
+// `(server as { source?: string })` は、型定義上は狭い source 型を、古い値（'project' 等）も見られるよう緩めて読むためのキャスト。
 function configOriginValue(
   server: DaemonWorkspaceMcpServerStatus,
 ): DaemonWorkspaceMcpServerStatus['configOrigin'] {
@@ -137,6 +161,7 @@ function configOriginValue(
   return server.removable ? 'user_settings' : undefined;
 }
 
+// 【補足】一覧の「ソース」絞り込み（ユーザー/ワークスペース/拡張機能）用の分類。
 function sourceValue(server: DaemonWorkspaceMcpServerStatus): SourceFilter {
   const origin = configOriginValue(server);
   if (origin === 'workspace_settings') return 'workspace';
@@ -144,12 +169,15 @@ function sourceValue(server: DaemonWorkspaceMcpServerStatus): SourceFilter {
   return 'user';
 }
 
+// 【補足】設定の書き込み/削除先スコープ。ユーザー設定由来なら 'user'、それ以外は 'workspace'。
 function configScopeForServer(
   server: DaemonWorkspaceMcpServerStatus,
 ): McpSettingsScope {
   return configOriginValue(server) === 'user_settings' ? 'user' : 'workspace';
 }
 
+// 【補足】この画面で扱う（表示する）サーバーかどうか。拡張機能・ワークスペース設定・ユーザー設定由来のみ表示し、
+// プロジェクトの .mcp.json 由来などの由来不明なものは対象外にする。
 function isManagedServerVisible(
   server: DaemonWorkspaceMcpServerStatus,
 ): boolean {
@@ -170,6 +198,8 @@ function sourceLabel(server: DaemonWorkspaceMcpServerStatus, t: T): string {
       : t('mcp.source.user');
 }
 
+// 【補足】サーバーの状態表示ラベル。上から順に優先度が高い:
+// 無効化 → 承認待ち → 承認拒否 → 認証中 → 認証失敗 → 要認証 → 接続済み → 接続中 → 切断。
 function statusLabel(server: DaemonWorkspaceMcpServerStatus, t: T): string {
   if (server.disabled) return t('mcp.status.disabled');
   if (server.approvalState === 'pending') {
@@ -192,6 +222,7 @@ function statusLabel(server: DaemonWorkspaceMcpServerStatus, t: T): string {
   return t('mcp.status.disconnectedTitle');
 }
 
+// 【補足】完全に正常（有効・承認不要・認証 OK・接続済み）な場合だけ「接続済み」用の CSS クラスを付ける。
 function statusBadgeClass(server: DaemonWorkspaceMcpServerStatus): string {
   return !server.disabled &&
     !server.approvalState &&
@@ -203,6 +234,8 @@ function statusBadgeClass(server: DaemonWorkspaceMcpServerStatus): string {
     : '';
 }
 
+// 【補足】サーバーの接続先を 1 行の文字列にする。トランスポート別:
+// httpUrl → Streamable HTTP、url → SSE、command → 標準入出力（stdio）で子プロセス起動。
 function formatServerCommand(
   server: DaemonWorkspaceMcpServerStatus,
   t: T,
@@ -216,6 +249,13 @@ function formatServerCommand(
   return server.transport ? `(${server.transport})` : t('mcp.status.unknown');
 }
 
+// 【補足】サーバー状態から、操作メニューに出すアクション一覧を組み立てる。
+// - edit: ユーザー/ワークスペース設定由来のみ（拡張機能由来は設定を直接編集できない）。
+// - reconnect: 有効・承認済み・認証不要で、切断中のとき。
+// - approve: 承認待ちのとき（ワークスペースの MCP サーバーは信頼確認が要る）。
+// - enable/disable: 拡張機能由来は「無効化済みを有効化」のみ可能。
+// - authenticate / clear-auth: OAuth 認証が関係する状態のとき。トークン保持済みなら再認証・認証解除を出す。
+// - remove: removable なサーバーのみ。
 function serverActions(
   server: DaemonWorkspaceMcpServerStatus,
   t: T,
@@ -264,6 +304,7 @@ function serverActions(
   return actions;
 }
 
+// 【補足】OAuth 認証の進行状況表示用の複数行テキストを作る（空の detail は filter(Boolean) で除外）。
 function oauthMessage(serverName: string, t: T, detail?: string): string {
   return [
     `${t('mcp.oauth.server')}: ${serverName}`,
@@ -274,6 +315,7 @@ function oauthMessage(serverName: string, t: T, detail?: string): string {
     .join('\n');
 }
 
+// 【補足】文字列が http/https の URL かを判定する。不正な URL では new URL() が例外を投げるので false を返す。
 function isHttpUrl(value: string): boolean {
   try {
     const url = new URL(value);
@@ -283,6 +325,9 @@ function isHttpUrl(value: string): boolean {
   }
 }
 
+// 【補足】画面本体。React の関数コンポーネントで、状態は useState、副作用は useEffect、
+// 安定した関数参照は useCallback、派生値は useMemo で管理する（Java の Swing 等とは異なり、
+// 状態が変わるたびに関数全体が再実行されて画面を作り直す宣言的 UI）。
 export function McpManagerPage({
   message,
   onClose,
@@ -292,7 +337,9 @@ export function McpManagerPage({
 }: McpManagerPageProps) {
   const { t } = useI18n();
   const openExternalLink = useExternalLinkOpener();
+  // 【補足】autoLoad: false なので自動取得はせず、下の初期化 useEffect でランタイム起動と探索完了待ちを明示的に行う。
   const mcp = useMcp({ autoLoad: false, workspaceCwd });
+  // 【補足】チャットメッセージ由来の初期データは、対象ワークスペースが一致する場合だけ使う（別ワークスペースのデータを誤表示しないため）。
   const initialMessage =
     message && (!workspaceCwd || message.status.workspaceCwd === workspaceCwd)
       ? message
@@ -308,6 +355,7 @@ export function McpManagerPage({
           servers: [],
         },
   );
+  // 【補足】サーバー名 → ツール一覧 / リソース一覧 のキャッシュ。詳細画面を開いたときに loadServerData で埋める。
   const [toolsByServer, setToolsByServer] = useState<
     Record<string, DaemonWorkspaceMcpToolsStatus>
   >(initialMessage?.toolsByServer ?? {});
@@ -324,6 +372,7 @@ export function McpManagerPage({
   const [selectedServerTab, setSelectedServerTab] = useState('overview');
   const [query, setQuery] = useState('');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
+  // 【補足】busyServer: 何らかの操作を実行中のサーバー名。非 null の間は他の操作やページ移動を禁止する（二重実行防止）。
   const [busyServer, setBusyServer] = useState<string | null>(null);
   const [initializing, setInitializing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -338,6 +387,8 @@ export function McpManagerPage({
   const [addError, setAddError] = useState<string | null>(null);
   const [serverToRemove, setServerToRemove] =
     useState<DaemonWorkspaceMcpServerStatus | null>(null);
+  // 【補足】notice: 画面上部に出す通知（エラー/成功/進行中/情報）。serverName があれば詳細画面側にだけ出す。
+  // authUrl は OAuth 認証用にブラウザで開く URL。
   const [notice, setNotice] = useState<{
     serverName?: string;
     text: string;
@@ -356,6 +407,9 @@ export function McpManagerPage({
   const [loadErrorsByServer, setLoadErrorsByServer] = useState<
     Record<string, { tools?: string; resources?: string }>
   >({});
+  // 【補足】useRef は再描画をまたいで値を保持する入れ物（変更しても再描画されない）。
+  // hasInitializedDiscovery: 初期化処理を 1 回だけにするフラグ（React の StrictMode で effect が 2 回走っても重複しない）。
+  // mountedRef: アンマウント後に非同期処理が state を更新しないためのフラグ。
   const hasInitializedDiscovery = useRef(false);
   const mountedRef = useRef(true);
 
@@ -366,11 +420,16 @@ export function McpManagerPage({
     };
   }, []);
 
+  // 【補足】ポーリング間隔（1.5 秒）だけ待ち、その時点でまだマウントされているかを返す。
+  // false が返ったら呼び出し側はポーリングを打ち切る。
   const waitForPoll = useCallback(async () => {
     await new Promise((resolve) => window.setTimeout(resolve, 1_500));
     return mountedRef.current;
   }, []);
 
+  // 【補足】ワークスペースのランタイム（エージェント実行プロセス）が稼働中で、MCP 機能が ready かを確認する。
+  // runtimeEpoch はランタイムの世代番号（再起動ごとに増える）。MCP 機能の世代が現在のランタイムと一致するときだけ
+  // 状態を返し、そうでなければ undefined（まだ準備中）を返す。MCP 機能が error なら例外を投げる。
   const loadReadyRuntime = useCallback(async () => {
     const runtimeStatus = await mcp.runtimeStatus();
     const capability = runtimeStatus.capabilities?.mcp;
@@ -384,6 +443,8 @@ export function McpManagerPage({
       : undefined;
   }, [mcp, t]);
 
+  // 【補足】準備済みランタイムから MCP 状態を再取得する。キャッシュ（source: 'cache'）や古い世代の結果は捨てて
+  // undefined を返す（古いランタイムの情報を表示しないため）。
   const loadCurrentStatus = useCallback(async (): Promise<
     McpStatus | undefined
   > => {
@@ -396,6 +457,11 @@ export function McpManagerPage({
       : undefined;
   }, [loadReadyRuntime, mcp]);
 
+  // 【補足】MCP サーバー探索（discovery: 各サーバーへ接続してツール一覧を取得する処理）の完了をポーリングで待つ。
+  // 最大 81 回 × 1.5 秒 ≒ 約 2 分。戻り値: 完了（またはサーバー 0 件）なら true、エラー/タイムアウト/アンマウントなら false。
+  // - showProgress: 途中経過やエラーを notice に表示するか。
+  // - deferStatus: true なら探索完了まで status を更新しない（削除直後などに中途半端な一覧を見せないため）。
+  // 【補足】探索中にサーバー一覧が一時的に空で返ってきた場合は、直前の一覧を保持してちらつきを防いでいる。
   const observeDiscovery = useCallback(
     async (showProgress = true, deferStatus = false): Promise<boolean> => {
       for (let attempt = 0; attempt < 81; attempt += 1) {
@@ -448,6 +514,11 @@ export function McpManagerPage({
     [loadCurrentStatus, t, waitForPoll],
   );
 
+  // 【補足】初回マウント時の初期化:
+  // 1. チャット由来の初期データが live・探索完了で、現在のランタイム世代と一致するなら、それをそのまま使って終了。
+  // 2. そうでなければ ensureRuntime() でランタイムを起動（または起動済みを確認）し、observeDiscovery で探索完了を待つ。
+  // エラー時は、子プロセス数の上限超過（ACP child capacity）なら専用メッセージ、それ以外はエラー詳細を表示する。
+  // `void (async () => {...})()` は、useEffect の中で async 処理を「投げっぱなし」で起動する定型句。
   useEffect(() => {
     if (hasInitializedDiscovery.current) return;
     hasInitializedDiscovery.current = true;
@@ -483,6 +554,8 @@ export function McpManagerPage({
       });
   }, [initialMessage, loadReadyRuntime, mcp, observeDiscovery, t]);
 
+  // 【補足】ここから派生値: 表示対象サーバー、選択中のサーバー/ツール/リソース。
+  // `?? null` / `?? []` で「見つからない」場合の既定値をそろえている。
   const servers = useMemo(
     () => (status.servers ?? []).filter(isManagedServerVisible),
     [status.servers],
@@ -502,10 +575,12 @@ export function McpManagerPage({
       (resource) => resource.uri === selectedResourceUri,
     ) ?? null;
 
+  // 【補足】埋め込み表示時、詳細画面を開いているかを親（PluginManagerPage）へ通知する。
   useEffect(() => {
     embedded?.onDetailChange(Boolean(selectedServer));
   }, [embedded, selectedServer]);
 
+  // 【補足】検索語（名前・説明・拡張機能名の部分一致、大文字小文字無視）とソース絞り込みを適用した一覧。
   const filteredServers = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return servers.filter((server) => {
@@ -520,6 +595,13 @@ export function McpManagerPage({
     });
   }, [query, servers, sourceFilter]);
 
+  // 【補足】選択したサーバーのツール一覧とリソース一覧を並行取得する。
+  // Promise.allSettled は全 Promise の成否をまとめて待つ（1 つ失敗しても他の結果を使える）。
+  // - 成功: キャッシュに保存し、そのサーバーのエラーをクリア。
+  // - 失敗: エラー文言を loadErrorsByServer に記録（詳細画面のタブ内に表示される）。
+  // - リソース数 0 のサーバーはリソース取得を省略し、古いキャッシュを削除する。
+  // - ランタイム世代が途中で変わっていたら（再起動された等）例外にして古いデータを採用しない。
+  // 最後に失敗が 1 件でもあれば AggregateError（複数エラーを束ねる標準の例外）を投げる。
   const loadServerData = useCallback(
     async (server: DaemonWorkspaceMcpServerStatus) => {
       const runtimeStatus = await loadReadyRuntime();
@@ -596,6 +678,7 @@ export function McpManagerPage({
     [loadReadyRuntime, mcp, t],
   );
 
+  // 【補足】一覧の「更新」ボタン。ランタイムを確保し、探索完了を待ち直す。多重実行は refreshing で防ぐ。
   const refreshAll = useCallback(async () => {
     if (refreshing) return;
     setRefreshing(true);
@@ -617,6 +700,12 @@ export function McpManagerPage({
     }
   }, [mcp, observeDiscovery, refreshing, t]);
 
+  // 【補足】追加/編集ダイアログの保存処理:
+  // 1. 名前必須チェック、設定 JSON をパースしてオブジェクトであることを確認（配列や null は不可）。
+  // 2. 説明欄が入力されていれば config.description として合成する。
+  // 3. mcp.setConfigServer(名前, スコープ, 設定) で設定ファイルへ書き込む。
+  // 4. activation が 'deferred'（反映が後回し）でなければ探索完了を待ち、ランタイムに反映されたかで成功/警告を出し分ける。
+  // `...(cond ? { x } : {})` は条件付きでプロパティを足すスプレッド構文の定型句。
   const addServer = useCallback(async () => {
     const name = serverName.trim();
     const editing = editingServer !== null;
@@ -684,6 +773,8 @@ export function McpManagerPage({
     t,
   ]);
 
+  // 【補足】削除確認ダイアログで確定したサーバーを設定から削除する。
+  // 削除後は deferStatus=true で探索完了まで一覧を更新せず、反映できたら一覧画面へ戻る。
   const removeServer = useCallback(async () => {
     if (!serverToRemove) return;
     setBusyServer(serverToRemove.name);
@@ -726,6 +817,8 @@ export function McpManagerPage({
     }
   }, [mcp, observeDiscovery, serverToRemove, t]);
 
+  // 【補足】編集ダイアログを開く。保存済み設定（user または workspace スコープ）を読み込み、
+  // description は専用入力欄へ分離し、残りを整形 JSON としてテキスト欄に入れる。
   const openEditServer = useCallback(
     async (server: DaemonWorkspaceMcpServerStatus) => {
       if (busyServer) return;
@@ -778,6 +871,14 @@ export function McpManagerPage({
     [busyServer, mcp, t],
   );
 
+  // 【補足】操作メニューで選ばれたアクションを実行する中心処理:
+  // - remove: 確認ダイアログを開くだけ。edit: openEditServer へ委譲。
+  // - reconnect: restartServer。再起動されなかった（要認証/未接続など）ら理由付きで例外。
+  // - enable/disable: 設定の enabled を書き換える。有効化は user/workspace 両スコープに書く（どちらで無効化されていても解除するため）。
+  // - その他（approve / authenticate / clear-auth）: manageServer。authenticate で pending が返ったら
+  //   OAuth がブラウザ側で進行中なので、最大 400 回（約 10 分）状態をポーリングして成功/失敗を待つ。
+  // - 最後に最新状態を取得し、探索完了ならツール/リソースも再読込して、成功通知を出す。
+  // 各 await の後で mountedRef を確認し、画面が閉じられていたら何もせず抜ける。
   const runAction = useCallback(
     async (server: DaemonWorkspaceMcpServerStatus, action: McpServerAction) => {
       if (busyServer) return;
@@ -950,6 +1051,7 @@ export function McpManagerPage({
               await loadServerData(nextServer);
             } catch {
               // Tool and resource refresh errors are recorded by loadServerData.
+              // ツール/リソース再読込のエラーは loadServerData 側で記録済み（画面に表示される）なので、ここでは握りつぶす。
             }
             if (!mountedRef.current) return;
           }
@@ -992,6 +1094,7 @@ export function McpManagerPage({
     ],
   );
 
+  // 【補足】一覧のカードクリックで詳細画面を開く。承認待ちのサーバーは接続できないのでツール/リソースを読まない。
   const openServer = (server: DaemonWorkspaceMcpServerStatus) => {
     setSelectedServerName(server.name);
     setSelectedServerTab('overview');
@@ -1012,6 +1115,7 @@ export function McpManagerPage({
     });
   };
 
+  // 【補足】詳細から一覧へ戻る。戻るついでに一覧を更新する。操作実行中は戻れない。
   const showServerList = () => {
     if (busyServer !== null) return;
     setSelectedServerName(null);
@@ -1025,6 +1129,7 @@ export function McpManagerPage({
     setSelectedResourceUri(null);
   };
 
+  // 【補足】単独表示時のパンくずナビゲーション（戻る ← MCP > サーバー名 > ツール/リソース名）。
   const standaloneNavigation = (
     <Breadcrumb className="sticky -top-4 z-10 -mx-5 -mt-4 border-b bg-background px-5 py-3">
       <BreadcrumbList className="text-base">
@@ -1091,6 +1196,7 @@ export function McpManagerPage({
     : selectedResource
       ? selectedResource.title || selectedResource.name || selectedResource.uri
       : selectedServer?.name;
+  // 【補足】埋め込み表示時は、詳細画面を開いている間だけ専用のパンくずを出す（一覧では親画面側のナビゲーションを使う）。
   const navigation = embedded ? (
     selectedServer ? (
       <div className="sticky -top-4 z-10 -mx-5 -mt-4 flex items-center gap-3 border-b bg-background px-5 py-3">
@@ -1145,6 +1251,7 @@ export function McpManagerPage({
   ) : (
     standaloneNavigation
   );
+  // 【補足】削除確認ダイアログ。ワークスペース設定由来かどうかで説明文（影響範囲）を変える。
   const removeDialog = (
     <Dialog
       open={serverToRemove !== null}
@@ -1188,6 +1295,7 @@ export function McpManagerPage({
       </DialogContent>
     </Dialog>
   );
+  // 【補足】追加/編集ダイアログ。保存中（adding）は閉じられない。閉じたら編集対象をクリアする。
   const editorDialog = (
     <Dialog
       open={addDialogOpen}
@@ -1286,6 +1394,7 @@ export function McpManagerPage({
     </Dialog>
   );
 
+  // 【補足】ここから描画の分岐: ツール詳細 → リソース詳細 → サーバー詳細 → 一覧、の順に早期 return する。
   if (selectedTool && selectedServer) {
     return (
       <>
@@ -1345,6 +1454,7 @@ export function McpManagerPage({
     );
   }
 
+  // 【補足】サーバー詳細画面（概要/ツール/リソースのタブ、操作メニュー、通知、OAuth の URL を開くボタン等）。
   if (selectedServer) {
     const tools = selectedTools;
     const resources = selectedResources;
@@ -1601,6 +1711,7 @@ export function McpManagerPage({
     );
   }
 
+  // 【補足】ここから一覧画面。connectingCount は接続中サーバー数（進行中表示に使う）。
   const connectingCount = servers.filter(
     (server) => !server.disabled && server.mcpStatus === 'connecting',
   ).length;

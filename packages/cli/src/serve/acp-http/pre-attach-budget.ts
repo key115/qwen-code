@@ -67,8 +67,8 @@ export class AcpPreAttachBudget {
 
   // 【補足】1 フレーム（bytes バイト）分の予約を試みる。フレーム数が上限に達しているか、
   // 残りバイト数が足りなければ guardFailures を加算して undefined を返す（呼び出し側は接続を失敗させる）。
-  // `bytes > maxBytes - usedBytes` と引き算で比較しているのは、加算によるオーバーフロー的な
-  // 比較ミスを避ける書き方。成功時はクロージャで released/pendingDelivery の状態を持つリースを返す。
+  // `bytes > maxBytes - usedBytes` は「残り容量より大きいか」の判定（`usedBytes + bytes > maxBytes` と同値）。
+  // 【推測】引き算の形にしているのは残り容量として読みやすくするため。成功時はクロージャで released/pendingDelivery の状態を持つリースを返す。
   tryReserve(bytes: number): AcpPreAttachLease | undefined {
     if (
       this.usedFrames >= this.limits.maxFrames ||

@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: マネージドセッションに接続された MCP（Model Context Protocol）
+// サーバーを管理する Web Shell 画面。
+// - 呼び出し元: App.tsx と components/plugins/PluginManagerPage.tsx（managedMcp props 経由）。
+// - サーバー一覧・状態・操作（追加/編集/有効化/無効化/再読み込み/再起動/削除）は
+//   use-managed-mcp-management.ts の useManagedMcpManagement() フックが担当
+//   （provider.mcpManagement への送信、冪等な再試行、操作完了のポーリング）。
+// - 追加/編集は「ワークスペースで公開済みのサーバー定義（availableServers）」から選ぶ方式で、
+//   任意の定義を直接入力することはできない（PublishedServerDialog）。
+// - 拡張パッケージ経由の MCP 作成・編集は ManagedExtensionInstaller に委譲する
+//   （provider.extensions の各種メソッドが揃い、自己サービス権限がある場合のみ）。
+// - サーバー詳細では、カタログ（ツール/リソース/プロンプト）を ../mcp/McpDetails の部品で表示する。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowLeftIcon, PlusIcon, RefreshCwIcon } from 'lucide-react';
 import { useI18n } from '../../i18n';
@@ -52,6 +63,8 @@ export interface ManagedMcpManagerPageProps {
   onOpenExtensions?: () => void;
 }
 
+// 【補足】サーバーのピン（serverId・リビジョン・定義ダイジェスト）を 1 つの文字列キーにする。
+// Select の value や React の key に使う。
 function pinKey(pin: ManagedMcpServerPin) {
   return JSON.stringify([
     pin.serverId,
@@ -60,6 +73,10 @@ function pinKey(pin: ManagedMcpServerPin) {
   ]);
 }
 
+// 【補足】PublishedServerDialog: 公開済みサーバー定義を選んで追加/編集するダイアログ。
+// - action='edit': 同じ serverId の別リビジョンだけを候補にする。
+// - action='add': まだセッションに（削除済み以外の状態で）入っていないサーバーだけを候補にする。
+// 「適用」で選んだピンを onSave に渡し、親側で management.submit() が呼ばれる。
 function PublishedServerDialog({
   action,
   serverId,
@@ -151,6 +168,10 @@ function PublishedServerDialog({
   );
 }
 
+// 【補足】公開コンポーネント。provider / workspaceId / sessionId が変わるたびに新しい scope 文字列を
+// 作り、それを React の key にして中身（ManagedMcpManagerContent）を作り直す。
+// managedRequestId() を混ぜているため、依存値が同じでも useMemo が再計算されれば必ず別キーになる。
+// key を変えるとコンポーネントの state がすべて破棄されるので、前のセッションの状態が残らない。
 export function ManagedMcpManagerPage(props: ManagedMcpManagerPageProps) {
   const clientId = useMemo(
     () => getManagedClientId(props.provider.storageKey),
@@ -205,6 +226,8 @@ function ManagedMcpManagerContent({
   const [unopenableExtensionIds, setUnopenableExtensionIds] = useState<
     string[]
   >([]);
+  // 【補足】loadPackages: 拡張パッケージのカタログとセッションの適用状態を並列取得する。
+  // MCP を含む拡張パッケージの一覧表示と、サーバーがどの拡張に属するかの判定（owned）に使う。
   const loadPackages = useCallback(
     async (signal?: AbortSignal) => {
       if (!provider.extensions || !workspaceId || !sessionId) return;
@@ -231,11 +254,17 @@ function ManagedMcpManagerContent({
   const catalog = management.catalog?.servers.find(
     (entry) => entry.server_id === selectedServer,
   );
+  // 【補足】owned: 選択中サーバーの serverId が「<extensionId>:」で始まれば、その拡張パッケージが
+  // 提供するサーバーとみなす。その場合は個別の編集/有効化ボタンではなく、パッケージ編集に誘導する。
   const owned =
     server &&
     packages?.snapshot.extensions.find((pin) =>
       server.serverId.startsWith(`${pin.extensionId}:`),
     );
+  // 【補足】openPackage: 拡張パッケージを MCP 編集モードで開く。
+  // inspect で中身を確認し、「MCP サーバーがちょうど 1 つ」かつ「mcp/settings 以外の構成要素が無い」
+  // 場合だけインストーラーの編集モードで開く。それ以外は拡張管理画面（onOpenExtensions）へ誘導し、
+  // それも無ければ開けない拡張として記録してエラー表示する。
   const openPackage = async (extensionId: string) => {
     const reject = () => {
       setUnopenableExtensionIds((current) =>
@@ -288,6 +317,10 @@ function ManagedMcpManagerContent({
   const run = (action: ManagedMcpManagementAction, serverId: string) => {
     void management.submit(action, serverId);
   };
+  // 【補足】serverState: サーバーの状態ラベルを決める。現在の操作（operation）がこのサーバー・
+  // このリビジョンに対するもので、保留中/要復旧なら操作状態を優先表示する。無効化/削除が完了
+  // （settled）していれば「drained（処理済み）」と表示する。
+  // NonNullable<typeof server> は「server 変数の型から undefined を除いた型」という型演算。
   const serverState = (entry: NonNullable<typeof server>) => {
     if (
       operation?.serverId === entry.serverId &&
@@ -306,6 +339,9 @@ function ManagedMcpManagerContent({
     }
     return t(`managed.mcp.state.${entry.state}`);
   };
+  // 【補足】パッケージ経由の MCP インストールには、公開権限・適用権限と、provider が必要な
+  // 任意メソッド（importPackage など。インターフェース上は ? 付きのオプショナルメソッド）を
+  // すべて実装していることが必要。
   const canInstallPackages = Boolean(
     packages?.catalog.selfService?.canPublish &&
       packages.snapshot.selfService?.canApply &&
@@ -322,6 +358,9 @@ function ManagedMcpManagerContent({
     canEditPackage &&
     !unopenableExtensionIds.includes(owned.extensionId);
 
+  // 【補足】画面構成: ヘッダー（戻る/再読み込み/追加）→ パッケージ経由の MCP 作成・編集 →
+  // セッション情報 → エラー/操作状態/再試行（needsRetry は結果未確認のコマンドがある状態）→
+  // サーバー詳細（選択時）またはサーバーカード一覧 → 追加/編集ダイアログ。
   return (
     <div className="flex min-w-0 flex-col gap-5 pb-6" data-managed-mcp-manager>
       <div className="flex flex-wrap items-center justify-between gap-2">

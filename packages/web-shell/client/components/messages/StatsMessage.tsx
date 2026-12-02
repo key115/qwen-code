@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: `/stats`・`/stats model`・`/stats tools` コマンドの結果として、
+// チャット内に表示される「セッション統計パネル」。セッションの経過時間・プロンプト数・ツール呼び出しの
+// 成功率・API 時間・モデルごとのトークン使用量（キャッシュ命中率を含む）・ツールごとの統計と
+// 権限確認での承認/拒否の集計を表示する。
+// - App.tsx の `/stats` 処理がデーモンの sessionActions.getStats() で統計（DaemonSessionStatsStatus）を取得し、
+//   createStatsMessageData() で構造化データとして読み取り専用の status メッセージに載せる。
+// - 描画時は ./SystemMessage.tsx が parseStatsMessage() で判定・復元し、StatsMessage を描く。
+// - formatDuration() は components/managed/ManagedDiagnosticsPanel.tsx からも再利用される。
 import type {
   DaemonSessionStatsStatus,
   DaemonSessionStatsModelMetrics,
@@ -7,7 +15,11 @@ import { useI18n } from '../../i18n';
 import { localizeToolDisplayName } from './toolFormatting';
 import styles from './StatsMessage.module.css';
 
+// 【補足】統計メッセージであることを示す識別子。構造化データの type 値と、文字列形式の接頭辞の両方に使う。
 const SENTINEL = 'web-shell:session-stats:v1:';
+
+// 【補足】表示の種類。'overview' = `/stats`、'model' = `/stats model`、'tools' = `/stats tools`。
+// TypeScript の文字列リテラルのユニオン型で、Java の enum に近い役割を持つ。
 
 export type StatsView = 'overview' | 'model' | 'tools';
 
@@ -16,6 +28,8 @@ interface ParsedStats {
   status: DaemonSessionStatsStatus;
 }
 
+// 【補足】メッセージに添付する構造化データ（data フィールド）を作る。現在の App.tsx はこちらを使う。
+// 戻り値の型は推論に任せており、parseStatsMessage() 側では ReturnType<typeof …> でその型を参照している。
 export function createStatsMessageData(
   status: DaemonSessionStatsStatus,
   view: StatsView = 'overview',
@@ -23,6 +37,8 @@ export function createStatsMessageData(
   return { type: SENTINEL, view, status };
 }
 
+// 【補足】旧来の文字列形式（接頭辞 + JSON）にシリアライズする。view は `_view` というキーで統計と同じ
+// オブジェクトに混ぜ込む。【推測】古い形式で保存されたトランスクリプトとの互換用に残されている。
 export function serializeStatsMessage(
   status: DaemonSessionStatsStatus,
   view: StatsView = 'overview',
@@ -30,6 +46,12 @@ export function serializeStatsMessage(
   return `${SENTINEL}${JSON.stringify({ _view: view, ...status })}`;
 }
 
+// 【補足】メッセージが統計メッセージかを判定し、表示に必要な { view, status } を復元する。
+// 1. まず構造化データ（data）を見る。type が SENTINEL で durationMs が数値なら採用する。
+// 2. 無ければ本文文字列が SENTINEL で始まるかを見て、後ろの JSON を解析する（旧形式）。
+//    `_view` を取り出して削除し、残りを統計オブジェクトとして扱う。
+// 3. どちらにも当てはまらない・JSON が壊れている場合は null（＝統計メッセージではない）。
+// durationMs の型チェックは、最低限の形を確かめる簡易的な検証（不正なデータで描画が落ちないように）。
 export function parseStatsMessage(
   content: string,
   data?: unknown,
@@ -55,6 +77,8 @@ export function parseStatsMessage(
   }
 }
 
+// 【補足】ミリ秒を人が読みやすい表記にする。例: 0 → '0s'、250 → '250ms'、12345 → '12.3s'、
+// 3725000 → '1h 2m 5s'。60 秒未満は小数 1 桁、それ以上は時・分・秒に分解して 0 の単位は省略する。
 export function formatDuration(ms: number): string {
   if (ms <= 0) return '0s';
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -71,6 +95,9 @@ export function formatDuration(ms: number): string {
 }
 
 // ── Shared layout components ──────────────────────────────────────
+// ── 共通レイアウト部品 ──
+
+// 【補足】「ラベル  値」の 1 行。KvSubRow は先頭に » を付けて一段下げた子項目用。
 
 function KvRow({
   label,
@@ -105,6 +132,8 @@ function KvSubRow({
 }
 
 // ── Pivoted table components (for /stats model) ───────────────────
+// ── 行列を入れ替えた表の部品（/stats model 用） ──
+// 【補足】「ピボット表」とは、行に指標（リクエスト数・エラー数…）、列にモデルを並べた表のこと。
 
 interface ModelEntry {
   key: string;
@@ -112,6 +141,9 @@ interface ModelEntry {
   metrics: DaemonSessionStatsModelMetrics;
 }
 
+// 【補足】モデル別統計（Record<キー, 指標>）を表示用の配列に変換する。リクエスト 0 件のモデルは除外。
+// キーは `モデル名::ソース` の形のことがあり、ソースがあれば「モデル名 (ソース)」というラベルにする。
+// 【推測】ソースはサブエージェント等、リクエストの発行元を区別するためのもの。
 function flattenModels(
   models: Record<string, DaemonSessionStatsModelMetrics>,
 ): ModelEntry[] {
@@ -126,6 +158,8 @@ function flattenModels(
     });
 }
 
+// 【補足】以下 3 つは指標の計算（0 除算を避けて 0 を返す）。エラー率(%)・平均レイテンシ(ms)・
+// キャッシュ命中率(% = キャッシュされた入力トークン / 入力トークン)。
 function calculateErrorRate(m: DaemonSessionStatsModelMetrics): number {
   return m.api.totalRequests === 0
     ? 0
@@ -142,6 +176,7 @@ function calculateCacheHitRate(m: DaemonSessionStatsModelMetrics): number {
   return m.tokens.prompt === 0 ? 0 : (m.tokens.cached / m.tokens.prompt) * 100;
 }
 
+// 【補足】ピボット表の 1 行。variant='section' は見出し行（値なし）、'sub' は ↳ を付けた内訳行。
 function PivotRow({
   metric,
   values,
@@ -172,7 +207,11 @@ function PivotRow({
 }
 
 // ── /stats (overview) ─────────────────────────────────────────────
+// ── /stats（概要） ──
 
+// 【補足】概要ビュー。エージェントの稼働時間を「API 応答待ち時間の合計 + ツール実行時間の合計」とみなし、
+// それぞれの割合を出す。成功率は 90% 以上で緑、70% 以上で黄、それ未満で赤。
+// キャッシュ効率は、全モデルの入力トークンのうちプロンプトキャッシュで賄われた割合。
 function StatsOverview({ status }: { status: DaemonSessionStatsStatus }) {
   const { t } = useI18n();
   const { models, tools, files } = status;
@@ -202,6 +241,8 @@ function StatsOverview({ status }: { status: DaemonSessionStatsStatus }) {
   const cacheEfficiency =
     totalPromptTokens > 0 ? (totalCached / totalPromptTokens) * 100 : 0;
 
+  // 【補足】下の JSX 内の既存コメントの訳: 「Simple model usage table」= 簡易的なモデル使用量の表、
+  // 「Header」= 見出し行、「Rows」= 各モデルの行。
   return (
     <div className={styles.panel}>
       <div className={styles.title}>{t('stats.title')}</div>
@@ -319,6 +360,7 @@ function StatsOverview({ status }: { status: DaemonSessionStatsStatus }) {
 }
 
 // ── /stats model (pivoted model table) ────────────────────────────
+// ── /stats model（モデル別のピボット表） ──
 
 function ModelStatsCard({ status }: { status: DaemonSessionStatsStatus }) {
   const { t } = useI18n();
@@ -336,9 +378,12 @@ function ModelStatsCard({ status }: { status: DaemonSessionStatsStatus }) {
   const hasCached = entries.some((e) => e.metrics.tokens.cached > 0);
   const hasThoughts = entries.some((e) => e.metrics.tokens.thoughts > 0);
 
+  // 【補足】hasCached/hasThoughts: どのモデルにも値が無ければ「キャッシュ」「思考（thoughts）」行を省略する。
+  // vals: 指標を取り出す関数を受け取り、全モデル分（列の順）の値の配列を作る小さなヘルパー。
   const vals = (fn: (m: DaemonSessionStatsModelMetrics) => React.ReactNode) =>
     entries.map((e) => fn(e.metrics));
 
+  // 【補足】下の JSX 内の既存コメントの訳: 「API section」= API の区分、「Tokens section」= トークンの区分。
   return (
     <div className={styles.panel}>
       <div className={styles.title}>{t('stats.modelStats')}</div>
@@ -428,12 +473,14 @@ function ModelStatsCard({ status }: { status: DaemonSessionStatsStatus }) {
 }
 
 // ── /stats tools (per-tool table) ─────────────────────────────────
+// ── /stats tools（ツールごとの表） ──
 
 interface ToolEntry {
   name: string;
   stats: DaemonSessionStatsToolByName;
 }
 
+// 【補足】ツール別統計を、呼び出し回数が 1 回以上のものだけ回数の多い順に並べた配列にする。
 function flattenTools(
   byName: Record<string, DaemonSessionStatsToolByName>,
 ): ToolEntry[] {
@@ -456,6 +503,9 @@ function ToolStatsCard({ status }: { status: DaemonSessionStatsStatus }) {
     );
   }
 
+  // 【補足】権限確認ダイアログでのユーザーの決定（承認/拒否/修正）を全ツール分合計する。
+  // auto_accept（自動承認）は数えないので、「同意率」はユーザーが実際に判断したものの中での承認の割合になる。
+  // 【推測】decisions が欠けたデータ（古いデーモン等）に備えて `?.` と `?? 0` で 0 扱いにしている。
   const totalDecisions = Object.values(status.tools.byName).reduce(
     (acc, tool) => {
       acc.accept += tool.decisions?.accept ?? 0;
@@ -470,6 +520,8 @@ function ToolStatsCard({ status }: { status: DaemonSessionStatsStatus }) {
   const agreementRate =
     totalReviewed > 0 ? (totalDecisions.accept / totalReviewed) * 100 : 0;
 
+  // 【補足】下の JSX 内の既存コメントの訳: 「Header」= 見出し行、「Tool rows」= 各ツールの行、
+  // 「User Decision Summary」= ユーザーの決定の集計。判断が 0 件なら同意率は '--' と表示する。
   return (
     <div className={styles.panel}>
       <div className={styles.title}>{t('stats.toolStats')}</div>
@@ -547,6 +599,8 @@ function ToolStatsCard({ status }: { status: DaemonSessionStatsStatus }) {
 }
 
 // ── Main component ────────────────────────────────────────────────
+// ── メインのコンポーネント ──
+// 【補足】view に応じて 3 種類のカードを出し分ける。SystemMessage.tsx から呼ばれる。
 
 export function StatsMessage({
   view,

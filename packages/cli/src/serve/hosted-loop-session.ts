@@ -200,8 +200,8 @@ export interface LoopWakeupArm {
  *
  * 日本語
  * モデルが対処可能な登録拒否（空/長すぎるプロンプト、受け入れ拒否、チェーン上限到達）。
- * 【補足】ツール実行側（hosted-workspace-tool-turn.ts）はこの例外のメッセージをモデルへの
- * ツール結果として返す【推測】。 */
+ * 【補足】ツール実行側（hosted-workspace-tool-turn.ts）はこの例外だけを捕捉し、メッセージを
+ * エラーのツール結果（convertToFunctionErrorResponse）としてモデルへ返す。 */
 export class LoopWakeupError extends Error {
   constructor(message: string) {
     super(message);

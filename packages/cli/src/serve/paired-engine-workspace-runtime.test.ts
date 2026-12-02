@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 双エンジン（Legacy/Managed）構成の Bridge における「ワークスペース
+// ランタイムの同一性（identity）」を、/workspace/acp/* と /workspace/runtime/* ルート経由で検証する。
+// 双エンジン Bridge では、ワークスペースの制御（skills・MCP などの能力（capabilities）の準備）を担う
+// ランタイムは Legacy の子プロセスであり、Managed が生きているかどうかでランタイムの状態や
+// runtimeEpoch（ランタイムが起動し直すたびに増える世代番号）を判断してはならない。
+// 設計: docs/design/2026-09-26-paired-engine-workspace-runtime-identity.md
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,6 +39,8 @@ import {
 import { createServeApp } from './server.js';
 import type { ServeOptions } from './types.js';
 
+// 【補足】ACP エージェント側の偽実装。ワークスペースのランタイム準備で問い合わせられる
+// skills の再読み込み・skills 状態・MCP 状態の拡張メソッドに「準備完了」の固定応答を返す。
 class EngineAgent {
   private sessions = 0;
 
@@ -93,6 +101,8 @@ class EngineAgent {
   }
 }
 
+// 【補足】偽エージェントをインメモリストリームでつないだ AcpChannel を作る。killSync() で
+// 子プロセスの異常終了（exited の解決）を模擬できる。
 function engineChannel(agent: EngineAgent): AcpChannel {
   const { clientStream, agentStream, abort } = createInMemoryChannel();
   new AgentSideConnection(() => agent as unknown as Agent, agentStream);
@@ -129,6 +139,12 @@ describe('paired Bridge workspace runtime through the workspace routes', () => {
     await rm(workspaceCwd, { recursive: true, force: true });
   });
 
+  // 【補足】双エンジン Bridge と serve アプリを組み立てる。
+  // - started: エンジンごとに起動されたチャネルの記録（起動回数＝子プロセスの起動回数の検証に使う）
+  // - failLegacyStart: true なら Legacy の起動を失敗させる
+  // - channelIdleTimeoutMs: 0 で、最後のセッションが閉じたチャネルは即座に終了する
+  // - select は常に 'managed' なので spawnManaged() のセッションは Managed で作られる
+  // call() は supertest で GET/POST を送るヘルパー。
   function harness(options: { failLegacyStart?: boolean } = {}) {
     const started: Record<BridgeExecutionEngine, AcpChannel[]> = {
       legacy: [],
@@ -170,6 +186,11 @@ describe('paired Bridge workspace runtime through the workspace routes', () => {
     return { bridge: paired, started, call, spawnManaged };
   }
 
+  // 【補足】Managed の再起動はワークスペースランタイムに影響しないこと:
+  // 1. Managed セッションだけがある状態では、ワークスペース側（Legacy）は channelLive: false・state: cold
+  // 2. /workspace/runtime/ensure で Legacy を起動し、skills/MCP が ready（同じ runtimeEpoch）になる
+  // 3. Managed セッションを閉じて作り直す（Managed チャネルが 2 回起動される）
+  // 4. その後もランタイムは live のまま、runtimeEpoch も能力の状態も変わらず、Legacy は再起動されない
   it('keeps prepared Legacy capabilities ready while Managed restarts', async () => {
     const { bridge, started, call, spawnManaged } = harness();
     const managed = await spawnManaged();
@@ -208,6 +229,10 @@ describe('paired Bridge workspace runtime through the workspace routes', () => {
     expect(started.legacy).toHaveLength(1);
   });
 
+  // 【補足】Managed が生きていても、Legacy が終了したらランタイムは live でなくなり、能力は stale
+  // （古い世代の情報）と報告されること。Bridge 全体としては Managed のチャネルが生きている
+  // （isChannelLive() は true）点がポイント。再度 ensure すると Legacy が起動し直し、runtimeEpoch が
+  // 増えて能力が新しい世代で ready に戻ることを検証する。
   it('stales Legacy capabilities when Legacy exits while Managed stays live', async () => {
     const { bridge, started, call, spawnManaged } = harness();
     await spawnManaged();
@@ -241,6 +266,8 @@ describe('paired Bridge workspace runtime through the workspace routes', () => {
     });
   });
 
+  // 【補足】Legacy の事前起動（preheat）が失敗した場合、Managed が生きていても ready: false・
+  // channelLive: false・reason: 'error' と報告すること（Managed の生存を Legacy の成功と誤認しない）。
   it('does not report a failed Legacy preheat as live while Managed is live', async () => {
     const { call, spawnManaged } = harness({ failLegacyStart: true });
     await spawnManaged();

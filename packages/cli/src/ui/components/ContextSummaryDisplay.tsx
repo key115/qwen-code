@@ -15,6 +15,16 @@ import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { isNarrowWidth } from '../utils/isNarrowWidth.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: 「Using: 2 open files (ctrl+g to view) | 1 QWEN.md file | 3 MCP servers (ctrl+t to view)」
+// のように、現在 LLM に渡されているコンテキストの概要を 1 行（狭い端末では箇条書き）で表示する。
+// - open files: IDE 連携で取得した、エディターで開いているファイル数
+// - memory files: QWEN.md などのコンテキスト（メモリ）ファイル数。全部同じファイル名ならその名前を、違えば 'context' と表示
+// - MCP servers: 設定済み MCP（Model Context Protocol）サーバー数と、ブロックされたサーバー数
+// 【推測】packages/cli 内の本番コードからは描画されておらず（テストのみ）、類似の実装が
+// packages/harness/cli/src/ui/components/StatusDisplay.tsx 側にある。
+// 【補足】各テキストは即時実行関数式（IIFE: `(() => { ... })()`）で組み立てている。
+// 複数の分岐を持つ値を const で 1 回だけ定義するための JS の定番パターン。
+
 interface ContextSummaryDisplayProps {
   memoryFileCount: number;
   contextFileNames: string[];
@@ -44,7 +54,7 @@ export const ContextSummaryDisplay: React.FC<ContextSummaryDisplayProps> = ({
     blockedMcpServerCount === 0 &&
     openFileCount === 0
   ) {
-    return <Text> </Text>; // Render an empty space to reserve height
+    return <Text> </Text>; // Render an empty space to reserve height （高さを確保するために空白を 1 つ描画する）
   }
 
   const openFilesText = (() => {
@@ -108,6 +118,7 @@ export const ContextSummaryDisplay: React.FC<ContextSummaryDisplayProps> = ({
     }
     let text = parts.join(', ');
     // Add ctrl+t hint when MCP servers are available
+    // MCP サーバーがあるときは ctrl+t のヒント（ツール説明の表示切り替え）を付け足す
     if (mcpServers && Object.keys(mcpServers).length > 0) {
       if (showToolDescriptions) {
         text += ` ${t('(ctrl+t to toggle)')}`;
@@ -118,6 +129,7 @@ export const ContextSummaryDisplay: React.FC<ContextSummaryDisplayProps> = ({
     return text;
   })();
 
+  // 【補足】filter(Boolean) で空文字列（該当なし）の要素を取り除く定番イディオム。
   const summaryParts = [openFilesText, memoryFileText, mcpText].filter(Boolean);
 
   if (isNarrow) {

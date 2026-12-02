@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: MCP サーバー管理画面（ManagedMcpManagerPage.tsx）の UI 文言を
+// 英・中・露の 3 言語で定義する i18n 辞書。client/i18n.tsx が各言語の辞書へ合成する。
+// トランスクリプト用ビルドでは managed-mcp-messages.transcript-stub.ts（空）に差し替えられる。
+
+// 【補足】文言は固定文字列か、変数（vars）を受け取って文字列を返す関数のどちらか（ユニオン型）。
+// 関数形式は 'managed.mcp.sessionRevision' のように値を埋め込む文言で使う。
 type ManagedMcpMessage =
   | string
   | ((vars?: Record<string, string | number>) => string);

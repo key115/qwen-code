@@ -4,7 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed セッションの「タスク」パネル（子エージェント、ワークフロー、
+// バックグラウンドシェル等の状態表示とキャンセル操作）で使う UI 文字列の英語・簡体中国語・ロシア語版。
+// client/i18n.tsx、i18n-zh-cn.ts、i18n-ru.ts で各言語の辞書にスプレッドして統合される。
+
 // Task-panel copy is omitted from the read-only transcript build.
+// タスクパネルの文言は読み取り専用の transcript ビルドからは除外される
+// （vite.lib.config.ts の TRANSCRIPT_STUBS で managed-task-messages.transcript-stub.ts に差し替え）。
+// 【補足】メッセージは固定文字列か、変数（vars）を受け取って文字列を返す関数のどちらか（ユニオン型）。
+// 関数版は managed.tasks.activeChildren のように、埋め込み値（例: v?.count）を文言に差し込む用途。
+// `v?.count` はオプショナルチェーン: v が undefined でも例外にならず undefined を返す。
 type ManagedTaskMessage =
   | string
   | ((vars?: Record<string, string | number>) => string);
@@ -87,6 +96,7 @@ export const MANAGED_TASK_MESSAGES_EN: Record<string, ManagedTaskMessage> = {
   'managed.tasks.runtime.lost': 'Connection lost',
 };
 
+// 【補足】簡体中国語版。キーは英語版と同じ。
 export const MANAGED_TASK_MESSAGES_ZH: Record<string, ManagedTaskMessage> = {
   'managed.tasks.title': '会话任务',
   'managed.tasks.activeChildren': (v) => `活动子 Agent：${v?.count}`,
@@ -155,6 +165,7 @@ export const MANAGED_TASK_MESSAGES_ZH: Record<string, ManagedTaskMessage> = {
   'managed.tasks.runtime.lost': '连接丢失',
 };
 
+// 【補足】ロシア語版。キーは英語版と同じ。
 export const MANAGED_TASK_MESSAGES_RU: Record<string, ManagedTaskMessage> = {
   'managed.tasks.title': 'Задачи сессии',
   'managed.tasks.activeChildren': (v) => `Активные дочерние Agent: ${v?.count}`,

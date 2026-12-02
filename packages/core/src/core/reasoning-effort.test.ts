@@ -20,6 +20,17 @@ import {
 } from './reasoning-effort.js';
 import type { ContentGeneratorConfig } from './contentGenerator.js';
 
+// 【補足】このファイルの役割: ./reasoning-effort.ts のユニットテスト。推論強度（reasoning effort: 思考の深さ）の
+// 共通段階（low / medium / high / xhigh / max）について、GPT 系モデル名からの対応段階表の引き当て、
+// ユーザー入力の正規化、モデルが対応しない段階への丸め込み（clamp）、Config / ContentGeneratorConfig への
+// 書き込み、settings.json の capabilities.reasoning の検証を確認する。
+// `/effort` コマンド（packages/cli/src/ui/commands/effort-command.ts）や各プロバイダーの送信処理が
+// これらの関数に依存しているため、表の誤りはそのまま API エラーや意図しない思考量につながる。
+
+// 【補足】getGptReasoningCapabilities(model): GPT 系モデル名から
+// { efforts: 対応段階, defaultEffort: 既定段階, defaultEnabled: 既定で思考オンか, thinkingMandatory: 思考を切れないか }
+// を返す。プロバイダー接頭辞（openai/・bailian/ 等）、`:batch` などの接尾辞、日付スナップショット、
+// パッチ番号、大文字小文字・前後空白を正規化してから照合することをテーブル駆動で確認する。
 describe('getGptReasoningCapabilities', () => {
   const UP_TO_HIGH = ['low', 'medium', 'high'] as const;
   const UP_TO_XHIGH = [...UP_TO_HIGH, 'xhigh'] as const;
@@ -79,6 +90,9 @@ describe('getGptReasoningCapabilities', () => {
     },
   );
 
+  // 【補足】未知・類似名のモデルには GPT の推論制御を割り当てない（undefined）ことを確認する。
+  // 'my-gpt-5.4' や 'gpt-5.4custom' のような部分一致、'gpt-5.10' のような存在しない版、
+  // チャット専用の '-chat-latest' 系などを誤って GPT-5 系とみなすと、未対応のパラメーターを送ってしまうため。
   it.each([
     undefined,
     '',
@@ -112,6 +126,9 @@ describe('getGptReasoningCapabilities', () => {
   });
 });
 
+// 【補足】isReasoningEffortPlaceholder: undefined / null / 空文字だけを「未指定」とみなし、
+// 'none' や不正値・数値・false などの明示的な値は未指定扱いしない（そのまま保持する）ことを検証する。
+// `%j` はテスト名に値を JSON 形式で埋め込む書式指定子。
 describe('isReasoningEffortPlaceholder', () => {
   it.each([undefined, null, ''])(
     'accepts the cleared flat value %j',
@@ -127,6 +144,7 @@ describe('isReasoningEffortPlaceholder', () => {
   );
 });
 
+// 【補足】clamp の「上方向/下方向に探す」処理はこの配列の順序に依存するため、弱い順であることを固定する。
 describe('REASONING_EFFORT_TIERS', () => {
   it('is ordered weakest to strongest', () => {
     expect(REASONING_EFFORT_TIERS).toEqual([
@@ -139,6 +157,8 @@ describe('REASONING_EFFORT_TIERS', () => {
   });
 });
 
+// 【補足】normalizeReasoningEffort: 自由入力（`/effort X-High` など）を正規の段階名に変換する。
+// 大文字小文字・区切り文字・別名（extra high / maximum / med）を受け付け、未知の値は undefined。
 describe('normalizeReasoningEffort', () => {
   it('accepts canonical tiers case-insensitively', () => {
     expect(normalizeReasoningEffort('LOW')).toBe('low');
@@ -166,12 +186,18 @@ describe('normalizeReasoningEffort', () => {
     // A hand-edited settings.json can hold a non-string reasoningEffort
     // (e.g. `true` or `123`); the runtime call site forwards the raw value,
     // so normalize must not call `.trim()` on it and crash at startup.
+    // （手で編集した settings.json には文字列でない reasoningEffort（例: `true` や `123`）が入りうる。
+    // 実行時の呼び出し箇所は生の値をそのまま渡すので、normalize はそれに `.trim()` を呼んで
+    // 起動時にクラッシュしてはならない）
     expect(normalizeReasoningEffort(true as unknown as string)).toBeUndefined();
     expect(normalizeReasoningEffort(123 as unknown as string)).toBeUndefined();
     expect(normalizeReasoningEffort({} as unknown as string)).toBeUndefined();
   });
 });
 
+// 【補足】clampReasoningEffort(effort, supported?): 要求段階をモデルの対応段階に丸める。規則は
+// (1) 対応していればそのまま、(2) 上限を超えていれば対応する最大段階へ下げる、
+// (3) ちょうどの段階が無ければ 1 つ強い対応段階へ上げる、(4) 対応一覧が未指定・空なら丸めない。
 describe('clampReasoningEffort', () => {
   it('keeps a supported tier unchanged', () => {
     expect(clampReasoningEffort('high')).toBe('high');
@@ -202,12 +228,18 @@ describe('clampReasoningEffort', () => {
   });
 });
 
+// 【補足】applyReasoningEffort(config, effort): Config に推論強度を設定し、実際に反映されたかを boolean で返す。
+// 思考が明示的に無効化されている場合 Config.setReasoningEffort は何もしないので false になる
+// （呼び出し元の例: packages/cli/src/nonInteractive/control/controllers/systemController.ts が戻り値で
+// 設定が反映されたかを判定している）。
 describe('applyReasoningEffort', () => {
+  // 【補足】setReasoningEffort / getReasoningEffort だけを持つ Config のフェイク。クロージャ変数 stored に値を保持する。
   function makeConfig(thinkingDisabled = false) {
     let stored: ReasoningEffort | undefined;
     return {
       setReasoningEffort(effort: ReasoningEffort | undefined) {
         // Mirrors Config: a no-op when thinking is explicitly disabled.
+        // （本物の Config と同じく、思考が明示的に無効なら何もしない）
         if (thinkingDisabled) return;
         stored = effort;
       },
@@ -229,6 +261,7 @@ describe('applyReasoningEffort', () => {
     expect(config.getReasoningEffort()).toBeUndefined();
   });
 
+  // 【補足】undefined（上書きの解除）は思考の有効・無効にかかわらず常に成功扱い（true）。
   it('clearing the override always reports true', () => {
     const active = makeConfig();
     applyReasoningEffort(active, 'max');
@@ -243,6 +276,12 @@ describe('applyReasoningEffort', () => {
 // The one rule `/effort` and a workflow `agent({ effort })` share for putting a
 // tier on a config. A per-agent config is spread from the session's, so the
 // block must be replaced rather than mutated or the session would change too.
+//
+// 日本語
+// `/effort` とワークフローの `agent({ effort })` が、設定に段階を書き込むときに共有する唯一のルール。
+// エージェントごとの設定はセッションの設定をスプレッドで複製したものなので、reasoning ブロックは
+// 変更（mutate）ではなく置き換えなければならない。そうしないとセッション側の設定まで変わってしまう。
+// 【補足】reasoning: false は「思考オフ」を表し、その場合は書き込まず false を返す。
 describe('setGeneratorReasoningEffort', () => {
   type ReasoningHolder = { reasoning?: ContentGeneratorConfig['reasoning'] };
 
@@ -252,6 +291,7 @@ describe('setGeneratorReasoningEffort', () => {
     expect(cfg.reasoning).toEqual({ effort: 'low' });
   });
 
+  // 【補足】budget_tokens などの兄弟フィールドは保持しつつ、元のオブジェクト（shared）は変更されないこと。
   it('keeps sibling fields and replaces the block instead of mutating it', () => {
     const shared = { effort: 'high' as const, budget_tokens: 2048 };
     const cfg: ReasoningHolder = { reasoning: shared };
@@ -266,6 +306,7 @@ describe('setGeneratorReasoningEffort', () => {
     expect(cfg.reasoning).toBe(false);
   });
 
+  // 【補足】effort を消して空オブジェクト `{}` が残ると「設定あり」と誤解されうるため、undefined に畳む。
   it('collapses reasoning to undefined when clearing the last key', () => {
     const cfg: ReasoningHolder = { reasoning: { effort: 'medium' } };
     expect(setGeneratorReasoningEffort(cfg, undefined)).toBe(true);
@@ -278,6 +319,9 @@ describe('setGeneratorReasoningEffort', () => {
 });
 
 // The tier set `/effort` offers a model, shared with the per-agent path.
+// （`/effort` がモデルに対して提示する段階の集合。エージェント単位の経路とも共有される）
+// 【補足】能力の宣言が無ければ全段階、オン/オフだけのモデル（toggleOnly）なら空、
+// 宣言があればその段階だけ、という 3 パターンを確認する。
 describe('reasoningEffortsForCapability', () => {
   it('offers every tier when the model declares nothing', () => {
     expect(reasoningEffortsForCapability(undefined)).toEqual(
@@ -306,6 +350,9 @@ describe('reasoningEffortsForCapability', () => {
   });
 });
 
+// 【補足】parseModelReasoningCapabilities(value): settings.json などから来る未検証の値を
+// ModelReasoningCapabilities として受理できるか厳密に検証し、不完全・矛盾する宣言は丸ごと undefined にする。
+// 正しい値は（コピーせず）同一オブジェクトを返すことも toBe で確認している。
 describe('parseModelReasoningCapabilities', () => {
   const valid = {
     thinking: true,
@@ -329,6 +376,8 @@ describe('parseModelReasoningCapabilities', () => {
     });
   });
 
+  // 【補足】拒否されるケース: 型違い、thinking が true でない、disableField の欠落・未知値、
+  // toggleOnly / canDisable の型不正、efforts の欠落・空・重複・未知の段階、efforts 外の defaultEffort。
   it.each([
     ['a missing capability', undefined],
     ['a non-object', 'high'],

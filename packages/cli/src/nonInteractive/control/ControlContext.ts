@@ -25,8 +25,8 @@
 // コントローラー群が共有する「セッション文脈」オブジェクトを定義する。
 // 生成元: packages/cli/src/nonInteractive/session.ts（Session が new ControlContext(...) し、
 // ControlDispatcher と ControlService に同じインスタンスを渡す）。
-// 層構造: ControlContext（第 1 層: 共有状態）→ controllers/*（第 2 層: ドメイン別処理）→
-// ControlDispatcher（プロトコルのルーティング）/ ControlService（プログラム API）。
+// 層構造: ControlContext（第 1 層: 共有状態）→ ControlDispatcher（第 2 層: プロトコルのルーティング。
+// controllers/* のドメイン別コントローラーを保持）→ ControlService（第 3 層: CLI 内部向けプログラム API）。
 import type { Config, MCPServerConfig } from '@qwen-code/qwen-code-core';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { StreamJsonOutputAdapter } from '../io/StreamJsonOutputAdapter.js';

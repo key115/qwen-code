@@ -90,6 +90,17 @@ import {
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { ICON } from '../constants.js';
 
+// 【補足】このファイルの役割: 会話履歴の 1 項目（HistoryItem）を、その type（'user' / 'gemini' /
+// 'gemini_thought' / 'tool_group' / 'info' / 'error' / 'help' / 'stats' など）に応じた表示コンポーネントへ
+// 振り分けて描画する。HistoryItem は types.ts で定義された判別可能ユニオン型（discriminated union）。
+// 主な呼び出し元: packages/cli/src/ui/components/MainContent.tsx（メイン画面の確定済み履歴と処理中の項目）、
+// SessionPreview.tsx、QuittingDisplay.tsx、agent-view/AgentChatContent.tsx。
+// 追加の責務:
+// - 思考（thinking）ブロックのクリックによる折りたたみ/展開（ClickableThinkMessage）
+// - ツール呼び出しグループの折りたたみ（CollapsibleToolGroupMessage）
+// - Mods（useModRow）によるアシスタント応答/思考テキストの表示用書き換え
+// - ANSI 制御コードのエスケープ（escapeAnsiCtrlCodes）による端末表示の安全化
+
 interface HistoryItemDisplayProps {
   item: HistoryItem;
   availableTerminalHeight?: number;
@@ -102,24 +113,39 @@ interface HistoryItemDisplayProps {
   embeddedShellFocused?: boolean;
   availableTerminalHeightLlm?: number;
   sourceCopyIndexOffsets?: MarkdownSourceCopyIndexOffsets;
-  /** Force thinking blocks expanded (e.g. in SessionPreview). */
+  /** Force thinking blocks expanded (e.g. in SessionPreview). （思考ブロックを強制的に展開表示する。例: SessionPreview） */
   thoughtExpanded?: boolean;
   /**
    * Full-detail mode (Ctrl+O). When true, collapse is lifted:
    * thinking blocks render expanded and tool groups force `forceExpandAll`
    * + `forceShowResult` (every tool with its full, untruncated result).
    * Default false (main view stays at the #5661 partition baseline).
+   *
+   * 日本語
+   * 全詳細モード（Ctrl+O）。true のとき折りたたみを解除する: 思考ブロックは展開表示され、
+   * ツールグループは `forceExpandAll` と `forceShowResult` を強制する（すべてのツールを、
+   * 切り詰めなしの完全な結果付きで表示）。既定は false（メイン表示は #5661 の分割基準のまま）。
    */
   fullDetail?: boolean;
   /**
    * Head id of the thought group this item belongs to (the `gemini_thought`
    * head id for both the head and its `gemini_thought_content` continuations).
    * Used to expand/collapse the whole group as a unit on click.
+   *
+   * 日本語
+   * この項目が属する思考グループの先頭 id（先頭項目とその続きの `gemini_thought_content` の
+   * どちらでも、`gemini_thought` 先頭項目の id を指す）。クリック時にグループ全体を
+   * 1 単位として展開/折りたたみするために使う。
    */
   thoughtHeadId?: number;
   /**
    * The session owning the committed main transcript this row comes from.
    * Set only where a committed item can be drawn again.
+   *
+   * 日本語
+   * この行の元になっている、確定済みメイントランスクリプトを所有するセッション。
+   * 確定済み項目が再描画され得る場所でだけ設定される。
+   * 【補足】undefined の場合は Mods への受け渡し（modInput）を行わない。
    */
   modSessionId?: string;
   isInViewport?: boolean;
@@ -129,6 +155,14 @@ interface HistoryItemDisplayProps {
  * Wraps ThinkMessage with mouse click-to-open handling.
  * Extracted so that non-thought HistoryItemDisplay instances
  * don't pay the useMouseEvents/useRef/useCallback hook cost.
+ *
+ * 日本語
+ * ThinkMessage をマウスのクリックで開閉できるようにするラッパー。
+ * 思考以外の HistoryItemDisplay インスタンスが useMouseEvents/useRef/useCallback の
+ * フックのコストを払わずに済むよう、別コンポーネントとして切り出している。
+ * 【補足】クリック判定: left-press で押下位置を pressRef に記録し、同じセル上で left-release
+ * された場合だけ「クリック」とみなす（途中で別セルへ move したらキャンセル）。座標は
+ * measureElementPosition で得た要素の矩形と比較する。
  */
 const ClickableThinkMessage: React.FC<{
   text: string;
@@ -158,6 +192,8 @@ const ClickableThinkMessage: React.FC<{
     mouseTrackingEnabled;
   // Quiet while the context menu owns the pointer so a click on the menu
   // overlay can't also toggle the thought underneath it.
+  // コンテキストメニューがポインターを握っている間は反応しない。メニューのオーバーレイ上の
+  // クリックが、その下にある思考ブロックまで開閉してしまうのを防ぐため。
   const { menu: contextMenu } = useContextMenu();
   const isActive = !isPending && contextMenu === null;
 
@@ -199,6 +235,12 @@ const ClickableThinkMessage: React.FC<{
           // 鼠标事件广播给所有订阅者：单击落在 OSC 8 链接上时，
           // ContentMouseController 负责打开链接，这里不再切换折叠，
           // 否则一次单击会既折叠思考块又打开链接。
+          //
+          // 日本語（上の中国語コメントの訳）
+          // マウスイベントは全購読者にブロードキャストされる。クリックが OSC 8 リンク（端末の
+          // ハイパーリンク）上に落ちた場合はリンクを開くのは ContentMouseController の担当なので、
+          // ここでは開閉を切り替えない。そうしないと 1 回のクリックで思考ブロックの開閉と
+          // リンクのオープンが両方起きてしまう。
           const url = hyperlinkAtCell(
             getScreenBuffer(stdout)?.frame ?? null,
             col,
@@ -229,6 +271,11 @@ const ClickableThinkMessage: React.FC<{
   );
 };
 
+// 【補足】ツールグループが「ユーザーの応答や操作を必要としている」かを判定する。true のとき
+// CollapsibleToolGroupMessage は設定に関わらず折りたたまない。true になる条件:
+// 1. ユーザー自身が起動したツール（isUserInitiated）
+// 2. 埋め込みシェルにフォーカスがあり、その PTY で実行中のツールがある
+// 3. 承認待ち（Confirming）のツール、またはサブエージェント（task_execution）が承認待ちを抱えている
 function hasRequiredToolInteraction(
   props: React.ComponentProps<typeof ToolGroupMessage>,
 ): boolean {
@@ -264,6 +311,11 @@ type CollapsibleToolGroupMessageProps = React.ComponentProps<
   expansionKey?: string;
 };
 
+// 【補足】設定 ui.showToolCallDetails が false のとき、ツールグループを要約表示に折りたたむ。
+// クリック（マウス追跡が有効な場合）または Ctrl+O で展開できる。expansionKey（バッチ id）がある場合は
+// ToolDetailsExpandedContext に展開状態を記録し、無い場合はこのコンポーネント内の state で記録する。
+// 【補足】`{ expansionKey, ...props }` は分割代入（destructuring）と残余（rest）構文で、
+// expansionKey 以外のプロパティを props にまとめて ToolGroupMessage へそのまま渡している。
 export const CollapsibleToolGroupMessage: React.FC<
   CollapsibleToolGroupMessageProps
 > = ({ expansionKey, ...props }) => {
@@ -343,6 +395,8 @@ export const CollapsibleToolGroupMessage: React.FC<
   );
 };
 
+// 【補足】項目の種類ごとの上マージン（空行数）。応答の先頭（'gemini'）や思考の先頭は 1 行空け、
+// 同じ応答の続き（'gemini_content' 等）やステータス系メッセージは詰めて表示する。
 function getHistoryItemMarginTop(item: HistoryItem): number {
   switch (item.type) {
     case 'gemini':
@@ -406,6 +460,12 @@ const HistoryItemDisplayComponent: React.FC<HistoryItemDisplayProps> = ({
   // `gemini_thought_content` items; all of them key off the head id so one
   // click expands the whole group. Continuations receive the head id via
   // `thoughtHeadId`; the head itself falls back to its own id.
+  //
+  // 日本語
+  // 1 つの思考は `gemini_thought` の先頭項目と、それに続く `gemini_thought_content` 項目群に
+  // またがる。すべて先頭 id をキーにするので、1 回のクリックでグループ全体が展開される。
+  // 続きの項目は `thoughtHeadId` で先頭 id を受け取り、先頭項目自身は自分の id にフォールバックする。
+  // 【補足】?? は null/undefined のときだけ右辺を使う演算子（0 や '' は採用される点が || と異なる）。
   const thoughtGroupId =
     item.type === 'gemini_thought' || item.type === 'gemini_thought_content'
       ? item.thoughtGroupId
@@ -413,6 +473,8 @@ const HistoryItemDisplayComponent: React.FC<HistoryItemDisplayProps> = ({
   const thoughtGroupHeadId = thoughtGroupId ?? thoughtHeadId ?? item.id;
   // Ctrl+O full-detail forces every thought open; otherwise honor an explicit
   // `thoughtExpanded` prop, then the global Alt+T toggle / per-group click set.
+  // Ctrl+O の全詳細モードではすべての思考を開く。それ以外では、明示的な `thoughtExpanded` プロパティを
+  // 優先し、次にグローバルな Alt+T の切り替え / グループごとのクリックで開いた集合に従う。
   const resolvedThoughtExpanded =
     fullDetail ||
     (thoughtExpanded ??
@@ -420,6 +482,11 @@ const HistoryItemDisplayComponent: React.FC<HistoryItemDisplayProps> = ({
   // A committed reply block, or an expanded block of thinking, is offered to
   // the Mods, which may rewrite the text it shows; the stored item keeps its
   // own.
+  // 確定済みの応答ブロック、または展開された思考ブロックは Mods に渡され、Mods は表示する
+  // テキストを書き換えることがある。保存されている項目自体のテキストはそのまま保たれる。
+  // 【補足】ストリーミング中（isPending）や modSessionId 未設定のときは Mods に渡さない（modInput が undefined）。
+  // useModRow の第 4 引数（visible）により、思考ブロックはビューポート内にあるときだけ Mods に描画を依頼し、
+  // 画面外ではキャッシュ済みの結果を読むだけにする（hooks/use-mod-row.ts 参照）。
   const config = useContext(ConfigContext);
   const isThought =
     item.type === 'gemini_thought' || item.type === 'gemini_thought_content';
@@ -479,6 +546,9 @@ const HistoryItemDisplayComponent: React.FC<HistoryItemDisplayProps> = ({
   const contentWidth = terminalWidth - 4;
   const boxWidth = mainAreaWidth || contentWidth;
 
+  // 【補足】JSX 内の既存コメント {/* Render standard message types */} の訳: 標準のメッセージ種別を描画する。
+  // 以下は `itemForDisplay.type === '...' && (...)` の並びで、一致した type のコンポーネントだけが描画される
+  // （Java の switch 文に相当する振り分けを JSX の条件付きレンダリングで書いている）。
   return (
     <Box
       flexDirection="column"
@@ -759,6 +829,12 @@ const HistoryItemDisplayComponent: React.FC<HistoryItemDisplayProps> = ({
 // The transcript hands stable `item` references (from the freeze snapshot), so
 // the default shallow compare is effective. Harmless for the main view, whose
 // items live in Ink's `<Static>` and render once anyway.
+//
+// 日本語
+// メモ化（memo）しているのは、スクロールのたびに再描画される Ctrl+O のトランスクリプトで、
+// props が浅い比較で変わっていない凍結スナップショットの項目の再描画を省くため。
+// トランスクリプトは（凍結スナップショット由来の）安定した `item` 参照を渡すので、既定の浅い比較が有効に働く。
+// メイン表示では項目は Ink の `<Static>` 内にあり、どのみち 1 回しか描画されないので害はない。
 const HistoryItemDisplay = memo(HistoryItemDisplayComponent);
 HistoryItemDisplay.displayName = 'HistoryItemDisplay';
 

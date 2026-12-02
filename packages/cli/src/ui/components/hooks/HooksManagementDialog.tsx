@@ -150,7 +150,7 @@ export function HooksManagementDialog({
   const { columns: width } = useTerminalSize();
   const boxWidth = width - 4;
 
-  // 【補足】ダイアログ全体の枠幅は端末幅から余白分を引いた値。
+  // 【補足】上の boxWidth はダイアログ全体の枠幅で、端末幅から余白分を引いた値。
   // disableAllHooks が true なら、最初のステップを「無効化案内」画面（HooksDisabledStep）にする。
   const disableAllHooks = config?.getDisableAllHooks() ?? false;
 

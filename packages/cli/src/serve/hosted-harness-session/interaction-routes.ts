@@ -14,7 +14,7 @@
 // parseChannelSubmitInput() も提供する。
 // 主な呼び出し元: ../hosted-harness-session.ts（registerHostedInteractionRoutes）、
 // ./turn.ts と ./takeover-routes.ts（childAgentsOf）、./turn-cancellation.ts / ./takeover-routes.ts /
-// ./session-open.ts（stopPublicChildSource）。
+// ./session-open.ts / ./turn.ts（stopPublicChildSource）。
 // どのルートも「再送されても二重に記録しない（replay-safe）」ことを前提に設計されている。
 import {
   type ManagedSessionLifecycleAuthority,
@@ -291,7 +291,8 @@ export function childAgentsOf(session: HostedSession) {
 // 【補足】公開子エージェント（publicChildAgentsVersion === 1）が有効なセッションで、指定 promptId を
 // 起点とする子エージェントの実行を止める。コールバック内でジャーナルに cancel.requested イベントを
 // 冪等なコマンド ID（hosted-cancel:<promptId>）で追記し、そのターンが実行中なら中断する。
-// 呼び出し元: ./turn-cancellation.ts、./takeover-routes.ts、./session-open.ts（ターンのキャンセル時）。
+// 呼び出し元: ./turn-cancellation.ts、./takeover-routes.ts、./session-open.ts、./turn.ts
+// （ターンのキャンセルや、未清算ターンの後始末時など）。
 export async function stopPublicChildSource(
   session: HostedSession,
   promptId: string,
@@ -677,7 +678,7 @@ export function registerHostedInteractionRoutes(
    *
    * 【補足】手順:
    *   1. messagesStopped を立てる
-   *   2. 実行中ターンがメッセージ入力由来なら中断して終了（後始末はそのターンに任せる）
+   *   2. 実行中ターンがあれば終了（それがメッセージ入力由来なら中断する。後始末はそのターンに任せる）
    *   3. 他の処理中なら何もせず終了（中継が再送する）
    *   4. mcpBusy を確保して、待機中のメッセージ入力を stop_requested で清算
    *   5. まだ残っている（過去のプロセスでクラッシュした）入力は、ポンプを排他確保して後始末する
@@ -757,7 +758,8 @@ export function registerHostedInteractionRoutes(
   // One message verb onto the Session's journal, for the route below.
   // 下のルート用に、メッセージ操作 1 つをセッションのジャーナルへ反映する。
   // 【補足】kind: stop（ラン停止）/ handover（相手セッションへ引き渡し）/ accepted（相手が入力として受理）/
-  // consumed・cancelled・rejected・unknown（最終状態）/ consume / receive（受信側で入力として取り込む）。
+  // consumed・cancelled・rejected・unknown（最終状態）/ consume（accepted のまま残った受信記録の照合。
+  // 読んだターンが completed なら consumed にする）/ receive（受信側で入力として取り込む）。
   const runMessageOperation = async (
     req: Request,
     res: Response,

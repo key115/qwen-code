@@ -431,7 +431,8 @@ function isValidGitBranchName(name: string): boolean {
 // 必要なものだけを渡すことが多い。主なもの:
 // - bridge: 既定ワークスペースの ACP 子プロセスとの橋渡し（AcpSessionBridge）
 // - workspaceRegistry: 複数ワークスペースのランタイム（bridge 等の束）を管理するレジストリ
-// - mutate: 状態変更系ルートに付ける Express ミドルウェア（認可・CSRF 等のチェック）を作る関数
+// - mutate: 状態変更系ルートに付ける Express ミドルウェア（認証・認可のチェック）を作る関数
+//   （serve/auth.ts の createMutationGate() が生成）
 // - sendBridgeError: bridge のエラーを HTTP レスポンスへ変換する共通関数
 interface RegisterSessionRoutesDeps {
   boundWorkspace: string;
@@ -2621,7 +2622,8 @@ export function registerSessionRoutes(
   // 【補足】状態を変更する `/session/:id/...` ルート用の高階関数（ハンドラを受け取り、
   // Express の RequestHandler を返す。Java のデコレータ/テンプレートメソッドに近い）。
   // 共通処理: セッション ID 取得 → 所有ランタイム解決 → SSH ワークスペースでの非対応操作の拒否
-  // → スタンドアロンなら standaloneSessionService 経由で実行 → それ以外は archiveCoordinator の
+  // → スタンドアロンかつ（プロンプト受付 or cwd 依存）なら standaloneSessionService 経由で実行
+  // → それ以外は archiveCoordinator の
   // 共有ロック内で世代を確認してから handler を実行 → 例外は sendBridgeError で HTTP に変換。
   // options.cwdBound: 作業ディレクトリに依存する操作か（SSH では 501）。
   // options.promptAdmission: プロンプト受付を伴うか（スタンドアロンでは dispatchPrompt 経由）。
@@ -12592,10 +12594,12 @@ export function registerSessionRoutes(
               // non-ENOENT I/O errors (EISDIR/EACCES/EIO), and an
               // unreadable sidecar must degrade the event's history, not
               // block a pr-less rename.
-              // （訳）主のメタデータルートの同じコメントと同内容: 再起動等で PR 情報なしに作り直された
-              // bridge エントリのため、変更前に永続化済みの紐付け履歴を読み込み、`session_metadata_updated`
-              // イベントが完全な一覧を運ぶようにする。読み取り失敗はイベント履歴の劣化に留め、
-              // PR 指定の無いリネームを妨げない。
+              // bridge のエントリは、デーモン再起動・close/再読み込み・アーカイブ/復元のときに PR 情報なしで
+              // 作り直される。変更の前に永続化済みの紐付け履歴を読み込み、bridge が発行する
+              // `session_metadata_updated` イベントが、このデーモンの生存期間中の紐付けだけでなく完全な一覧を
+              // 運ぶようにする。読み取りはベストエフォート: readSessionPrs は ENOENT 以外の I/O エラー
+              // （EISDIR/EACCES/EIO）を投げ直すが、読めないサイドカーはイベントの履歴を劣化させるだけで、
+              // PR 指定の無いリネームを妨げてはならない。
               let hydratedPrs: Awaited<ReturnType<typeof readSessionPrs>>;
               try {
                 hydratedPrs = await readSessionPrs(

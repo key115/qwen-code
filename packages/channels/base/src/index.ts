@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: パッケージ `@qwen-code/channel-base` の公開エントリポイント（バレルファイル）。
+// package.json の "main"/"exports" が dist/index.js を指しており、各チャネル実装
+// （packages/channels/{dingtalk,wecom,email,github,telegram ...}）や packages/cli の channel コマンドは
+// このファイル経由で基盤クラス・型・ヘルパーを import する。ここで再エクスポートされないものは
+// パッケージ外からは使えない（Java のパッケージ公開 API を 1 か所に列挙するイメージ）。
+// 【補足】`export type { ... }` は型だけの再エクスポートで、コンパイル後の JS には残らない
+// （verbatimModuleSyntax 設定下では型と値を区別して書く必要がある）。
 export {
   getGlobalQwenDir,
   getWorkspaceScopeDirName,
@@ -17,6 +24,8 @@ export {
   MIN_POLL_INTERVAL_MS,
   MAX_POLL_INTERVAL_MS,
 } from './PollingChannelBase.js';
+// 【補足】エージェントとの橋渡し: AcpBridge（ACP プロトコルで子プロセスの qwen と通信）、
+// DaemonChannelBridge（qwen serve デーモンのセッションと通信）、および共通インターフェース ChannelAgentBridge。
 export { ACP_EVENT_LOOP_STALL_RESTART_MS, AcpBridge } from './AcpBridge.js';
 export {
   ACP_PRIVATE_PARENT_CAPABILITY_ENV,
@@ -68,6 +77,7 @@ export type {
   DaemonPermissionRequestEvent,
   DaemonPermissionResolvedEvent,
 } from './DaemonChannelBridge.js';
+// 【補足】ChannelBase は全チャネル実装が継承する中核の抽象クラス（受信処理、ゲート判定、セッション割り当て、返信送信）。
 export { ChannelBase, CLEAR_CANCEL_TIMEOUT_MS } from './ChannelBase.js';
 export {
   CHANNEL_PROACTIVE_DELIVERY_ERROR_CODE,
@@ -75,6 +85,7 @@ export {
   isChannelProactiveDeliveryError,
 } from './ChannelProactiveDeliveryError.js';
 export type { ChannelProactiveDeliveryDisposition } from './ChannelProactiveDeliveryError.js';
+// 【補足】PR に紐付いた既存セッションへのプロンプト注入（bound session）関連のエラーとプロンプト生成。
 export {
   BoundSessionGoneError,
   BoundSessionQueueFullError,
@@ -134,6 +145,7 @@ export type {
   ChannelLoopStatus,
   ChannelLoopStoreOptions,
 } from './ChannelLoopStore.js';
+// 【補足】アクセス制御（ゲート）: 個人チャット/グループ/送信者ごとの受付可否とペアリング（承認コード）管理。
 export { resolvePrivatePolicy } from './private-policy.js';
 export { PairingStore } from './PairingStore.js';
 export type {
@@ -147,6 +159,7 @@ export { DmGate } from './DmGate.js';
 export type { DmCheckResult } from './DmGate.js';
 export { SenderGate } from './SenderGate.js';
 export type { SenderCheckResult } from './SenderGate.js';
+// 【補足】受信メッセージ → エージェントセッションの対応付け（ルーティング）と、入力のサニタイズ。
 export { SessionRouter } from './SessionRouter.js';
 export {
   singleScopeRoutingKey,
@@ -241,6 +254,7 @@ export type {
 } from './types.js';
 export { matchMessageRoute } from './message-routes.js';
 export type { MatchedMessageRoute } from './message-routes.js';
+// 【補足】マネージド経路（Java コントロールプレーン経由）のアダプター共通契約。
 export type {
   ManagedChannelAdapter,
   ManagedChannelCapabilities,

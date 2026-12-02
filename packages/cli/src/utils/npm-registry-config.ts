@@ -4,10 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: npm の設定ファイル（.npmrc）と npm_config_* 環境変数を自前で読み、
+// 「グローバルインストールされた @qwen-code/qwen-code の更新確認に使うレジストリ URL と認証ヘッダー」を求める。
+// 以前は `npm view --global` を子プロセスで実行していたが、その挙動（設定の読み込み順・優先度）を再現している。
+// 主な呼び出し元: packages/cli/src/ui/utils/updateCheck.ts（新バージョンの有無を確認する処理）。
+// 認証情報（トークン）を扱うため、不正な設定はエラーメッセージに値を含めずに例外にしている。
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+// 【補足】.npmrc の値部分を npm（ini 形式）と同じ規則で解釈する。
+// - `"..."` は JSON 文字列として解析（エスケープを解釈）
+// - `'...'` はクォートを外すだけ
+// - それ以外は `;` や `#` 以降を行末コメントとして削除（`\;` `\#` `\\` はエスケープとして文字に戻す）
 function npmrcValue(raw: string): string {
   const value = raw.trim();
   if (value.startsWith('"') && value.endsWith('"')) {
@@ -27,6 +36,8 @@ function npmrcValue(raw: string): string {
     .trim();
 }
 
+// 【補足】値の中の `${VAR}` を環境変数で展開する（npm と同じ）。直前のバックスラッシュが奇数個なら
+// エスケープとみなして展開せず、バックスラッシュを 1 つ取り除く。未定義の変数は `${VAR}` のまま残す。
 function expandEnv(value: string): string {
   return value.replace(
     /(\\*)\$\{([^}]+)\}/g,
@@ -37,6 +48,9 @@ function expandEnv(value: string): string {
   );
 }
 
+// 【補足】.npmrc を読み、key=value を Map にして返す。ファイルが無ければ空の Map。
+// `[section]` 以降の行は無視する（npm はトップレベルのキーしか使わない）。読み込み失敗時のエラーには
+// パスや内容を含めない。
 function readNpmrc(filename: string): Map<string, string> {
   let content: string;
   try {
@@ -60,6 +74,13 @@ function readNpmrc(filename: string): Map<string, string> {
   return config;
 }
 
+// 【補足】packageName 用のレジストリ URL と（あれば）Authorization ヘッダー値を返す。手順:
+// 1. npm_config_* 環境変数を npm の命名規則（小文字化・`_`→`-`、`//host/:` で始まるキーはそのまま）で取り込む
+// 2. 組み込み npmrc（node 実行ファイルと同梱の npm）→ ユーザー設定（~/.npmrc）→ グローバル設定（<prefix>/etc/npmrc）を読む
+// 3. 優先度 env > user > global > builtin で 1 つの Map に統合する（Map の後勝ち）
+// 4. スコープ付きパッケージ（@scope/name）なら `@scope:registry` を優先してレジストリを決め、http(s) 以外や
+//    URL 埋め込みの認証情報は拒否する
+// 5. `//host/path/:_authToken` などの認証キーを、パスを 1 階層ずつ短くしながら探す（npm と同じ最長一致）
 export function getGlobalNpmRegistryConfig(packageName: string): {
   registry: URL;
   authorization?: string;
@@ -74,6 +95,7 @@ export function getGlobalNpmRegistryConfig(packageName: string): {
     env.set(expandEnv(name), expandEnv(value.trim()));
   }
   const home = os.homedir();
+  // 【補足】設定値中のパスを絶対パスに解決するヘルパー。先頭の `~` はホームディレクトリに置き換える。
   const configPath = (value: string) => {
     if (/^~(?=\/|$)/.test(value)) {
       if (!path.isAbsolute(home)) {
@@ -104,6 +126,8 @@ export function getGlobalNpmRegistryConfig(packageName: string): {
   const user = userConfig
     ? readNpmrc(configPath(userConfig))
     : new Map<string, string>();
+  // 【補足】npm の既定 prefix の再現: Windows は node.exe のあるディレクトリ、それ以外はその親
+  // （例: /usr/local/bin/node → /usr/local）。DESTDIR/PREFIX 環境変数があれば npm と同様に反映する。
   let defaultPrefix = path.dirname(process.execPath);
   if (process.platform !== 'win32') {
     defaultPrefix = path.dirname(defaultPrefix);
@@ -154,6 +178,11 @@ export function getGlobalNpmRegistryConfig(packageName: string): {
   registry.search = '';
   registry.hash = '';
   let authPath = registry.pathname;
+  // 【補足】例: registry が https://reg.example.com/npm/ のとき、
+  // `//reg.example.com/npm/:` → `//reg.example.com/npm:` → `//reg.example.com/:` → `//reg.example.com:`
+  // の順に（末尾の 1 要素ずつ削りながら）認証キーを探す。
+  // _authToken は Bearer、_auth はそのまま Basic、username + _password（base64）は Basic に組み立て直す。
+  // new Headers(...) はヘッダー値として不正な文字が無いかを検証するためだけに呼んでいる。
   for (;;) {
     const key = `//${registry.host}${authPath}:`;
     const token = config.get(`${key}_authToken`);

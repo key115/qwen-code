@@ -123,7 +123,7 @@ const RangeIndicator: React.FC<{ range: TimeRange }> = ({ range }) => (
 );
 
 // 【補足】実行中セッションのメトリクスを、履歴と同じ形式の利用記録（RunUsageRecord）に変換する。
-// 履歴ファイルに書かれるのはセッション終了時なので、今のセッション分をここで「ライブ記録」として
+// 【推測】実行中セッションの分はまだ履歴に確定していないため、ここで「ライブ記録」として
 // 作り、loadStatsData() に渡して集計に含める。活動が無ければ undefined。
 // `import('...').SessionMetrics` はインポート文なしで型だけを参照する TS の import 型構文。
 export function buildCurrentSessionRecord(
@@ -274,7 +274,7 @@ export const StatsDialog: React.FC<StatsDialogProps> = ({
     { isActive: isFocused },
   );
 
-  // 【補足】下部の操作ヒント。\xB7 は中黒「·」、←→ は「←→」。
+  // 【補足】下部の操作ヒント（埋め込みでフォーカスが無いときは空）。\xB7 は中黒「·」、\u2190\u2192 は矢印「←→」のエスケープ表記。
   const hintText = !isFocused
     ? ''
     : activeTab === 'session'

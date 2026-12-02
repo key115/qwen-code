@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CSI マウントされたディスク上で、AI ツール（read_file / write_file / edit）の
+// ファイル I/O と、ファイル編集履歴のバックアップ保存を「改ざん・すり替えに強い」形で実装する
+// バックエンド ManagedCsiFileBackend。core の FileSystemService（ツールのファイル読み書きの抽象）と
+// RetainedFileHistoryStorage（履歴バックアップの保存先の抽象）の両方を実装する。
+// 生成元: managed-csi-file-composer.ts の composeManagedCsiFiles()（ManagedCsiFileBackend.open）。
+// 設計上の要点:
+//   - パスは文字列で辿らず、親ディレクトリの FD を /proc/self/fd/<fd>/<name> 経由で 1 段ずつ開く
+//     （O_NOFOLLOW でシンボリックリンクを拒否）。途中ですり替えられても検出できる。
+//   - 開いた FD の stat と名前で引いた lstat の dev/ino（デバイス番号/inode）を突き合わせ、
+//     操作の前後で同じ実体であることを繰り返し検証する。
+//   - 履歴バックアップは <root>/.qwen-csi-file-history/<ownerSessionId>/ に置き、ツールからは
+//     この予約ディレクトリに触れさせない。
+//   - 想定外の状態を検出したら fault() で「故障状態」に入り、以後の操作をすべて拒否して自動 close する
+//     （フェイルクローズド）。
 import { createHash, randomUUID } from 'node:crypto';
 import {
   constants,
@@ -41,6 +55,9 @@ import { readTextContentRangeFromHandle } from '@qwen-code/qwen-code-core/utils/
 import type { ManagedCsiMountReceipt } from './managed-csi-envelope.js';
 import type { ManagedCsiMount } from './managed-csi-mount.js';
 
+// 【補足】PREFIX: 履歴バックアップ用の予約ディレクトリ名（作業ルート直下）。
+// DIR_FLAGS: ディレクトリを読み取り専用・ディレクトリ限定・シンボリックリンク非追従で開くフラグ。
+// UUID: 所有セッション ID の形式（RFC 4122 系 UUID）。
 const PREFIX = '.qwen-csi-file-history';
 const UNAVAILABLE = 'Managed CSI file backend is unavailable.';
 const DIR_FLAGS =
@@ -48,12 +65,18 @@ const DIR_FLAGS =
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
+// 【補足】開いたファイル/ディレクトリ 1 件分の記録。address は /proc/self/fd 経由の名前、
+// stats は開いた時点の stat（BigInt 版。64 ビットの dev/ino やナノ秒時刻を精度を失わずに扱う）。
 interface Entry {
   handle: FileHandle;
   address: string;
   stats: BigIntStats;
 }
 
+// 【補足】保持中バックアップファイルの「固定（pin）」情報。名前・dev/ino・サイズ・SHA-256・
+// パーミッション（mode の下位 12 ビット）を記録し、後で中身や実体が変わっていないかを照合する。
+// ManagedCsiWorkingPin は同様の情報を作業ファイル（ツールが編集するファイル）について記録したもの
+// （退役時の棚卸し retirementInventory で使う。digest には "sha256:" 接頭辞が付く）。
 export interface ManagedCsiBackupPin {
   readonly name: string;
   readonly device: string;
@@ -72,6 +95,8 @@ export interface ManagedCsiWorkingPin {
   readonly mode: number;
 }
 
+// 【補足】バックアップ作成の試み（attempt）。作成途中でも #attempts に登録しておき、
+// ディレクトリ内の想定外ファイル検出（verifyStorage）や後片付けの対象にする。完了すると pin が入る。
 interface Attempt {
   readonly name: string;
   handle?: FileHandle;
@@ -79,6 +104,10 @@ interface Attempt {
   pin?: ManagedCsiBackupPin;
 }
 
+// 【補足】ツールが操作する作業ファイル 1 件のパス探索状態。
+//   parents: 途中まで開けた親ディレクトリ群 / parent: 現在の最深の親ディレクトリ FD
+//   missing: まだ存在しないパス要素（新規作成時に mkdir する分）/ leaf: 既存ファイルを開いた結果
+//   owned: この操作で開いた FD（操作終了時に closeEphemeral で閉じる）
 interface WorkingFile {
   readonly root: FileHandle;
   readonly receipt: ManagedCsiMountReceipt;
@@ -89,6 +118,12 @@ interface WorkingFile {
   leaf?: Entry;
 }
 
+// 【補足】#xxx は ECMAScript のプライベートフィールド（Java の private に近いが、実行時にも外部から
+// 一切アクセスできない真の非公開）。主な状態:
+//   #directories: [0] = 予約ディレクトリ PREFIX、[1] = 所有セッション用ディレクトリ
+//   #attempts: バックアップ名 → Attempt / #pending: 実行中の操作（idle 判定に使う）
+//   #inventoryTail: 在庫（#attempts）に触る処理を直列化するための Promise チェーン
+//   #binding: 初回の bind() 処理（一度だけ実行）/ #failure: 故障状態の原因（一度入ると戻らない）
 export class ManagedCsiFileBackend
   implements FileSystemService, RetainedFileHistoryStorage
 {
@@ -104,6 +139,9 @@ export class ManagedCsiFileBackend
   #failure: Error | undefined;
   #closing: Promise<void> | undefined;
 
+  // 【補足】コンストラクタは private で、生成は static open() 経由に限定する（非同期初期化のため）。
+  // textFileIo は core のツール（write_file / edit）が「検査 → 書き込み」を 1 つの操作として
+  // 行うためのインターフェースで、inspect / withMutation をこのクラスの実装に結び付けている。
   private constructor(
     readonly mount: ManagedCsiMount,
     readonly directory: string,
@@ -119,6 +157,9 @@ export class ManagedCsiFileBackend
     };
   }
 
+  // 【補足】バックエンドを開く。Linux 以外や不正なセッション ID は拒否。空の run() を 1 回実行して
+  // 初回 bind（予約ディレクトリと所有ディレクトリの作成・検証）を済ませる。失敗時は close して再送出し、
+  // close も失敗したら両方を AggregateError にまとめる。
   static async open(
     mount: ManagedCsiMount,
     ownerSessionId: string,
@@ -141,6 +182,8 @@ export class ManagedCsiFileBackend
     }
   }
 
+  // 【補足】ドレイン（排出）状況の照会: 実行中操作数・故障しているか・クローズ済みか。
+  // managed-csi-file-composer.ts の isActive() がツール実行可否の判定に使う。
   getDrainInspection(): {
     pendingOperations: number;
     blocked: boolean;
@@ -153,6 +196,9 @@ export class ManagedCsiFileBackend
     };
   }
 
+  // 【補足】保持中バックアップと履歴ディレクトリの観測値を返す。他の操作が実行中なら拒否する
+  // （run() 内では自分自身が #pending に 1 件入るため、内部では size !== 1 で再確認している）。
+  // 各バックアップは authenticate() で pin どおりか再検証してから返す。
   async observeRetained(): Promise<{
     backupDirectory: {
       volumeDevice: string;
@@ -186,6 +232,9 @@ export class ManagedCsiFileBackend
     });
   }
 
+  // 【補足】退役前の棚卸し。履歴が追跡する各作業ファイル（最大 4096 件）の pin（存在しなければ null）、
+  // 保持中バックアップの観測値、開いているディレクトリ/バックアップ FD の一覧を返す。
+  // 呼び出し元: managed-csi-file-composer.ts の retirementInventory()。
   async retirementInventory(paths: readonly string[]) {
     if (
       this.#pending.size ||
@@ -239,6 +288,8 @@ export class ManagedCsiFileBackend
     return { retained, directories, backups, files };
   }
 
+  // 【補足】退役のクローズ後確認用。まだ開いている FD（fd >= 0）の番号一覧を返す。
+  // FileHandle は close 後に fd が -1 になるため、空なら全 FD が閉じられたことを意味する。
   retirementCloseInspection() {
     return {
       ...this.getDrainInspection(),
@@ -254,6 +305,9 @@ export class ManagedCsiFileBackend
     };
   }
 
+  // 【補足】クローズ。実行中操作の完了を待ってから、バックアップ FD とディレクトリ FD（逆順に並べる）を
+  // Promise.allSettled でまとめて閉じる。
+  // 故障原因があればエラー一覧の先頭に入れて AggregateError で通知する。??= により 2 回目以降は同じ Promise。
   close(): Promise<void> {
     this.#closed = true;
     this.#closing ??= (async () => {
@@ -276,6 +330,8 @@ export class ManagedCsiFileBackend
     return this.#closing;
   }
 
+  // 【補足】作業ファイルを読み取り専用で開き、ソース（存在しなければ null）を operation に渡す。
+  // file はこのバックエンドの作業ディレクトリ配下の正規化済み絶対パスでなければならない。
   withWorkingFile<T>(
     file: string,
     operation: (source: DescriptorFileReadSource | null) => Promise<T>,
@@ -288,6 +344,8 @@ export class ManagedCsiFileBackend
     );
   }
 
+  // 【補足】保持中バックアップを読み取り用に渡す（RetainedFileHistoryStorage の実装）。
+  // 操作の前後で authenticate() し、読み取り中に中身が変わっていないことを保証する。
   withBackupFile<T>(
     name: string,
     operation: (source: DescriptorFileReadSource) => Promise<T>,
@@ -306,6 +364,14 @@ export class ManagedCsiFileBackend
     });
   }
 
+  // 【補足】作業ファイルのバックアップを作る（RetainedFileHistoryStorage の実装。ファイル履歴サービスが
+  // 編集前に呼ぶ）。手順:
+  //   1. 作業ファイルが存在しなければ backupFileName: null を返す（「元は無かった」という記録）。
+  //   2. "<UUID>@v<version>" という名前で O_EXCL により新規作成（既存ファイルの上書きを防ぐ）。
+  //   3. 64 KiB ずつ読みながら SHA-256 を計算しつつ書き込み、最後に元ファイルを再ハッシュして
+  //      コピー中に元が変わっていないことを確認。
+  //   4. mode をコピーし fsync（ファイルと親ディレクトリ）、同一 inode・サイズ一致・ハードリンク数 1 を確認。
+  //   5. pin を作って authenticate()。途中の失敗はすべて fault()（故障状態へ）。
   createBackup(file: string, version: number): Promise<FileHistoryBackup> {
     const components = this.components(file);
     if (!Number.isSafeInteger(version) || version < 1)
@@ -382,6 +448,8 @@ export class ManagedCsiFileBackend
     );
   }
 
+  // 【補足】core の file-read-source.ts の読み取り要求を処理する。ファイルが無い・ディレクトリ・
+  // シンボリックリンク・権限不足は FileReadOpenError に包み、ツール側で通常の「開けない」エラーとして扱わせる。
   withReadFile<T>(
     request: FileReadRequest,
     operation: (source: FileReadSource) => Promise<T>,
@@ -405,6 +473,8 @@ export class ManagedCsiFileBackend
     });
   }
 
+  // 【補足】テキスト読み取り。行オフセット・行数上限・出力バイト上限のいずれかが指定されたら
+  // 範囲読み取り（readTextContentRangeFromHandle）、そうでなければ全体をデコードして返す。
   readTextFile(params: CoreReadTextFileRequest): Promise<ReadTextFileResponse> {
     return this.withWorkingFile(params.path, async (source) => {
       if (!source)
@@ -431,6 +501,9 @@ export class ManagedCsiFileBackend
     });
   }
 
+  // 【補足】通常の書き込み API は意図的に無効化。書き込みは textFileIo.withMutation（検査と書き込みを
+  // 同じ FD・同じ検証範囲で行う）経由に限定している。glob 検索（findFiles）も非対応。
+  // 戻り値型 never は「決して正常に戻らない」ことを表す。
   async writeTextFile(_params: CoreWriteTextFileRequest): Promise<never> {
     throw new Error(
       'Managed CSI text writes require the scoped mutation writer.',
@@ -441,6 +514,7 @@ export class ManagedCsiFileBackend
     throw new Error('Managed CSI file tools do not support pathname glob.');
   }
 
+  // 【補足】textFileIo.inspect の実装。ファイルの現在内容と stat、または missing を返す。
   private inspect(
     file: string,
     signal?: AbortSignal,
@@ -457,6 +531,10 @@ export class ManagedCsiFileBackend
     );
   }
 
+  // 【補足】textFileIo.withMutation の実装。書き込み可能モードで作業ファイルを開き、元の内容（original）と
+  // 1 回だけ使える write 関数を operation に渡す。write は operation 実行中かつ同じパスに対してのみ有効。
+  // `void write.catch(() => {})` は未処理 rejection 警告を抑えるためで、エラー自体は呼び出し側に返る。
+  // finally で write の完了を待ってから作業ファイルの検証・FD クローズに進む。
   private withMutation<T>(
     file: string,
     signal: AbortSignal,
@@ -497,6 +575,16 @@ export class ManagedCsiFileBackend
     );
   }
 
+  // 【補足】実際の書き込み。手順:
+  //   1. 内容を元のエンコーディング等（_meta）に従ってバイト列化。
+  //   2. 既存ファイルなら、ロールバック用に元のバイト列を読み、読む前後で実体が不変か確認。
+  //      新規なら、途中の不足ディレクトリを mkdir（0o700）し、ファイルを O_EXCL で作成（0o600）。
+  //   3. バックアップと同一 inode でないこと（checkAlias）を確認してから、先頭から書き込み・切り詰め・fsync。
+  //   4. inode・mode・サイズが期待どおりか確認して新しい stat を返す。
+  // 失敗時のロールバック: 既存ファイルなら元のバイト列を書き戻し、新規なら unlink する。
+  // ロールバック自体が失敗したら AggregateError で故障状態へ。中断（AbortSignal）による失敗は
+  // ロールバック後にそのまま再送出し、故障扱いにしない。
+  // 【補足】途中で mkdir したディレクトリはロールバックで削除されない（ファイルのみ戻す）。
   private async commit(
     working: WorkingFile,
     params: CoreWriteTextFileRequest,
@@ -616,6 +704,8 @@ export class ManagedCsiFileBackend
     }
   }
 
+  // 【補足】ファイル全体を読み、文字コード（BOM 含む）を判定してデコードし、行末形式・行数などの
+  // メタ情報を付けて返す。読めたバイト数が stat のサイズと違えば読み取り中の変更として故障扱い。
   private async text(
     source: DescriptorFileReadSource,
     signal?: AbortSignal,
@@ -643,6 +733,8 @@ export class ManagedCsiFileBackend
     };
   }
 
+  // 【補足】絶対パスを作業ディレクトリからの相対要素に分解する。正規化されていないパス、
+  // ディレクトリ外のパス、不正な要素名、予約ディレクトリ（PREFIX）配下は拒否する。
   private components(file: string): string[] {
     if (
       !path.isAbsolute(file) ||
@@ -656,6 +748,14 @@ export class ManagedCsiFileBackend
     return components;
   }
 
+  // 【補足】全操作の共通ラッパー。
+  //   1. クローズ済み・故障中なら即拒否。
+  //   2. 実行中操作として #pending に登録（close() や idle 判定がこれを待つ）。
+  //   3. マウントルートが検証済みの間（withVerifiedRoot）に、初回 bind・ストレージ検証・操作・
+  //      再度のストレージ検証を行う。
+  //   4. 例外時、操作以外の箇所（検証や bind）での失敗、マウント喪失、I/O 系の致命的エラー
+  //      （EIO / ENOSPC / ESTALE など）なら故障状態にする。操作自体の通常エラー（ENOENT 等）は故障にしない。
+  // `let complete!: () => void` の ! は「確実に代入される」ことをコンパイラに伝える明確な代入アサーション。
   private async run<T>(
     operation: (
       root: FileHandle,
@@ -704,6 +804,9 @@ export class ManagedCsiFileBackend
     }
   }
 
+  // 【補足】初回のみ実行される結び付け処理。予約ディレクトリ（無ければ作成）と所有セッション用
+  // ディレクトリ（必ず新規作成。既存なら mkdir が失敗する）を開いて保持し、後者が空であることを確認する。
+  // つまり 1 つのセッションにつき履歴ディレクトリの初期化は 1 回きりで、再利用は許さない。
   private async bind(
     root: FileHandle,
     receipt: ManagedCsiMountReceipt,
@@ -740,6 +843,9 @@ export class ManagedCsiFileBackend
     }
   }
 
+  // 【補足】履歴ストレージ全体の検証（各操作の前後で実行）。保持ディレクトリが同じ実体のままで、
+  // 所有ディレクトリ内のファイル名集合が #attempts と完全一致し、各バックアップの名前と FD が
+  // 同じ inode を指していることを確認する。想定外のファイルが増えていれば故障扱い。
   private verifyStorage(): Promise<void> {
     return this.withInventory(async () => {
       try {
@@ -776,6 +882,12 @@ export class ManagedCsiFileBackend
     });
   }
 
+  // 【補足】パス要素を 1 段ずつ FD ベースで辿って WorkingFile を作り、operation を実行する。
+  //   - 存在する親ディレクトリは openDirectory で開き、履歴用ディレクトリと同一 inode なら拒否。
+  //   - 途中で存在しない要素があればそこで打ち切り、残りを missing に入れる（新規作成用）。
+  //   - 末端ファイルが存在すれば、lstat と開いた FD の stat が一致すること、バックアップの別名
+  //     （ハードリンク）でないことを確認して leaf にする。
+  // finally で、操作後も構造が変わっていないか検証（verifyWorking）し、開いた FD を逆順に閉じる。
   private async working<T>(
     root: FileHandle,
     receipt: ManagedCsiMountReceipt,
@@ -847,6 +959,8 @@ export class ManagedCsiFileBackend
     }
   }
 
+  // 【補足】操作後の作業ファイル検証。leaf があれば実体・内容メタ情報が不変か、無ければ
+  // 「存在しないはずのパス」に何も出現していないかを確認し、親ディレクトリ群も再検証する。
   private async verifyWorking(working: WorkingFile): Promise<void> {
     if (working.leaf) {
       await this.verifyEntry(working.leaf, true);
@@ -858,6 +972,9 @@ export class ManagedCsiFileBackend
     for (const parent of working.parents) await this.verifyEntry(parent, false);
   }
 
+  // 【補足】ディレクトリを安全に開く。lstat でディレクトリかつ元のデバイス上にあることを確認し、
+  // O_NOFOLLOW で開いた後の stat と同一 inode であることを確認（lstat と open の間のすり替え対策）。
+  // シンボリックリンクなら ELOOP、それ以外の非ディレクトリなら ENOTDIR のコードを付けて投げる。
   private async openDirectory(
     address: string,
     device: string,
@@ -882,6 +999,8 @@ export class ManagedCsiFileBackend
     }
   }
 
+  // 【補足】記録済みエントリの再検証。名前で引いた lstat と開いている FD の stat の両方が、
+  // 記録時の stat と一致する（ファイルならサイズ・mode・mtime/ctime まで、ディレクトリなら inode）か確認。
   private async verifyEntry(entry: Entry, file: boolean): Promise<void> {
     try {
       const named = await fs.lstat(entry.address, { bigint: true });
@@ -900,6 +1019,8 @@ export class ManagedCsiFileBackend
     }
   }
 
+  // 【補足】FD を core の読み取りソース（DescriptorFileReadSource）に変換する。
+  // stat のサイズが記録値と違えば変更されたとみなして故障扱い。
   private async source(entry: Entry): Promise<DescriptorFileReadSource> {
     const stats = await entry.handle.stat();
     if (
@@ -921,6 +1042,8 @@ export class ManagedCsiFileBackend
     };
   }
 
+  // 【補足】保持中バックアップが pin どおりか認証する。FD と名前が同じ inode、通常ファイル、
+  // サイズ・mode 一致、ハードリンク数 1（別名が作られていない）、内容の SHA-256 一致をすべて確認する。
   private async authenticate(attempt: Attempt): Promise<void> {
     try {
       const pin = attempt.pin;
@@ -949,6 +1072,8 @@ export class ManagedCsiFileBackend
     }
   }
 
+  // 【補足】作業ファイルがバックアップファイルと同じ inode（ハードリンクによる別名）でないか確認する。
+  // 別名を許すと、ツールの書き込みでバックアップが書き換えられてしまうため。
   private checkAlias(stats: BigIntStats): Promise<void> {
     return this.withInventory(async () => {
       if (
@@ -960,6 +1085,9 @@ export class ManagedCsiFileBackend
     });
   }
 
+  // 【補足】#attempts（在庫）に関わる処理を直列化する簡易ミューテックス。前の処理の Promise に
+  // then で繋ぎ、成功・失敗どちらでもチェーンが途切れないよう tail 側では例外を握りつぶす
+  // （呼び出し元へ返す result 側には例外がそのまま伝わる）。故障中なら実行せずに拒否する。
   private withInventory<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.#inventoryTail.then(() => {
       if (this.#failure) throw this.#failure;
@@ -972,6 +1100,9 @@ export class ManagedCsiFileBackend
     return result;
   }
 
+  // 【補足】通常ファイルであることを要求する。ディレクトリなら EISDIR、それ以外（シンボリックリンク等）は
+  // ELOOP のコード付きで投げる（ツール側で分かりやすいエラーにするため）。さらに元のデバイス上にあり、
+  // サイズが安全な整数範囲であることを確認し、違えば故障扱いにする。
   private requireFile(stats: BigIntStats, device: string): void {
     if (!stats.isFile())
       throw Object.assign(new Error('CSI tools require an ordinary file.'), {
@@ -997,6 +1128,7 @@ export class ManagedCsiFileBackend
     return addressOf(this.#directories[1].handle, name);
   }
 
+  // 【補足】存在しなければ null を返す lstat。ENOENT 以外のエラーは故障扱い。
   private async lstat(address: string): Promise<BigIntStats | null> {
     try {
       return await fs.lstat(address, { bigint: true });
@@ -1006,6 +1138,8 @@ export class ManagedCsiFileBackend
     }
   }
 
+  // 【補足】指定位置から全バイトを書き切るまで write を繰り返す（部分書き込み対策）。
+  // 進まない・範囲外の書き込み量は異常として投げる。各ループで中断シグナルを確認する。
   private async writeBytes(
     handle: FileHandle,
     bytes: Buffer,
@@ -1032,6 +1166,7 @@ export class ManagedCsiFileBackend
     signal?.throwIfAborted();
   }
 
+  // 【補足】1 回の操作で開いた一時的な FD をすべて閉じる。1 つでも失敗したら故障扱い。
   private async closeEphemeral(handles: FileHandle[]): Promise<void> {
     const results = await Promise.allSettled(
       handles.map(async (handle) => handle.close()),
@@ -1043,6 +1178,9 @@ export class ManagedCsiFileBackend
       throw this.fault(new AggregateError(errors, UNAVAILABLE));
   }
 
+  // 【補足】故障状態へ移行する。最初のエラーだけを #failure に記録し（??=）、非同期で close() を開始する。
+  // 戻り値は記録済みの故障原因なので、呼び出し側は `throw this.fault(e)` の形で使う
+  // （2 回目以降は新しいエラーではなく最初の故障原因が投げられる点に注意）。
   private fault(error: unknown): Error {
     this.#failure ??= error instanceof Error ? error : new Error(String(error));
     void this.close().catch(() => {});
@@ -1050,6 +1188,7 @@ export class ManagedCsiFileBackend
   }
 }
 
+// 【補足】パス要素 1 つとして妥当か: 空・'.'・'..'・区切り文字（/ と \）・制御文字（0〜31, 127）を拒否。
 function validLeaf(name: string): boolean {
   return (
     name.length > 0 &&
@@ -1063,6 +1202,9 @@ function validLeaf(name: string): boolean {
     )
   );
 }
+// 【補足】親ディレクトリ FD を起点にしたパス。/proc/self/fd/<fd> は開いているディレクトリそのものを指すので、
+// 親の途中のパスがすり替えられても影響を受けない（Linux 専用）。
+// sameInode: 同じデバイス・inode なら同一実体。stableFile: さらにサイズ・mode・mtime/ctime（ナノ秒）も不変。
 function addressOf(parent: FileHandle, name: string): string {
   return `/proc/self/fd/${parent.fd}/${name}`;
 }

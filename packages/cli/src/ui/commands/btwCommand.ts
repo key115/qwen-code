@@ -19,10 +19,19 @@ import {
 import { formatBtwToolCallNotice, showBtwRequest } from '../utils/btw-view.js';
 import { recordBtwUse } from '../../services/tips/index.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/btw <question>`（by the way＝ついでに）の定義。
+// メイン会話を止めず・汚さずに、会話の文脈を踏まえた「ついでの質問」を別モデル呼び出しで行う。
+// 実際の問い合わせと状態管理は packages/core/src/agents/btw-session.ts の BtwSession
+// （セッションストア）が担い、対話モードでの表示は ui/utils/btw-view.ts の showBtwRequest() が担当する。
+// services/BuiltinCommandLoader.ts で登録される。/advisor（advisor-command.ts）も同じ仕組みを流用している。
+
 function formatBtwError(error: string): string {
   return t('Failed to answer btw question: {{error}}', { error });
 }
 
+// 【補足】非対話（ACP）モード用。BtwSession の結果（BtwOutcome）をコマンドの戻り値メッセージに変換する。
+// BtwOutcome は `kind` プロパティで種類を見分ける判別共用体（discriminated union）で、
+// switch の各 case 内では TypeScript が型を絞り込むため outcome.response などに安全にアクセスできる。
 function outcomeToMessage(outcome: BtwOutcome): SlashCommandActionReturn {
   switch (outcome.kind) {
     case 'answered':
@@ -85,6 +94,8 @@ export const btwCommand: SlashCommand = {
     const interactive =
       (context.executionMode ?? 'interactive') === 'interactive';
 
+    // 【補足】質問が空の場合: 対話モードで再表示できる過去の /btw（進行中または最新の回答）が
+    // あればそれを再表示し、なければ使い方のエラーを返す。
     if (!question) {
       const session = config && interactive ? getBtwSession(config) : null;
       const reopenId = session?.getReopenTargetId();
@@ -125,6 +136,8 @@ export const btwCommand: SlashCommand = {
       };
     }
 
+    // 【補足】非対話（ACP）モードでは回答が出るまで await し、結果をメッセージとして返す。
+    // context.abortSignal を渡すので、クライアント側のキャンセルで問い合わせも中断される。
     const session = getBtwSession(config);
     if (!interactive) {
       const { done } = session.ask(question, { signal: context.abortSignal });
@@ -133,6 +146,12 @@ export const btwCommand: SlashCommand = {
 
     // The request runs in the session store, so the main conversation is not
     // blocked and a newer /btw does not cancel this one.
+    //
+    // 日本語
+    // リクエストはセッションストア内で実行されるので、メイン会話はブロックされず、
+    // 後から新しい /btw を実行してもこのリクエストはキャンセルされない。
+    // 【補足】対話モードでは done を待たずに return する（fire-and-forget）。表示の更新は
+    // showBtwRequest() がストアを購読（subscribe）して行う。recordBtwUse() は Tips 機能向けの利用記録。
     recordBtwUse();
     const { id } = session.ask(question);
     showBtwRequest(context.ui, session, id);

@@ -12,16 +12,19 @@
 // キーは翻訳の識別子であり、既定の英語文言を兼ねる。
 
 // 【補足】このファイルの役割: CLI の UI 文言の英語辞書（キー → 表示文字列のオブジェクト）。
-// packages/cli/src/i18n/index.ts の tryImportBundledTranslations() が
-// `import(./locales/${lang}.js)` で動的に読み込み、t(key, params) が参照する。
+// packages/cli/src/i18n/index.ts の loadTranslationsAsync() が、ユーザー辞書
+// （~/.qwen/locales/en.js）→ 組み込みの locales ディレクトリ → バンドル内の
+// `import(./locales/${lang}.js)`（tryImportBundledTranslations()）の順に動的 import で読み込み、
+// t(key, params) が参照する。
 // t() は辞書にキーがなければキー自体を返す（`translations[key] ?? key`）ので、
 // 英語ではキーと値を同じにしておけば表示が崩れない。`{{name}}` のような部分は
 // t() の interpolate() が params の値で置き換えるプレースホルダー。
-// 他言語（zh.js, ja.js など）は同じキーで訳文を持ち、mustTranslateKeys.ts の
-// MUST_TRANSLATE_KEYS に含まれるキーは各ロケールで英語のままにしてはならない（テストで検査）。
-// ~/.qwen/locales/en.js にユーザー定義の辞書があればそちらが優先される。
-// 【補足】TypeScript ではなく .js（ESM の `export default`）なのは、ビルド時に dist/locales/ へ
-// そのままコピーされ、ユーザー辞書と同じ形式で実行時に読み込めるようにするため【推測】。
+// 他言語（zh.js, ja.js など）は同じキーで訳文を持つ。mustTranslateKeys.ts の
+// MUST_TRANSLATE_KEYS は、この英語辞書にすべて存在し、英語以外の各ロケールでは英語のままに
+// なってはならない（mustTranslateKeys.test.ts で検査）。
+// 【補足】TypeScript ではなく .js（ESM の `export default`）なのは、scripts/copy_files.js により
+// dist/src/i18n/locales/ へそのままコピーされ、ユーザー辞書と同じ形式で実行時に読み込めるように
+// するため【推測】。
 
 export default {
   user: 'user',
@@ -1787,7 +1790,7 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // セッション要約のコマンド
+  // 要約（/summary）のコマンド
   'Generate a project summary and save it to .qwen/PROJECT_SUMMARY.md':
     'Generate a project summary and save it to .qwen/PROJECT_SUMMARY.md',
   'No chat client available to generate summary.':
@@ -1921,7 +1924,9 @@ export default {
   // Needs translation
   //
   // 日本語
-  // 翻訳が必要（他ロケールでの訳がまだない）
+  // 翻訳が必要
+  // 【補足】各ロケールへ一括追加したときの目印が残ったもの【推測】。現在は ja.js・zh.js・zh-TW.js・ru.js
+  // では訳済みで、ca.js・de.js・fr.js・pt.js では英語のまま。
   ' (not in model registry)': ' (not in model registry)',
 
   // ============================================================================

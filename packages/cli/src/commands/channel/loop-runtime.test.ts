@@ -11,9 +11,18 @@ import type {
 } from '@qwen-code/channel-base';
 import { createChannelLoopController } from './loop-runtime.js';
 
+// 【補足】このファイルの役割: loop-runtime.ts の createChannelLoopController() が提供する
+// listForChat()（チャネル名と chatId でループ＝定期実行プロンプトを絞り込む）の単体テスト。
+// モックではなく実際の ChannelLoopStore を一時ディレクトリの cron.json に作って使う。
+// listForChat はチャットの /loop 一覧表示などで使われ、他チャネル・他チャットのループが
+// 混ざると別グループの予約が見えてしまうため、絞り込み条件を固定する。
+
+// 【補足】2 つの別チャネル名。同じ chatId でもチャネルが違えば別物として扱われることを確かめるのに使う。
+
 const CHANNEL_A = 'qq-a';
 const CHANNEL_B = 'qq-b';
 
+// 【補足】グループチャット（isGroup: true）の配信先を作るヘルパー。
 function loopTarget(
   channelName: string,
   chatId: string,
@@ -22,6 +31,8 @@ function loopTarget(
   return { channelName, senderId, chatId, isGroup: true };
 }
 
+// 【補足】listForChat は ChannelLoopController インターフェース上ではオプショナルなメソッド（`listForChat?`）なので、
+// 未実装ならテストを明示的に失敗させてから呼ぶ。
 async function listForChat(
   controller: ChannelLoopController,
   channelName: string,
@@ -36,6 +47,7 @@ async function listForChat(
 describe('createChannelLoopController listForChat', () => {
   let tempDir: string | undefined;
 
+  // 【補足】テストごとに作った一時ディレクトリを削除する。
   afterEach(() => {
     if (tempDir) {
       rmSync(tempDir, { recursive: true, force: true });
@@ -43,6 +55,9 @@ describe('createChannelLoopController listForChat', () => {
     }
   });
 
+  // 【補足】4 件のループを登録して返す初期データ作成関数:
+  //   match（チャネル A / chat-1 / member-1）、otherSender（同じチャットの別送信者）、
+  //   otherChat（チャネル A の chat-2）、otherChannel（チャネル B の chat-1）。
   async function seedLoops(): Promise<{
     controller: ChannelLoopController;
     match: ChannelLoop;
@@ -85,6 +100,7 @@ describe('createChannelLoopController listForChat', () => {
     return { controller, match, otherSender, otherChat, otherChannel };
   }
 
+  // 【補足】チャネル A の chat-1 を指定すると、別チャット・別チャネルのループは含まれないことを検証する。
   it('returns only the jobs of the given channel and chat', async () => {
     const { controller, match, otherSender } = await seedLoops();
 
@@ -95,6 +111,8 @@ describe('createChannelLoopController listForChat', () => {
     );
   });
 
+  // 【補足】絞り込みは送信者単位ではなくチャット全体であること（作成者が違っても同じチャットなら含む）を検証する。
+  // 送信者単位の listForTarget との違いを固定する。
   it('is chat-wide: matches every sender in the chat, not just the creator', async () => {
     const { controller, match, otherSender } = await seedLoops();
 

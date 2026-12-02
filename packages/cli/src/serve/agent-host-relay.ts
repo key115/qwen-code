@@ -158,7 +158,8 @@ export function registerAgentHostRelayRoutes(
         !timingSafeEqual(token, run.token)
       ) {
         // One answer for "no such run" and "wrong token".
-        // 「該当 run なし」と「トークン不一致」に同じ応答を返す（run の存在有無を推測させないため）。
+        // 「該当 run なし」と「トークン不一致」に同じ応答を返す。
+        // 【推測】run の存在有無を外部から推測させないため。
         // 【補足】timingSafeEqual は比較時間が一致位置に依存しない定数時間比較で、タイミング攻撃を防ぐ。
         // 長さが異なると例外を投げるため、先に長さを比較している。
         res.status(401).json({ error: 'invalid_session_send_token' });

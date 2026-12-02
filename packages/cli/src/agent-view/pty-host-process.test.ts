@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./pty-host-process.ts の単体テスト。
+// Agent View では、各セッションの qwen ワーカーを疑似端末（PTY）上で動かす「PTY ホスト」を独立した子プロセスとして
+// 起動し、監視デーモン（supervisor-process.ts）や端末クライアントは Unix ドメインソケット
+// （Windows では名前付きパイプ）経由で JSON 行（1 行 1 リクエスト）の RPC と生バイトのアタッチストリームで通信する。
+// 検証対象:
+// - createAgentViewPtyHostServer: ソケットサーバー側（attachStream / resize / logs / kill / shutdown / status、
+//   認証トークン、ソケットのロックファイルとパーミッション、行サイズ上限）
+// - connectAgentViewPtyHostProcess / launchAgentViewPtyHostProcess: クライアント側ハンドル
+//   （supervisor-process.ts から使われる。exited の確定条件、ホスト ID の照合、起動失敗時の診断情報）
+// - runAgentViewPtyHostProcess: 子プロセスのエントリポイント
+// - getAgentViewPtyHostSocketPath: ソケットパスの決定（長さ制限・Windows パイプ名）
+// PTY 自体は fakeHost()（ファイル末尾付近のヘルパー）で置き換え、実ソケットは一時ディレクトリに作る。
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs/promises';
@@ -27,11 +39,14 @@ import {
 } from './pty-host.js';
 import { getAgentViewSessionPaths } from './supervisor-store.js';
 
+// 【補足】テストで作ったソケット用一時ディレクトリの一覧。afterEach でまとめて削除する。
 const socketDirs = new Set<string>();
 
 describe('Agent View PTY host process server', () => {
   const servers: Array<{ close(): Promise<void> }> = [];
 
+  // 【補足】各テスト後に、起動したサーバーをすべて閉じ、一時ディレクトリを削除する
+  // （Windows の名前付きパイプはファイルではないので削除不要）。splice(0) は配列を空にしつつ中身を取り出す。
   afterEach(async () => {
     await Promise.all(servers.splice(0).map((server) => server.close()));
     await Promise.all(
@@ -44,6 +59,8 @@ describe('Agent View PTY host process server', () => {
     socketDirs.clear();
   });
 
+  // 【補足】attachStream 要求が成功応答（JSON 1 行）を返した後、同じソケットが双方向の生ストリームになり、
+  // クライアントの入力は PTY へ、PTY の出力はクライアントへ中継されることを検証する。
   it('bridges an attach stream to the PTY handle', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -67,6 +84,8 @@ describe('Agent View PTY host process server', () => {
     socket.destroy();
   });
 
+  // 【補足】TCP/ソケットではリクエスト行と直後のキー入力が 1 回の受信にまとめて届くことがある。
+  // 改行以降の余り（'hello'）を捨てずに PTY へ渡すことを検証する。
   it('forwards input coalesced with the attach request', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -85,6 +104,7 @@ describe('Agent View PTY host process server', () => {
     socket.destroy();
   });
 
+  // 【補足】同時アタッチは 1 つだけ。2 つ目は error.code 'already_attached' で拒否される（入力の混線防止）。
   it('rejects a second attach stream while one is active', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -111,6 +131,7 @@ describe('Agent View PTY host process server', () => {
     secondSocket.destroy();
   });
 
+  // 【補足】アタッチ中の接続があってもサーバーの close() がハングせず完了し、その接続も閉じられること。
   it('closes while an attach stream is active', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -128,6 +149,8 @@ describe('Agent View PTY host process server', () => {
     await expect(waitForClose(socket)).resolves.toBeUndefined();
   });
 
+  // 【補足】resize（端末サイズ変更）・logs（保持している出力の取得）・kill（シグナル送信）の各 RPC。
+  // fakeHost の出力リングバッファは既定 5 バイトなので、'0123456789' のうち末尾 '56789' だけが返る。
   it('handles resize, logs, and kill requests', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -150,6 +173,8 @@ describe('Agent View PTY host process server', () => {
     expect(host.killedWith).toBe('SIGTERM');
   });
 
+  // 【補足】アタッチ入力を文字列（UTF-8）に変換せずバイトのまま PTY に渡すこと。
+  // 文字列化すると不正な UTF-8 バイトが置換文字（U+FFFD）に化け、端末へのキー入力が壊れる。
   it('forwards attach input bytes without UTF-8 re-encoding', async () => {
     const host = fakeHost();
     const rawWrites: Buffer[] = [];
@@ -184,6 +209,8 @@ describe('Agent View PTY host process server', () => {
     socket.destroy();
   });
 
+  // 【補足】ここから Unix 専用（Windows では skip）のソケットロック関連テスト。
+  // `<socket>.lock` に存在しない PID（2147483647）が書かれた古いロックは、死んだプロセスの残骸として回収して listen できる。
   it.skipIf(process.platform === 'win32')(
     'reclaims a stale socket lock left by a dead process',
     async () => {
@@ -198,6 +225,8 @@ describe('Agent View PTY host process server', () => {
     },
   );
 
+  // 【補足】生きているサーバーがロック中の同じパスでは listen が 'already in use' で失敗し、
+  // 1 つ目を close するとロックが解放されて再利用できること。
   it.skipIf(process.platform === 'win32')(
     'releases the socket lock on close so the path can be reused',
     async () => {
@@ -214,6 +243,7 @@ describe('Agent View PTY host process server', () => {
     },
   );
 
+  // 【補足】入力検証: 0 や小数の端末サイズは拒否し、PTY には渡さない。
   it('rejects non-positive or non-integer resize dimensions', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -231,6 +261,7 @@ describe('Agent View PTY host process server', () => {
     expect(host.resizes).toEqual([]);
   });
 
+  // 【補足】許可リスト外のシグナル（SIGUSR1 等）は拒否する。任意のシグナルを送らせないための制限。
   it('rejects unsupported kill signals', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -245,6 +276,8 @@ describe('Agent View PTY host process server', () => {
     expect(host.killedWith).toBeUndefined();
   });
 
+  // 【補足】shutdown 要求後、猶予期間（shutdownGraceMs）内にワーカーが終了しなければ SIGKILL へ格上げする。
+  // fakeHost の exited は永遠に解決しないので「TERM を無視するワーカー」を表す。
   it('escalates a TERM-resistant worker to SIGKILL after the grace period', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -262,6 +295,7 @@ describe('Agent View PTY host process server', () => {
     await waitFor(() => host.killedWith === 'SIGKILL');
   });
 
+  // 【補足】猶予期間内にワーカーが終了すれば SIGKILL は送らない。
   it('does not escalate when the worker exits within the grace period', async () => {
     const host = fakeHost();
     let resolveExited: (exit: AgentViewPtyHostExit) => void = () => {};
@@ -284,6 +318,7 @@ describe('Agent View PTY host process server', () => {
     expect(host.killedWith).toBeUndefined();
   });
 
+  // 【補足】ホストハンドルに shutdown メソッドが無い場合は SIGTERM による kill で代用する。
   it('falls back to kill(SIGTERM) when the host has no shutdown method', async () => {
     const host = fakeHost();
     delete (host as Partial<typeof host>).shutdown;
@@ -302,6 +337,8 @@ describe('Agent View PTY host process server', () => {
     expect(host.killedWith).toBe('SIGTERM');
   });
 
+  // 【補足】認証トークンが設定されたサーバーでは、トークンなしの RPC は 'Unauthorized PTY host request.' で拒否される。
+  // トークンは同じユーザーの他プロセスがソケットに接続して操作するのを防ぐためのもの【推測】。
   it('requires auth when the host server has a token', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -321,6 +358,9 @@ describe('Agent View PTY host process server', () => {
     });
   });
 
+  // 【補足】子プロセスのエントリポイント runAgentViewPtyHostProcess が、環境変数 PTY_HOST_AUTH_TOKEN_ENV の
+  // トークンでサーバーを保護することを検証する。loadPty で node-pty を偽物に差し替え、起動完了までは
+  // status 要求を最大 50 回リトライする。最後に onExit コールバックを呼んでワーカー終了を模擬し、プロセス処理を終わらせる。
   it('wires the env host token into the entrypoint server', async () => {
     const launchDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-pty-entrypoint-'),
@@ -402,6 +442,7 @@ describe('Agent View PTY host process server', () => {
     }
   });
 
+  // 【補足】attachStream にも認証が必要（RPC だけでなくストリームも保護する）。
   it('requires auth for attach streams', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -439,6 +480,7 @@ describe('Agent View PTY host process server', () => {
     acceptedSocket.destroy();
   });
 
+  // 【補足】改行のない 1MiB 超の行を送られたら接続を閉じる（メモリ枯渇攻撃・暴走への対策）。
   it('closes requests with oversized lines', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -452,6 +494,7 @@ describe('Agent View PTY host process server', () => {
     await expect(waitForClose(socket)).resolves.toBeUndefined();
   });
 
+  // 【補足】何も送ってこない接続が開いたままでも close() が完了し、その接続も閉じられること。
   it('closes while a silent request socket is open', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -466,6 +509,7 @@ describe('Agent View PTY host process server', () => {
     await expect(closed).resolves.toBeUndefined();
   });
 
+  // 【補足】出力保持の上限（1MiB）ちょうどのログを、切り詰めずに logs RPC で返せること（応答行の上限との兼ね合い）。
   it('returns logs near the output retention cap', async () => {
     const host = fakeHost(1024 * 1024);
     const socketPath = shortSocketPath();
@@ -480,6 +524,7 @@ describe('Agent View PTY host process server', () => {
     });
   });
 
+  // 【補足】ANSI エスケープシーケンス（'\x1b[0m'）だらけの出力。JSON 化で '\u001b' に膨らんでも正しく返せること。
   it('returns escape-heavy logs near the output retention cap', async () => {
     const host = fakeHost(1024 * 1024);
     const socketPath = shortSocketPath();
@@ -495,6 +540,9 @@ describe('Agent View PTY host process server', () => {
     });
   });
 
+  // 【補足】制御文字（'\x01'）だらけの 1MiB 出力を、クライアント側ハンドルの getOutput() 経由で取得できること。
+  // JSON エスケープで約 6 倍に膨らむため、CI の特定ランナー（RUNNER_NAME が 'ecs-qwen-' 始まり）では
+  // 遅いので要求タイムアウトを延ばしている。
   it('returns control-byte-heavy logs through the connected handle', async () => {
     const host = fakeHost(1024 * 1024);
     const socketPath = shortSocketPath();
@@ -517,6 +565,7 @@ describe('Agent View PTY host process server', () => {
     await expect(connected.getOutput?.()).resolves.toBe(output);
   });
 
+  // 【補足】セキュリティ: ソケットの親ディレクトリは 0700、ソケットは 0600（所有ユーザーのみ）に制限される。
   it.skipIf(process.platform === 'win32')(
     'restricts Unix socket and parent directory permissions',
     async () => {
@@ -535,6 +584,7 @@ describe('Agent View PTY host process server', () => {
     },
   );
 
+  // 【補足】生きているサーバーが使用中のソケットパスでは listen を拒否する（乗っ取り防止）。
   it.skipIf(process.platform === 'win32')(
     'rejects listening on a socket path owned by a live server',
     async () => {
@@ -549,6 +599,7 @@ describe('Agent View PTY host process server', () => {
     },
   );
 
+  // 【補足】誰も listen していない古いソケットファイルは置き換えて listen できる。
   it.skipIf(process.platform === 'win32')(
     'replaces a stale socket file when listening',
     async () => {
@@ -562,6 +613,8 @@ describe('Agent View PTY host process server', () => {
     },
   );
 
+  // 【補足】listen していない（＝そのパスを所有していない）サーバーの close() が、別のサーバーが使っている
+  // ソケットファイルを誤って削除しないこと。
   it.skipIf(process.platform === 'win32')(
     'does not unlink a socket path taken over by another live server',
     async () => {
@@ -584,6 +637,8 @@ describe('Agent View PTY host process server', () => {
     },
   );
 
+  // 【補足】セキュリティ: ソケットの親ディレクトリがシンボリックリンクなら拒否する
+  // （リンク先を差し替えて別の場所にソケットを作らせる攻撃の防止）。
   it.skipIf(process.platform === 'win32')(
     'rejects a symlinked socket parent directory',
     async () => {
@@ -604,6 +659,7 @@ describe('Agent View PTY host process server', () => {
     },
   );
 
+  // 【補足】shutdown RPC がホストの shutdown() を 1 回呼ぶこと。
   it('handles shutdown requests', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -618,6 +674,8 @@ describe('Agent View PTY host process server', () => {
     expect(host.shutdowns).toBe(1);
   });
 
+  // 【補足】クライアント側ハンドルの shutdown() は RPC を送るだけで、exited を勝手に確定させない（偽の終了を作らない）。
+  // サーバーが実際に閉じてエンドポイントが消えた後で、exited が { kind: 'confirmed-shutdown' } になる。
   it('delivers a connected host shutdown without forging its exit', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -655,6 +713,7 @@ describe('Agent View PTY host process server', () => {
     });
   });
 
+  // 【補足】SIGKILL でも同様に、エンドポイントが消えた後で { kind: 'confirmed-kill' } として確定する。
   it('waits for the remote endpoint to close after SIGKILL', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -677,6 +736,8 @@ describe('Agent View PTY host process server', () => {
     });
   });
 
+  // 【補足】connect で得たハンドル（自分で起動した子プロセスを持たない）では、捕捉可能な SIGINT / SIGTERM では
+  // exited を確定せず、SIGKILL かつエンドポイント消滅のときだけ確定することを段階的に検証する。
   it('only resolves exited on SIGKILL for a connected (childless) handle', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -729,6 +790,7 @@ describe('Agent View PTY host process server', () => {
     });
   });
 
+  // 【補足】サーバーが先に閉じて kill / shutdown の RPC が届かない場合でも、exited を確定しない。
   it('keeps exited pending when the kill or shutdown RPC never lands', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -766,6 +828,7 @@ describe('Agent View PTY host process server', () => {
     expect(await notSettledWithin(100)).toBe(false);
   });
 
+  // 【補足】シグナル省略時の kill() は、node-pty の既定（SIGHUP）ではなく SIGTERM を送る。
   it('defaults a signal-less kill to SIGTERM instead of node-pty SIGHUP', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -782,6 +845,8 @@ describe('Agent View PTY host process server', () => {
     await waitFor(() => host.killedWith === 'SIGTERM');
   });
 
+  // 【補足】ホストへの status ポーリングが失敗し続けた（サーバー消滅）場合、仮想時間 10 秒後に
+  // exited が { kind: 'unreachable' } で確定する。fake timers でポーリング間隔を早送りしている。
   it('resolves connected host exit when status polling fails', async () => {
     vi.useFakeTimers();
     try {
@@ -805,6 +870,7 @@ describe('Agent View PTY host process server', () => {
     }
   });
 
+  // 【補足】誤ったトークンでの接続は、リトライを繰り返さず即座に失敗すること。
   it('fails fast when connecting with the wrong host token', async () => {
     const socketPath = shortSocketPath();
     const server = createAgentViewPtyHostServer(fakeHost(), socketPath, {
@@ -822,6 +888,8 @@ describe('Agent View PTY host process server', () => {
     ).rejects.toThrow('Unauthorized PTY host request.');
   });
 
+  // 【補足】接続済みハンドルの dispose() はリモートのホストに shutdown を依頼する。
+  // その後の status ポーリングで到達できなくなれば exited は { kind: 'unreachable' } で確定する。
   it('disposes a connected host by asking the remote host to shut down', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -842,6 +910,7 @@ describe('Agent View PTY host process server', () => {
     });
   });
 
+  // 【補足】アタッチストリーム確立前の write() は例外にし、入力を捨てたり別経路で送ったりしない。
   it('rejects input written before an attach stream is established', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -859,6 +928,8 @@ describe('Agent View PTY host process server', () => {
     expect(host.input).toBe('');
   });
 
+  // 【補足】接続済みハンドルの onData() 登録でアタッチストリームが確立され、write() の入力が PTY に届き、
+  // PTY の出力がコールバックに届くこと（クライアント側ハンドルの双方向中継）。
   it('bridges data through a connected host handle', async () => {
     const host = fakeHost();
     const socketPath = shortSocketPath();
@@ -881,6 +952,8 @@ describe('Agent View PTY host process server', () => {
     disposable?.dispose();
   });
 
+  // 【補足】認証付きサーバーに対して、接続時に渡したトークンが onData / write / getOutput / resize / kill の
+  // すべての操作に引き継がれること。
   it('passes auth tokens through connected host handle operations', async () => {
     const host = fakeHost(1024 * 1024);
     const socketPath = shortSocketPath();
@@ -910,6 +983,11 @@ describe('Agent View PTY host process server', () => {
     disposable?.dispose();
   });
 
+  // 【補足】ソケットパスの決定規則:
+  // - Unix: <globalDir>/jobs/<sessionId>/tmp/pty-host.sock
+  // - Windows: \\.\pipe\qwen-agent-pty-<ハッシュ 12 桁>（名前付きパイプ）
+  // - globalDir が長すぎる場合: <tmpdir または /tmp>/qwen-avp-<uid>/<ハッシュ>.sock にフォールバックし、100 バイト未満に収める
+  //   （Unix ドメインソケットのパスは OS により約 104〜108 バイトまでという制限があるため）。
   it('computes Unix and Windows host socket paths', () => {
     expect(
       getAgentViewPtyHostSocketPath('session-1', {
@@ -946,6 +1024,7 @@ describe('Agent View PTY host process server', () => {
     expect(Buffer.byteLength(fallbackPath)).toBeLessThan(100);
   });
 
+  // 【補足】globalDir が極端に長くても、フォールバックで 100 バイト未満のパスになること。
   it('returns a short fallback path when the temp directory is long', () => {
     const fallbackPath = getAgentViewPtyHostSocketPath('session-1', {
       globalDir: path.join('/very-long-path'.repeat(20), '.qwen'),
@@ -955,6 +1034,7 @@ describe('Agent View PTY host process server', () => {
     expect(Buffer.byteLength(fallbackPath)).toBeLessThan(100);
   });
 
+  // 【補足】TMPDIR がディレクトリでない（ファイルを指している）など使えない場合は、/tmp 配下にフォールバックする。
   it.skipIf(process.platform === 'win32')(
     'skips an unusable fallback socket directory',
     async () => {
@@ -987,6 +1067,8 @@ describe('Agent View PTY host process server', () => {
     },
   );
 
+  // 【補足】ここからクライアント側の応答処理の堅牢性テスト（偽サーバーを net.createServer で直接立てる）。
+  // 8MiB を超える応答行は 'response line is too large' で拒否する（暴走・悪意あるサーバーによるメモリ枯渇の防止）。
   it('rejects oversized PTY host responses', async () => {
     const socketPath = shortSocketPath();
     const server = net.createServer((socket) => {
@@ -1009,6 +1091,7 @@ describe('Agent View PTY host process server', () => {
     }
   });
 
+  // 【補足】JSON でない応答はプロトコルエラー（AgentViewPtyHostProtocolError）として即座に失敗する。
   it('fails fast on malformed PTY host responses', async () => {
     const socketPath = shortSocketPath();
     const server = net.createServer((socket) => {
@@ -1031,6 +1114,7 @@ describe('Agent View PTY host process server', () => {
     }
   });
 
+  // 【補足】応答せずに接続を閉じるホストに対して、ハングせず速やかに失敗すること。
   it('rejects promptly when the host closes without a response', async () => {
     const socketPath = shortSocketPath();
     const server = net.createServer((socket) => {
@@ -1051,6 +1135,8 @@ describe('Agent View PTY host process server', () => {
     }
   });
 
+  // 【補足】launchAgentViewPtyHostProcess で起動した子プロセスが準備完了前に終了したら、
+  // 終了コード付きのエラーで即座に失敗し、念のため子プロセスに SIGKILL を送ること。
   it('fails quickly when the spawned PTY host exits before ready', async () => {
     const child = fakeChildProcess(2468);
     const launched = launchAgentViewPtyHostProcess(
@@ -1078,6 +1164,7 @@ describe('Agent View PTY host process server', () => {
     expect(child.killedWith).toBe('SIGKILL');
   });
 
+  // 【補足】子プロセスの起動自体が 'error' イベントで失敗した場合も同様に即失敗＋SIGKILL。
   it('fails quickly when the spawned PTY host emits an error before ready', async () => {
     const child = fakeChildProcess(2468);
     const launched = launchAgentViewPtyHostProcess(
@@ -1093,6 +1180,10 @@ describe('Agent View PTY host process server', () => {
     expect(child.killedWith).toBe('SIGKILL');
   });
 
+  // 【補足】子プロセス起動の取り決め（spawn contract）を検証する:
+  // 引数は [内部用フラグ, launch.json のパス, ソケットパス]、環境変数で認証トークンとホスト ID を渡し、
+  // 第 3 引数は標準エラー出力のログファイル（*.host-stderr.log）のパス。
+  // トークンをコマンドライン引数ではなく環境変数で渡すのは、ps 等で他ユーザーから見えにくくするためと【推測】。
   it('passes the launch file, socket path, and token to spawned PTY hosts', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-pty-spawn-'),
@@ -1131,6 +1222,7 @@ describe('Agent View PTY host process server', () => {
     }
   });
 
+  // 【補足】起動したホストのハンドルを dispose() すると、子プロセスを直接 kill せず shutdown RPC で依頼する。
   it('asks a spawned host to shut down when the handle is disposed', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-pty-launch-'),
@@ -1164,6 +1256,7 @@ describe('Agent View PTY host process server', () => {
     }
   });
 
+  // 【補足】kill() はまずホストへの kill RPC でワーカーにシグナルを届けてもらい、子プロセス（ホスト自体）は直接殺さない。
   it('asks a spawned host to deliver kill signals before falling back to the child', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-pty-kill-'),
@@ -1194,6 +1287,8 @@ describe('Agent View PTY host process server', () => {
     }
   });
 
+  // 【補足】子プロセスがシグナルで終了した場合（exit コード null、シグナル 'SIGKILL'）、exited は
+  // exitCode: 1 とシグナル番号（os.constants.signals.SIGKILL）を含む { kind: 'exited' } になる。
   it('reports child exit signals when they are known', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-pty-signal-'),
@@ -1227,6 +1322,9 @@ describe('Agent View PTY host process server', () => {
   });
 });
 
+// 【補足】ChildProcess の偽物。EventEmitter で 'exit' / 'error' イベントを手動発火でき、
+// kill() で送られたシグナル名を killedWith に記録する。`&` は交差型（intersection type）で、
+// 既存の型にプロパティを追加した型を表す。
 type FakeChildProcess = ChildProcess & { killedWith?: NodeJS.Signals };
 
 function fakeChildProcess(pid: number): FakeChildProcess {
@@ -1242,6 +1340,10 @@ function fakeChildProcess(pid: number): FakeChildProcess {
   return child as FakeChildProcess;
 }
 
+// 【補足】PTY ホストハンドル（AgentViewPtyHostHandle）の偽物。実際の PTY を起動せず、
+// write された入力（input）、resize の履歴、kill のシグナル、shutdown 回数を記録する。
+// emitData() で「PTY からの出力」を模擬し、出力リングバッファ（既定 5 バイト）と onData 購読者へ流す。
+// exited は永遠に解決しない Promise（＝ワーカーは終了しない）が既定で、テストごとに差し替える。
 function fakeHost(maxOutputBytes = 5): AgentViewPtyHostHandle & {
   input: string;
   resizes: Array<{ columns: number; rows: number }>;
@@ -1296,6 +1398,8 @@ function fakeHost(maxOutputBytes = 5): AgentViewPtyHostHandle & {
   return host;
 }
 
+// 【補足】テストごとに一意で短いソケットパスを作る（Unix ソケットのパス長制限を避けるため /tmp 直下を使う）。
+// Windows では名前付きパイプのパスを返す。作ったディレクトリは socketDirs に登録して afterEach で消す。
 function shortSocketPath(): string {
   const unique = `qah-${process.pid}-${Date.now()}-${Math.random()
     .toString(16)
@@ -1308,6 +1412,8 @@ function shortSocketPath(): string {
   return path.join(socketDir, 'pty.sock');
 }
 
+// 【補足】最小限の launch ファイル内容（ワーカー起動情報）を作る。戻り値型は
+// `Parameters<typeof fn>[0]`（関数の第 1 引数の型を取り出す TypeScript のユーティリティ型）で、本体の型に追従する。
 function createLaunch(
   sessionId: string,
 ): Parameters<typeof connectAgentViewPtyHostProcess>[0] {
@@ -1324,6 +1430,8 @@ function createLaunch(
   };
 }
 
+// 【補足】PTY ホストサーバーへ 1 回だけ JSON 行の RPC を送り、応答 1 行を読んで result を返すヘルパー。
+// ok !== true ならエラーメッセージ付きで例外にする。
 async function requestHost(
   socketPath: string,
   op: string,
@@ -1345,6 +1453,7 @@ async function requestHost(
   return response['result'];
 }
 
+// 【補足】任意の net.Server を指定パスで listen させ、完了（または 'error'）まで待つヘルパー。
 async function listenServer(
   server: net.Server,
   socketPath: string,
@@ -1361,6 +1470,8 @@ async function listenServer(
   });
 }
 
+// 【補足】本物の PTY ホストの代わりに、status / kill / shutdown にだけ定型応答する偽サーバー。
+// 受け取った op を operations に記録するので、クライアントがどの RPC を送ったかを検査できる。
 async function createStatusServer(
   socketPath: string,
   operations: string[] = [],
@@ -1404,6 +1515,7 @@ async function createStatusServer(
   return server;
 }
 
+// 【補足】ソケットが閉じる（またはエラーになる）まで待つ。
 async function waitForClose(socket: net.Socket): Promise<void> {
   if (socket.destroyed) return;
   await new Promise<void>((resolve) => {
@@ -1412,6 +1524,7 @@ async function waitForClose(socket: net.Socket): Promise<void> {
   });
 }
 
+// 【補足】ソケットに接続できるか（誰かが listen しているか）を 1 回だけ試す。
 async function connectOnce(socketPath: string): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = net.createConnection(socketPath);
@@ -1423,6 +1536,8 @@ async function connectOnce(socketPath: string): Promise<boolean> {
   });
 }
 
+// 【補足】ソケットから改行までの 1 行を読み、JSON として解析する。読み終えたらリスナーを外す
+// （外さないと後続のアタッチストリームのデータまで横取りしてしまう）。
 async function readLine(socket: net.Socket): Promise<Record<string, unknown>> {
   const line = await new Promise<string>((resolve, reject) => {
     let buffer = '';
@@ -1447,6 +1562,7 @@ async function readLine(socket: net.Socket): Promise<Record<string, unknown>> {
   return JSON.parse(line) as Record<string, unknown>;
 }
 
+// 【補足】次に届くデータ 1 チャンクを文字列で返す。
 async function readChunk(socket: net.Socket): Promise<string> {
   return new Promise((resolve, reject) => {
     socket.once('data', (chunk) => resolve(chunk.toString('utf8')));
@@ -1454,6 +1570,8 @@ async function readChunk(socket: net.Socket): Promise<string> {
   });
 }
 
+// 【補足】条件が真になるまで 10ms 間隔で最大 20 回（約 200ms）ポーリングし、満たされなければ例外。
+// 非同期に届くソケットのデータを待つための簡易ヘルパー。
 async function waitFor(assertion: () => boolean): Promise<void> {
   for (let index = 0; index < 20; index++) {
     if (assertion()) return;
@@ -1462,14 +1580,17 @@ async function waitFor(assertion: () => boolean): Promise<void> {
   throw new Error('Timed out waiting for condition.');
 }
 
+// 【補足】プレーンオブジェクトかを判定する型ガード（戻り値型 `value is ...` で呼び出し側の型を絞り込む）。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// 【補足】Windows の名前付きパイプのパス（\\.\pipe\...）かどうか。
 function isWindowsPipePath(socketPath: string): boolean {
   return socketPath.startsWith('\\\\.\\pipe\\');
 }
 
+// 【補足】テスト用ソケットのディレクトリを削除する（名前付きパイプは削除不要）。
 async function removeTestSocket(socketPath: string): Promise<void> {
   if (isWindowsPipePath(socketPath)) return;
   await fs.rm(path.dirname(socketPath), { recursive: true, force: true });

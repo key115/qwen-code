@@ -8,7 +8,8 @@
 // 子プロセス `qwen --acp` を起動するときに、親の serve オプションから子へ引き継ぐ
 // 追加 CLI フラグを組み立てる小さなヘルパー。
 // 主な呼び出し元は packages/cli/src/serve/run-qwen-serve.ts（bridge 生成時の
-// `extraArgs` や、ワークスペース実行時の `forwardedArgs`）。
+// `extraArgs` や、ワークスペース実行時の `forwardedArgs`）と、packages/cli/src/serve/server.ts の
+// createServeApp()（既定 bridge 起動用の `acpChildArgs`）。
 // 単体テストは packages/cli/src/serve/acp-child-extra-args.test.ts。
 
 /**

@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: マネージドセッションのライフサイクル操作（閉じる・アーカイブ・復元・削除）、
+// 履歴フィルタ、会話エクスポート（HTML/Markdown）に関する UI 文言を英・中・露の 3 言語で定義する。
+// client/i18n.tsx が各言語の辞書へスプレッドで合成する。トランスクリプト用ビルドでは
+// vite.lib.config.ts により managed-lifecycle-messages.transcript-stub.ts（空）に差し替えられる。
+// 'managed.lifecycle.<状態>' のキーは ManagedLifecycleAction や操作状態の文字列から動的に組み立てて参照される。
 export const MANAGED_LIFECYCLE_MESSAGES_EN = {
   'managed.sessionActions': 'Session actions',
   'managed.historyFilter': 'Session history filter',

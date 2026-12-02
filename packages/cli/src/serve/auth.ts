@@ -252,7 +252,7 @@ export function parseAllowOriginPatterns(
 }
 
 // 【補足】許可リスト中の、ループバック以外を指す http/https オリジンを 1 つ返す（無ければ undefined）。
-// run-qwen-serve.ts の起動処理で使われ、そのようなオリジンがあるのにトークン未設定なら起動を拒否する
+// run-qwen-serve.ts の起動処理と server.ts（createServeApp）で使われ、そのようなオリジンがあるのにトークン未設定なら起動を拒否する
 // （外部のブラウザオリジンから運用者 API ＝コード実行まで操作されうるため）。
 export function findNonLoopbackHttpOrigin(
   patterns: ParsedAllowOriginPatterns,

@@ -49,8 +49,8 @@ interface DispatchOptions {
 // display-sized preview, matching the queued-prompt preview cap.
 //
 // 日本語
-// list() のポーリングのたびに activity.json を読み直す。
-// 要約は、キュー内のプロンプトのプレビューと同じ上限に収める。
+// list() のポーリングのたびに activity.json を読み直すので、
+// 要約は表示に足るサイズのプレビューにとどめ、キュー投入済みプロンプトのプレビュー上限と揃える。
 const MAX_ACTIVITY_SUMMARY_CHARS = 500;
 // 【補足】argv に載せるプロンプトの上限（16 KiB）。OS のコマンドライン長制限
 // （特に Windows は約 32K 文字）を超えて起動に失敗するのを避けるためと【推測】。

@@ -20,7 +20,35 @@
  *     then the bottom of the focus chain
  *
  * Tab indicators:  running,  idle/completed,  failed,  cancelled
+ *
+ * 日本語
+ * AgentTabBar — プロセス内（in-process）エージェントのビューを切り替える横並びのタブ列。
+ *
+ * プロセス内エージェントが登録されている間、端末に描画される。
+ *
+ * メインタブでは、入力バッファが空のとき左右キーでタブを切り替える。
+ * エージェントタブでは、タブバーは排他的フォーカス方式を取る:
+ *   - 入力欄の最下行で ↓ を押すとタブバーにフォーカスが移る
+ *   - 左右キーでのタブ切り替えはタブバーにフォーカスがあるときだけ
+ *   - ↑: メインタブでバックグラウンドのサブエージェントがいればライブエージェントパネルへ、
+ *     それ以外（エージェントタブ、または一覧が無い）なら入力欄へ。文字を打っても入力欄に戻る。
+ *   - ↓: バックグラウンドタスクのピルが表示されている（バックグラウンドタスク／ワークフローが
+ *     動いている）ならそこへ降りる。そうでなければ何もしない（タブバーがフォーカス連鎖の最下部）
+ *
+ * タブのインジケーター: 実行中、待機中／完了、失敗、中止
+ * 【補足】上の英語行は記号が欠落しているが、実際の記号は statusIndicator() の ●（実行中＝警告色、
+ * 待機中＝成功色）・✓（完了）・✗（失敗）・○（中止）。
+ * 【注意: 実装との差異】このファイルの useKeypress は agentTabBarFocused が true のときだけ反応する。
+ * メインタブでも、空の入力欄で ↓ を押してタブバーにフォーカスを移してから左右キーで切り替える
+ * （InputPrompt.tsx の descendFromComposer()）。入力が空のときに左右キーで直接切り替える処理は見当たらない。
  */
+
+// 【補足】このファイルの役割:
+// - packages/cli/src/ui/layouts/DefaultAppLayout.tsx で、エージェントが 1 つ以上登録され
+//   ダイアログが出ていないときに `<AgentTabBar />` として描画される。
+// - 状態（activeView・agents・各種フォーカス）は AgentViewContext、タブ切り替えも
+//   AgentViewContext の switchToNext()/switchToPrevious() が担う。このファイルは表示とキー操作だけ。
+// - BackgroundTaskViewContext と連携し、↑/↓ でライブエージェントパネルやピルへフォーカスを渡す。
 
 import { Box, Text } from 'ink';
 import { useState, useEffect, useCallback } from 'react';
@@ -42,6 +70,9 @@ import { theme } from '../../semantic-colors.js';
 import { isLiveAgentPanelVisibleEntry } from '../background-view/liveAgentPanelVisibility.js';
 
 // ─── Status Indicators ──────────────────────────────────────
+// （ステータスインジケーター）
+// 【補足】エージェントの現在のステータスから、タブ名の横に出す記号と色を決める。
+// '\u25CF' などは Unicode エスケープで、行末コメントの記号そのもの。
 
 function statusIndicator(agent: RegisteredAgent): {
   symbol: string;
@@ -51,21 +82,22 @@ function statusIndicator(agent: RegisteredAgent): {
   switch (status) {
     case AgentStatus.RUNNING:
     case AgentStatus.INITIALIZING:
-      return { symbol: '\u25CF', color: theme.status.warning }; // ● running
+      return { symbol: '\u25CF', color: theme.status.warning }; // ● running （実行中を表す）
     case AgentStatus.IDLE:
-      return { symbol: '\u25CF', color: theme.status.success }; // ● idle (ready)
+      return { symbol: '\u25CF', color: theme.status.success }; // ● idle (ready) （待機中＝入力を受け付けられる）
     case AgentStatus.COMPLETED:
-      return { symbol: '\u2713', color: theme.status.success }; // ✓ completed
+      return { symbol: '\u2713', color: theme.status.success }; // ✓ completed （完了を表す）
     case AgentStatus.FAILED:
-      return { symbol: '\u2717', color: theme.status.error }; // ✗ failed
+      return { symbol: '\u2717', color: theme.status.error }; // ✗ failed （失敗を表す）
     case AgentStatus.CANCELLED:
-      return { symbol: '\u25CB', color: theme.text.secondary }; // ○ cancelled
+      return { symbol: '\u25CB', color: theme.text.secondary }; // ○ cancelled （中止を表す）
     default:
-      return { symbol: '\u25CB', color: theme.text.secondary }; // ○ fallback
+      return { symbol: '\u25CB', color: theme.text.secondary }; // ○ fallback （想定外の値のときの既定表示）
   }
 }
 
 // ─── Component ──────────────────────────────────────────────
+// （コンポーネント本体）
 
 export const AgentTabBar: React.FC = () => {
   const { activeView, agents, agentShellFocused, agentTabBarFocused } =
@@ -81,10 +113,21 @@ export const AgentTabBar: React.FC = () => {
   // a key for us — without this the tab bar keeps switching tabs (remounting
   // the active tab, away from a teammate awaiting approval) and keeps releasing
   // its own focus under the menu, and nothing restores it afterwards.
+  //
+  // 日本語
+  // 右クリックメニューが開いている間は、矢印キーはメニューのもの。KeypressContext は全購読者に
+  // 配信して戻り値を捨てるので、オーバーレイがキーを消費してくれることはない。これが無いと、
+  // タブバーがタブを切り替え続け（アクティブなタブを再マウントし、承認待ちのチームメイトから
+  // 離れてしまう）、メニューの下で自分のフォーカスを解放し続け、その後それを戻す処理も無い。
+  // 【補足】hasVisibleBgAgentRoster は、ライブエージェントパネルに表示される
+  // バックグラウンドのサブエージェントが 1 つでもあるかを、呼ばれた時点の時刻で判定する関数。
   const { menu: contextMenu } = useContextMenu();
   const hasVisibleBgAgentRoster = () =>
     bgEntries.some((e) => isLiveAgentPanelVisibleEntry(e, Date.now()));
 
+  // 【補足】タブバーのキー処理。埋め込みシェル操作中（メイン・エージェントどちらも）と、
+  // タブバーにフォーカスが無いときは何もしない。←/→ でタブ切り替え、↑/Ctrl+P で上へ、
+  // ↓/Ctrl+N でピルへ、印字可能文字で入力欄へフォーカスを返す。
   useKeypress(
     (key) => {
       if (embeddedShellFocused || agentShellFocused) return;
@@ -99,6 +142,8 @@ export const AgentTabBar: React.FC = () => {
         // On Main, ascend to the live agent panel above the tab bar. On agent
         // tabs the panel isn't rendered, so ↑ just returns to the composer
         // (keeping AgentComposer's ↓/↑ round-trip symmetric).
+        // （メインタブでは、タブバーの上にあるライブエージェントパネルへ上がる。エージェントタブでは
+        // パネルが描画されないので、↑ は入力欄に戻るだけ（AgentComposer の ↓/↑ の往復を対称に保つ）。）
         if (activeView === 'main' && hasVisibleBgAgentRoster()) {
           setLivePanelFocused(true);
         }
@@ -110,6 +155,14 @@ export const AgentTabBar: React.FC = () => {
         // Arena roster present — completing the chain BackgroundTasksPill.tsx
         // documents (Composer ↓ → AgentTabBar ↓ → Pill ↓ → Dialog). Match
         // InputPrompt's descendFromComposer pill branch: shown ⇔ bgEntries > 0.
+        //
+        // 日本語
+        // 通常タブバーはフォーカス連鎖の最下部（入力欄 → パネル → タブバー。パネルへは ↑ で行く）。
+        // ただしバックグラウンドタスクのピルも表示されている（バックグラウンドタスク／ワークフローが
+        // 動いている）場合は、↓ でさらに 1 段ピルへ降り、Arena の一覧があってもピルにキーボードで
+        // 到達できるようにする。これで BackgroundTasksPill.tsx に書かれた連鎖
+        // （Composer ↓ → AgentTabBar ↓ → Pill ↓ → Dialog）が完成する。判定は InputPrompt の
+        // descendFromComposer のピル分岐と合わせる: 表示されている ⇔ bgEntries が 1 件以上。
         if (bgEntries.length > 0) {
           setAgentTabBarFocused(false);
           setPillFocused(true);
@@ -122,6 +175,8 @@ export const AgentTabBar: React.FC = () => {
       ) {
         // Printable character → return focus to input (key falls through
         // to BaseTextInput's useKeypress and gets typed normally)
+        // （印字可能文字 → フォーカスを入力欄に戻す。キーはそのまま BaseTextInput の
+        // useKeypress にも届き、通常どおり入力される）
         setAgentTabBarFocused(false);
       }
     },
@@ -131,6 +186,13 @@ export const AgentTabBar: React.FC = () => {
   // Subscribe to STATUS_CHANGE events from all agents so the tab bar
   // re-renders when an agent's status transitions (e.g. RUNNING → COMPLETED).
   // Without this, status indicators would be stale until the next unrelated render.
+  //
+  // 日本語
+  // 全エージェントの STATUS_CHANGE イベントを購読し、エージェントのステータスが遷移したとき
+  // （例: RUNNING → COMPLETED）にタブバーを再描画する。これが無いと、無関係な再描画が起きるまで
+  // ステータス表示が古いままになる。
+  // 【補足】effect 内で各エミッターにリスナーを登録し、解除関数を cleanups 配列に集めて、
+  // クリーンアップ時（agents が変わったとき・アンマウント時）にまとめて解除する。
   const [, setTick] = useState(0);
   const forceRender = useCallback(() => setTick((t) => t + 1), []);
 
@@ -151,6 +213,11 @@ export const AgentTabBar: React.FC = () => {
   const isFocused = agentTabBarFocused;
 
   // Navigation hint varies by context
+  // （操作ヒントは状況で変わる。フォーカス中は「←/→ 切り替え ↑ 入力欄」、それ以外は「↓ タブへ」）
+  // 【補足】描画: 「Main」タブ、区切り線、各エージェントのタブ（モデル ID ＋ステータス記号）、
+  // 操作ヒントの順に横へ並べる（下の JSX コメント Main tab / Separator / Agent tabs /
+  // Navigation hint はそれぞれ メインタブ／区切り線／エージェントタブ／操作ヒント）。
+  // タブバーにフォーカスが無い間は dimColor で全体を薄く表示する。
   const hint = isFocused ? '\u2190/\u2192 switch  \u2191 input' : '\u2193 tabs';
 
   return (

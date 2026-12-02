@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークスペース設定 `.qwen/settings.json` の `worktree.root`
+// （管理対象 git worktree の置き場所。既定は `.qwen/worktrees/`）をカスタム値にしたときの
+// HTTP ルートの振る舞いを、本物の git リポジトリを使って検証する統合寄りテスト。
+// 対象ルート: POST /session（worktree 付き作成）、POST /session/:id/worktree-handoff、
+// worktree-reset、worktree-branch（いずれも routes/session.ts）と
+// GET /workspaces/:workspace/git/worktrees（routes/workspace-git-worktrees.ts）。
+// 主な観点:
+//  - カスタム root 配下に worktree が作られ、一覧で「管理対象」と認識されること。
+//  - root がリポジトリ外を指す（`../escape`、外部へのシンボリックリンク、途中経路のリンク）
+//    場合は 400 `invalid_worktree_root` で拒否し、リポジトリ外に何も作らないこと（安全側に倒す）。
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
@@ -35,6 +45,7 @@ import {
 import { registerSessionRoutes } from './session.js';
 import { registerWorkspaceQualifiedGitWorktreeRoutes } from './workspace-git-worktrees.js';
 
+// 【補足】macOS の /var -> /private/var シンボリックリンク対策で realpath 済みの一時ルート。
 const tmpRoot = realpathSync(
   mkdtempSync(path.join(tmpdir(), 'session-worktree-custom-root-')),
 );
@@ -42,6 +53,8 @@ afterAll(() => {
   rmSync(tmpRoot, { recursive: true, force: true });
 });
 
+// 【補足】git を同期実行するヘルパー。GIT_CONFIG_GLOBAL/SYSTEM を /dev/null にして、
+// 開発者マシンのグローバル git 設定（hook・署名等）がテスト結果に影響しないよう隔離する。
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
     cwd,
@@ -54,6 +67,15 @@ function git(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
+// 【補足】テストケースごとのフィクスチャを作る:
+//  1. case-xxx ディレクトリ内に home / repo / storage を作り、repo を main ブランチで初期化。
+//  2. worktreeSettings が渡されたら `.qwen/settings.json` に `{ worktree: ... }` を書いてコミット
+//     （ワークスペース設定として読み込まれる）。
+//  3. 偽ブリッジ: sessions マップでセッション状態（実効 cwd・worktree）をメモリ上に保持し、
+//     changeSessionCwd の呼び出し（cd 先と許可ルート allowedRoots）を cdCalls に記録する。
+//  4. ランタイムの effectiveEnv で HOME・QWEN_HOME・システム設定パスを一時ディレクトリ配下
+//     （存在しないファイル）に向け、実ユーザーの設定が混入しないようにする。
+//  5. セッションルートとワークスペース修飾の git worktree ルートを Express に登録する。
 function makeFixture(worktreeSettings?: Record<string, unknown>) {
   const dir = mkdtempSync(path.join(tmpRoot, 'case-'));
   const home = path.join(dir, 'home');
@@ -224,6 +246,13 @@ function makeFixture(worktreeSettings?: Record<string, unknown>) {
 }
 
 describe('HTTP routes with custom worktree.root', () => {
+  // 【補足】正常系の一連の流れ（root: '.worktrees'）:
+  //  1. POST /session で worktree 付きセッションを作ると `.worktrees/p7-http` に作られ、
+  //     既定の `.qwen/worktrees/` には作られない。cd の許可ルートにもカスタム root が含まれる。
+  //  2. サイドカーにカスタムパスが永続化される。
+  //  3. worktree 一覧 API がそれを slug 付きの管理対象として返す。
+  //  4. handoff to local でワークスペースのルートへ戻り、サイドカーが消える。
+  //  5. handoff to worktree で再び `.worktrees/` 配下に新しいチェックアウトが作られる。
   it('creates a worktree under custom worktree.root on POST /session, lists it as managed, and hands off to local and back', async () => {
     const fixture = makeFixture({ root: '.worktrees' });
 
@@ -243,6 +272,7 @@ describe('HTTP routes with custom worktree.root', () => {
     );
 
     // Sidecar persisted with custom worktree path.
+    // サイドカーはカスタムの worktree パスで永続化されている。
     const sidecar = await readWorktreeSessionStrict(
       fixture.sessionService.getWorktreeSessionPath(sessionId),
     );
@@ -252,6 +282,7 @@ describe('HTTP routes with custom worktree.root', () => {
     }
 
     // GET /workspaces/:workspace/git/worktrees reports it as managed.
+    // GET /workspaces/:workspace/git/worktrees がそれを管理対象として報告する。
     const listed = await request(fixture.app).get(
       '/workspaces/primary/git/worktrees',
     );
@@ -263,6 +294,9 @@ describe('HTTP routes with custom worktree.root', () => {
 
     // Handoff to local relocates the session back to the workspace root and
     // clears the worktree sidecar.
+    //
+    // 日本語
+    // ローカルへのハンドオフは、セッションをワークスペースのルートへ戻し、worktree のサイドカーを消す。
     const toLocal = await request(fixture.app)
       .post(`/session/${sessionId}/worktree-handoff`)
       .send({ to: 'local' });
@@ -275,6 +309,7 @@ describe('HTTP routes with custom worktree.root', () => {
     expect(clearedSidecar.state).toBe('missing');
 
     // Handoff back to worktree creates the new checkout under .worktrees/.
+    // worktree への再ハンドオフは .worktrees/ 配下に新しいチェックアウトを作る。
     const toWorktree = await request(fixture.app)
       .post(`/session/${sessionId}/worktree-handoff`)
       .send({ to: 'worktree' });
@@ -286,6 +321,9 @@ describe('HTTP routes with custom worktree.root', () => {
     expect(existsSync(newWtPath)).toBe(true);
   });
 
+  // 【補足】root: '../escape'（リポジトリ外を指す相対パス）の場合、worktree 付き作成は
+  // 400 で拒否されセッションも作られない。worktree なしの通常セッションは作れるが、
+  // そこから worktree へのハンドオフは 400 で失敗する（fail closed）。
   it('rejects POST /session and handoff with 400 invalid_worktree_root when worktree.root is invalid', async () => {
     const fixture = makeFixture({ root: '../escape' });
 
@@ -297,6 +335,7 @@ describe('HTTP routes with custom worktree.root', () => {
     expect(fixture.sessions.size).toBe(0);
 
     // Plain (non-worktree) session still starts, and handoff to worktree fails closed with 400.
+    // 通常（worktree なし）のセッションは開始でき、worktree へのハンドオフは 400 で安全側に失敗する。
     const plain = await request(fixture.app).post('/session').send({});
     expect(plain.status).toBe(200);
     const handoff = await request(fixture.app)
@@ -306,6 +345,8 @@ describe('HTTP routes with custom worktree.root', () => {
     expect(handoff.body.code).toBe('invalid_worktree_root');
   });
 
+  // 【補足】root 自体（.worktrees）がリポジトリ外へのシンボリックリンクの場合も 400 で拒否し、
+  // リンク先（outside）には何も作られないこと（シンボリックリンク経由の書き込み脱出の防止）。
   it('rejects POST /session with 400 invalid_worktree_root when custom worktree.root symlinks outside the repository', async () => {
     const fixture = makeFixture({ root: '.worktrees' });
     const outside = path.join(fixture.dir, 'outside');
@@ -320,6 +361,8 @@ describe('HTTP routes with custom worktree.root', () => {
     expect(readdirSync(outside)).toEqual([]);
   });
 
+  // 【補足】root 'build/wts' の途中経路 build がリポジトリ内のシンボリックリンクであっても
+  // 拒否されること（リンクを辿るパスは検証が難しいため一律に不正扱い）。R1-3 はレビュー指摘番号【推測】。
   it('rejects POST /session with 400 invalid_worktree_root when custom worktree.root traverses an in-repo symlink (R1-3)', async () => {
     const fixture = makeFixture({ root: 'build/wts' });
     const realBuild = path.join(fixture.repoRoot, 'real-build');
@@ -334,6 +377,9 @@ describe('HTTP routes with custom worktree.root', () => {
     expect(readdirSync(realBuild)).toEqual([]);
   });
 
+  // 【補足】作成後に設定ファイルが手で書き換えられて root が不正になった場合、
+  // worktree-reset・worktree-branch・handoff to local のいずれも 400 `invalid_worktree_root`
+  // を返すこと（設定はリクエストごとに読み直され、不正な root のまま操作しない）。
   it('returns 400 invalid_worktree_root on worktree-reset and handoff to local when worktree.root becomes invalid (R1-12/R1-14)', async () => {
     const fixture = makeFixture({ root: '.worktrees' });
     const created = await request(fixture.app)
@@ -343,6 +389,7 @@ describe('HTTP routes with custom worktree.root', () => {
     const sessionId = created.body.sessionId as string;
 
     // Hand-edit workspace settings to an invalid worktree.root after creation.
+    // 作成後にワークスペース設定を手で編集し、worktree.root を不正な値にする。
     writeFileSync(
       path.join(fixture.repoRoot, '.qwen', 'settings.json'),
       JSON.stringify({ worktree: { root: '../escape' } }),

@@ -72,6 +72,13 @@
 // 毎回時間切れになる実行からは失敗表示しか得られない。
 // 完了できる範囲を実行し、漏れ得る範囲は明示する。
 
+// 【補足】このファイルの役割: `qwen review build-test`（npm 系ツールチェーン）が「どのワークスペースのテストを
+// 実行するか」と「その範囲の限界（caveat）」を決める純粋関数 resolveTestScope() を提供する。
+// 主な呼び出し元は packages/cli/src/commands/review/lib/npm-toolchain.ts の runNpmToolchain() で、結果の
+// TestScope 型は packages/cli/src/commands/review/build-test.ts のレポートにも使われる。
+// 依存グラフ計算（affectedWorkspaces / reverseDependencyClosure など）は ./workspaces.ts 側にある。
+// テストは同ディレクトリの workspace-scope.test.ts。
+
 import {
   affectedWorkspaces,
   isNegationExcluded,
@@ -133,6 +140,8 @@ export interface TestScope {
   // 今は元の注意書き（なければ空）をそのまま引き継ぎ、現在の実行についての文と組み合わせて caveat を作り直す。
   // 内容の文字列一致に頼らない。
   liveCaveat?: string;
+  // 【補足】このファイルの resolveTestScope() は workspaces と caveat だけを設定する。notRun と liveCaveat は
+  // 実行予算の停止や再開（resume）を扱う後段（npm-toolchain.ts 側）で付与される。
 }
 
 /**
@@ -144,6 +153,8 @@ export interface TestScope {
 // 拡張子で文書を判別できないライセンス系ファイル。
 // LICENSE、COPYING、NOTICE と、LICENSE-MIT や生成された NOTICES.txt のような派生名が該当する。
 // 任意で許す拡張子はテキスト用に限り、実行され得る LICENSE.js は含めない。
+// 【補足】正規表現の例: `LICENSE`, `sub/COPYING`, `LICENSE-MIT`, `NOTICES.txt` は一致、`LICENSE.js` は不一致。
+// `[CS]` で LICENCE（英国綴り）と LICENSE の両方を拾う。
 const LICENSE_LIKE_RE =
   /(^|\/)(LICEN[CS]ES?|COPYING|NOTICES?)(-[^/.]+)?(\.(md|txt|rst))?$/;
 
@@ -190,6 +201,16 @@ const INERT_OUTSIDE_RE =
 // ワークスペース型のモノレポでテスト範囲を決める。
 // 入力が同じなら同じ結果を返す。
 // 該当する注意をすべて信頼性への影響が大きい順に明示し、最初の注意で残りを隠さない。
+//
+// 【補足】処理の流れ:
+//   1. affectedWorkspaces() で変更ファイルが属するワークスペースを求める。
+//   2. 必要ならルートパッケージを先頭に加えた依存グラフ graph を作る。
+//   3. 範囲が不完全になり得る理由（解析不能なワークスペース、未対応ディレクトリ、影響のある外部ファイル、
+//      否定 glob で除外されたファイル）を caveats に積む。
+//   4. reverseDependencyClosure() で逆依存の閉包（closure）を求め、test スクリプトを持つものだけ残す。
+//   5. 全体へ展開するルートテストを除外し、半数超えの場合の注意を加える。
+//   6. caveats を "; " で連結して TestScope を返す（注意がなければ caveat プロパティ自体を省く）。
+// 引数はオブジェクト 1 個を受け取る形で、TypeScript では型をその場（インライン）で書いている。
 export function resolveTestScope(input: {
   changed: string[];
   globs: string[];
@@ -235,6 +256,7 @@ export function resolveTestScope(input: {
   // このリポジトリでもルートと packages/cli が @qwen-code/qwen-code という名前を共有する。
   // 後勝ちのマップでルートが最後なら、CLI に依存するパッケージがルートに結び付けられ、CLI メンバー側の逆依存が黙って抜ける。
   const graph = input.rootPackage ? [input.rootPackage, ...packages] : packages;
+  // 【補足】ディレクトリ → 定義済みスクリプト名一覧 のマップ。グラフにいるか（has）と test を持つか（get）の判定に使う。
   const scriptsOf = new Map(graph.map((p) => [p.dir, p.scripts]));
 
   // Every caveat that applies is disclosed, strongest first. The graph
@@ -312,6 +334,7 @@ export function resolveTestScope(input: {
   // define no test script — naming those would claim coverage nothing can run.
   // 実行するテストは逆依存をたどって得た集合からテストスクリプトのないものを除いたもの。
   // それらを含めると、実行できない対象をカバーしたと示してしまう。
+  // 【補足】`?.` はオプショナルチェーン。グラフに無いディレクトリでは undefined となり filter で除外される。
   let workspaces = closure.filter((d) => scriptsOf.get(d)?.includes('test'));
 
   // A root suite that fans out over every workspace (`npm test --workspaces`)
@@ -339,6 +362,7 @@ export function resolveTestScope(input: {
   // 逆依存の範囲が実行できるテストの半数を超えれば十分な絞り込みではなく、スクリプトのないメンバーまで分母に含めると効果を過大に見せる。
   // ルートのテストを走らせる場合は分子・分母ともに数える。
   // ビルドしかないルートには数えるテストがなく、全体へ展開するルートも実行できない。
+  // 【補足】単独のブロック `{ ... }` は、ここだけで使う定数（rootRuns など）のスコープを閉じ込めるためのもの。
   {
     const rootRuns =
       input.rootPackage?.scripts.includes('test') && !input.rootTestFansOut

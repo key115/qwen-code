@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: loggingContentGenerator.ts の LoggingContentGenerator の単体テスト。
+// LoggingContentGenerator は実際に LLM API を呼ぶ ContentGenerator を包むデコレーターで、
+// 呼び出しの前後でテレメトリ（api_request / api_response / api_error ログ、OpenTelemetry の LLM スパン、
+// リクエストライフサイクルイベント、GenAI 交換記録、コンテキスト使用量スナップショット、モデル利用観測）や
+// OpenAI 形式のリクエスト / レスポンスのファイル記録（OpenAILogger）を行う。
+// このテストでは、包まれる側の生成器をモック（createWrappedGenerator）にし、テレメトリ関連モジュールも
+// すべてモックに差し替えて、「何が・いつ・どの値で・何回」記録されるかを検証する。主なグループ:
+//   - Managed invocation observation: モデル利用観測（withModelObservationScope）への報告
+//   - request lifecycle: started / ended イベントの順序と outcome（success / error / cancelled / interrupted）
+//   - スパン属性・TTFT（最初のチャンクまでの時間）・トークン数・キャンセル判定・ログ失敗時の耐性
+//   - Phase 4b retry context propagation: retryContext（試行回数など）のスパンへの伝播
 import type { Mock } from 'vitest';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type {
@@ -52,6 +63,14 @@ import {
   userText,
 } from '../../test-utils/model-fixtures.js';
 
+// 【補足】以下 vi.hoisted() で作る値は、vi.mock() のファクトリ（ファイル先頭へ巻き上げられる）から参照する共有状態。
+// - activeOtelContext: モック版 OpenTelemetry の「現在アクティブなコンテキスト」のラベル。
+//   どのスパンのコンテキスト内で処理が動いたかを文字列で確認するために使う
+// - loggingSpanRecords: 作成された LLM スパンの記録（属性、ステータス、終了済みか、終了時メタデータ）
+// - loggingSpanNamesWithSetStatusFailure / loggingSpanAttributeFailures: setStatus / setAttribute を
+//   わざと失敗させる対象。テレメトリが失敗しても本処理が壊れないことの検証用
+// - loggingSpanAttributeSetAttempts: setAttribute が試みられたキーの履歴
+// - genAiExchangeState: GenAI 交換記録（createGenAiExchange）のコントローラーと finalize の戻り値
 const activeOtelContext = vi.hoisted(() => ({ current: 'root' }));
 const loggingSpanRecords = vi.hoisted(
   (): Array<{
@@ -59,7 +78,7 @@ const loggingSpanRecords = vi.hoisted(
     attributes: Record<string, string | number | boolean>;
     statuses: Array<{ code: number; message?: string }>;
     ended: boolean;
-    /** endLLMRequestSpan metadata, captured to assert what is forwarded. */
+    /** endLLMRequestSpan metadata, captured to assert what is forwarded. （endLLMRequestSpan に渡されたメタデータ。何が転送されたかを検証するために保存する） */
     endMetadata?: {
       success?: boolean;
       cancelled?: boolean;
@@ -96,6 +115,11 @@ const genAiExchangeState = vi.hoisted(
   }),
 );
 
+// 【補足】OpenTelemetry API の context / trace を簡易実装に差し替えるモック。
+// 本物のコンテキスト伝播（AsyncLocalStorage ベース）の代わりに、activeOtelContext.current という
+// 文字列ラベルを context.with() の実行中だけ切り替える。fn が Promise を返す場合は finally で元に戻す。
+// trace.setSpan はスパン名をラベルとするコンテキストを作り、trace.getSpan はそこからスパンを取り出す。
+// これにより「プロバイダー呼び出しやログ出力が LLM スパンのコンテキスト内で実行されたか」を検証できる。
 vi.mock('@opentelemetry/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@opentelemetry/api')>();
 
@@ -153,6 +177,8 @@ vi.mock('@opentelemetry/api', async (importOriginal) => {
   };
 });
 
+// 【補足】スパンのステータスメッセージ定数だけを持つモック。gen-ai-request.js のモックは
+// createGenAiExchange が作ったコントローラーを genAiExchangeState に貯め、finalize の戻り値を差し替え可能にする。
 vi.mock('../../telemetry/tracer.js', () => ({
   API_CALL_FAILED_SPAN_STATUS_MESSAGE: 'API call failed',
   API_CALL_ABORTED_SPAN_STATUS_MESSAGE: 'API call aborted',
@@ -172,6 +198,10 @@ vi.mock('../../telemetry/session-tracing.js', () => ({
   startLLMRequestSpanWithContext: startLLMRequestSpanWithContextMock,
 }));
 
+// 【補足】テレメトリの入口モジュールのモック。endLLMRequestSpan は、該当スパンの記録に終了メタデータを保存し、
+// 失敗（success でもキャンセルでもない）ならエラーステータスを設定してからスパンを終了する、という本番の
+// 振る舞いを再現している。isTelemetrySdkInitialized は各テストで true / false を切り替える。
+// areSensitiveSpanAttributesEnabled は「SDK 初期化済みかつ設定で機微属性の記録が有効」のときだけ true。
 vi.mock('../../telemetry/index.js', () => {
   const isTelemetrySdkInitialized = vi.fn(() => true);
 
@@ -204,6 +234,8 @@ vi.mock('../../telemetry/index.js', () => {
       ) => {
         // Capture metadata on the matching span record so tests can assert
         // token counts, durationMs, success, error are forwarded correctly.
+        // 対応するスパンの記録にメタデータを保存し、トークン数・durationMs・success・error が
+        // 正しく転送されたかをテストで検証できるようにする。
         const record = loggingSpanRecords.find(
           (r) => r.name === span.__spanName && r.endMetadata === undefined,
         );
@@ -215,11 +247,12 @@ vi.mock('../../telemetry/index.js', () => {
             span.setStatus({
               code: 2,
               message: metadata.error ?? 'unknown error',
-            }); // ERROR
+            }); // ERROR （エラーステータス）
           }
           span.end();
         } catch {
           // Match production best-effort behavior.
+          // 本番のベストエフォート（失敗しても続行する）挙動に合わせる。
           span.end();
         }
       },
@@ -236,6 +269,8 @@ vi.mock('../../telemetry/index.js', () => {
   };
 });
 
+// 【補足】api_request / api_response / api_error のログ関数をモックにして、呼び出し引数を検証できるようにする。
+// OpenAILogger（OpenAI 形式のやり取りをファイルに書くクラス）もモックにし、logInteraction の呼び出しを記録する。
 vi.mock('../../telemetry/loggers.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../../telemetry/loggers.js')>();
@@ -253,6 +288,9 @@ vi.mock('../../utils/openaiLogger.js', () => ({
   })),
 }));
 
+// 【補足】モック版の LLM スパン（'qwen-code.llm_request'）を作り、その記録を loggingSpanRecords に追加する。
+// 返すオブジェクトは本物の Span の一部メソッド（setStatus / setAttribute / setAttributes / end / spanContext）を持ち、
+// 失敗指定されたキーやスパン名では例外を投げる。options の各値は gen_ai.* などの初期属性として記録する。
 function createOwnedLlmSpan(
   model: string,
   promptId: string,
@@ -315,6 +353,8 @@ function createOwnedLlmSpan(
   };
 }
 
+// 【補足】OpenAI 形式への変換関数（OpenAIContentConverter の静的メソッド）をスパイし、既定では固定値を返させる。
+// OpenAILogger に渡す内容を簡単に検証するため。本物の変換を使いたいテスト向けに元の関数も保存しておく。
 const realConvertLlmRequestToOpenAI =
   OpenAIContentConverter.convertLlmRequestToOpenAI;
 const convertLlmRequestToOpenAISpy = vi
@@ -333,6 +373,9 @@ const convertLlmResponseToOpenAISpy = vi
     choices: [],
   } as OpenAI.Chat.ChatCompletion);
 
+// 【補足】テスト用の Config スタブ。LoggingContentGenerator が参照するメソッドだけを実装し、
+// overrides で authType / logPrompts / sessionId / userId / includeSensitiveSpanAttributes などを差し替える。
+// notifyRequestLifecycle は vi.fn() で、リクエストライフサイクルイベントの記録先として検証に使う。
 const createConfig = (overrides: Record<string, unknown> = {}): Config => {
   const configContent: Record<string, unknown> = {
     authType: 'openai',
@@ -366,6 +409,8 @@ const createConfig = (overrides: Record<string, unknown> = {}): Config => {
   } as unknown as Config;
 };
 
+// 【補足】包まれる側（wrapped）の ContentGenerator をモック関数から組み立てる。
+// createResponse は GenerateContentResponse を ID・モデル版・Part 群・使用量・終了理由から作る。
 const createWrappedGenerator = (
   generateContent: ContentGenerator['generateContent'],
   generateContentStream: ContentGenerator['generateContentStream'],
@@ -401,6 +446,7 @@ const createResponse = (
   return response;
 };
 
+// 【補足】作成された LLM スパンの記録を取り出す。無ければテスト失敗として例外を投げる。
 const llmSpan = () => {
   const spanRecord = loggingSpanRecords.find(
     (record) => record.name === 'qwen-code.llm_request',
@@ -411,6 +457,11 @@ const llmSpan = () => {
   return spanRecord;
 };
 
+// 【補足】期待値用の定数:
+// - MAX_RESPONSE_TEXT_LENGTH / RESPONSE_TEXT_TRUNCATION_SUFFIX: スパンに記録する応答テキストの上限と切り詰め時の接尾辞
+// - TTFC: 最初のチャンクまでの時間（time to first chunk）の属性名
+// - FAILED_STATUS / CANCELLED: 失敗時のスパンステータス、キャンセル時の終了メタデータ
+// - OPENAI_LOGS: OpenAI ログ記録を有効にする ContentGeneratorConfig の上書き値
 const MAX_RESPONSE_TEXT_LENGTH = 4096;
 const RESPONSE_TEXT_TRUNCATION_SUFFIX = '...[truncated]';
 const TTFC = 'gen_ai.response.time_to_first_chunk';
@@ -424,11 +475,11 @@ const CANCELLED = {
 };
 const OPENAI_LOGS = { enableOpenAILogging: true, openAILoggingDir: 'logs' };
 
-/** A response carrying one text part. */
+/** A response carrying one text part. （テキスト Part を 1 つ持つ応答） */
 const resp = (id: string, text = 'ok', model = 'test-model') =>
   createResponse(id, model, [{ text }]);
 
-/** Usage metadata; the total defaults to prompt + candidates. */
+/** Usage metadata; the total defaults to prompt + candidates. （使用量メタデータ。合計は既定で prompt + candidates） */
 const usage = (
   promptTokenCount: number,
   candidatesTokenCount: number,
@@ -441,11 +492,13 @@ const usage = (
   totalTokenCount,
 });
 
+// 【補足】resolving / rejecting は「value で解決 / error で拒否する Promise を返すモック関数」、
+// streams は「チャンクを順に yield する非同期イテレーターで解決するモック関数」を作る。
 const resolving = (value: unknown) => vi.fn().mockResolvedValue(value);
 const rejecting = (error: unknown) => vi.fn().mockRejectedValue(error);
 const streams = (...chunks: GenerateContentResponse[]) =>
   resolving(streamOf(...chunks));
-/** A wrapped stream call that yields `chunks`, then throws `error`. */
+/** A wrapped stream call that yields `chunks`, then throws `error`. （`chunks` を yield した後に `error` を投げる、包まれる側のストリーム呼び出し） */
 const failingStream = (error: unknown, ...chunks: GenerateContentResponse[]) =>
   resolving(
     (async function* () {
@@ -453,10 +506,11 @@ const failingStream = (error: unknown, ...chunks: GenerateContentResponse[]) =>
       throw error;
     })(),
   );
+// 【補足】OpenAI SDK がユーザー中断時に投げる APIUserAbortError を作る（キャンセル判定の検証用）。
 const userAbort = () =>
   new APIUserAbortError({ message: 'Request was aborted.' });
 
-/** `{ model, contents: 'Hello' }`, plus `config` when given. */
+/** `{ model, contents: 'Hello' }`, plus `config` when given. （`{ model, contents: 'Hello' }`。config が与えられればそれも付ける） */
 const helloRequest = (config?: Record<string, unknown>, model = 'test-model') =>
   ({
     model,
@@ -464,7 +518,7 @@ const helloRequest = (config?: Record<string, unknown>, model = 'test-model') =>
     ...(config ? { config } : {}),
   }) as unknown as GenerateContentParameters;
 
-/** A request whose contents are one user text turn. */
+/** A request whose contents are one user text turn. （contents がユーザーのテキスト 1 ターンだけのリクエスト） */
 const textRequest = (
   text: string,
   model = 'test-model',
@@ -476,7 +530,7 @@ const textRequest = (
     ...(config ? { config } : {}),
   }) as unknown as GenerateContentParameters;
 
-/** A generator for test-model on OpenAI auth unless `overrides` say otherwise. */
+/** A generator for test-model on OpenAI auth unless `overrides` say otherwise. （`overrides` で指定しない限り、OpenAI 認証の test-model 用の生成器を作る） */
 const makeGenerator = (
   {
     generate = vi.fn(),
@@ -504,7 +558,7 @@ type RunOptions = {
   config?: Config;
 };
 
-/** One non-stream call through a fresh generator wrapping `generate`. */
+/** One non-stream call through a fresh generator wrapping `generate`. （`generate` を包んだ新しい生成器で、非ストリーミング呼び出しを 1 回行う） */
 const runContent = (
   generate: ContentGenerator['generateContent'],
   promptId: string,
@@ -515,6 +569,10 @@ const runContent = (
     promptId,
   );
 
+// 【補足】モデル利用観測（telemetry/model-observation.ts の withModelObservationScope）のテスト。
+// スコープ内で行った LLM 呼び出しの結果（outcome）と使用量が observe コールバックへちょうど 1 回報告されることを確認する。
+// 観測は OpenTelemetry とは独立した仕組み（managed-runtime/managed-session-diagnostics.ts がセッション単位の
+// 統計収集に使う）なので、テレメトリ SDK が無効でも動く必要がある。
 describe('Managed invocation observation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -532,6 +590,7 @@ describe('Managed invocation observation', () => {
       },
     );
   });
+  // 【補足】observe を受け取る観測スコープの中で run を実行するヘルパー。`<T>` はジェネリクス（Java の <T> と同じ）。
   const scope = <T>(observe: ReturnType<typeof vi.fn>, run: () => T) =>
     withModelObservationScope(
       {
@@ -543,6 +602,7 @@ describe('Managed invocation observation', () => {
       run,
     );
 
+  // 【補足】テレメトリ無効かつ logApiResponse が例外を投げても、観測には success と使用量が報告されること。
   it('collects model usage with telemetry disabled and a throwing telemetry logger', async () => {
     vi.mocked(isTelemetrySdkInitialized).mockReturnValue(false);
     vi.mocked(logApiResponse).mockImplementationOnce(() => {
@@ -559,6 +619,7 @@ describe('Managed invocation observation', () => {
     });
   });
 
+  // 【補足】ストリームを途中で return()（消費側が閉じる）した場合、2 回 return しても観測は 1 回だけで outcome は 'interrupted'。
   it.each([false, true])(
     'closes a returned stream exactly once after iterated=%s',
     async (iterated) => {
@@ -574,6 +635,8 @@ describe('Managed invocation observation', () => {
     },
   );
 
+  // 【補足】ストリーム途中で中断された場合も、それまでの部分的な使用量を保持し outcome は 'cancelled'。
+  // retryContext の attempt: 2 から、バックオフ再試行の序数（backoffRetryOrdinal = attempt − 1 = 1）が報告されること。
   it('retains partial usage on provider cancellation and an explicit outer retry ordinal', async () => {
     const observe = vi.fn();
     const abort = new AbortController();
@@ -600,7 +663,7 @@ describe('Managed invocation observation', () => {
   });
 });
 
-/** Opens a stream through a fresh generator wrapping `stream`. */
+/** Opens a stream through a fresh generator wrapping `stream`. （`stream` を包んだ新しい生成器でストリームを開く） */
 const openStream = (
   stream: ContentGenerator['generateContentStream'],
   promptId: string,
@@ -611,23 +674,25 @@ const openStream = (
     promptId,
   );
 
-/** Opens a stream on `generator` and consumes it, returning what it yielded. */
+/** Opens a stream on `generator` and consumes it, returning what it yielded. （`generator` でストリームを開いて最後まで消費し、yield されたものを返す） */
 const streamFrom = async (
   generator: LoggingContentGenerator,
   promptId: string,
   request = helloRequest(),
 ) => collect(await generator.generateContentStream(request, promptId));
 
-/** `openStream`, then consumes the stream and returns what it yielded. */
+/** `openStream`, then consumes the stream and returns what it yielded. （`openStream` の後にストリームを消費し、yield されたものを返す） */
 const runStream = async (...args: Parameters<typeof openStream>) =>
   collect(await openStream(...args));
 
+// 【補足】検証用アクセサー: スパン作成時のオプション、各ログ関数に渡されたイベント、最新の OpenAILogger、
+// 最後に作られた GenAI 交換の finalize、ログ関数を 1 回だけ失敗させる failOnce。
 const spanOptions = (call = 0) =>
   vi.mocked(startLLMRequestSpanWithContext).mock.calls[call]?.[2];
 const loggedRequest = () => vi.mocked(logApiRequest).mock.calls[0][1];
 const loggedResponse = () => vi.mocked(logApiResponse).mock.calls[0][1];
 const loggedError = () => vi.mocked(logApiError).mock.calls[0][1];
-/** The OpenAILogger of the latest generator built with OpenAI logging on. */
+/** The OpenAILogger of the latest generator built with OpenAI logging on. （OpenAI ログ記録を有効にして作った最新の生成器の OpenAILogger） */
 const openaiLogger = () =>
   vi.mocked(OpenAILogger).mock.results.at(-1)?.value as {
     logInteraction: Mock;
@@ -641,7 +706,7 @@ const failOnce = (logger: unknown, message: string) =>
     throw new Error(message);
   });
 
-/** A promise plus the function that resolves it. */
+/** A promise plus the function that resolves it. （Promise と、それを解決する関数の組） */
 const deferred = () => {
   let resolve!: () => void;
   const promise = new Promise<void>((r) => {
@@ -654,6 +719,11 @@ const deferred = () => {
  * Captures the 5-min stream idle-timeout callback through a setTimeout spy so
  * a test can fire it by hand: fake timers interact poorly with
  * async-generator iteration.
+ *
+ * 日本語
+ * setTimeout のスパイを通じて、ストリームの 5 分アイドルタイムアウトのコールバックを捕まえ、
+ * テストから手動で発火できるようにする。フェイクタイマーは非同期ジェネレーターの反復とうまく噛み合わないため。
+ * 【補足】遅延が 5 分のタイマーだけを横取りし、それ以外は本物の setTimeout に委ねる。restore() でスパイを解除する。
  */
 const captureIdleTimeout = () => {
   const realSetTimeout = global.setTimeout;
@@ -671,6 +741,8 @@ const captureIdleTimeout = () => {
   return Object.assign(idle, { restore: () => spy.mockRestore() });
 };
 
+// 【補足】LoggingContentGenerator 本体のテスト群。beforeEach で共有状態（スパン記録・失敗指定・GenAI 交換）を
+// すべてクリアし、テレメトリ有効・ルートコンテキストの状態から各テストを始める。
 describe('LoggingContentGenerator', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -704,7 +776,14 @@ describe('LoggingContentGenerator', () => {
     convertLlmResponseToOpenAISpy.mockClear();
   });
 
+  // 【補足】リクエストライフサイクル（config.notifyRequestLifecycle に通知される started / ended イベント）のテスト。
+  // 1 リクエストにつき started と ended がちょうど 1 回ずつ、同じ executionId で出ること、
+  // 終了理由（outcome）が success / error / cancelled / interrupted に正しく分類されることを検証する。
+  // ストリーミングでは「いつ終わったか」が消費側の操作（next / return / throw）や中断・アイドルタイムアウトに
+  // 左右されるため、多くの境界ケースを網羅している。
   describe('request lifecycle', () => {
+    // 【補足】events: 通知されたイベント一覧。expectEnded: started → ended の 2 件だけがあり、
+    // ID・開始時刻・promptId が一致し、durationMs = endedAt − startedAt であることを確認する共通アサーション。
     const events = (config: Config): RequestLifecycleEvent[] =>
       vi
         .mocked(config.notifyRequestLifecycle)
@@ -738,6 +817,8 @@ describe('LoggingContentGenerator', () => {
       }
     };
 
+    // 【補足】プロバイダー呼び出しより前に started が通知されていること（generate の中で確認）、
+    // テレメトリ無効でもライフサイクルは動き、api_response ログの execution_id と一致すること。
     it('publishes start before the provider and succeeds with telemetry disabled', async () => {
       vi.mocked(isTelemetrySdkInitialized).mockReturnValue(false);
       const config = createConfig({ logPrompts: false });
@@ -751,6 +832,7 @@ describe('LoggingContentGenerator', () => {
       expect(loggedResponse().execution_id).toBe(events(config)[0].executionId);
     });
 
+    // 【補足】最後まで消費したストリームは（チャンク 0 件でも）success で終わること。
     it.each([false, true])(
       'succeeds for a consumed stream, empty=%s',
       async (empty) => {
@@ -764,6 +846,8 @@ describe('LoggingContentGenerator', () => {
       },
     );
 
+    // 【補足】非ストリーミング呼び出しの失敗、ストリームを開く段階の失敗、反復途中の失敗のいずれでも
+    // error で 1 回だけ終わること。`as const` は配列をリテラル型のタプルとして扱わせる指定。
     it.each(['content', 'stream', 'iteration'] as const)(
       'ends once when %s fails',
       async (path) => {
@@ -784,6 +868,8 @@ describe('LoggingContentGenerator', () => {
       },
     );
 
+    // 【補足】abort() を呼んだ時点ではまだ ended を出さず、プロバイダーが実際に終了（AbortError）してから
+    // cancelled で終わること。中断要求と実際の終了を区別するため。
     it('confirms cancellation when an aborted provider actually exits', async () => {
       const config = createConfig();
       const abort = new AbortController();
@@ -803,6 +889,7 @@ describe('LoggingContentGenerator', () => {
       expectEnded(config, 'cancelled');
     });
 
+    // 【補足】ストリーミングでも同様に、中断後に反復が AbortError で抜けた時点で cancelled になること。
     it('confirms cancellation when stream iteration exits after abort', async () => {
       const config = createConfig();
       const abort = new AbortController();
@@ -818,6 +905,8 @@ describe('LoggingContentGenerator', () => {
       expectEnded(config, 'cancelled');
     });
 
+    // 【補足】消費側が return() でストリームを閉じたら、元のストリーム（source）にも return を伝えて閉じ、
+    // interrupted（reason: consumer_closed）で 1 回だけ終わること。エラーログは出さない。
     it.each([false, true])(
       'requests source return and ends once after iteration=%s',
       async (iterated) => {
@@ -839,6 +928,7 @@ describe('LoggingContentGenerator', () => {
       },
     );
 
+    // 【補足】最初の next() より前に消費側が throw(error) した場合も、source を閉じて error で終わること。
     it('reports an injected failure before the first next and requests source return', async () => {
       const config = createConfig();
       const source = streamOf(resp('unconsumed'));
@@ -852,6 +942,7 @@ describe('LoggingContentGenerator', () => {
       expectEnded(config, 'error');
     });
 
+    // 【補足】中断済みの状態で消費側が AbortError を throw した場合は cancelled として終わること。
     it('confirms an injected abort before the first next after requesting source return', async () => {
       const config = createConfig();
       const abort = new AbortController();
@@ -872,6 +963,8 @@ describe('LoggingContentGenerator', () => {
       expectEnded(config, 'cancelled');
     });
 
+    // 【補足】source の後始末（return）自体が失敗した場合は、中断済みであってもその後始末エラーを優先して投げ、
+    // error として終わること（後始末の失敗を握りつぶさない）。
     it.each(['return', 'throw'] as const)(
       'preserves a source cleanup error on early %s despite an aborted signal',
       async (operation) => {
@@ -898,6 +991,7 @@ describe('LoggingContentGenerator', () => {
       },
     );
 
+    // 【補足】開いただけで消費も close もしていないストリームを「完了」と宣言しないこと（started のまま）。
     it('does not declare an unconsumed and unclosed stream complete', async () => {
       const config = createConfig();
       const iterator = await openStream(
@@ -910,6 +1004,8 @@ describe('LoggingContentGenerator', () => {
       expectEnded(config, 'interrupted');
     });
 
+    // 【補足】スパンの 5 分アイドルタイマーが発火してスパンが閉じられても、リクエストライフサイクルは終わらせず、
+    // その後ストリームが正常に完了したら success で終わること（スパンとライフサイクルは独立）。
     it('continues request lifecycle after the span idle timer fires', async () => {
       const config = createConfig();
       const idle = captureIdleTimeout();
@@ -940,6 +1036,8 @@ describe('LoggingContentGenerator', () => {
       }
     });
 
+    // 【補足】アイドルタイマー発火 → 中断 の後の終わり方（AbortError / return / 正常終了 / プロバイダーエラー）ごとに、
+    // プロバイダーエラーだけは error、それ以外は cancelled と分類されること。
     it.each(['abort-error', 'return', 'done', 'provider-error'] as const)(
       'classifies %s after idle then cancellation',
       async (exit) => {
@@ -981,6 +1079,7 @@ describe('LoggingContentGenerator', () => {
       },
     );
 
+    // 【補足】ストリームが完了して success が確定した後、OpenAI ログ記録の待ち中に中断されても success のままであること。
     it('retains success when cancellation follows completion during logging', async () => {
       const config = createConfig();
       const abort = new AbortController();
@@ -1013,6 +1112,8 @@ describe('LoggingContentGenerator', () => {
       }
     });
 
+    // 【補足】プロバイダー失敗時、遅い OpenAI ログ記録の完了を待たずに ended（error）を出すこと。
+    // 終了時刻・所要時間はログ記録前の時刻で確定し、後から時計を進めても変わらない（同一イベントオブジェクト）。
     it('ends a provider failure before delayed OpenAI logging completes', async () => {
       vi.useFakeTimers();
       vi.setSystemTime(10_000);
@@ -1050,6 +1151,8 @@ describe('LoggingContentGenerator', () => {
       }
     });
 
+    // 【補足】同じ promptId・同じ応答の 2 リクエストを並行させ、完了順が逆転しても executionId で区別され、
+    // それぞれの started / ended が正しく対応すること。
     it('keeps concurrent identical prompts distinct when completion order reverses', async () => {
       const config = createConfig();
       const firstGate = deferred();
@@ -1088,6 +1191,7 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】LLM スパン作成時に、所有する Config のセッション ID・ユーザー ID が渡されること。
   it('passes the owning config identity to a standalone LLM span', async () => {
     await runContent(resolving(resp('resp-owner')), 'owner-prompt', {
       request: textRequest('hello'),
@@ -1107,6 +1211,8 @@ describe('LoggingContentGenerator', () => {
     );
   });
 
+  // 【補足】非ストリーミング要求の開始前に、コンテキスト使用量スナップショット（context-usage-snapshot.ts）を
+  // 作ってスパンのオプションに渡すこと。
   it('snapshots context usage before a non-stream request starts', async () => {
     await runContent(resolving(resp('resp-context')), 'context-prompt', {
       request: textRequest('hello', 'test-model', {
@@ -1123,6 +1229,8 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】実行中にモデルを切り替え（contextWindowSize が変わる）たら、次の要求からは新しい値を使うこと。
+  // 生成時の値をキャッシュせず、毎回 ContentGeneratorConfig を読み直していることの確認。
   it('reads the live context window after a hot model switch', async () => {
     const generatorConfig = {
       model: 'test-model',
@@ -1144,6 +1252,7 @@ describe('LoggingContentGenerator', () => {
     expect(spanOptions(1)?.contextUsage?.window_size_tokens).toBe(262_144);
   });
 
+  // 【補足】ストリーミングでも反復開始前にスナップショットを作ること。
   it('snapshots context usage before a stream is iterated', async () => {
     const stream = await openStream(
       streams(resp('resp-context')),
@@ -1155,9 +1264,10 @@ describe('LoggingContentGenerator', () => {
     );
 
     expect(spanOptions()?.contextUsage?.window_size_tokens).toBe(100_000);
-    await drain(stream); // so span finalization runs
+    await drain(stream); // so span finalization runs （スパンの終了処理を走らせるため）
   });
 
+  // 【補足】テレメトリ無効でも、api_request と api_response のログが同じ UUID 形式の execution_id を共有すること。
   it('shares one execution identity across request and response with telemetry disabled', async () => {
     vi.mocked(isTelemetrySdkInitialized).mockReturnValue(false);
     await runContent(resolving(resp('shared-response')), 'same-prompt');
@@ -1165,6 +1275,7 @@ describe('LoggingContentGenerator', () => {
     expect(loggedResponse().execution_id).toBe(loggedRequest().execution_id);
   });
 
+  // 【補足】promptId も応答 ID も同じストリームを重ねて開いても、execution_id で区別されること。
   it('keeps overlapping streams distinct even with identical prompt and response IDs', async () => {
     const generator = makeGenerator({
       stream: vi.fn().mockImplementation(async () =>
@@ -1193,6 +1304,7 @@ describe('LoggingContentGenerator', () => {
     ).toEqual([ids[1], ids[0]]);
   });
 
+  // 【補足】プロバイダー失敗時の api_error ログも、api_request と同じ execution_id を持つこと。
   it('keeps the request identity on provider failure', async () => {
     await expect(
       runContent(
@@ -1204,6 +1316,7 @@ describe('LoggingContentGenerator', () => {
     expect(loggedError().execution_id).toMatch(/^[0-9a-f-]{36}$/);
   });
 
+  // 【補足】テレメトリ無効時はコンテキスト使用量スナップショットを作らない（無駄な計算を省く）。
   it('skips context snapshot work when telemetry is disabled', async () => {
     vi.mocked(isTelemetrySdkInitialized).mockReturnValue(false);
     await runContent(
@@ -1217,6 +1330,8 @@ describe('LoggingContentGenerator', () => {
     expect(spanOptions()?.contextUsage).toBeUndefined();
   });
 
+  // 【補足】スパンのコンテキストが論理的な親セッション（例: サブエージェントの親）を示す場合、
+  // API ログのセッション ID には Config の値ではなく、その親セッション ID を使うこと。
   it('uses the final logical-parent session for API logs', async () => {
     vi.mocked(startLLMRequestSpanWithContext).mockImplementationOnce(
       (model, promptId, options) => {
@@ -1252,6 +1367,9 @@ describe('LoggingContentGenerator', () => {
     );
   });
 
+  // 【補足】ストリームを開いた時点のセッション ID を記録し、反復中に Config のセッションが変わっても
+  // 開いた時点の値（stream-session-B）を使うこと。反復やレスポンスログが LLM スパンのコンテキスト内で動き、
+  // 終了後はルートコンテキストに戻ることも確認する。
   it('snapshots the owning identity before stream iteration', async () => {
     const iterationContexts: string[] = [];
     const responseLogContexts: string[] = [];
@@ -1273,7 +1391,7 @@ describe('LoggingContentGenerator', () => {
       { request: textRequest('hello'), config },
     );
     activeSessionId = 'stream-session-C';
-    await drain(stream); // runs every logging and span finalization path
+    await drain(stream); // runs every logging and span finalization path （ログ記録とスパン終了処理のすべての経路を走らせる）
 
     expect(startLLMRequestSpanWithContext).toHaveBeenCalledWith(
       'test-model',
@@ -1299,6 +1417,8 @@ describe('LoggingContentGenerator', () => {
     expect(activeOtelContext.current).toBe('root');
   });
 
+  // 【補足】基本経路の総合テスト: api_request / api_response のログ、思考（thought）Part の正規化
+  // （リクエスト側の thought フィールドや null Part を取り除く）、OpenAI 形式でのやり取りのファイル記録を検証する。
   it('logs request/response, normalizes thought parts, and logs OpenAI interaction', async () => {
     const generator = makeGenerator(
       {
@@ -1353,6 +1473,9 @@ describe('LoggingContentGenerator', () => {
 
     const response = await generator.generateContent(request, 'prompt-1');
 
+    // 【補足】ログ上のリクエストでは、テキスト Part の thought は `[Thought: ...]` として本文に連結され、
+    // functionCall Part の thought は取り除かれ、null Part は除外される。
+    // OpenAI 形式の記録では、温度などのサンプリング設定が snake_case（top_p, max_tokens など）に変換される。
     expect(response.responseId).toBe('resp-1');
     expect(logApiRequest).toHaveBeenCalledTimes(1);
     const loggedContents = JSON.parse(loggedRequest().request_text || '[]');
@@ -1409,7 +1532,7 @@ describe('LoggingContentGenerator', () => {
     expect(openaiError).toBeUndefined();
   });
 
-  /** Runs one call with `logPrompts` set; a stream is drained so response logging finalizes. */
+  /** Runs one call with `logPrompts` set; a stream is drained so response logging finalizes. （`logPrompts` を設定して 1 回呼び出す。ストリームは応答ログが確定するよう最後まで消費する） */
   const runWithLogPrompts = async (stream: boolean, logPrompts: boolean) => {
     const marker = logPrompts ? 'KEEP' : 'SENSITIVE';
     const tag = `${stream ? 'stream-' : ''}${logPrompts ? '' : 'no'}prompts`;
@@ -1422,6 +1545,8 @@ describe('LoggingContentGenerator', () => {
     else await runContent(resolving(response), `prompt-${tag}`, options);
   };
 
+  // 【補足】logPrompts が false（プロンプト内容をテレメトリに含めない設定）なら、非ストリーミング・ストリーミング
+  // どちらでも request_text / response_text をログに含めないこと（プライバシー保護）。
   it.each([
     [
       'omits request_text and response_text from API telemetry when logPrompts is false',
@@ -1440,6 +1565,9 @@ describe('LoggingContentGenerator', () => {
     expect(loggedResponse().response_text).toBeUndefined();
   });
 
+  // 【補足】logPrompts が true なら request_text / response_text を含めること。
+  // ストリーミングでは応答が連結されるので完全一致ではなく toContain で確認する。
+  // `expect(x)[responseMatcher](...)` はマッチャー名を文字列で動的に選ぶ書き方。
   it.each([
     [
       'keeps request_text and response_text in API telemetry when logPrompts is true',
@@ -1460,6 +1588,8 @@ describe('LoggingContentGenerator', () => {
     );
   });
 
+  // 【補足】非ストリーミング成功時、LLM スパンを model / prompt_id 属性付きで作り、エラーステータスなしで終了し、
+  // GenAI 交換を成功（true）で確定すること。
   it('creates and closes the non-stream API span on success', async () => {
     await runContent(resolving(resp('resp-span')), 'prompt-span');
 
@@ -1473,6 +1603,8 @@ describe('LoggingContentGenerator', () => {
     expect(lastFinalize()).toHaveBeenCalledWith(true);
   });
 
+  // 【補足】プロバイダーが中断を握りつぶして（例外を投げずに）部分応答を返した場合でも、signal が中断済みなら
+  // キャンセルとして記録し、api_response ログは出さないこと。
   it('records cancellation when a non-stream provider resolves after swallowing an abort', async () => {
     const abortController = new AbortController();
     const response = resp('resp-cancelled', 'partial');
@@ -1490,6 +1622,7 @@ describe('LoggingContentGenerator', () => {
     expect(lastFinalize()).toHaveBeenCalledWith(false);
   });
 
+  // 【補足】プロバイダー完了後（ログ記録中）に中断されても、成功の記録をキャンセルに書き換えないこと。
   it('does not let a non-stream abort after provider completion rewrite success', async () => {
     const abortController = new AbortController();
     vi.mocked(logApiResponse).mockImplementationOnce(() =>
@@ -1508,6 +1641,8 @@ describe('LoggingContentGenerator', () => {
     expect(lastFinalize()).toHaveBeenCalledWith(true);
   });
 
+  // 【補足】gen_ai.output.type（responseMimeType から求める出力形式）は、Gemini / Vertex の通信形式のときだけ記録する。
+  // 認証種別ごとに gen_ai.provider.name（gcp.gemini / gcp.vertex_ai）や operation.name も変わることを確認する。
   it('emits output type only for Gemini and Vertex wire configurations', async () => {
     const request = helloRequest(
       { responseMimeType: 'application/json' },
@@ -1538,6 +1673,8 @@ describe('LoggingContentGenerator', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】複数候補（candidates）の終了理由は、配列の並びではなく候補の index 順に並べて記録すること。
+  // また応答のモデル名（actual-model）を responseModel として記録する。
   it('orders non-stream finish reasons by candidate index', async () => {
     const response = createResponse(
       'response',
@@ -1561,6 +1698,7 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】非ストリーミングのスパンにはストリーム関連の属性（gen_ai.request.stream、TTFC）を付けないこと。
   it('omits standard stream attributes from non-stream LLM spans', async () => {
     await runContent(resolving(resp('resp')), 'prompt-stream-attr');
 
@@ -1570,6 +1708,8 @@ describe('LoggingContentGenerator', () => {
     expect(attributes[TTFC]).toBeUndefined();
   });
 
+  // 【補足】ストリーミングのスパンには標準属性 gen_ai.request.stream = true と TTFC を付け、
+  // 旧来の独自属性 llm_request.stream は付けないこと。
   it('marks streaming LLM spans with the standard stream attributes', async () => {
     await runStream(streams(resp('resp-1')), 'prompt-stream-attr');
 
@@ -1579,6 +1719,8 @@ describe('LoggingContentGenerator', () => {
     expect(attributes[TTFC]).toBeGreaterThanOrEqual(0);
   });
 
+  // 【補足】非ストリーミング成功時に、入出力トークン数・所要時間、およびキャッシュ済み入力トークン数が
+  // プロバイダーから報告されたかどうか（setGenAiUsageProvenance で付けた由来情報）をスパン終了処理に渡すこと。
   it('forwards token counts and duration to endLLMRequestSpan on non-stream success', async () => {
     const usageMetadata = usage(42, 17, 59, 0);
     setGenAiUsageProvenance(usageMetadata, {
@@ -1601,6 +1743,7 @@ describe('LoggingContentGenerator', () => {
     expect(endMetadata!.durationMs).toBeGreaterThanOrEqual(0);
   });
 
+  // 【補足】非ストリーミング失敗時に、失敗メタデータと、GenAI 交換の finalize が返した終了理由をスパンに渡すこと。
   it('forwards error metadata to endLLMRequestSpan on non-stream failure', async () => {
     genAiExchangeState.finalizeResult = ['raw-error'];
     await expect(
@@ -1620,6 +1763,12 @@ describe('LoggingContentGenerator', () => {
     // signal aborted; the span already records it, so it must not also be a
     // qwen-code.api_error. Regression for #8356 at the layer the bug is about:
     // the util-level isAbortError fix alone does not gate this telemetry path.
+    //
+    // 日本語
+    // ユーザーによるキャンセルは、呼び出し元の signal が中断済みの状態で SDK の APIUserAbortError として現れる。
+    // スパンが既にそれを記録しているので、qwen-code.api_error としても出してはならない。
+    // バグが関わる層での #8356 の回帰テスト: ユーティリティ層の isAbortError 修正だけでは、
+    // このテレメトリ経路を抑止できない。
     await expect(
       runContent(rejecting(userAbort()), 'prompt-cancel', {
         request: helloRequest({ abortSignal: AbortSignal.abort() }),
@@ -1634,8 +1783,13 @@ describe('LoggingContentGenerator', () => {
 
   // The gate is scoped to genuine user cancels, so each remaining cell of its
   // truth table must still report the failure.
+  // この抑止（gate）は本物のユーザーキャンセルに限定されるので、真理値表の残りのマスはすべて
+  // 引き続き失敗として報告しなければならない。
+  // 【補足】判定条件は「エラーが中断の形をしている」かつ「呼び出し元の signal が中断済み」の両方。
+  // 下の 4 ケースはどちらか一方しか満たさない（または signal 自体が無い）ので api_error を出す。
   it.each([
     // A non-abort failure with no aborted signal at all.
+    // 中断ではない失敗で、signal も一切中断されていない。
     [
       'still emits an api_error event for a real failure that is not a cancel',
       new Error('upstream-down'),
@@ -1646,6 +1800,8 @@ describe('LoggingContentGenerator', () => {
     // An abort-shaped error can come from the network rather than the user;
     // with the caller's signal never fired it is a genuine failure, so the
     // gate cannot key on the error shape alone.
+    // 中断の形をしたエラーはユーザーではなくネットワークから来ることもある。呼び出し元の signal が
+    // 発火していないなら本物の失敗なので、エラーの形だけで判定することはできない。
     [
       'still emits an api_error event for an abort-shaped error the user did not cause',
       userAbort(),
@@ -1655,6 +1811,8 @@ describe('LoggingContentGenerator', () => {
     ],
     // A genuine upstream failure landing just as the user cancels is still a
     // real error, so the gate cannot key on the aborted signal alone.
+    // ユーザーがキャンセルしたちょうどその時に届いた本物の上流の失敗は、依然として本物のエラーなので、
+    // signal が中断済みかどうかだけで判定することもできない。
     [
       'still emits an api_error event for a real failure that races a cancel',
       new Error('rate limited'),
@@ -1665,6 +1823,8 @@ describe('LoggingContentGenerator', () => {
     // No `config.abortSignal` at all: nobody could have cancelled, so an
     // abort-shaped rejection is a real failure. Pins against relaxing the
     // signal check to `?? true`.
+    // `config.abortSignal` が一切無い: 誰もキャンセルできなかったので、中断の形をした拒否は本物の失敗である。
+    // signal の判定を `?? true`（signal が無ければ中断扱い）に緩めることを防ぐための固定テスト。
     [
       'still emits an api_error event for an abort-shaped error when the request has no signal',
       userAbort(),
@@ -1689,6 +1849,12 @@ describe('LoggingContentGenerator', () => {
     // swallows aborts in the stream iterator, not in the create call, so
     // APIUserAbortError genuinely arrives here. Dropping the signal argument
     // at this site would re-emit the #8356 noise.
+    //
+    // 日本語
+    // チャンクが 1 つも無いうちのキャンセル（SDK の要求がまだ確立中に Esc を押す）は、イテレーターではなく
+    // ストリームの「セットアップ」を拒否させる。これは非ストリーミングやストリーム途中とは別の呼び出し箇所である。
+    // openai SDK が中断を握りつぶすのはストリームのイテレーター内だけで create 呼び出しでは握りつぶさないので、
+    // APIUserAbortError は実際にここへ届く。この箇所で signal 引数を渡し忘れると #8356 のノイズが再発する。
     await expect(
       openStream(rejecting(userAbort()), 'prompt-stream-setup-cancel', {
         request: helloRequest({ abortSignal: AbortSignal.abort() }),
@@ -1701,7 +1867,7 @@ describe('LoggingContentGenerator', () => {
     expect(spanRecord.statuses).toHaveLength(0);
   });
 
-  /** A stream that yields one chunk, then aborts the request and throws. */
+  /** A stream that yields one chunk, then aborts the request and throws. （チャンクを 1 つ yield した後、要求を中断して例外を投げるストリーム） */
   const openCancelledStream = (error: unknown, promptId: string) => {
     const controller = new AbortController();
     return openStream(
@@ -1724,6 +1890,12 @@ describe('LoggingContentGenerator', () => {
     // stream cancel ends the iterator normally and never reaches this catch;
     // this case keeps the wrapper honest for a provider that does propagate
     // the SDK error. The shape that genuinely lands here is pinned below.
+    //
+    // 日本語
+    // ストリームラッパーの catch は 3 つ目の呼び出し箇所なので、独自の検証が必要。固定バージョンの openai SDK は
+    // ストリーム途中の中断を握りつぶす（`core/streaming.mjs`: `if (isAbortError(e)) return;`）ので、openai の
+    // ストリームキャンセルはイテレーターを正常終了させ、この catch には届かない。このケースは、SDK のエラーを
+    // 実際に伝播させるプロバイダーに対してもラッパーが正しく動くことを保証する。実際にここへ届く形は下で固定する。
     const stream = await openCancelledStream(
       userAbort(),
       'prompt-stream-cancel',
@@ -1739,6 +1911,12 @@ describe('LoggingContentGenerator', () => {
     // during a read rejects with the fetch DOMException named 'AbortError'.
     // Pins that the gate's `isAbortError` covers the AbortError-name branch
     // at the stream call site, not only the openai `APIUserAbortError`.
+    //
+    // 日本語
+    // @google/genai 経路での実際のストリーム途中キャンセルの形: その SSE リーダー（`processStreamResponse`）には
+    // 中断の特別扱いが無いので、読み取り中の中断は fetch の 'AbortError' という名前の DOMException で拒否される。
+    // ストリームの呼び出し箇所で、抑止判定の `isAbortError` が openai の `APIUserAbortError` だけでなく
+    // 名前が AbortError のエラーの分岐もカバーしていることを固定する。
     const stream = await openCancelledStream(
       new DOMException('The operation was aborted.', 'AbortError'),
       'prompt-stream-cancel-dom',
@@ -1750,6 +1928,8 @@ describe('LoggingContentGenerator', () => {
     expect(logApiResponse).not.toHaveBeenCalled();
   });
 
+  // 【補足】ストリームの最後のチャンクを yield した「後」に usageMetadata が付与されるプロバイダーでも、
+  // その使用量をスパンに渡すこと（記録をストリーム終了時まで遅らせる必要がある）。
   it('forwards usage attached to the final response after it was yielded', async () => {
     const response = resp('r1', 'a');
     await runStream(
@@ -1770,6 +1950,7 @@ describe('LoggingContentGenerator', () => {
     expect(lastFinalize()).toHaveBeenCalledWith(true);
   });
 
+  // 【補足】後から付与された使用量は、その後ストリームが失敗しても失われずに記録されること。
   it('retains late-attached usage when the stream subsequently fails', async () => {
     const response = resp('r1', 'a');
     const stream = await openStream(
@@ -1791,6 +1972,10 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】2 種類の「最初の応答までの時間」を区別して計測すること:
+  //   - TTFC（time to first chunk、標準属性）: 何であれ最初のチャンクが届くまで。performance.now()（単調時計）で計測
+  //   - TTFT（time to first token、ユーザーに見える最初のトークンまで）: 空チャンクは除き、テキストのあるチャンクまで。Date.now() で計測
+  // ここでは 1 つ目のチャンクが空なので TTFC = 0.1 秒、TTFT = 300ms になる。
   it('separates standard first-chunk timing from user-visible TTFT', async () => {
     let wallClockMs = 0;
     let monotonicClockMs = 0;
@@ -1808,6 +1993,9 @@ describe('LoggingContentGenerator', () => {
         // clock: time_to_first_chunk must come from performance.now()
         // (100ms -> 0.1s), so a mutant reading Date.now() (900ms -> 0.9s)
         // fails the toBeCloseTo(0.1) assertion below instead of passing.
+        // 壁時計（Date.now）は意図的に単調時計（performance.now）とずらしてある: time_to_first_chunk は
+        // performance.now() から求めなければならない（100ms → 0.1 秒）。誤って Date.now() を読む変異実装
+        // （900ms → 0.9 秒）は、下の toBeCloseTo(0.1) のアサーションで見逃されずに失敗する。
         wallClockMs = 900;
         monotonicClockMs = 100;
         yield createResponse('r1', 'test-model', [], usage(10, 0));
@@ -1835,7 +2023,7 @@ describe('LoggingContentGenerator', () => {
     }
   });
 
-  /** Runs `chunks`, each arriving at its wall-clock time, then ends at `endMs`. */
+  /** Runs `chunks`, each arriving at its wall-clock time, then ends at `endMs`. （`chunks` をそれぞれ指定の壁時計時刻に届けて流し、`endMs` で終了する） */
   const runTimedStream = async (
     chunks: Array<[number, GenerateContentResponse]>,
     endMs: number,
@@ -1862,6 +2050,8 @@ describe('LoggingContentGenerator', () => {
     }
   };
 
+  // 【補足】ツール呼び出しだけのストリーム（テキストが無い）では、ツール呼び出しの準備通知
+  // （setToolCallPreparations。ツール名が判明した時点）を TTFT とし、完全な呼び出しまでを生成時間とすること。
   it('times a tool-call-only stream from its preparation to the complete call', async () => {
     const preparation = createResponse('r1', 'test-model', []);
     setToolCallPreparations(preparation, [
@@ -1892,6 +2082,9 @@ describe('LoggingContentGenerator', () => {
     expect(llmSpan().endMetadata?.ttftMs).toBe(800);
   });
 
+  // 【補足】TTFT はリクエストを組み立て始めた時点ではなく、最初に送出した時点（markRequestDispatched、
+  // request-dispatch.ts）から測ること。2 回目の送出（リトライなど）では起点を動かさない。
+  // 組み立て時間（requestBuildMs = 200）や、最初の可視出力までのオフセットも別に記録する。
   it('times TTFT from the first request dispatch, not from before the request is built', async () => {
     let wallClockMs = 0;
     let monotonicClockMs = 0;
@@ -1943,6 +2136,8 @@ describe('LoggingContentGenerator', () => {
     }
   });
 
+  // 【補足】ストリームのセットアップ中に入れ子で別の非ストリーミング要求が送出されても、その送出は
+  // 外側の TTFT の起点にしないこと（送出の記録は要求ごとのスコープに閉じている）。
   it('ignores dispatches from a nested non-streaming request during stream setup', async () => {
     let now = 0;
     const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -1979,6 +2174,7 @@ describe('LoggingContentGenerator', () => {
     }
   });
 
+  // 【補足】入れ子のストリーム要求が反復中にリトライ送出しても、外側の TTFT の時計を開始させないこと。
   it('keeps a nested stream retry from starting the outer TTFT clock', async () => {
     let now = 0;
     const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -2020,6 +2216,7 @@ describe('LoggingContentGenerator', () => {
     }
   });
 
+  // 【補足】可視出力がすべて 1 チャンクで届いた場合、生成時間（最初の可視出力から最後の可視出力まで）は 0。
   it('reports zero generation time when all visible output arrives in one chunk', async () => {
     await runTimedStream(
       [
@@ -2036,6 +2233,8 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】ストリーミングで、usageMetadata の cachedContentTokenCount（プロンプトキャッシュに当たった入力トークン数）を
+  // cachedInputTokens としてスパン終了処理に渡すこと。
   it('forwards cachedInputTokens from usageMetadata to endLLMRequestSpan (Phase 4a)', async () => {
     await runStream(
       streams(
@@ -2061,6 +2260,13 @@ describe('LoggingContentGenerator', () => {
     // usage object and the stream forwards that same reference. Reading
     // provenance off the converter's own object (which the converter tests
     // do) cannot see a copy, a spread or a JSON round-trip on the way.
+    //
+    // 日本語
+    // この値が残るのは、由来情報（provenance）が usage オブジェクトをキーとする WeakMap に保存されており、
+    // ストリームがその同じ参照をそのまま転送しているからに過ぎない。変換器自身のオブジェクトから由来情報を読む
+    // （変換器のテストがしていること）だけでは、途中でのコピー・スプレッド・JSON の往復変換を検出できない。
+    // 【補足】そこで本物の変換器（convertOpenAIChunkToLlm）で OpenAI の usage.prompt_tokens_details.cache_write_tokens
+    // を変換し、LoggingContentGenerator を通った後もキャッシュ作成トークン数が届くことを端から端まで確認する。
     const converted = OpenAIContentConverter.convertOpenAIChunkToLlm(
       {
         object: 'chat.completion.chunk',
@@ -2103,6 +2309,7 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】プロバイダーがキャッシュ作成トークン数を返さない場合は、0 ではなく undefined のままにすること。
   it('leaves cache creation unreported when the provider omits the field', async () => {
     const converted = OpenAIContentConverter.convertOpenAIChunkToLlm(
       {
@@ -2141,12 +2348,17 @@ describe('LoggingContentGenerator', () => {
 
     // Absent must stay absent: session-tracing writes the attribute only when
     // the value is defined, so a defaulted 0 would emit it on every turn.
+    // 無いものは無いままでなければならない: session-tracing は値が定義されているときだけ属性を書くので、
+    // 既定値の 0 にしてしまうと毎ターンその属性が出力されてしまう。
     expect(llmSpan().endMetadata!.cacheCreationInputTokens).toBeUndefined();
   });
 
+  // 【補足】ユーザーに見えるチャンクが 1 つも無いストリームでは ttftMs を undefined にすること。
   it('leaves ttftMs undefined when stream yields no user-visible chunks (Phase 4a)', async () => {
     // Only usage-metadata chunks (no text/functionCall/etc): TTFT is only
     // meaningful when content arrives.
+    // 使用量メタデータだけのチャンク（テキストや functionCall などが無い）: TTFT は内容が届いたときにだけ意味を持つ。
+    // 【補足】一方 TTFC（何であれ最初のチャンク）は記録される。
     await runStream(
       streams(createResponse('r1', 'test-model', [], usage(5, 0))),
       'prompt-no-content',
@@ -2158,12 +2370,15 @@ describe('LoggingContentGenerator', () => {
     expect(loggedResponse().ttft_ms).toBeUndefined();
   });
 
+  // 【補足】チャンクが 0 件のストリームでは TTFC 属性も付けないこと。
   it('omits first-chunk timing when a stream yields no chunks', async () => {
     await runStream(streams(), 'prompt-empty-stream');
 
     expect(llmSpan().attributes[TTFC]).toBeUndefined();
   });
 
+  // 【補足】TTFC 属性の setAttribute が失敗しても、チャンクごとに再試行せず（試行は 1 回だけ）、
+  // ストリームの内容はそのまま消費側へ流れること。テレメトリの失敗で本処理を乱さないため。
   it('does not retry first-chunk telemetry after setAttribute fails', async () => {
     loggingSpanAttributeFailures.add(TTFC);
     const responses = [
@@ -2183,6 +2398,7 @@ describe('LoggingContentGenerator', () => {
     expect(llmSpan().attributes[TTFC]).toBeUndefined();
   });
 
+  // 【補足】非ストリーミングでも cachedInputTokens をスパン終了処理に渡すこと。
   it('forwards cachedInputTokens to endLLMRequestSpan on non-stream success (Phase 4a)', async () => {
     await runContent(
       resolving(
@@ -2205,6 +2421,8 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】api_response ログや OpenAI ログ記録が失敗しても、非ストリーミングの応答はそのまま返り、
+  // スパンにもエラーステータスを付けないこと（ログはベストエフォート）。
   it('preserves non-stream success when response and OpenAI logging fail', async () => {
     failOnce(logApiResponse, 'response-log-fail');
     const generator = makeGenerator(
@@ -2226,6 +2444,7 @@ describe('LoggingContentGenerator', () => {
     expect(llmSpan().statuses).toEqual([]);
   });
 
+  // 【補足】api_response ログの response_text は上限（4096 文字）で切り詰め、末尾に '...[truncated]' を付けること。
   it('truncates long response text in API response telemetry', async () => {
     const longText = 'x'.repeat(MAX_RESPONSE_TEXT_LENGTH + 100);
     await runContent(resolving(resp('resp-long', longText)), 'prompt-long');
@@ -2240,6 +2459,7 @@ describe('LoggingContentGenerator', () => {
     );
   });
 
+  // 【補足】思考 Part だけ、または functionCall だけの応答では、可視テキストが無いので response_text を省くこと。
   it.each([
     ['thought-only', [{ text: 'hidden thought', thought: true }]],
     [
@@ -2255,6 +2475,9 @@ describe('LoggingContentGenerator', () => {
     expect(loggedResponse().response_text).toBeUndefined();
   });
 
+  // 【補足】プロバイダーのエラーを、ステータスコード・リクエスト ID・エラー種別付きで api_error ログと OpenAI ログに
+  // 記録してから再スローすること。スパンのステータスメッセージにはエラー本文（'boom'）を含めず、
+  // 固定文言 'API call failed' にする（機微情報の漏えい防止）。
   it('logs errors with status code and request id, then rethrows', async () => {
     const error = Object.assign(new Error('boom'), {
       status: 429,
@@ -2284,6 +2507,8 @@ describe('LoggingContentGenerator', () => {
     expect(spanRecord.ended).toBe(true);
   });
 
+  // 【補足】api_request ログの記録自体が失敗した場合は、プロバイダーを呼ばずに失敗させ、api_error を記録し、
+  // スパンのステータスにはそのエラー本文を含めないこと。
   it('sanitizes non-stream request logging errors in span status', async () => {
     const generateContent = vi.fn();
     failOnce(logApiRequest, 'request-log-secret');
@@ -2304,6 +2529,10 @@ describe('LoggingContentGenerator', () => {
     expect(spanRecord.ended).toBe(true);
   });
 
+  // 【補足】ストリーミング応答のログでは、複数チャンクを 1 つの応答に連結（consolidate）して記録すること:
+  //   - response_text はテキストを連結した 'Hello world'
+  //   - 同じ ID の functionCall は最後の（完成した）引数の 1 つにまとめる
+  //   - 使用量は最後に届いたもの、終了理由・応答 ID は最後のチャンクのもの
   it('logs streaming responses and consolidates tool calls', async () => {
     const usage1 = {
       promptTokenCount: 1,
@@ -2369,6 +2598,8 @@ describe('LoggingContentGenerator', () => {
     expect(lastFinalize()).toHaveBeenCalledWith(true);
   });
 
+  // 【補足】使用量だけのチャンクが大量（1000 件）に流れても、ログ用に全件をメモリに保持せず、
+  // 内容のあるチャンクと最後のメタデータチャンクだけを連結処理に渡すこと（メモリ使用量の抑制）。
   it('does not retain every metadata-only streaming response for logging', async () => {
     const contentResponse = resp('resp-content', 'Hello', 'model-stream');
     const usageResponses = Array.from({ length: 1_000 }, (_, index) => {
@@ -2400,6 +2631,7 @@ describe('LoggingContentGenerator', () => {
     ]);
   });
 
+  // 【補足】ストリーミングでも、ログ記録の失敗で消費側に届くチャンクやスパンの終了が影響を受けないこと。
   it('preserves stream success when response and OpenAI logging fail', async () => {
     failOnce(logApiResponse, 'response-log-fail');
     const response = resp('resp-safe-stream', 'ok', 'model-stream');
@@ -2419,6 +2651,7 @@ describe('LoggingContentGenerator', () => {
     expect(llmSpan().ended).toBe(true);
   });
 
+  // 【補足】ストリーミング成功時はスパンのステータスを設定しない（OpenTelemetry では UNSET が成功の既定）。
   it('leaves stream success status unset', async () => {
     const response = resp('resp-status', 'ok', 'model-stream');
 
@@ -2430,6 +2663,8 @@ describe('LoggingContentGenerator', () => {
     expect(spanRecord.ended).toBe(true);
   });
 
+  // 【補足】包まれた生成器がストリームを作る間、LLM スパンがアクティブなコンテキストになっていること
+  // （下位の HTTP 呼び出しなどがこのスパンの子として記録されるため）。
   it('activates the stream span while the wrapped generator creates the stream', async () => {
     const response = resp('resp-1', 'Hello', 'model-stream');
     let activeContextDuringWrappedCall = '';
@@ -2445,6 +2680,8 @@ describe('LoggingContentGenerator', () => {
     expect(activeContextDuringWrappedCall).toBe('qwen-code.llm_request');
   });
 
+  // 【補足】ストリームのセットアップ失敗時、api_error ログはスパンのコンテキスト内かつスパン終了前に記録すること。
+  // ストリーム属性は付き、TTFC は無く、ステータスメッセージにエラー本文を含めないことも確認する。
   it('logs stream setup errors before leaving the stream span context', async () => {
     let activeContextDuringApiError = '';
     let spanEndedDuringApiError = true;
@@ -2470,6 +2707,8 @@ describe('LoggingContentGenerator', () => {
     expect(spanRecord.ended).toBe(true);
   });
 
+  // 【補足】反復途中でストリームが失敗した場合、api_response は出さずに api_error を記録し、OpenAI ログには
+  // エラー付きで記録すること。それまでに届いた部分応答のモデル名・使用量はスパンに渡す。
   it('logs stream errors and skips response logging', async () => {
     const response1 = createResponse(
       'resp-1',
@@ -2501,6 +2740,9 @@ describe('LoggingContentGenerator', () => {
     expect(spanRecord.ended).toBe(true);
   });
 
+  // 【補足】OpenAI Responses API のストリームで error イベントが届いた場合（変換器が例外を投げる）、
+  // 入れ子のエラー情報（code / type）から、メッセージ・エラー種別・ステータスコード 429 を復元して
+  // api_error ログ・OpenAI ログ・スパンに記録すること。
   it('reports nested Responses stream errors with provider details', async () => {
     const message =
       'Your requests to gpt-6-astra in eastus have exceeded rate limit.';
@@ -2561,12 +2803,14 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
-  /** Options for a 'request-model' call whose request carries `signal`. */
+  /** Options for a 'request-model' call whose request carries `signal`. （リクエストに `signal` を持たせた 'request-model' 呼び出し用のオプション） */
   const requestModelWith = (abortSignal?: AbortSignal) => ({
     request: helloRequest(abortSignal && { abortSignal }, 'request-model'),
     overrides: { model: 'request-model' },
   });
 
+  // 【補足】部分応答の後に中断と本物のエラーが同時に起きた場合、エラーが中断の形をしていないのでキャンセルではなく
+  // 失敗として記録すること（部分応答の使用量・終了理由も保持する）。
   it('keeps a real partial-stream failure as an error when it races an abort', async () => {
     const abortController = new AbortController();
     const response = createResponse(
@@ -2602,6 +2846,8 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】プロバイダーが中断を握りつぶしてストリームを正常終了させた場合でも、signal が中断済みなら
+  // キャンセルとして記録し、api_response は出さないこと（openai SDK はストリーム途中の中断を握りつぶすため重要）。
   it('records cancellation when a provider ends normally after swallowing an abort', async () => {
     const abortController = new AbortController();
     const response = resp('resp-cancelled', 'partial', 'model-stream');
@@ -2621,6 +2867,7 @@ describe('LoggingContentGenerator', () => {
     expect(logApiResponse).not.toHaveBeenCalled();
   });
 
+  // 【補足】ストリーム完了後（応答ログ記録中）に中断されても、成功をキャンセルに書き換えないこと。
   it('does not let an abort after stream completion rewrite success', async () => {
     const abortController = new AbortController();
     const response = resp('resp-complete', 'done', 'model-stream');
@@ -2641,6 +2888,7 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】ストリーミングでも、複数チャンクにまたがる候補の終了理由を候補 index 順にまとめて記録すること。
   it('orders stream finish reasons by candidate index across chunks', async () => {
     const firstResponse = createResponse(
       'resp-multi',
@@ -2678,10 +2926,15 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】アイドルタイムアウトでスパンが失敗として閉じられた後にストリームが正常完了しても、
+  // 成功の api_response ログや OpenAI ログを出さないこと。タイムアウト時には abort リスナーも外し、
+  // スパンには stream.timed_out 属性と、それまでの部分的な使用量・終了理由を記録する。
   it('skips success api_response log when stream span is ended by idle timeout (#4212)', async () => {
     // The 5-min idle timeout would otherwise leave a contradictory pair of
     // signals during incident response: the span says "timed out / error"
     // while the api_response log says "success".
+    // そうしないと 5 分のアイドルタイムアウトが、障害対応時に矛盾する 2 つのシグナルを残してしまう:
+    // スパンは「タイムアウト / エラー」と言い、api_response ログは「成功」と言う。
     const idle = captureIdleTimeout();
     const abortController = new AbortController();
     const removeAbortListener = vi.spyOn(
@@ -2692,6 +2945,7 @@ describe('LoggingContentGenerator', () => {
     try {
       // Created before the first yield so the test can release the stream
       // as soon as it reads the first chunk.
+      // 最初の yield より前に作っておき、テストが最初のチャンクを読んだらすぐストリームを解放できるようにする。
       const gate = deferred();
       const response1 = createResponse(
         'resp-idle',
@@ -2704,11 +2958,15 @@ describe('LoggingContentGenerator', () => {
       // is also gated by spanEndedByTimeout: without it,
       // safelyLogOpenAIInteraction short-circuits unconditionally and the
       // skip behavior would go untested.
+      // OpenAI ログ記録を有効にしておき、ループ後の OpenAI やり取りのログも spanEndedByTimeout で
+      // 抑止されることを検証する。無効だと safelyLogOpenAIInteraction が無条件に早期 return するので、
+      // スキップの挙動が検証されないままになる。
       const stream = await openStream(
         resolving(
           (async function* () {
             yield response1;
             // Meanwhile the idle timer fires and ends the span as failed.
+            // その間にアイドルタイマーが発火し、スパンを失敗として終了させる。
             await gate.promise;
           })(),
         ),
@@ -2724,7 +2982,7 @@ describe('LoggingContentGenerator', () => {
       expect(first.done).toBe(false);
       expect(idle.callback).toBeDefined();
 
-      idle.callback?.(); // the span should end as timed-out
+      idle.callback?.(); // the span should end as timed-out （スパンはタイムアウトとして終了するはず）
       expect(removeAbortListener).toHaveBeenCalledWith(
         'abort',
         expect.any(Function),
@@ -2753,6 +3011,8 @@ describe('LoggingContentGenerator', () => {
       // Though the stream then completes cleanly, no success-flavored
       // api_response or OpenAI-interaction log may be emitted: the span's
       // timeout state is the canonical signal.
+      // その後ストリームが正常に完了しても、成功を示す api_response や OpenAI やり取りのログを
+      // 出してはならない: スパンのタイムアウト状態が正となるシグナルである。
       expect(logApiResponse).not.toHaveBeenCalled();
       expect(openaiLogger().logInteraction).not.toHaveBeenCalled();
     } finally {
@@ -2760,11 +3020,16 @@ describe('LoggingContentGenerator', () => {
     }
   });
 
+  // 【補足】アイドルタイムアウトでスパンが閉じた後にストリームが例外を投げても、api_error ログや OpenAI ログを出さないこと
+  // （例外自体は消費側へ伝播する）。
   it('skips api_error log when stream throws after idle timeout already closed the span (#4302)', async () => {
     // Same gating as the success path: once the idle timeout closed the span
     // as failed, a downstream throw must not emit an api_error log either,
     // or telemetry shows "span timed-out + log api_error", the contradictory
     // pair the timeout fix targets.
+    // 成功経路と同じ抑止: アイドルタイムアウトがスパンを失敗として閉じた後は、下流で例外が投げられても
+    // api_error ログを出してはならない。さもないとテレメトリに「スパンはタイムアウト + api_error ログ」という、
+    // タイムアウト修正が解消しようとしている矛盾した組が現れる。
     const idle = captureIdleTimeout();
 
     try {
@@ -2788,13 +3053,14 @@ describe('LoggingContentGenerator', () => {
       expect(first.done).toBe(false);
       expect(idle.callback).toBeDefined();
 
-      idle.callback?.(); // the span is now closed as timed-out
-      gate.resolve(); // let the stream throw
+      idle.callback?.(); // the span is now closed as timed-out （これでスパンはタイムアウトとして閉じられた）
+      gate.resolve(); // let the stream throw （ストリームに例外を投げさせる）
       await expect(iterator.next()).rejects.toThrow('upstream-fail');
 
       expect(llmSpan().endMetadata?.error).toBe('Stream span timed out (idle)');
       // Neither error-flavored telemetry path may fire: the span's timeout
       // state is the canonical signal.
+      // エラーを示すテレメトリ経路はどちらも発火してはならない: スパンのタイムアウト状態が正となるシグナルである。
       expect(logApiError).not.toHaveBeenCalled();
       expect(openaiLogger().logInteraction).not.toHaveBeenCalled();
     } finally {
@@ -2802,6 +3068,8 @@ describe('LoggingContentGenerator', () => {
     }
   });
 
+  // 【補足】応答待ちで止まったストリームを中断した後にアイドルタイムアウトが閉じた場合、タイムアウト属性は付けつつも
+  // 結果はキャンセルとして分類し、エラーステータスは付けないこと。
   it('keeps an aborted hanging stream classified as cancelled when the idle timeout closes it', async () => {
     vi.useFakeTimers();
     const abortController = new AbortController();
@@ -2832,6 +3100,8 @@ describe('LoggingContentGenerator', () => {
     expect(record.statuses).toHaveLength(0);
   });
 
+  // 【補足】プロバイダーのエラーを既に観測した後、エラーログ記録の待ち中に中断とアイドルタイムアウトが重なっても、
+  // キャンセルに書き換えず失敗として記録すること（先に観測した事実を優先）。
   it('keeps an observed provider error when abort races blocked error logging', async () => {
     vi.useFakeTimers();
     const abortController = new AbortController();
@@ -2866,6 +3136,7 @@ describe('LoggingContentGenerator', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】api_error ログや OpenAI ログの記録が失敗しても、元のストリームのエラーがそのまま消費側に届くこと。
   it('preserves stream errors when error logging fails', async () => {
     failOnce(logApiError, 'api-log-fail');
     const generator = makeGenerator(
@@ -2894,6 +3165,7 @@ describe('LoggingContentGenerator', () => {
     expect(spanRecord.ended).toBe(true);
   });
 
+  // 【補足】スパンの setStatus が失敗しても、元のエラーが伝播し、スパンは終了すること。
   it('preserves stream errors when the error status update fails', async () => {
     loggingSpanNamesWithSetStatusFailure.add('qwen-code.llm_request');
     const stream = await openStream(
@@ -2912,6 +3184,8 @@ describe('LoggingContentGenerator', () => {
     expect(spanRecord.ended).toBe(true);
   });
 
+  // 【補足】消費側が for await から break（内部で return() が呼ばれる）して途中でやめた場合も、スパンを終了し、
+  // GenAI 交換は未完了（false）として確定すること。
   it('ends the stream span when the consumer stops early', async () => {
     const stream = await openStream(
       streams(
@@ -2931,6 +3205,8 @@ describe('LoggingContentGenerator', () => {
     expect(lastFinalize()).toHaveBeenCalledWith(false);
   });
 
+  // 【補足】OpenAI ログ用にリクエストを再構築するとき、生成器の設定（対応モダリティ = 画像などの入力種別、
+  // ツール結果の形式）を変換器に渡すこと。ここでは本物の変換器を使い、画像が image_url の data URI になることを確認する。
   it('uses generator modalities when converting logged OpenAI requests', async () => {
     convertLlmRequestToOpenAISpy.mockImplementationOnce(
       (request, requestContext, options) =>
@@ -2985,6 +3261,7 @@ describe('LoggingContentGenerator', () => {
     ]);
   });
 
+  // 【補足】toolResultContentFormat: 'string' のとき、再構築した OpenAI ログのツール結果メッセージが文字列になること。
   it('uses string tool result content in reconstructed OpenAI logs when configured', async () => {
     convertLlmRequestToOpenAISpy.mockImplementationOnce(
       (request, requestContext, options) =>
@@ -3014,6 +3291,8 @@ describe('LoggingContentGenerator', () => {
     expect(toolMessage?.content).toBe('hello world');
   });
 
+  // 【補足】音声入力の表現はプロバイダーで異なる: DashScope（Alibaba Cloud）では data URI 形式、
+  // OpenAI では生の Base64。baseUrl から判定した useAudioDataUri が OpenAI ログの再構築にも反映されること。
   it.each([
     [
       'https://dashscope.aliyuncs.com/compatible-mode/v1',
@@ -3073,6 +3352,9 @@ describe('LoggingContentGenerator', () => {
     },
   );
 
+  // 【補足】包まれた生成器が実際に送ったリクエスト（wire request）を openaiRequestCaptureContext
+  // （AsyncLocalStorage で渡されるコールバック）で捕捉した場合は、再構築ではなくその実物をそのまま OpenAI ログに記録すること。
+  // プロバイダー固有に注入されるフィールド（reasoning_effort、extra_body など）も失われない。
   it('logs the captured wire request including provider-injected fields (generateContent)', async () => {
     const wireRequest = {
       model: 'deepseek-v4-pro',
@@ -3080,6 +3362,7 @@ describe('LoggingContentGenerator', () => {
       temperature: 0.5,
       max_tokens: 1024,
       // Provider-injected fields the synthetic reconstruction would drop:
+      // 合成による再構築では落ちてしまう、プロバイダーが注入するフィールド:
       reasoning_effort: 'max',
       extra_body: { thinking: { type: 'enabled' }, enable_thinking: true },
       metadata: { dashscope_user_id: 'abc' },
@@ -3099,6 +3382,7 @@ describe('LoggingContentGenerator', () => {
 
     expect(openaiLogger().logInteraction).toHaveBeenCalledTimes(1);
     // The logger must observe the actual wire request, not a stripped reconstruction.
+    // ロガーは、削ぎ落とされた再構築ではなく、実際に送信されたリクエストを見なければならない。
     expect(loggedOpenAIRequest()).toBe(wireRequest);
     expect(loggedOpenAIRequest()).toMatchObject({
       reasoning_effort: 'max',
@@ -3107,6 +3391,7 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】ストリーミング要求でも捕捉した実物のリクエスト（stream_options など）を記録すること。
   it('logs the captured wire request for streaming requests (generateContentStream)', async () => {
     const wireRequest = {
       model: 'glm-5.1',
@@ -3138,6 +3423,8 @@ describe('LoggingContentGenerator', () => {
     });
   });
 
+  // 【補足】捕捉されなかった場合（捕捉するのは openaiContentGenerator/pipeline.ts だけなので、それ以外の生成器）は、
+  // 変換器で合成したリクエストを記録すること。
   it('falls back to synthetic request when the wrapped generator does not capture', async () => {
     await runContent(resolving(resp('resp-fallback')), 'prompt-fallback', {
       request: textRequest('hi', 'test-model', { temperature: 0.4 }),
@@ -3149,6 +3436,7 @@ describe('LoggingContentGenerator', () => {
     );
   });
 
+  // 【補足】ログ用リクエストの合成が例外を投げても、API の結果（成功の応答 / 元のエラー）がそのまま呼び出し元に届くこと。
   it('does not propagate logging-side throws (success and error paths)', async () => {
     const successResponse = resp('resp-safe');
     const successGen = makeGenerator(
@@ -3157,6 +3445,8 @@ describe('LoggingContentGenerator', () => {
     );
     // No capture fires, so resolve() falls through to the synthetic builder.
     // Force the synthetic build to throw; the API result must still surface.
+    // 捕捉が発火しないので、resolve() は合成ビルダーにフォールバックする。
+    // 合成を強制的に失敗させても、API の結果は表に出てこなければならない。
     convertLlmRequestToOpenAISpy.mockImplementationOnce(() => {
       throw new Error('synth-fail-success');
     });
@@ -3179,6 +3469,7 @@ describe('LoggingContentGenerator', () => {
     ).rejects.toThrow('api-boom');
   });
 
+  // 【補足】成功したストリームで OpenAI ログ記録が失敗しても、全チャンクが消費側に届き、例外は表に出ないこと。
   it('does not propagate logging-side throws on a successful stream', async () => {
     const generator = makeGenerator(
       {
@@ -3200,10 +3491,12 @@ describe('LoggingContentGenerator', () => {
     );
 
     // All chunks must reach the consumer; the logger throw must not surface.
+    // すべてのチャンクが消費側に届かなければならず、ロガーの例外は表に出てはならない。
     expect(seen).toHaveLength(2);
     expect(openaiLogger().logInteraction).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】失敗したストリームで OpenAI ログ記録も失敗した場合、ログ側の例外で元のストリームのエラーを置き換えないこと。
   it('does not let logging-side throws replace the original stream error', async () => {
     const generator = makeGenerator(
       {
@@ -3227,6 +3520,12 @@ describe('LoggingContentGenerator', () => {
     expect(openaiLogger().logInteraction).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】内部用の promptId（プロンプト候補の提案、分岐クエリ、投機実行、セッションタイトル生成などの副次的な問い合わせ。
+  // utils/internalPromptIds.ts で判定）の場合:
+  //   - api_request ログとコンテキスト使用量スナップショットは省く（ユーザーの会話ではないため）
+  //   - api_response ログは /stats のトークン集計のために記録するが、response_text は含めない
+  //   - OpenAI のファイルログは明示的な診断出力なので、promptId をタグとして付けて書き出す
+  // flatMap で「4 種類の promptId × 2 種類のメソッド」の組み合わせを生成してパラメータ化している。
   it.each(
     (['generateContent', 'generateContentStream'] as const).flatMap((method) =>
       [
@@ -3264,13 +3563,16 @@ describe('LoggingContentGenerator', () => {
       else await gen.generateContent(request, promptId);
 
       // logApiRequest should NOT be called for internal prompts
+      // 内部プロンプトでは logApiRequest を呼んではならない
       expect(logApiRequest).not.toHaveBeenCalled();
       expect(spanOptions()?.contextUsage).toBeUndefined();
       // logApiResponse SHOULD be called (for /stats token tracking)
+      // logApiResponse は呼ぶべき（/stats のトークン集計のため）
       expect(logApiResponse).toHaveBeenCalled();
       expect(loggedResponse().response_text).toBeUndefined();
       // OpenAI file logging is explicit diagnostic output, so internal prompts
       // are written with a tag instead of being dropped.
+      // OpenAI のファイルログは明示的な診断出力なので、内部プロンプトは捨てずにタグ付きで書き出す。
       expect(OpenAILogger).toHaveBeenCalled();
       expect(openaiLogger().logInteraction).toHaveBeenCalledTimes(1);
       const [openaiRequest, openaiResponse, openaiError, options] =
@@ -3296,6 +3598,15 @@ describe('LoggingContentGenerator', () => {
 // frame, endLLMRequestSpan receives the frame's values. When no frame is
 // present (warmup, side-query, direct call), `attempt` defaults to 1 and
 // requestSetupMs/retryTotalDelayMs stay undefined.
+//
+// 日本語
+// Phase 4b — retryContext の ALS（AsyncLocalStorage）を LoggingContentGenerator へ伝播させる。
+// 次の契約を検証する: LLM 呼び出しが retryContext.run() のフレーム内で実行されたら、endLLMRequestSpan は
+// そのフレームの値を受け取る。フレームが無い場合（ウォームアップ、副次的な問い合わせ、直接呼び出し）は、
+// `attempt` は既定の 1 になり、requestSetupMs / retryTotalDelayMs は undefined のまま。
+// 【補足】retryContext は utils/retryContext.ts で定義され、utils/retry.ts の retryWithBackoff が試行ごとに
+// 試行回数・リクエスト準備時間・累積待機時間を入れて run() する。ALS は Java の ThreadLocal に近いが、
+// スレッドではなく非同期処理の連鎖（Promise / await）に沿って値が引き継がれる。
 // =========================================================================
 describe('LoggingContentGenerator — Phase 4b retry context propagation', () => {
   beforeEach(() => {
@@ -3305,6 +3616,7 @@ describe('LoggingContentGenerator — Phase 4b retry context propagation', () =>
     vi.mocked(logApiError).mockClear();
   });
 
+  // 【補足】リトライフレームが無いときの既定値（attempt = 1、他は undefined）を確認する共通アサーション。
   const expectNoRetryFrame = () => {
     const meta = llmSpan().endMetadata!;
     expect(meta.attempt).toBe(1);
@@ -3312,6 +3624,7 @@ describe('LoggingContentGenerator — Phase 4b retry context propagation', () =>
     expect(meta.retryTotalDelayMs).toBeUndefined();
   };
 
+  // 【補足】非ストリーミング: フレームの attempt / requestSetupMs / retryTotalDelayMs がスパン終了処理に渡ること。
   it('non-stream: forwards retryContext.attempt/requestSetupMs/retryTotalDelayMs to endLLMRequestSpan', async () => {
     const { retryContext } = await import('../../utils/retryContext.js');
     const generator = makeGenerator({
@@ -3322,6 +3635,8 @@ describe('LoggingContentGenerator — Phase 4b retry context propagation', () =>
 
     // Simulate being invoked from within `retryWithBackoff`'s ALS frame —
     // the LoggingContentGenerator must read these values and forward them.
+    // `retryWithBackoff` の ALS フレーム内から呼ばれた状況を模擬する —
+    // LoggingContentGenerator はこれらの値を読み取って転送しなければならない。
     await retryContext.run(
       { attempt: 3, requestSetupMs: 1200, retryTotalDelayMs: 1000 },
       async () => {
@@ -3337,8 +3652,10 @@ describe('LoggingContentGenerator — Phase 4b retry context propagation', () =>
     });
   });
 
+  // 【補足】非ストリーミング: フレームが無ければ既定値になること。
   it('non-stream: defaults attempt=1 and leaves setup/delay undefined when no retry context (direct call / warmup)', async () => {
     // No retryContext.run() — direct invocation.
+    // retryContext.run() なし — 直接呼び出し。
     await runContent(
       resolving(
         createResponse('r-2', 'test-model', [{ text: 'ok' }], usage(10, 5)),
@@ -3349,6 +3666,8 @@ describe('LoggingContentGenerator — Phase 4b retry context propagation', () =>
     expectNoRetryFrame();
   });
 
+  // 【補足】ストリーミング: generateContentStream の同期的な前処理でフレームの値をスナップショットし、
+  // 反復の終了（ストリームラッパーの finally）でスパン終了処理に渡すこと。
   it('stream: snapshots retry context in synchronous prelude and forwards through stream wrapper finally block', async () => {
     const { retryContext } = await import('../../utils/retryContext.js');
     const generator = makeGenerator({
@@ -3361,6 +3680,8 @@ describe('LoggingContentGenerator — Phase 4b retry context propagation', () =>
     // Critical: the stream wrapper is iterated AFTER retryContext.run resolves
     // its synchronous body. The closure-captured snapshot must carry values
     // through to the finally block's endLLMRequestSpan call.
+    // 重要: ストリームラッパーは retryContext.run が同期的な本体を解決した「後」に反復される。
+    // クロージャーに捕捉したスナップショットが、finally ブロックの endLLMRequestSpan 呼び出しまで値を運ばなければならない。
     await retryContext.run(
       { attempt: 2, requestSetupMs: 500, retryTotalDelayMs: 400 },
       async () => {
@@ -3378,23 +3699,33 @@ describe('LoggingContentGenerator — Phase 4b retry context propagation', () =>
     });
   });
 
+  // 【補足】ストリーミング: フレームの外で反復した場合は既定値になること。
   it('stream: defaults attempt=1 when iterated outside any retry frame', async () => {
     await runStream(streams(resp('r-s3', 'a')), 'prompt-stream-direct');
 
     expectNoRetryFrame();
   });
 
+  // 【補足】アイドルタイムアウト経路でも、スナップショットした試行情報がタイムアウト時のスパン終了処理に渡ること。
   it('stream idle-timeout path: retrySnapshot propagates to the setTimeout-fired endLLMRequestSpan (R2 #8)', async () => {
     // Review comment R2 #8: the idle-timeout `setTimeout` fires in a separate
     // macrotask; the closure-captured retrySnapshot must reach its
     // endLLMRequestSpan call. Fake timers must be on from the START so the
     // 5-min setTimeout inside loggingStreamWrapper uses the fake clock.
+    //
+    // 日本語
+    // レビューコメント R2 #8: アイドルタイムアウトの `setTimeout` は別のマクロタスクで発火する
+    // （その時点では ALS のフレームは引き継がれない）。クロージャーに捕捉した retrySnapshot が、
+    // そこでの endLLMRequestSpan 呼び出しに届かなければならない。loggingStreamWrapper 内の 5 分の
+    // setTimeout がフェイク時計を使うよう、フェイクタイマーは最初から有効にしておく必要がある。
     vi.useFakeTimers();
 
     const { retryContext } = await import('../../utils/retryContext.js');
 
     // Holds the first .next() until released after the timers advance past
     // the idle timeout, without actually hanging the test runner.
+    // 最初の .next() を、タイマーがアイドルタイムアウトを過ぎて解放されるまで保留する。
+    // テストランナー自体を実際にハングさせることはない。
     const streamBlocker = deferred();
     const generator = makeGenerator({
       stream: resolving(
@@ -3412,6 +3743,8 @@ describe('LoggingContentGenerator — Phase 4b retry context propagation', () =>
     // generateContentStream captures the retrySnapshot inside the retry
     // frame. The first .next() enters the for-await, resets the idle timer
     // and blocks on streamBlocker, so the 5-min timeout is already scheduled.
+    // generateContentStream はリトライフレーム内で retrySnapshot を捕捉する。最初の .next() は for-await に入り、
+    // アイドルタイマーをリセットして streamBlocker で待機するので、5 分のタイムアウトは既に予約されている。
     await retryContext.run(
       { attempt: 4, requestSetupMs: 3000, retryTotalDelayMs: 2500 },
       async () => {
@@ -3425,9 +3758,10 @@ describe('LoggingContentGenerator — Phase 4b retry context propagation', () =>
     );
 
     // Advance past the 5-minute idle timeout (STREAM_IDLE_TIMEOUT_MS).
+    // 5 分のアイドルタイムアウト（STREAM_IDLE_TIMEOUT_MS）を過ぎるまで時間を進める。
     await vi.advanceTimersByTimeAsync(6 * 60_000);
 
-    streamBlocker.resolve(); // so the generator can clean up
+    streamBlocker.resolve(); // so the generator can clean up （ジェネレーターが後始末できるように）
     const lateChunk = await pendingNext;
     expect(lateChunk?.done).toBe(false);
     await iterator?.return(undefined);

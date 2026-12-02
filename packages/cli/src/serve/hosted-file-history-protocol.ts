@@ -131,7 +131,7 @@ export function parseHostedFileHistoryState(
 //   - pendingMessageId: そのターンでツール呼び出しを含むアシスタントメッセージの uuid（pendingTurn がある時のみ）
 //   - pendingUndo: undo（巻き戻し）処理中ならその requestId / promptId。クラッシュ後の回復判定に使う
 //   - undoReceipts: 完了した undo の受領記録。同じ requestId の再送に同じ結果を返す（冪等性）ために保持
-// `?:` はオプショナルプロパティ（存在しない＝undefined を許す）で、古いレコードとの互換のため。
+// `?:` はオプショナルプロパティ（存在しない＝undefined を許す）。【推測】後から追加されたフィールドで、古いレコードとの互換のため。
 export interface HostedFileHistoryRecord {
   schemaVersion: 1;
   state: HostedFileHistoryState;

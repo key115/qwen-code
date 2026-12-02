@@ -60,7 +60,7 @@ import {
 // import する。こうすることで `instanceof` 判定が、ブリッジが実際に throw するクラスと一致する
 // （core パッケージからの再エクスポートは実行時に別のクラス実体になってしまうため）。
 // 【補足】Java と違い JS の instanceof はクラスの「実体（コンストラクタ関数）」の同一性で判定するので、
-// 同名クラスでもモジュールが二重ロードされると false になる点への対策。
+// 同名クラスでも別の実体（別モジュール経由の定義など）だと false になる点への対策。
 import {
   CancelSentinelCollisionError,
   InvalidPermissionOptionError,
@@ -668,7 +668,6 @@ class InvalidRequestedSessionIdError extends Error {}
 
 // 【補足】希望セッション ID を指定したのに ACP エージェントが別 ID でセッションを作った場合のエラー（500 相当）。
 // コンストラクタ引数の `readonly` はパラメータプロパティ構文で、同名の読み取り専用フィールドを自動定義する。
-
 class RequestedSessionIdNotHonoredError extends Error {
   constructor(
     readonly requestedSessionId: string,
@@ -1233,9 +1232,11 @@ export function toRpcError(err: unknown): {
       },
     };
   }
-  // 【補足】ここから先は err.name（クラス名文字列）で判定する。これらのクラスはこのファイルでは
-  // `import type` で型だけ参照しているか、まったく import していない（型だけの import は実行時に消えるので
-  // instanceof が使えない）。そのため名前で分岐し、必要なら `as` で型を絞り込んでいる。
+  // 【補足】ここから先は err.name（クラス名文字列）で判定する。BridgeTimeoutError や RestoreInProgressError などは
+  // このファイルでは `import type` で型だけ参照している（型だけの import は実行時に消えるので instanceof が使えない）。
+  // SessionArchivingError・WorkspaceMismatchError のように値として import しているクラスも名前で判定しており、
+  // 【推測】名前判定に統一しているのは、クラス実体が別（別モジュール経由など）でも一致させるため。
+  // 必要に応じて `as` で型を絞り込んでいる。
   const name = err instanceof Error ? err.name : '';
   switch (name) {
     case 'SessionRestoreTimeoutError': {
@@ -1521,7 +1522,7 @@ function parseRequestedApprovalMode(
  * HTTP トランスポートと `HttpAcpBridge` の間で JSON-RPC メッセージを中継する。クライアントからの
  * 受信メッセージはブリッジ呼び出しに対応付けられ、ブリッジの `BridgeEvent` は対応するセッション
  * ストリーム上の JSON-RPC フレームへ戻される（設計ドキュメント §4 の変換表を参照）。
- * 【補足】設計ドキュメントは docs/design/daemon-acp-http/ 配下【推測】。
+ * 【補足】設計ドキュメントは docs/design/daemon-acp-http/README.md（§4 が変換表）。
  * コンストラクタはすべて「パラメータプロパティ」（`private readonly x: T` を引数に書くとフィールド定義と
  * 代入を同時に行う TS 構文）。主な依存:
  * - bridge: ACP 子プロセスとの橋渡し（セッション作成・プロンプト送信・イベント購読など）
@@ -1560,7 +1561,7 @@ export class AcpDispatcher {
     this.agentManager = createDaemonSubagentManager(boundWorkspace);
   }
 
-  // 【補足】ワークスペースのセッション一覧キャッシュ（server.ts 側）を、指定したアーカイブ状態分だけ無効化する。
+  // 【補足】ワークスペースのセッション一覧キャッシュ（server/session-list.ts。server.ts 経由で import）を、指定したアーカイブ状態分だけ無効化する。
   private invalidateSessionLists(
     archiveStates: readonly SessionArchiveState[],
   ): void {
@@ -2025,7 +2026,9 @@ export class AcpDispatcher {
    * 長生きし得るため、ワークフローまたは所有者が終了したときにブリッジ側で決着させる。
    * 【補足】通常の要求は「cancelled」で回答してブリッジの仲介役（mediator）を解放する。戻り値 true は
    * 「解放済み（または不要）」、false は「失敗したので保留エントリを残して後で再試行すべき」を意味する。
-   * 呼び出し元: connection-registry.ts の teardown（abandonPendingForSession 等）や本ファイルの各フォールバック。
+   * 呼び出し元: index.ts が ConnectionRegistry のコンストラクタに渡すコールバック（registry の teardown＝
+   * abandonPendingForSession 等から呼ばれる）と、本ファイル内の各フォールバック（session/permission・
+   * translateEvent・resolveClientResponse）。
    */
   cancelAbandonedPermission(
     req: Pick<
@@ -3104,7 +3107,8 @@ export class AcpDispatcher {
 
         case 'session/list': {
           // 【補足】ワークスペースのセッション一覧（ページング対応）。view/group/archiveState/parentSessionId/source で
-          // 絞り込み、server.ts の listWorkspaceSessionsForResponse() に委譲する（REST の一覧と同じ実装を共有）。
+          // 絞り込み、listWorkspaceSessionsForResponse()（server/session-list.ts。server.ts 経由で import）に委譲する
+          // （REST の一覧と同じ実装を共有）。
           // 接続の abortSignal を渡し、接続が切れたら応答せずに終了する。
           const workspaceCwd = this.parseBoundWorkspaceParam(params);
           const cursor =
@@ -4011,8 +4015,9 @@ export class AcpDispatcher {
           return;
         }
 
-        // 【補足】ここから `_qwen/session/*` の独自拡張。heartbeat はクライアントの生存通知（アイドル回収の延長）。
-        // context / supported_commands は、SSH・未信頼ワークスペースではワークフロー関連情報を伏せて（redact）返す。
+        // 【補足】ここから `_qwen/session/*` の独自拡張。heartbeat はクライアントの生存通知をブリッジに記録する
+        // （bridge.recordHeartbeat()。最終確認時刻 lastSeenAt を更新）。context は SSH または未信頼ワークスペースで、
+        // supported_commands は未信頼ワークスペースで、ワークフロー関連情報を伏せて（redact）返す。
         case `${QWEN_METHOD_NS}session/heartbeat`: {
           const sessionId = String(params['sessionId'] ?? '');
           if (!this.requireOwned(conn, sessionId, id)) return;

@@ -22,8 +22,19 @@ import { PermissionManager } from '../permissions/permission-manager.js';
 import { ShellToolInvocation } from '../tools/shell.js';
 import { applySkillAllowedTools } from '../tools/skill-utils.js';
 
+// 【補足】このファイルの役割: ./permissionFlow.ts のユニットテスト。ツール実行前の権限判定フロー
+// （L3: ツール固有の既定権限 → L4: PermissionManager のルールによる上書き）と、呼び出し側が L5
+// （承認モード YOLO / AUTO_EDIT / PLAN）の判定に使う述語関数群を検証する。
+// 実装は ./coreToolScheduler.ts（CLI）と packages/cli/src/acp-integration/session/Session.ts（ACP）から
+// 共通で呼ばれるため、ここでの挙動はすべてのツール実行の許可/拒否/確認ダイアログ表示に直結する。
+// 多くのテストは Config / ツール呼び出し / PermissionManager を vi.fn() のスタブで置き換えるが、
+// 一部は本物の PermissionManager・ShellToolInvocation・AskUserQuestionTool を使って結合的に確認している。
+
 // The comment fast path is Bash-only, so pin the shell type the way
 // `permission-manager.test.ts` does rather than depending on the host OS.
+// （コメントの高速経路は Bash 専用なので、ホスト OS に依存せず、`permission-manager.test.ts` と同じやり方で
+// シェルの種類を固定する）
+// 【補足】getShellConfiguration() の結果の shell だけを 'bash' に差し替え、Windows 上でも同じ結果になるようにする。
 const shellTypeMock = vi.hoisted(() => ({ value: 'bash' as const }));
 vi.mock('../utils/shell-utils.js', async (importOriginal) => {
   const actual =
@@ -37,6 +48,9 @@ vi.mock('../utils/shell-utils.js', async (importOriginal) => {
   };
 });
 
+// 【補足】Config / ツール呼び出しのスタブ生成ヘルパー。既定では PM（PermissionManager）無し・
+// 承認モード DEFAULT・ツールの既定権限 'ask'。`Partial<T>` は T の全プロパティを省略可能にした型で、
+// 必要なメソッドだけを overrides で上書きできる。
 const mockConfig = (overrides: Partial<Config> = {}): Config =>
   ({
     getPermissionManager: vi.fn().mockReturnValue(null),
@@ -61,6 +75,9 @@ const mockInvocation = (
 
 // A permission-manager stub with relevant rules that evaluates to `verdict`;
 // it has `findMatchingDenyRule` only when `denyRule` is given.
+// （関連ルールを持ち、評価結果が `verdict` になる PermissionManager のスタブ。
+// `denyRule` が指定されたときだけ `findMatchingDenyRule` を持つ）
+// 【補足】`...(条件 ? {...} : {})` は条件付きでプロパティを追加するスプレッドの定番イディオム。
 const mockPm = (verdict: string, denyRule?: string, askRule = false) => ({
   hasRelevantRules: vi.fn().mockReturnValue(true),
   evaluate: vi.fn().mockResolvedValue(verdict),
@@ -71,6 +88,7 @@ const mockPm = (verdict: string, denyRule?: string, askRule = false) => ({
 });
 
 // evaluatePermissionFlow under a config whose permission manager is `pm`.
+// （permission manager が `pm` である config の下で evaluatePermissionFlow を実行する）
 const flowWithPm = (
   pm: unknown,
   toolName: string,
@@ -87,7 +105,11 @@ const flowWithPm = (
 const mockConfirmationDetails = (type: string): ToolCallConfirmationDetails =>
   ({ type }) as unknown as ToolCallConfirmationDetails;
 
+// 【補足】evaluatePermissionFlow: L3→L4 の評価結果（finalPermission / denyMessage / pmForcedAsk /
+// requiresUserInteraction）と、拒否時にモデルへ返すメッセージの文面を検証する。
 describe('evaluatePermissionFlow', () => {
+  // 【補足】呼び出し元の中断シグナル（AbortSignal）が L3 評価（getDefaultPermission）まで伝わること。
+  // シェルコマンドの解析など L3 評価が重い場合に、ユーザーのキャンセルで止められるようにするため。
   it('passes caller cancellation to intrinsic permission evaluation', async () => {
     const invocation = mockInvocation();
     const controller = new AbortController();
@@ -140,6 +162,8 @@ describe('evaluatePermissionFlow', () => {
     expect(result.finalPermission).toBe('deny');
     // The message must read as "this call was blocked", not "the tool is gone"
     // (issue #11405), and must reassure the model the tool is still usable.
+    // （メッセージは「ツールが無くなった」ではなく「この呼び出しがブロックされた」と読めなければならず
+    // （issue #11405）、ツール自体はまだ使えるとモデルに伝えなければならない）
     expect(result.denyMessage).toContain('invocation was denied');
     expect(result.denyMessage).toContain('Bash(npm view *)');
     expect(result.denyMessage).toContain(
@@ -147,6 +171,8 @@ describe('evaluatePermissionFlow', () => {
     );
   });
 
+  // 【補足】`Bash(*)` のようにツール全体を塞ぐルールの場合は「他の使い方は許可されている」と
+  // 誤って伝えないこと（モデルが無駄に再試行し続けるのを防ぐ）。
   it('does not reassure for tool-wide catch-all deny rules (#11405)', async () => {
     for (const raw of ['Bash(*)', 'Read(//**)', 'WebFetch(*)']) {
       const result = await flowWithPm(mockPm('deny', raw), 'shell', {
@@ -154,8 +180,10 @@ describe('evaluatePermissionFlow', () => {
       });
 
       // The rule is still cited …
+      // （ルール自体は引き続き引用される…）
       expect(result.denyMessage).toContain(`Matching deny rule: "${raw}"`);
       // … but a fully-blocked tool must not be told it can try other uses.
+      // （…が、完全にブロックされたツールについて、他の使い方を試せるとは伝えてはならない）
       expect(result.denyMessage).not.toContain(
         'Other uses of this tool are still permitted',
       );
@@ -171,6 +199,7 @@ describe('evaluatePermissionFlow', () => {
     expect(result.denyMessage).toBeUndefined();
   });
 
+  // 【補足】ask ルールに一致した場合は pmForcedAsk が立ち、UI 側で「常に許可」ボタンが隠される。
   it('should set pmForcedAsk when PM has matching ask rule', async () => {
     const result = await flowWithPm(mockPm('ask', undefined, true), 'shell', {
       command: 'echo hello',
@@ -180,6 +209,8 @@ describe('evaluatePermissionFlow', () => {
     expect(result.pmForcedAsk).toBe(true);
   });
 
+  // 【補足】MCP ツールの名前が変わっても、旧名（permissionAliases）で書かれた既存ルールが効くよう、
+  // 別名一覧が PM に渡されることを確認する。
   it('passes invocation permission aliases to the permission manager', async () => {
     const legacyName = 'mcp__server__legacy_name';
     const pm = mockPm('allow');
@@ -199,6 +230,12 @@ describe('evaluatePermissionFlow', () => {
   // A rule pinned to a derived value (the Workflow tool's script digest) must
   // be checked against the value the invocation computed, never a same-named
   // parameter the model supplied.
+  //
+  // 日本語
+  // 派生値（Workflow ツールのスクリプトダイジェスト）に固定されたルールは、モデルが渡した同名パラメーター
+  // ではなく、必ず invocation 自身が計算した値に対して照合されなければならない。
+  // 【補足】モデルが sha256: 'model-chosen' と偽っても、照合には getPermissionMatchParams() が返す
+  // 'derived' が使われること、そしてその呼び出しが L3 評価の後であること（order 配列で確認）を検証する。
   it('matches rules against the parameters the invocation derives', async () => {
     const pm = mockPm('allow');
     const order: string[] = [];
@@ -218,6 +255,7 @@ describe('evaluatePermissionFlow', () => {
     await flowWithPm(pm, ToolNames.WORKFLOW, modelParams, invocation);
 
     // Derived after the L3 check, which is where the value is computed.
+    // （派生値は L3 チェックの後に取得される。値が計算されるのは L3 チェックの中だから）
     expect(order).toEqual(['default', 'match']);
     expect(pm.evaluate).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -226,6 +264,8 @@ describe('evaluatePermissionFlow', () => {
     );
   });
 
+  // 【補足】exit_plan_mode のように requiresUserInteraction() が true のツールは、PM が allow しても
+  // 必ず 'ask'（ユーザー確認）になる。一方、次の 2 テストのとおり deny（L3 / L4 とも）は維持される。
   it('forces interaction even when PM allows the tool', async () => {
     const result = await flowWithPm(
       mockPm('allow'),
@@ -283,6 +323,18 @@ describe('evaluatePermissionFlow', () => {
   // decides and `pm.evaluate` structurally cannot observe it. Reverting
   // `splitCommandForRules` to `splitCompoundCommand` restores `deny` and reds
   // this test.
+  //
+  // 日本語
+  // docs/design/safe-bash-comment-splitting.md にある「deny のみ」の基準は、本番で実際に判定される層より
+  // 1 つ下の層で固定されている。`evaluatePermissionRules` は `pm.hasRelevantRules()` が true のときだけ
+  // `pm.evaluate()` を呼ぶが、コメント付きコマンドではコメント高速経路によりそれが false になるため、
+  // 実際に出る判定は L3 の `ShellToolInvocation.getDefaultPermission()` になる。L3 はコマンド置換の判定を
+  // 生のコマンドに対して行うが、分類は `stripShellWrapper(command)` に対して行い、ラッパー形式ではこれが
+  // コメントごと捨ててしまう: `bash -c "ls" # ; rm -rf /tmp/x` は `ls` に剥がされ読み取り専用になるので、
+  // マージベースでは `Bash(rm *)` を引用して `deny` を返していたところ、L3 は `allow` を返す。
+  // これは迂回（bypass）ではない（Bash は `#` 以降のテキストを決して実行しない）が、判定するのはこの層であり、
+  // `pm.evaluate` は構造上それを観測できない。`splitCommandForRules` を `splitCompoundCommand` に戻すと
+  // `deny` に戻り、このテストが失敗する。
   it('collapses a wrapper-shaped commented command to the L3 read-only allow under a deny rule', async () => {
     const command = 'bash -c "ls" # ; rm -rf /tmp/x';
     const pm = new PermissionManager({
@@ -293,6 +345,7 @@ describe('evaluatePermissionFlow', () => {
     pm.initialize();
 
     // What the design doc's criterion describes, and all this layer can see.
+    // （設計ドキュメントの基準が記述しているもので、この層から見えるのはこれだけ）
     expect(await pm.evaluate({ toolName: ToolNames.SHELL, command })).toBe(
       'ask',
     );
@@ -312,6 +365,10 @@ describe('evaluatePermissionFlow', () => {
   });
 });
 
+// 【補足】ask_user_question（ユーザーへの質問ツール）は、スキルの allowedTools で許可されていても
+// 対話可能な環境では必ずダイアログを出す（自動承認で質問を飛ばすと意味が無いため）。一方 headless
+// （非対話）ではプロンプトを出せないので allow、明示的な deny ルールは維持、という 3 点を検証する。
+// ここでは本物の PermissionManager と AskUserQuestionTool を使っている。
 describe('evaluatePermissionFlow with ask_user_question', () => {
   const questions = [
     {
@@ -349,11 +406,14 @@ describe('evaluatePermissionFlow with ask_user_question', () => {
     const pm = newPm([]);
     // Exactly what loading a skill whose SKILL.md lists
     // `allowedTools: [ask_user_question]` does to the session.
+    // （SKILL.md に `allowedTools: [ask_user_question]` を列挙したスキルを読み込んだときに、
+    // セッションに対して行われるのとまったく同じ操作）
     applySkillAllowedTools(pm, [ToolNames.ASK_USER_QUESTION]);
     return pm;
   };
 
   // Runs the flow for a built ask_user_question invocation under `pm`.
+  // （`pm` の下で、構築済みの ask_user_question 呼び出しに対してフローを実行する）
   const flowForAsk = (interactive: boolean, pm: PermissionManager) => {
     const config = askConfig(interactive);
     const invocation = new AskUserQuestionTool(config).build({ questions });
@@ -370,9 +430,12 @@ describe('evaluatePermissionFlow with ask_user_question', () => {
     const result = await flowForAsk(true, pm);
 
     // The grant did override the 'ask' default at L4 …
+    // （許可は確かに L4 で既定の 'ask' を上書きした…）
     expect(result.defaultPermission).toBe('ask');
     expect(await pm.evaluate(result.pmCtx)).toBe('allow');
     // … but the invocation still reaches the user, in every approval mode.
+    // （…が、どの承認モードでも呼び出しは依然としてユーザーに届く）
+    // 【補足】YOLO モードでも needsConfirmation が true になることまで確認している。
     expect(result.requiresUserInteraction).toBe(true);
     expect(result.finalPermission).toBe('ask');
     expect(
@@ -400,6 +463,9 @@ describe('evaluatePermissionFlow with ask_user_question', () => {
   });
 });
 
+// 【補足】needsConfirmation(finalPermission, approvalMode, toolName, requiresUserInteraction):
+// 確認ダイアログを出すべきかを決める L5 判定。YOLO は ask_user_question と対話必須ツール以外を
+// 自動承認し、deny は「確認ではなく拒否」なので常に false になる。
 describe('needsConfirmation', () => {
   it('should return false for YOLO mode non-ask_user_question tools', () => {
     expect(needsConfirmation('ask', ApprovalMode.YOLO, 'shell')).toBe(false);
@@ -443,6 +509,8 @@ describe('needsConfirmation', () => {
   });
 });
 
+// 【補足】getEffectivePermissionForConfirmation(permission, forceConfirmationForAllow):
+// 保護対象（強制確認が必要）の場合に限り、allow ルールによる許可を 'ask' に格上げする。
 describe('getEffectivePermissionForConfirmation', () => {
   it('forces protected allow-rule fallback through manual confirmation', () => {
     expect(getEffectivePermissionForConfirmation('allow', true)).toBe('ask');
@@ -458,8 +526,11 @@ describe('getEffectivePermissionForConfirmation', () => {
   });
 });
 
+// 【補足】isPlanModeBlocked: plan モード中は、plan モードの出入りツール・質問ツール・'info' 型の確認を
+// 除き、ツール実行（編集やコマンド実行）をブロックすることを検証する。
 describe('isPlanModeBlocked', () => {
   // isPlanModeBlocked(planMode, exitPlanTool, askUserTool, details(type), enterPlanTool).
+  // （引数の並び: plan モード中か, exit_plan_mode か, ask_user_question か, 確認詳細（type のみ）, enter_plan_mode か）
   const blocked = (
     planMode: boolean,
     exitPlan: boolean,
@@ -502,6 +573,8 @@ describe('isPlanModeBlocked', () => {
   });
 });
 
+// 【補足】isAutoEditApproved: AUTO_EDIT モードでは 'edit' と 'info' 型だけが自動承認され、
+// 'exec'（コマンド実行）は確認が必要なままであることを検証する。
 describe('isAutoEditApproved', () => {
   const approved = (mode: ApprovalMode, type: string) =>
     isAutoEditApproved(mode, mockConfirmationDetails(type));

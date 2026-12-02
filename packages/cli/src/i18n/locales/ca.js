@@ -5,6 +5,23 @@
  */
 
 // Traduccions en català per al CLI de Qwen Code per Jordi Mas i Hernàndez <jmas@softcatala.org>
+// （訳）Qwen Code CLI のカタロニア語訳（翻訳者: Jordi Mas i Hernàndez）
+//
+// 【補足】このファイルの役割: CLI の UI 文言のカタロニア語辞書（TranslationDict）。
+// キーは英語の原文、値はカタロニア語訳。`{{name}}` はプレースホルダーで、
+// packages/cli/src/i18n/index.ts の t(key, params) が interpolate() で実引数に置き換える。
+// 読み込みは同ファイルの loadTranslationsAsync() が担い、~/.qwen/locales/ca.js（ユーザー上書き）→
+// ビルド済み dist/locales/ca.js → バンドル内の ./locales/ca.js の順に動的 import() で探す。
+// 言語コード 'ca' は packages/cli/src/i18n/languages.ts の SUPPORTED_LANGUAGES に登録されている。
+// キーが無い場合は t() が英語のキーをそのまま返す（英語フォールバック）。
+// 英語へのフォールバックを禁止するキーは packages/cli/src/i18n/mustTranslateKeys.ts に列挙され、
+// mustTranslateKeys.test.ts が英語以外の全ロケール（このファイルを含む）で訳の有無を検査する。
+// 【補足】このファイル内のセクション見出しコメントはカタロニア語で書かれている（英語ではない）。
+// 各見出しの直下に （訳） として日本語訳を添えている。
+// 【補足】`export default { ... }` は ESM のデフォルトエクスポート。Java の static な Map 定数に近いが、
+// キーは識別子として有効なら引用符を省略できる（例: `user:`）。
+// 【補足】キーは英語の UI 文言そのもの。呼び出し側の英語文言を変えたらここのキーも合わせて変えないと、
+// 一致するキーが見つからず t() が英語を表示してしまう（エラーにはならない）。
 
 export default {
   user: 'usuari',
@@ -61,6 +78,7 @@ export default {
   // ============================================================================
   // Ajuda / Components de la interfície
   // ============================================================================
+  // （訳）ヘルプ / UI コンポーネント
   '↑ to manage attachments': '↑ per gestionar els adjunts',
   '← → select, Delete to remove, ↓ to exit':
     '← → seleccionar, Delete per eliminar, ↓ per sortir',
@@ -143,6 +161,7 @@ export default {
   // ============================================================================
   // Informació del sistema
   // ============================================================================
+  // （訳）システム情報
   'Qwen Code': 'Qwen Code',
   Runtime: "Entorn d'execució",
   OS: 'SO',
@@ -160,6 +179,7 @@ export default {
   // ============================================================================
   // Ordres - General
   // ============================================================================
+  // （訳）コマンド - 全般
   'Analyzes the project and creates a tailored QWEN.md file.':
     'Analitza el projecte i crea un fitxer QWEN.md personalitzat.',
   'List available Qwen Code tools. Usage: /tools [desc]':
@@ -286,6 +306,7 @@ export default {
   // ============================================================================
   // Ordres - Agents
   // ============================================================================
+  // （訳）コマンド - エージェント
   'Manage subagents for specialized task delegation.':
     'Gestiona els subagents per a la delegació de tasques especialitzades.',
   'Manage existing subagents (view, edit, delete).':
@@ -296,6 +317,7 @@ export default {
   // ============================================================================
   // Agents - Diàleg de gestió
   // ============================================================================
+  // （訳）エージェント - 管理ダイアログ
   Agents: 'Agents',
   'Choose Action': 'Trieu una acció',
   'Edit {{name}}': 'Edita {{name}}',
@@ -376,6 +398,7 @@ export default {
   // ============================================================================
   // Agents - Assistent de creació
   // ============================================================================
+  // （訳）エージェント - 作成ウィザード
   'Project Level (.qwen/agents/)': 'Nivell de projecte (.qwen/agents/)',
   'User Level (~/.qwen/agents/)': "Nivell d'usuari (~/.qwen/agents/)",
   '✓ Subagent Created Successfully!': '✓ Subagent creat correctament!',
@@ -458,6 +481,7 @@ export default {
   // ============================================================================
   // Extensions - Diàleg de gestió
   // ============================================================================
+  // （訳）拡張機能 - 管理ダイアログ
   'Manage Extensions': 'Gestiona les extensions',
   'Extension Details': "Detalls de l'extensió",
   'View Extension': "Visualitza l'extensió",
@@ -516,6 +540,7 @@ export default {
   // ============================================================================
   // Ordres - General (continuació)
   // ============================================================================
+  // （訳）コマンド - 全般（続き）
   'View and edit Qwen Code settings':
     'Veure i editar la configuració de Qwen Code',
   Settings: 'Configuració',
@@ -524,6 +549,7 @@ export default {
   // ============================================================================
   // Etiquetes de configuració
   // ============================================================================
+  // （訳）設定項目のラベル
   'Vim Mode': 'Mode Vim',
   'Attribution: commit': 'Atribució: commit',
   'Terminal Bell Notification': 'Notificació de campana del terminal',
@@ -785,6 +811,7 @@ export default {
   // ============================================================================
   // Selecció de connector / Mercat
   // ============================================================================
+  // （訳）プラグインの選択 / マーケットプレイス（カタロニア語の connector は「プラグイン」の意味）
   'No plugins available in this marketplace.':
     'No hi ha connectors disponibles en aquest mercat.',
   'Select a plugin to install from marketplace "{{name}}":':
@@ -838,6 +865,7 @@ export default {
   // ============================================================================
   // Ordres - Hooks
   // ============================================================================
+  // （訳）コマンド - フック（Hooks）
   'Manage Qwen Code hooks': 'Gestiona els hooks de Qwen Code',
   'List all configured hooks': 'Llista tots els hooks configurats',
   Hooks: 'Hooks',
@@ -974,6 +1002,7 @@ export default {
   // ============================================================================
   // Ordres - Exportació de sessió
   // ============================================================================
+  // （訳）コマンド - セッションのエクスポート
   'Export current session message history to a file':
     "Exportar l'historial de missatges de la sessió actual a un fitxer",
   'Export session to HTML format': 'Exportar la sessió en format HTML',
@@ -985,12 +1014,14 @@ export default {
   // ============================================================================
   // Ordres - Idees
   // ============================================================================
+  // （訳）コマンド - アイデア（Insights）
   'generate personalized programming insights from your chat history':
     'generar idees de programació personalitzades a partir del vostre historial de xat',
 
   // ============================================================================
   // Ordres - Historial de sessió
   // ============================================================================
+  // （訳）コマンド - セッション履歴
   'Resume a previous session': 'Reprendre una sessió anterior',
   'Fork the current conversation into a new session':
     'Bifurca la conversa actual en una sessió nova',
@@ -1023,6 +1054,7 @@ export default {
   // ============================================================================
   // Ordres - Idioma
   // ============================================================================
+  // （訳）コマンド - 表示言語
   'Invalid language. Available: {{options}}':
     'Idioma no vàlid. Disponibles: {{options}}',
   'Language subcommands do not accept additional arguments.':
@@ -1057,6 +1089,7 @@ export default {
   // ============================================================================
   // Ordres - Mode d'aprovació
   // ============================================================================
+  // （訳）コマンド - 承認モード（approval mode）
   'Tool Approval Mode': "Mode d'aprovació d'eines",
   'Analyze only, do not modify files or execute commands':
     'Analitzar només, sense modificar fitxers ni executar ordres',
@@ -1122,6 +1155,7 @@ export default {
   // ============================================================================
   // Diàleg de gestió MCP
   // ============================================================================
+  // （訳）MCP 管理ダイアログ
   'Manage MCP servers': 'Gestiona els MCP servers',
   'Server Detail': 'Detalls del servidor',
   Tools: 'Eines',
@@ -1205,6 +1239,7 @@ export default {
   // ===========================================================
   // Ordres - Resum
   // ============================================================================
+  // （訳）コマンド - 要約（summary）
   'Generate a project summary and save it to .qwen/PROJECT_SUMMARY.md':
     'Generar un resum del projecte i desar-lo a .qwen/PROJECT_SUMMARY.md',
   'No chat client available to generate summary.':
@@ -1237,6 +1272,7 @@ export default {
   // ============================================================================
   // Ordres - Model
   // ============================================================================
+  // （訳）コマンド - モデル
   'Switch the model for this session (--fast for suggestion model, [model-id] to switch immediately).':
     'Canviar el model per a aquesta sessió (--fast per al model de suggeriments)',
   'Set a lighter model for prompt suggestions and speculative execution':
@@ -1250,11 +1286,13 @@ export default {
   //
   // 日本語
   // 要翻訳
+  // 【補足】値が英語のままなので、カタロニア語表示でも英語の文言が出る（未翻訳エントリ）。
   ' (not in model registry)': ' (not in model registry)',
 
   // ============================================================================
   // Ordres - Netejar
   // ============================================================================
+  // （訳）コマンド - クリア（/clear）
   'Starting a new session, resetting chat, and clearing terminal.':
     'Iniciant una nova sessió, restablint el xat i netejant el terminal.',
   'Starting a new session and clearing.':
@@ -1263,6 +1301,7 @@ export default {
   // ============================================================================
   // Ordres - Comprimir
   // ============================================================================
+  // （訳）コマンド - 圧縮（/compress）
   'Already compressing, wait for previous request to complete':
     "Ja s'està comprimint, espereu que acabi la sol·licitud anterior",
   'Failed to compress chat history.': "Error en comprimir l'historial del xat.",
@@ -1288,6 +1327,7 @@ export default {
   // ============================================================================
   // Ordres - Directori
   // ============================================================================
+  // （訳）コマンド - ディレクトリ
   'Configuration is not available.': 'Configuració no disponible.',
   'Please provide at least one path to add.':
     'Proporcioneu almenys un camí per afegir.',
@@ -1306,6 +1346,7 @@ export default {
   // ============================================================================
   // Ordres - Documentació
   // ============================================================================
+  // （訳）コマンド - ドキュメント
   'Please open the following URL in your browser to view the documentation:\n{{url}}':
     'Obriu la URL següent al vostre navegador per veure la documentació:\n{{url}}',
   'Opening documentation in your browser: {{url}}':
@@ -1314,6 +1355,7 @@ export default {
   // ============================================================================
   // Diàlegs - Confirmació d'eines
   // ============================================================================
+  // （訳）ダイアログ - ツール実行の確認
   'Do you want to proceed?': 'Voleu continuar?',
   'Yes, allow once': 'Sí, permetre una vegada',
   'Allow always': 'Permetre sempre',
@@ -1348,12 +1390,14 @@ export default {
   // ============================================================================
   // Diàlegs - Confirmació de shell
   // ============================================================================
+  // （訳）ダイアログ - シェルコマンドの確認
   'Shell Command Execution': "Execució d'ordres shell",
   'A custom command wants to run the following shell commands:':
     'Una ordre personalitzada vol executar les ordres shell següents:',
   // ============================================================================
   // Diàlegs - Benvinguda
   // ============================================================================
+  // （訳）ダイアログ - ウェルカム画面
   'Current Plan:': 'Pla actual:',
   'Progress: {{done}}/{{total}} tasks completed':
     'Progrés: {{done}}/{{total}} tasques completades',
@@ -1426,6 +1470,7 @@ export default {
   // ============================================================================
   // Diàlegs - Model
   // ============================================================================
+  // （訳）ダイアログ - モデル
   'Select Model': 'Seleccioneu el model',
   'API Key': 'API Key',
   '(default)': '(per defecte)',
@@ -1444,6 +1489,7 @@ export default {
   // ============================================================================
   // Diàlegs - Permisos
   // ============================================================================
+  // （訳）ダイアログ - 権限
   'Manage folder trust settings':
     'Gestiona la configuració de confiança de carpetes',
   'Manage permission rules': 'Gestiona les regles de permís',
@@ -1513,6 +1559,7 @@ export default {
   // ============================================================================
   // Barra d'estat
   // ============================================================================
+  // （訳）ステータスバー
   'Using:': 'En ús:',
   '{{count}} open file': '{{count}} fitxer obert',
   '{{count}} open files': '{{count}} fitxers oberts',
@@ -1531,6 +1578,7 @@ export default {
   // ============================================================================
   // Estat MCP
   // ============================================================================
+  // （訳）MCP の状態
   'No MCP servers configured.': 'No hi ha MCP servers configurats.',
   '◌ MCP servers are starting up ({{count}} initializing)...':
     "◌ MCP servers s'estan iniciant ({{count}} inicialitzant)...",
@@ -1573,6 +1621,7 @@ export default {
   // ============================================================================
   // Consells d'inici
   // ============================================================================
+  // （訳）起動時のヒント
   'Tips:': 'Consells:',
   'Use /compress when the conversation gets long to summarize history and free up context.':
     "Useu /compress quan la conversa sigui llarga per resumir l'historial i alliberar context.",
@@ -1608,6 +1657,7 @@ export default {
   // ============================================================================
   // Pantalla de sortida / Estadístiques
   // ============================================================================
+  // （訳）終了時の画面 / 統計
   'Agent powering down. Goodbye!': "L'agent s'apaga. Fins aviat!",
   'To continue this session, run': 'Per continuar aquesta sessió, executeu',
   'Interaction Summary': 'Resum de la interacció',
@@ -1686,6 +1736,7 @@ export default {
   // ============================================================================
   // Migració del format d'ordres
   // ============================================================================
+  // （訳）コマンド定義フォーマットの移行
   'Command Format Migration': "Migració del format d'ordres",
   'Found {{count}} TOML command file:':
     "S'ha trobat {{count}} fitxer d'ordres TOML:",
@@ -1738,14 +1789,19 @@ export default {
   // ============================================================================
   // Frases de càrrega
   // ============================================================================
+  // （訳）読み込み中に表示するフレーズ
   'Waiting for user confirmation...': "Esperant la confirmació de l'usuari...",
   // ============================================================================
   // Frases de càrrega enginyoses
   // ============================================================================
+  // （訳）読み込み中に表示するユーモラスなフレーズ
+  // 【補足】このセクションにはエントリが無い（見出しだけが残っている）。現在はどのロケールにも
+  // ユーモラスなフレーズの配列キーは定義されていない。
 
   // ============================================================================
   // Entrada de configuració d'extensions
   // ============================================================================
+  // （訳）拡張機能の設定値の入力
   'Enter value...': 'Introduïu el valor...',
   'Enter sensitive value...': 'Introduïu el valor sensible...',
   'Press Enter to submit, Escape to cancel':
@@ -1754,6 +1810,7 @@ export default {
   // ============================================================================
   // Eina de migració d'ordres
   // ============================================================================
+  // （訳）コマンド移行ツール
   'Markdown file already exists: {{filename}}':
     'El fitxer Markdown ja existeix: {{filename}}',
   'TOML Command Format Deprecation Notice':
@@ -1783,6 +1840,7 @@ export default {
   // ============================================================================
   // Extensions - Ordre d'explorar
   // ============================================================================
+  // （訳）拡張機能 - explore コマンド
   'Open extensions page in your browser':
     "Obrir la pàgina d'extensions al vostre navegador",
   'Unknown extensions source: {{source}}.':
@@ -1805,6 +1863,7 @@ export default {
   // ============================================================================
   // Autenticació de Coding Plan
   // ============================================================================
+  // （訳）Coding Plan の認証
   'API key cannot be empty.': 'La API Key no pot estar buida.',
   'Invalid API key. Coding Plan API keys start with "sk-sp-". Please check.':
     'API Key no vàlida. Les API Keys de Coding Plan comencen per "sk-sp-". Comproveu-la.',
@@ -1820,6 +1879,7 @@ export default {
   // ============================================================================
   // Configuració de API Key personalitzada
   // ============================================================================
+  // （訳）カスタム API キーの設定
   'You can configure your API key and models in settings.json':
     'Podeu configurar la vostra API Key i els models a settings.json',
   'Refer to the documentation for setup instructions':
@@ -1828,6 +1888,7 @@ export default {
   // ============================================================================
   // Diàleg d'autenticació - Títols i etiquetes
   // ============================================================================
+  // （訳）認証ダイアログ - タイトルとラベル
   'Coding Plan': 'Coding Plan',
   Custom: 'Personalitzat',
   'Select Region for Coding Plan': 'Seleccioneu la regió per a Coding Plan',
@@ -1838,6 +1899,7 @@ export default {
   // ============================================================================
   // Actualitzacions internacionals de Coding Plan
   // ============================================================================
+  // （訳）Coding Plan（国際版）の更新
   'New model configurations are available for {{region}}. Update now?':
     'Hi ha noves configuracions de model disponibles per a {{region}}. Actualitzeu ara?',
   '{{region}} configuration updated successfully. Model switched to "{{model}}".':
@@ -1845,6 +1907,7 @@ export default {
   // ============================================================================
   // Component d'ús del context
   // ============================================================================
+  // （訳）コンテキスト使用量の表示コンポーネント
   'Context Usage': 'Ús del context',
   '% used': '% usat',
   '% context used': '% del context usat',
@@ -2214,6 +2277,8 @@ export default {
   // 日本語
   // reload-plugins コマンド
   '{{count}} extension': '{{count}} extension',
+  // 【補足】単数形・複数形を別キーで持つ。packages/cli/src/ui/commands/reload-plugins-command.ts の
+  // summaryCountTerm() が件数に応じてどちらのキーを t() に渡すか選ぶ。このセクションの値は英語のまま（未翻訳）。
   '{{count}} extensions': '{{count}} extensions',
   '{{count}} command': '{{count}} command',
   '{{count}} commands': '{{count}} commands',
@@ -2249,6 +2314,7 @@ export default {
   // ============================================================================
   // Gestor d'extensions (pestanyes Instal·lades / Descobreix / Fonts)
   // ============================================================================
+  // （訳）拡張機能マネージャー（インストール済み / 探す / ソース の各タブ）
   'Cannot disable an extension-provided MCP server here.':
     'Aquí no es pot desactivar un MCP server proporcionat per una extensió.',
   'Cleared authentication for "{{name}}".':
@@ -2415,7 +2481,13 @@ export default {
   // ============================================================================
   // Noms d'eines (toolDisplayName.*)
   // ============================================================================
+  // （訳）ツール表示名（toolDisplayName.*）
+  // 【補足】packages/cli/src/i18n/index.ts の localizeToolDisplayName() が
+  // `toolDisplayName.<英語のツール表示名>` というキーで引く。接頭辞を付けるのは、同じ綴りの
+  // 一般的な UI 文言（例: 単独の "Shell"）と衝突させないため。訳が無ければ英語名のまま表示される。
   'toolDisplayName.Edit': 'Edita',
+  // 【補足】キーの後半はツールの英語表示名そのもの（例: WriteFile）。ツール側の表示名が変わると
+  // このキーも一致しなくなり、英語名にフォールバックする。
   'toolDisplayName.WriteFile': 'Escriu fitxer',
   'toolDisplayName.ReadFile': 'Llegeix fitxer',
   'toolDisplayName.Grep': 'Grep',
@@ -2465,6 +2537,7 @@ export default {
   // ============================================================================
   // Ordres noves i noves cadenes
   // ============================================================================
+  // （訳）新しいコマンドと新しい文言
   'show paths for current session files and logs':
     'mostra els camins dels fitxers i registres de la sessió actual',
   'Move this session to a new working directory':
@@ -2572,6 +2645,7 @@ export default {
   // ============================================================================
   // Model, veu, visió
   // ============================================================================
+  // （訳）モデル、音声、画像認識（vision）
   'Switch the model for this session (--fast for suggestion model, --voice for voice transcription model, [model-id] to switch immediately).':
     'Canvia el model per a aquesta sessió (--fast per al model de suggeriments, --voice per al model de transcripció de veu, [model-id] per canviar immediatament).',
   'Switch the model for this session (--fast for suggestion model, --voice for voice transcription model, --vision for the vision bridge model, --project to persist to project settings, --global to persist to user settings, [model-id] to switch immediately, or [model-id] [prompt] to run a one-off prompt on another model; the inline prompt is sent verbatim without @file expansion).':
@@ -2642,6 +2716,7 @@ export default {
   // ============================================================================
   // Plans i subscripcions
   // ============================================================================
+  // （訳）プランとサブスクリプション
   'For teams · Paid · Up to 6,000 requests/5 hrs · All Alibaba Cloud Coding Plan Models':
     "Per a equips · De pagament · Fins a 6.000 sol·licituds/5 h · Tots els models del Coding Plan d'Alibaba Cloud",
   'For individual developers · Pay per model call · 5-hour/weekly quotas':
@@ -2670,6 +2745,7 @@ export default {
   // ============================================================================
   // Cua de missatges i sessions
   // ============================================================================
+  // （訳）メッセージキューとセッション
   'Ctrl+Q to queue · ↑ to edit queued messages':
     'Ctrl+Q per posar a la cua · ↑ per editar els missatges en cua',
   'Enter to steer · Ctrl+Q to queue':
@@ -2719,6 +2795,7 @@ export default {
   // ============================================================================
   // /config — obtenció/definició de paràmetres
   // ============================================================================
+  // （訳）/config — 設定値の取得・変更
   'Get or set any setting by dot-path key':
     'Obté o estableix qualsevol paràmetre per clau amb notació per punts',
   'Invalid boolean value: "{{value}}". Use "true" or "false".':
@@ -2755,6 +2832,7 @@ export default {
   // ============================================================================
   // Ordres diverses
   // ============================================================================
+  // （訳）その他のコマンド
   'Show current process memory diagnostics':
     'Mostra els diagnòstics de memòria del procés actual',
   'Record a CPU profile for Chrome DevTools analysis':
@@ -2775,6 +2853,7 @@ export default {
   // ============================================================================
   // Estadístiques de sessió
   // ============================================================================
+  // （訳）セッション統計
   'Session duration: {{duration}}': 'Durada de la sessió: {{duration}}',
   'Prompts: {{count}}': 'Prompts: {{count}}',
   'API requests: {{count}}': 'Sol·licituds a la API: {{count}}',
@@ -2807,6 +2886,7 @@ export default {
   // ============================================================================
   // Tasques programades (cron)
   // ============================================================================
+  // （訳）定期実行タスク（cron）
   'Precondition check': 'Comprovació de precondicions',
   'Precondition not met — this scheduled run was skipped.':
     "La precondició no s'ha complert — aquesta execució programada s'ha omès.",

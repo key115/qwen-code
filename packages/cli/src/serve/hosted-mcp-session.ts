@@ -94,7 +94,8 @@ export function hostedDurableMcpOwnerId(
  * 日本語
  * `hostedDurableMcpOwnerId` で作られた ID かどうかを判定する。ハーネス自身が組み立てた ID に
  * 対してのみ信頼でき、クライアントが選んだ入力 ID には使ってはならない（接頭辞を偽装できるため）。
- * 【補足】呼び出し元: hosted-harness-session/runtime-ownership.ts、hosted-approval-continuation.ts。
+ * 【補足】呼び出し元: hosted-harness-session/runtime-ownership.ts、hosted-approval-continuation.ts、
+ * hosted-action-parking.ts。
  */
 export function isHostedDurableMcpOwner(runtimeSessionId: string): boolean {
   return runtimeSessionId.startsWith(DURABLE_MCP_OWNER_PREFIX);
@@ -285,7 +286,7 @@ export class HostedMcpSession {
    * ない drained レコードをすべて released に進める。アクティブオーナー自身の drained レコードは
    * 再読み込みで再初期化するため触らない（R15-1）。これにより失敗した適用（旧オーナーがまだ
    * アクティブ）が取り残されることはない。
-   * 【補足】呼び出し元: hosted-harness-session/configuration-routes.ts（new HostedMcpSession の直前）。
+   * 【補足】呼び出し元: hosted-harness-session/configuration-routes.ts、session-open.ts。
    */
   static async releaseSupersededDrained(
     session: ManagedSession,
@@ -1827,7 +1828,7 @@ export class HostedMcpSession {
   }
 
   // 【補足】拡張レコードをジャーナルへコミットする。内容が前回と同じなら書き込まない（renew 指定時を除く）。
-  // commandId を '<ID>:<次のリビジョン>' にすることで、同じ書き込みの重複を防ぐ（冪等性）。
+  // commandId を新規なら ID、更新なら '<ID>:<次のリビジョン>' にすることで、同じ書き込みの重複を防ぐ（冪等性）。
   private async commit(
     domain: 'mcp_configuration' | 'mcp_operation',
     id: string,

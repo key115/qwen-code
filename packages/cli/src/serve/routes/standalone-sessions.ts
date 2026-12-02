@@ -137,7 +137,8 @@ function parseApprovalMode(value: unknown): ApprovalMode | undefined | null {
 // 【補足】load / resume 用のオプションを検証する。
 // - historyPageSize: 返す履歴の件数（1〜SESSION_TRANSCRIPT_MAX_LIMIT）
 // - liveReplayMode / compactedReplayMode: 再生する履歴を全文（full）か要約（summary）にするか
-// - hideInheritedHistory: 引き継いだ（フォーク元などの）履歴を隠すか
+// - hideInheritedHistory: 引き継いだ（フォーク元などの【推測】）履歴を隠すか
+// - approvalMode: 復元後のセッションに適用する承認モード（parseApprovalMode で検証）
 // - clientId: X-Qwen-Client-Id ヘッダー（不正なら parseClientIdHeader が 400 を送って null を返す）
 function parseRestoreOptions(
   req: Request,
@@ -299,7 +300,8 @@ function parseListOptions(
     sendInvalidRequest(res, '`archiveState` must be `active` or `archived`.');
     return undefined;
   }
-  // 【補足】writableFinished が false のまま close した＝応答を送り切る前に接続が切れた、という判定。
+  // 【補足】クライアント切断で一覧処理を中断するための AbortController。下の close ハンドラでは
+  // writableFinished が false のまま close した＝応答を送り切る前に接続が切れた、と判定して abort() する。
   const controller = new AbortController();
   const abort = () => controller.abort();
   req.once('aborted', abort);
@@ -392,9 +394,10 @@ export function registerStandaloneSessionRoutes(
           : {}),
         ...(approvalMode !== undefined ? { approvalMode } : {}),
       };
-      // 【補足】作成処理中にクライアントが切断した場合の後始末。作成されたセッションにはこのクライアントが
-      // 接続（attach）された状態になっているので、応答を受け取れなかったクライアントを detach する
-      // （service.cleanupDisconnectedCreate()）。失敗時は 1 回だけ再試行し、`??=` で同時に複数回
+      // 【補足】作成処理中にクライアントが切断した場合の後始末。clientId 付きで作成された場合は
+      // セッションにこのクライアントが接続（attach）された状態になっているので、応答を受け取れなかった
+      // クライアントを detach する（service.cleanupDisconnectedCreate() → bridge.detachClient()）。
+      // clientId が無ければ responseSession は設定されず、後始末も行わない。失敗時は 1 回だけ再試行し、`??=` で同時に複数回
       // 走らないようにする（Promise を共有）。失敗したら cleanup を undefined に戻して次回再試行できるようにする。
       let disconnected = req.aborted;
       let responseSession: CreatedStandaloneSession | undefined;

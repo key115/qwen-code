@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: マネージドエージェントで、親セッションから起動された「子セッション」
+// （サブタスク等）の会話をダイアログで読み取り専用表示する。ManagedSessionsPage.tsx から開かれる。
+// - useManagedSession() でセッション概要（summary）とイベント列（events）を取得・購読し、
+//   createManagedMessageProjector() でイベント列を MessageList が描画できるメッセージ配列に変換する。
+// - ツール呼び出しの詳細（引数・出力）は ToolDetailsContext 経由で、展開時に provider.toolDetails から遅延取得する。
+// - 対応していれば「診断」ボタンから ManagedDiagnosticsPanel を開ける。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../i18n';
 import { MessageList } from '../MessageList';
@@ -37,9 +43,12 @@ export function ManagedChildSessionView({
   const { t } = useI18n();
   const diagnosticsText = useManagedDiagnosticsText();
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  // 【補足】表示対象のセッションが変わったら診断パネルを閉じる。
   useEffect(() => setDiagnosticsOpen(false), [provider, clientId, sessionId]);
   const diagnosticsTrigger = useRef<HTMLButtonElement>(null);
   const detail = useManagedSession(provider, clientId, sessionId);
+  // 【補足】signals.session はセッション概要の取得経路（leg）で失敗が記録されている状態
+  // （use-managed-session.ts 参照）。概要が信頼できない間は診断パネルを閉じ、ボタンも隠す。
   useEffect(() => {
     if (detail.signals?.session) setDiagnosticsOpen(false);
   }, [detail.signals?.session]);
@@ -48,6 +57,10 @@ export function ManagedChildSessionView({
     () => projector(detail.events, t('managed.truncated')),
     [projector, detail.events, t],
   );
+  // 【補足】ツール詳細のローダー。callId は managed-session-messages.ts で `${turnId}:${itemId}` 形式に
+  // 作られているので、最後の ':' 以降を itemId として取り出して API を呼ぶ。シェル結果があればそれを、
+  // 無ければ出力本文（切り詰められていれば「省略」表示を付加）を rawOutput として返す。
+  // provider がツール詳細に対応していなければ undefined（詳細の遅延取得なし）。
   const loadDetails = useMemo<ToolDetailsLoader | undefined>(() => {
     const reader = provider.toolDetails;
     if (!reader) return undefined;
@@ -65,6 +78,9 @@ export function ManagedChildSessionView({
       };
     };
   }, [provider, clientId, sessionId, t]);
+  // 【補足】ダイアログが閉じたときは既定のフォーカス復帰を止め（preventDefault）、親から渡された
+  // restoreFocus() で呼び出し元の要素にフォーカスを戻す。診断パネルの revision は、圧縮・モデル選択・
+  // コンテキスト・フェーズ・実行中ターンのいずれかが変わったら診断を取り直すためのキー文字列。
   return (
     <Dialog
       open

@@ -55,7 +55,8 @@
 // 【補足】このファイルの役割（全体像）:
 // - registerScheduledTasksRoutes / registerWorkspaceQualifiedScheduledTasksRoutes:
 //   packages/cli/src/serve/server.ts から呼ばれ、REST ルートを登録する入口。
-// - registerScheduledTaskCrudRoutes: 一覧・作成・更新・削除・手動実行・実行履歴などの共通ハンドラー本体。
+// - registerScheduledTaskCrudRoutes: 一覧・作成・更新・削除・手動実行の 5 ルートの共通ハンドラー本体
+//   （実行履歴は独立したルートではなく、一覧などで返すタスクの runs フィールドに含まれる）。
 // - createScheduledTaskWithExistingSession: 既存セッションをタスクに紐付けて作成する。REST に加えて
 //   packages/cli/src/serve/run-qwen-serve.ts（cron ツールの「現在のセッションで定期実行」）からも呼ばれる。
 // - scheduledTaskSessionName: タスク名から表示用セッション名を作る。
@@ -1322,7 +1323,7 @@ function registerScheduledTaskCrudRoutes(
   // ── List ──────────────────────────────────────────────────────────
   // ── 一覧 ──
   // 【補足】cron ファイルを読み、各タスクを toView() で API 形式に変換して `{ v: 1, tasks }` を返す。
-  // v はレスポンス形式のバージョン番号。
+  // 【推測】v はレスポンス形式のバージョン番号。
   app.get(
     base,
     withTarget(async (_req, res, target) => {

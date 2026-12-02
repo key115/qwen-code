@@ -106,18 +106,25 @@ export const ToolListStep: React.FC<ToolListStepProps> = ({
     return hints.join(', ');
   };
 
+  // 【補足】JSX 内コメントの訳:
+  // - 工具列表: ツール一覧
+  // - 滚动提示: スクロール位置の表示。上下に続きがあれば ↑/↓ を出す
   return (
     <Box flexDirection="column">
-      {/* 工具列表 （ツール一覧） */}
+      {/* 工具列表 */}
       <Box flexDirection="column">
         {displayTools.map((tool, index) => {
           const actualIndex = scrollOffset + index;
           const isSelected = actualIndex === selectedIndex;
           const annotations = getToolAnnotations(tool);
 
+          // 【補足】JSX 内コメントの訳:
+          // - 选择器: 選択カーソル
+          // - 工具名称 - 固定宽度: ツール名。固定幅
+          // - 显示无效工具警告: 無効なツールなら警告を表示。有効な場合だけアノテーションを表示
           return (
             <Box key={tool.name}>
-              {/* 选择器 （選択カーソル） */}
+              {/* 选择器 */}
               <Box minWidth={2}>
                 <Text
                   color={isSelected ? theme.text.accent : theme.text.primary}
@@ -125,7 +132,7 @@ export const ToolListStep: React.FC<ToolListStepProps> = ({
                   {isSelected ? '❯' : ' '}
                 </Text>
               </Box>
-              {/* 工具名称 - 固定宽度 （ツール名。固定幅） */}
+              {/* 工具名称 - 固定宽度 */}
               <Box width={toolNameWidth}>
                 <Text
                   color={isSelected ? theme.text.accent : theme.text.primary}
@@ -134,7 +141,7 @@ export const ToolListStep: React.FC<ToolListStepProps> = ({
                   {tool.name}
                 </Text>
               </Box>
-              {/* 显示无效工具警告 （無効なツールなら警告を表示。有効な場合だけアノテーションを表示） */}
+              {/* 显示无效工具警告 */}
               {!tool.isValid && (
                 <Text color={theme.status.warning}>
                   {t('invalid: {{reason}}', {
@@ -150,7 +157,7 @@ export const ToolListStep: React.FC<ToolListStepProps> = ({
         })}
       </Box>
 
-      {/* 滚动提示 （スクロール位置の表示。上下に続きがあれば ↑/↓ を出す） */}
+      {/* 滚动提示 */}
       {tools.length > VISIBLE_TOOLS_COUNT && (
         <Box marginTop={1}>
           <Text color={theme.text.secondary}>

@@ -9,8 +9,8 @@
 // 通常クライアントは SSE でイベントを取りに来る（pull）が、work poll 経由でしか到達できない
 // セッションでは、このハーネス側が定期的に stores.ingestEvents() で送る（push）。
 // 主な利用箇所:
-//   - ./turn.ts: ターン開始時に startHostedEventIngest() を呼ぶ
-//   - ./session-suspension.ts: アイドル停止前に flush()/park() で残りを送り切る
+//   - ./turn.ts: プロンプト要求がイベント配送（eventDelivery、push 指定）を含むとき startHostedEventIngest() を呼ぶ
+//   - ./session-suspension.ts: アイドル停止時に pause() し、flush()/park() で残りを送り切る
 //   - ../hosted-harness-session.ts: registerHostedEventPushRoute() で POST /session/:id/events/push を登録
 import {
   ManagedSessionStoreHttpError,

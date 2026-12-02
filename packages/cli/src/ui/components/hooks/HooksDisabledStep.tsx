@@ -33,16 +33,21 @@ export function HooksDisabledStep({
           count: String(configuredHooksCount),
         });
 
+  // 【補足】以下の JSX 内コメントの訳:
+  // - Title（タイトル）/ Main message（メインメッセージ）/ Explanation（無効時の影響の説明）/
+  //   How to re-enable（再有効化の方法）/ Footer hint（フッターの操作ヒント）
+  // - 箇条書きの注記: 箇条書きの記号に中黒（·）を使っている。これは他の CLI コンポーネントと一貫している。
+  //   デザインシステムが発展したら、共通定数への切り出しや BulletList コンポーネントの利用を検討すること。
   return (
     <Box flexDirection="column" paddingX={1}>
-      {/* Title （タイトル） */}
+      {/* Title */}
       <Box marginBottom={1}>
         <Text bold color={theme.status.warning}>
           {t('Hook Configuration - Disabled')}
         </Text>
       </Box>
 
-      {/* Main message （メインメッセージ） */}
+      {/* Main message */}
       <Box marginBottom={1}>
         <Text color={theme.text.primary}>
           {t(
@@ -54,16 +59,14 @@ export function HooksDisabledStep({
         </Text>
       </Box>
 
-      {/* Explanation （無効時の影響の説明） */}
+      {/* Explanation */}
       <Box flexDirection="column" marginBottom={1}>
         <Text bold color={theme.text.primary}>
           {t('When hooks are disabled:')}
         </Text>
         {/* Note: Using middle dot (·) as bullet character. This is consistent with
             other CLI components. If a design system evolves, consider extracting
-            to a shared constant or using a BulletList component.
-            日本語: 注意: 箇条書きの記号に中黒（·）を使っている。これは他の CLI コンポーネントと一貫している。
-            デザインシステムが発展したら、共通定数への切り出しや BulletList コンポーネントの利用を検討すること。 */}
+            to a shared constant or using a BulletList component. */}
         <Box>
           <Text color={theme.text.secondary}>
             {`  · ${t('No hook commands will execute')}`}
@@ -81,7 +84,7 @@ export function HooksDisabledStep({
         </Box>
       </Box>
 
-      {/* How to re-enable （再有効化の方法） */}
+      {/* How to re-enable */}
       <Box marginBottom={1}>
         <Text color={theme.text.secondary}>
           {t(
@@ -90,7 +93,7 @@ export function HooksDisabledStep({
         </Text>
       </Box>
 
-      {/* Footer hint （フッターの操作ヒント） */}
+      {/* Footer hint */}
       <Box marginTop={1}>
         <Text color={theme.text.secondary}>{t('Esc to close')}</Text>
       </Box>

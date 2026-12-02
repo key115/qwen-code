@@ -6,6 +6,12 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: managed-wecom.ts（隠しサブコマンド `qwen channel managed-wecom`、WeCom = 企業微信）の
+// ハンドラーのテスト。チャネル設定の読み込み、制御プレーンのクライアント、WeCom アダプター本体をモックにして、
+// --cwd の受け渡しと WeCom 以外のチャネルの拒否を検証する。
+// ハンドラーは SIGINT を受けるまで待つため、各テストで process.emit('SIGINT') を送って終了させる。
+
+// 【補足】チャネル設定の読み込みを差し替え、要求された名前で WeCom 設定を 1 件返す（cwd は defaultCwd）。
 vi.mock('./runtime.js', () => ({
   loadChannelsConfig: vi.fn(() => ({})),
   parseConfiguredChannels: vi.fn(
@@ -25,6 +31,7 @@ vi.mock('./managed-channel-client.js', () => ({
   HttpManagedChannelControlPlane: vi.fn(),
 }));
 
+// 【補足】生成された ManagedWecomAdapter に渡された cwd を記録する。
 const adapterInstances: Array<{ cwd: string }> = [];
 vi.mock('@qwen-code/channel-wecom', () => ({
   ManagedWecomAdapter: vi
@@ -66,6 +73,7 @@ beforeEach(() => {
 });
 
 describe('managed-wecom command workspace resolution', () => {
+  // 【補足】--cwd が設定読み込みとチャネル解析の既定 cwd に使われ、アダプターには解決済みの cwd が渡ることを検証する。
   it('threads --cwd through channel config resolution, matching the Legacy daemon', async () => {
     // Keep the resolved config cwd distinct from the raw --cwd: the adapter's
     // state directory follows the resolved one, so a swap of the two is
@@ -89,6 +97,7 @@ describe('managed-wecom command workspace resolution', () => {
     expect(adapterInstances).toEqual([{ cwd: '/configured/workspace' }]);
   });
 
+  // 【補足】指定したチャネルが WeCom 以外（ここでは dingtalk）なら、アダプターを作らずに例外で終了することを検証する。
   it('refuses a channel that is not WeCom', async () => {
     vi.mocked(parseConfiguredChannels).mockResolvedValueOnce([
       { name: 'bot', config: { type: 'dingtalk', cwd: '/workspace' } },

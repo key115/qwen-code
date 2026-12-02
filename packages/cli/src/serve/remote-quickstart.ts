@@ -101,7 +101,7 @@ interface QuickstartAddress {
 /**
  * Enumerate the addresses worth printing for a listener. （リスナーについて表示する価値のあるアドレスを列挙する。）
  */
-// 【補足】公開版は label と url だけを返す（テストや他の表示用）。内部では address 付きの
+// 【補足】公開版は label と url だけを返す（現状の利用元は remote-quickstart.test.ts のみ）。内部では address 付きの
 // remoteQuickstartEntries() を使う。
 export function remoteQuickstartAddresses(
   bind: string,

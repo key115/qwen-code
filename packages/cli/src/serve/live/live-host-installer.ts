@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: macOS 用ネイティブアプリ「Qwen Live Host」（Live 機能でマイク/スピーカー/画面を扱う
+// 常駐アプリ）の検査・ダウンロード・インストール・起動を行う。
+// - server.ts で `new LiveHostInstaller(...)` が作られ、live-setup-controller.ts の Live セットアップ処理から
+//   refresh() / ensureInstalled() / launch() が呼ばれる。
+// - ダウンロードはマニフェスト（バージョン・各アーキテクチャの zip のサイズと SHA-256）を取得し、
+//   OSS（阿里雲）→ GitHub Releases の順でフォールバックする。
+// - 改ざん対策として、サイズ・SHA-256・バンドル ID・Apple のコード署名（Developer ID と Team ID）・
+//   Gatekeeper（spctl）をすべて検証してから /Applications に配置する。
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -15,8 +23,13 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { LIVE_HOST_PROTOCOL_VERSION } from './types.js';
 
+// 【補足】コールバック形式の execFile を Promise 形式に変換（await できるようにする）。
+// execFile はシェルを介さずにコマンドを実行するので、引数のシェルインジェクションが起きない。
 const execFileAsync = promisify(execFile);
 
+// 【補足】定数: バンドル ID、署名に期待する Apple Team ID、インストール先、配布元 URL（OSS と GitHub）、
+// マニフェスト名、タイムアウト（マニフェスト 5 分・本体 60 分・外部コマンド 2 分）、最大ダウンロードサイズ（512 MiB）、
+// SHA-256 とバージョン（semver 形式）の検証用正規表現。
 export const LIVE_HOST_BUNDLE_ID = 'com.alibaba.qwen-code.live-host';
 export const LIVE_HOST_TEAM_IDENTIFIER = 'NF4574S59H';
 export const LIVE_HOST_APP_PATH = '/Applications/Qwen Live Host.app';
@@ -36,6 +49,8 @@ const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 export type LiveHostArchitecture = 'arm64' | 'x64';
 
+// 【補足】インストール状態。UI（Live セットアップ画面）に進捗として表示される。
+// missing → checking → downloading → verifying → installing → launching → installed、失敗時は error。
 export type LiveHostInstallState =
   | 'missing'
   | 'checking'
@@ -46,6 +61,7 @@ export type LiveHostInstallState =
   | 'installed'
   | 'error';
 
+// 【補足】状態とともに、バージョン、ダウンロード進捗（0〜1）、エラーメッセージ、再試行可能かを持つ。
 export interface LiveHostInstallStatus {
   state: LiveHostInstallState;
   version?: string;
@@ -60,6 +76,8 @@ export interface LiveHostReleaseAsset {
   sha256: string;
 }
 
+// 【補足】配布マニフェスト（JSON）の型。schemaVersion: 1 はリテラル型で、値が 1 以外なら型エラーになる。
+// assets は `Record<'arm64' | 'x64', Asset>` なので両アーキテクチャ分が必須。
 export interface LiveHostReleaseManifest {
   schemaVersion: 1;
   version: string;
@@ -73,6 +91,7 @@ interface InstalledLiveHost {
   protocolVersion: number;
 }
 
+// 【補足】依存の注入口（テストで macOS 以外の環境から差し替えるため）。省略時は実際の OS 操作を使う。
 export interface LiveHostInstallerDeps {
   platform?: NodeJS.Platform;
   architecture?: string;
@@ -84,6 +103,8 @@ export interface LiveHostInstallerDeps {
   launch?: () => Promise<void>;
 }
 
+// 【補足】`codesign -dv` の出力に「Developer ID Application」の署名者と期待する TeamIdentifier が含まれるか判定する。
+// 正規表現の `m` フラグで ^ / $ が各行の先頭/末尾にマッチする。
 export function isExpectedLiveHostSignature(output: string): boolean {
   return (
     /^Authority=Developer ID Application:/m.test(output) &&
@@ -98,6 +119,8 @@ function architecture(value: string): LiveHostArchitecture {
   throw new Error(`Qwen Live Host is unavailable for architecture ${value}.`);
 }
 
+// 【補足】`value is Record<...>` は型ガード（type predicate）。true を返した分岐では value の型が絞り込まれる。
+// Java の instanceof によるスマートキャストに近いが、判定ロジックを自分で書ける点が異なる。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -123,6 +146,8 @@ function parseAsset(
   return { name, size: Number(size), sha256 };
 }
 
+// 【補足】マニフェストを検証して型付きオブジェクトに変換する。スキーマ版・バージョン書式・プロトコル版
+// （デーモン側の LIVE_HOST_PROTOCOL_VERSION と完全一致）・バンドル ID が合わなければ「非互換」として拒否する。
 export function parseLiveHostReleaseManifest(
   value: unknown,
 ): LiveHostReleaseManifest {
@@ -160,6 +185,7 @@ async function run(file: string, args: string[]): Promise<string> {
   return stdout.trim();
 }
 
+// 【補足】macOS の plutil でアプリの Info.plist から値（バンドル ID、バージョン等）を取り出す。
 async function readBundleValue(appPath: string, key: string): Promise<string> {
   return await run('/usr/bin/plutil', [
     '-extract',
@@ -171,6 +197,13 @@ async function readBundleValue(appPath: string, key: string): Promise<string> {
   ]);
 }
 
+// 【補足】アプリバンドルを検査する。手順:
+// 1. シンボリックリンクでない実ディレクトリか。
+// 2. Info.plist のバンドル ID とバージョンが正しいか。プロトコル版（QwenLiveProtocolVersion）が無ければ 0 扱い。
+// 3. `codesign --verify --deep --strict` で署名の完全性を確認。
+// 4. `codesign -dv` の出力（stderr に出る）で署名者と Team ID を確認。
+// 5. `spctl -a -t exec` で Gatekeeper の実行許可（公証済みか等）を確認。
+// どれかに失敗すると例外。存在しなければ lstat の ENOENT がそのまま伝わる。
 async function inspectApp(appPath: string): Promise<InstalledLiveHost> {
   const stat = await fsp.lstat(appPath);
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
@@ -218,6 +251,7 @@ async function inspectApp(appPath: string): Promise<InstalledLiveHost> {
   };
 }
 
+// 【補足】インストール済みアプリが現在のデーモンと同じプロトコル版か。違えば再インストールが必要。
 function isCompatibleInstalledHost(host: InstalledLiveHost): boolean {
   return host.protocolVersion === LIVE_HOST_PROTOCOL_VERSION;
 }
@@ -231,6 +265,9 @@ async function inspectInstalledHost(): Promise<InstalledLiveHost | undefined> {
   }
 }
 
+// 【補足】マニフェストの取得先 URL を [OSS, GitHub] の順で返す（OSS は latest/ 配下、GitHub は固定タグ
+// live-host-latest）。下の resolveLiveHostAssetUrls() は本体 zip の URL を同じ順で返し、OSS 側は
+// バージョン別ディレクトリ（v<version>/）になる。downloadLiveHostRelease() は同じ index のマニフェストと本体を組で使う。
 export function resolveLiveHostManifestUrls(): [string, string] {
   return [
     `${LIVE_HOST_OSS_BASE_URL}/latest/${LIVE_HOST_MANIFEST_NAME}`,
@@ -262,6 +299,11 @@ async function fetchManifest(
   return parseLiveHostReleaseManifest(await response.json());
 }
 
+// 【補足】本体 zip をストリーミングでダウンロードし、ファイルに書き出しつつ検証する:
+// - Content-Length がマニフェストのサイズと違えば即中止。
+// - Transform ストリーム（guard）で受信バイト数を数え、上限超過なら中止。同時に SHA-256 を計算し、進捗を通知。
+// - pipeline() は Web ストリーム（fetch の body）→ guard → ファイルを繋ぎ、どこかでエラーが起きれば全体を破棄する。
+// - 'wx' フラグで既存ファイルを上書きしない。最後にサイズとハッシュがマニフェストと一致するか確認する。
 async function downloadAsset(
   asset: LiveHostReleaseAsset,
   url: string,
@@ -309,6 +351,8 @@ async function downloadAsset(
   }
 }
 
+// 【補足】OSS → GitHub の順にマニフェスト取得と本体ダウンロードを試し、最初に成功したものを返す。
+// 各試行の前に保存先を消して前回の残骸を除く。全て失敗したら各経路のエラーを AggregateError にまとめて投げる。
 export async function downloadLiveHostRelease(
   currentArchitecture: LiveHostArchitecture,
   destination: string,
@@ -348,6 +392,13 @@ export async function downloadLiveHostRelease(
   );
 }
 
+// 【補足】最新版をインストールする。手順:
+// 1. 一時ディレクトリに zip をダウンロード（進捗を onStatus で通知）。
+// 2. ditto で展開し、展開したアプリを inspectApp() で検証、バージョンとプロトコル版がマニフェストと一致するか確認。
+// 3. /Applications 内の一時名（.install-<uuid>.app）へコピーして再検証（同一ボリューム上で rename するため）。
+// 4. 既存アプリを .backup-<uuid>.app に退避し、一時名から正式パスへ rename、最終検証。
+// 5. 成功したら退避分を削除。失敗したら新しいアプリを消して退避分を戻す（ロールバック）。
+// finally で一時コピーと一時ディレクトリを必ず片付ける。
 async function installLatestHost(
   currentArchitecture: LiveHostArchitecture,
   onStatus: (status: LiveHostInstallStatus) => void,
@@ -426,6 +477,8 @@ function errorMessage(error: unknown): string {
   return 'Qwen Live Host setup failed.';
 }
 
+// 【補足】インストーラー本体（状態を持つクラス）。status は最新の状態、operation は進行中のインストール処理。
+// 同時に複数のインストールが走らないよう、進行中なら同じ Promise を返して合流させる（単一実行の保証）。
 export class LiveHostInstaller {
   private status: LiveHostInstallStatus = { state: 'missing' };
   private operation: Promise<LiveHostInstallStatus> | undefined;
@@ -447,10 +500,12 @@ export class LiveHostInstaller {
     this.launchHost = deps.launch ?? launchInstalledHost;
   }
 
+  // 【補足】スプレッド `{ ...this.status }` で浅いコピーを返し、呼び出し側が内部状態を書き換えられないようにする。
   getStatus(): LiveHostInstallStatus {
     return { ...this.status };
   }
 
+  // 【補足】インストール状況を再確認するだけ（インストールはしない）。macOS 以外は再試行不可のエラー。
   async refresh(): Promise<LiveHostInstallStatus> {
     if (this.operation) return await this.operation;
     if (this.platform !== 'darwin') {
@@ -469,6 +524,8 @@ export class LiveHostInstaller {
     return this.getStatus();
   }
 
+  // 【補足】必要ならインストールして起動する。force=true なら既存の互換版があっても再インストールする。
+  // finally で、自分が登録した operation のときだけクリアする（後続の別操作を誤って消さないため）。
   ensureInstalled(force = false): Promise<LiveHostInstallStatus> {
     if (this.operation) return this.operation;
     const operation = this.runInstall(force).finally(() => {
@@ -478,6 +535,8 @@ export class LiveHostInstaller {
     return operation;
   }
 
+  // 【補足】インストール済みアプリを起動するだけ。未インストールや非互換なら再試行可能なエラーを返す。
+  // エラーは例外として投げず、状態（state: 'error'）として返すのがこのクラスの方針。
   async launch(): Promise<LiveHostInstallStatus> {
     if (this.platform !== 'darwin') {
       return this.setError('Qwen Live Host is available only on macOS.', false);
@@ -502,6 +561,8 @@ export class LiveHostInstaller {
     return this.getStatus();
   }
 
+  // 【補足】ensureInstalled() の本体。互換なインストール済みアプリがあればそれを使い、無ければ（`??` の右側で）
+  // installLatest() を呼ぶ。途中経過の状態は onStatus コールバックで this.status に反映される。
   private async runInstall(force: boolean): Promise<LiveHostInstallStatus> {
     if (this.platform !== 'darwin') {
       return this.setError('Qwen Live Host is available only on macOS.', false);

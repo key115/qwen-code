@@ -9,12 +9,21 @@ import { disableCommand, handleDisable } from './disable.js';
 import yargs from 'yargs';
 import { SettingScope } from '../../config/settings.js';
 
+// 【補足】このファイルの役割: disable.ts（`qwen extensions disable [--scope] <name>`）のテスト。
+// 前半は yargs の引数検証（名前必須、--scope は user / workspace のみ）、後半は処理本体 handleDisable() が
+// ExtensionManager.disableExtension() を正しいスコープ（SettingScope）で呼び、結果や警告を出力するかを確認する。
+// ExtensionManager は ./utils.js の getExtensionManager() をモックして差し替え、実際の設定ファイルには触れない。
+
+// 【補足】vi.hoisted() で作ったモックは vi.mock() のファクトリ内から参照できる（vi.mock はファイル先頭へ巻き上げられるため、
+// 通常の const では初期化前参照になる）。disableExtension は既定で「警告なしで成功」を返す。
 const mockDisableExtension = vi.hoisted(() =>
   vi.fn().mockResolvedValue({ warnings: [] }),
 );
 const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 
+// 【補足】utils.js は本物を読み込みつつ（resolveExtensionCommandScope などはそのまま使う）、
+// getExtensionManager だけを disableExtension を持つ偽オブジェクトを返すモックに置き換える部分モック。
 vi.mock('./utils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./utils.js')>();
   return {
@@ -29,6 +38,7 @@ vi.mock('../../utils/errors.js', () => ({
   getErrorMessage: vi.fn((error: Error) => error.message),
 }));
 
+// 【補足】標準出力・標準エラーへの書き込みを記録用モックにし、出力内容を検証できるようにする。
 vi.mock('../../utils/stdioHelpers.js', () => ({
   writeStdoutLine: mockWriteStdoutLine,
   writeStderrLine: mockWriteStderrLine,
@@ -51,6 +61,7 @@ describe('extensions disable command', () => {
     ).toThrow(/Invalid scope: invalid/);
   });
 
+  // 【補足】設定スコープには system / systemdefaults もあるが、拡張機能の有効・無効は user と workspace でしか切り替えられない。
   it('should fail if unsupported system scopes are provided', () => {
     expect(() =>
       parseDisableCommand('disable test-extension --scope=system'),
@@ -73,12 +84,15 @@ describe('extensions disable command', () => {
   });
 });
 
+// 【補足】handleDisable() は失敗時に process.exit(1) を呼ぶため、テストでは process.exit をスパイで無害化している
+// （本当に終了するとテストランナーごと止まる）。`undefined as never` は戻り値型 never に合わせるための型アサーション。
 describe('handleDisable', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockDisableExtension.mockResolvedValue({ warnings: [] });
   });
 
+  // 【補足】無効化自体は確定したが、実行中ランタイムへの反映（ツール再読み込み）に失敗した場合の警告が stderr に出ることを確認。
   it('prints committed activation warnings', async () => {
     mockDisableExtension.mockResolvedValueOnce({
       warnings: [
@@ -152,6 +166,7 @@ describe('handleDisable', () => {
     processExitSpy.mockRestore();
   });
 
+  // 【補足】不正なスコープを既定の user スコープとして扱って処理を続けてしまわないこと（誤操作防止）を確認。
   it('should reject unsupported system scopes without disabling at user scope', async () => {
     const processExitSpy = vi
       .spyOn(process, 'exit')

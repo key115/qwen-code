@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: MCP Apps（MCP サーバーがツール結果として返す HTML UI）をチャット内の
+// カードとして sandbox 付き iframe で動かすホスト側実装。
+// - iframe の中身はデーモンの `/mcp-app-sandbox`（packages/cli/src/serve/mcp-app-sandbox.ts）が配る
+//   プロキシページで、親（このファイル）とは @modelcontextprotocol/ext-apps の AppBridge が postMessage
+//   経由の JSON-RPC で通信する。
+// - App からの要求（ツール呼び出し oncalltool、メッセージ送信 onmessage、モデルコンテキスト更新、
+//   ファイルダウンロード、クリップボードコピー、カード状態の保存/読込）を、ここで検証してから実行する。
+// - 「Generated UI」（Qwen Code 同梱の、モデルが生成する UI カード）は特別扱いで、状態保持・コピー/
+//   ダウンロード等の追加機能が許可される。
+// 主な利用元: components/messages/ToolGroup.tsx（McpApp / GeneratedUiFallback 等）、
+// components/MessageList.tsx と generated-ui/revisions.ts（getMcpAppDisplay）、
+// generated-ui/GeneratedUiRuntimeProvider.tsx（McpAppRuntime）。
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppBridge,
@@ -45,12 +57,17 @@ import {
   type EffectStatus,
 } from '../../generated-ui/effects';
 
+// 【補足】AppBridge のメソッドの引数型・戻り値型を、Parameters / ReturnType / Awaited で取り出した別名。
+// ライブラリが型を直接エクスポートしていないため、こうして借りてくる。
 type SandboxResource = Parameters<AppBridge['sendSandboxResourceReady']>[0];
 type AppToolResult = Parameters<AppBridge['sendToolResult']>[0];
 type HostRequestResult = Awaited<
   ReturnType<NonNullable<AppBridge['fallbackRequestHandler']>>
 >;
 
+// 【補足】ツール結果に含まれる「MCP App を表示せよ」という表示指示。html が App 本体、toolResult /
+// toolArguments が App に渡す元のツール結果と引数、fallbackText は表示できない場合の代替テキスト、
+// csp / permissions はサンドボックスに課す制約。requiredFeature: 'generated-ui' は同梱 Generated UI の印。
 export interface McpAppDisplay {
   type: 'mcp_app';
   requiredFeature?: 'generated-ui';
@@ -64,10 +81,13 @@ export interface McpAppDisplay {
   permissions?: SandboxResource['permissions'];
 }
 
+// 【補足】`value is ...` は型ガード（type guard）。true を返すと呼び出し側で value がその型に絞り込まれる。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】任意の値（ツール結果の display 等）が McpAppDisplay の形をしているか実行時に検査し、
+// そうなら型付きで返す。不正なら undefined（JSON 由来なので型を信用せず検査する）。
 export function getMcpAppDisplay(value: unknown): McpAppDisplay | undefined {
   if (!isRecord(value) || value['type'] !== 'mcp_app') return undefined;
   if (
@@ -84,8 +104,10 @@ export function getMcpAppDisplay(value: unknown): McpAppDisplay | undefined {
 }
 
 // Must stay under Node's default 16 KiB HTTP request-line limit.
+// Node の既定の HTTP リクエスト行上限（16 KiB）を下回らなければならない。
 const MAX_SANDBOX_QUERY_LENGTH = 8192;
 
+// 【補足】ホスト名がループバック（localhost / [::1] / 127.x.x.x）か。
 function isLoopbackHostname(hostname: string): boolean {
   const octets = hostname.split('.');
   const isIpv4Loopback =
@@ -99,11 +121,20 @@ function isLoopbackHostname(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '[::1]' || isIpv4Loopback;
 }
 
+// 【補足】同じループバックでも別名（127.0.0.1 / [::1] → localhost）にすれば別オリジンになる。
+// ホストとサンドボックスのオリジンが一致してしまう場合に、オリジンを分けるために使う。
 function loopbackCrossOriginHostname(hostname: string): string | undefined {
   if (hostname === '127.0.0.1' || hostname === '[::1]') return 'localhost';
   return undefined;
 }
 
+// 【補足】iframe に読み込むサンドボックス URL（<デーモン>/mcp-app-sandbox?hostOrigin=...）を決める。
+// - ホスト/デーモンが http(s) 以外、または URL に認証情報（user:pass@）を含むなら undefined（表示しない）。
+// - ホストが https、またはどちらかがループバックでない場合は data モード（mode=data）を使う。
+//   通常モードは `<uuid>.localhost` への別ポート誘導でオリジンを分離するため、ローカル環境でしか成立しない。
+// - 通常モードでオリジンが Web Shell と一致する場合は、別名ホストに変えて別オリジンにする
+//   （同一オリジンだと sandbox の allow-same-origin により App が親にアクセスできてしまうため）。
+// `dataMode ||= ...` は「dataMode が偽なら右辺を代入」する論理代入演算子。
 export function resolveMcpAppSandboxUrl(
   daemonBaseUrl: string,
   hostUrl: string,
@@ -125,6 +156,7 @@ export function resolveMcpAppSandboxUrl(
       !isLoopbackHostname(sandbox.hostname);
     if (!dataMode) {
       // The dedicated HTTP listener uses localhost, including for IPv6 binds.
+      // 専用の HTTP リスナーは、IPv6 でバインドしている場合も含め localhost を使う。
       if (sandbox.hostname === '[::1]') sandbox.hostname = 'localhost';
       if (sandbox.origin === host.origin) {
         const alias = loopbackCrossOriginHostname(sandbox.hostname);
@@ -142,6 +174,8 @@ export function resolveMcpAppSandboxUrl(
   }
 }
 
+// 【補足】App が要求する CSP を `csp` クエリとしてサンドボックス URL に付ける。長すぎて上限を超える場合は
+// 付けずに元の URL を返す（その場合サーバー側の既定の CSP が使われると思われる【推測】）。
 export function applySandboxCspQuery(
   sandboxUrl: string,
   cspJson: string,
@@ -155,15 +189,25 @@ export function applySandboxCspQuery(
 }
 
 // Cards grow with their content up to this height, then scroll inside.
+// カードは内容に合わせてこの高さまで伸び、それを超えると内部でスクロールする。
 const MAX_APP_HEIGHT = 960;
 // The built-in card sizes its view to the content, so it gets one page-level
 // scroll instead of a nested scroll area inside the transcript.
+// 同梱カードはビューを内容に合わせてサイズ調整するため、トランスクリプト内に入れ子のスクロール領域を
+// 作るのではなく、ページ全体のスクロール 1 つで済むようにする。
 const MAX_GENERATED_UI_HEIGHT = 4000;
 
 // Standard MCP App style variables resolved from the Web Shell tokens the
 // card itself sees, so Apps can match the current theme instead of the
 // operating system's color scheme. Secondary text uses the token that keeps
 // readable contrast in each theme.
+//
+// 日本語
+// カード自身が見ている Web Shell のデザイントークンから解決した、MCP App 標準のスタイル変数。
+// これにより App は OS の配色ではなく現在のテーマに合わせられる。補助テキストには、各テーマで
+// 読みやすいコントラストを保つトークンを使う。
+// 【補足】tokens は「MCP App 側の変数名 → Web Shell の CSS 変数名」の対応表。getComputedStyle で
+// 実際の値を読み、値のあるものだけを返す。
 function hostStyleVariables(
   element: Element | null,
   theme: ReturnType<typeof useTheme>,
@@ -193,6 +237,8 @@ function hostStyleVariables(
   return Object.keys(variables).length ? variables : undefined;
 }
 
+// 【補足】AppBridge 経由で App に渡す「ホストコンテキスト」（テーマ・言語・スタイル・表示モード・
+// 最大高さ）を組み立てる。`as const` は文字列をリテラル型（'web' など）として扱わせる指定。
 function mcpAppHostContext(
   maxHeight: number,
   theme: ReturnType<typeof useTheme>,
@@ -203,6 +249,7 @@ function mcpAppHostContext(
     theme,
     locale,
     // Hosts may send any subset of the standard variables.
+    // ホストは標準変数の任意の部分集合を送ってよい。
     ...(variables
       ? {
           styles: {
@@ -219,9 +266,16 @@ function mcpAppHostContext(
 
 // Share the limit across cards so App requests leave HTTP/1.1 connections for
 // session events and approval requests. Hold the slot until the request settles.
+// 上限をカード間で共有し、App からのリクエストが HTTP/1.1 の接続をセッションイベントや承認リクエスト用に
+// 残しておけるようにする。リクエストが決着するまで枠（slot）を保持する。
+// 【補足】ブラウザは同一ホストへの HTTP/1.1 同時接続数を 6 程度に制限するため、App のツール呼び出しを
+// 全カード合計で同時 2 件に抑える簡易セマフォ。モジュールレベル変数なので全カードで共有される。
 let activeAppToolCalls = 0;
 const waitingAppToolCalls = new Set<() => void>();
 
+// 【補足】枠を 1 つ確保する。空きがあれば即座に、無ければ待ち行列に入れて解放時に順に起動する。
+// 戻り値の Promise は「解放関数」で解決される。待機中に signal が中断（abort）されたら待ち行列から
+// 外して reject する。
 function acquireAppToolSlot(signal: AbortSignal): Promise<() => void> {
   return new Promise((resolve, reject) => {
     const cancel = () => {
@@ -251,6 +305,8 @@ function acquireAppToolSlot(signal: AbortSignal): Promise<() => void> {
 
 // The readable title and summary a Generated UI result carries; the raw
 // fallback text also contains its structured JSON for the model.
+// Generated UI の結果が持つ、人が読めるタイトルと要約。生の代替テキストにはモデル向けの構造化 JSON も
+// 含まれているため、こちらを優先して表示する。
 function generatedUiSummary(
   display: McpAppDisplay,
 ): { title: string; summary: string } | undefined {
@@ -262,7 +318,7 @@ function generatedUiSummary(
     : undefined;
 }
 
-/** The saved title and summary of a Generated UI card, as readable text. */
+/** The saved title and summary of a Generated UI card, as readable text. （Generated UI カードの保存済みタイトルと要約を、読めるテキストとして表示する） */
 export function GeneratedUiSummary({ display }: { display: McpAppDisplay }) {
   const readable = generatedUiSummary(display);
   return readable ? (
@@ -275,6 +331,7 @@ export function GeneratedUiSummary({ display }: { display: McpAppDisplay }) {
   );
 }
 
+// 【補足】Generated UI を実行できない場合の代替表示（要約 + 「利用できません」の注記）。
 export function GeneratedUiFallback({ display }: { display: McpAppDisplay }) {
   const { t } = useI18n();
   return (
@@ -287,14 +344,14 @@ export function GeneratedUiFallback({ display }: { display: McpAppDisplay }) {
   );
 }
 
-/** A card a later version replaced: readable, but nothing runs for it. */
+/** A card a later version replaced: readable, but nothing runs for it. （新しい版に置き換えられたカード。読めるが、何も実行されない） */
 export function GeneratedUiReplaced({
   display,
   replacedBy,
   onLocate,
 }: {
   display: McpAppDisplay;
-  /** The tool call id of the card that replaced this one. */
+  /** The tool call id of the card that replaced this one. （このカードを置き換えたカードのツール呼び出し ID） */
   replacedBy: string;
   onLocate?: () => void;
 }) {
@@ -314,6 +371,12 @@ export function GeneratedUiReplaced({
   );
 }
 
+// 【補足】MCP App カードの入口。表示方法を次の順に決める。
+// 1. 読み取り専用（共有トランスクリプト等）→ 要約/代替テキストのみ。
+// 2. 同梱 Generated UI で、保持機構（retention）があり、所有者のセッションと一致 → GeneratedUiSlot
+//    （GeneratedUiRuntimeProvider が iframe を保持・使い回す仕組み）。画面が非表示なら代替表示。
+// 3. それ以外は、許可（admission）されていれば McpAppRuntime で直接実行、されていなければ代替表示。
+// `import.meta.env.MODE` は Vite のビルドモード。'transcript' はトランスクリプト（静的書き出し）用ビルド。
 export function McpApp({
   display,
   toolId,
@@ -361,6 +424,14 @@ export function McpApp({
   );
 }
 
+// 【補足】MCP App を実際に iframe で動かすコンポーネント。retained は GeneratedUiRuntimeProvider が
+// 保持中のインスタンスから渡す制御（中断シグナル・可視性・リセット等）。
+// 大まかな流れ（下の useEffect）:
+//   1. AppBridge を生成し、許可する機能（capabilities）を宣言、各種ハンドラを登録。
+//   2. PostMessageTransport で iframe と接続後、iframe.src にサンドボックス URL を設定。
+//   3. onsandboxready → HTML リソースを送信、oninitialized → ツール引数・結果を送信して表示開始。
+//   4. タイムアウト（準備 10 秒 → 通常モードなら data モードで再試行、初期化 30 秒）で失敗扱い。
+//   5. クリーンアップで ハンドラ解除・中断・teardownResource・iframe の src 除去。
 export function McpAppRuntime({
   display,
   retained,
@@ -380,6 +451,8 @@ export function McpAppRuntime({
   const modelContext = useContext(McpAppModelContextContext);
   const modelContextRef = useRef(modelContext);
   modelContextRef.current = modelContext;
+  // 【補足】Context から得た各ホスト機能は、現在のセッション ID と一致する場合だけ使う
+  // （別セッションに App からのメッセージやツール呼び出しが流れないようにするため）。
   const messageHost =
     sessionId && messages?.sessionId === sessionId ? messages : undefined;
   const requestMessage =
@@ -389,6 +462,7 @@ export function McpAppRuntime({
   const callTool =
     sessionId && tools?.sessionId === sessionId ? tools.callTool : undefined;
   // Only the bundled card keeps state, under the id its server minted.
+  // 状態を保持するのは同梱カードだけで、そのサーバーが発行した ID の下に保存する。
   const cardId =
     builtInGeneratedUi && import.meta.env.MODE !== 'transcript'
       ? generatedUiCardId(display.toolResult)
@@ -401,6 +475,8 @@ export function McpAppRuntime({
   const [viewStateStatus, setViewStateStatus] = useState<ViewStateStatus>();
   // A click's copy or download, performed here rather than by the card. The
   // count makes a repeated outcome a new observation.
+  // クリックによるコピーやダウンロードは、カードではなくここ（ホスト）で実行する。カウントにより、
+  // 同じ結果が繰り返されても新しい観測として扱われる。
   const effectsAllowed =
     builtInGeneratedUi && import.meta.env.MODE !== 'transcript';
   const [effectOutcome, setEffectOutcome] = useState<{
@@ -410,6 +486,7 @@ export function McpAppRuntime({
   }>();
   const effectCountRef = useRef(0);
   // Text the browser refused to copy, kept for the bar's own Copy button.
+  // ブラウザがコピーを拒否したテキスト。バーに出す専用の「コピー」ボタン用に保持する。
   const pendingCopyRef = useRef<string | undefined>(undefined);
   const retryCopyRef = useRef<(() => void) | undefined>(undefined);
   const reportEffect = (status: EffectStatus, filename?: string) =>
@@ -422,6 +499,8 @@ export function McpAppRuntime({
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const bridgeRef = useRef<AppBridge | null>(null);
+  // 【補足】mountGenerationRef: useEffect の実行ごとに増やす世代番号。古い実行の後始末が新しい iframe を
+  // 壊さないよう照合に使う。displayRef / themeRef などの ref は、useEffect の依存に入れずに最新値を読むため。
   const mountGenerationRef = useRef(0);
   const displayRef = useRef(display);
   const themeRef = useRef(theme);
@@ -430,8 +509,11 @@ export function McpAppRuntime({
   const [height, setHeight] = useState(260);
   // Hidden until the App initializes, so a sandbox origin that is still
   // unreachable (for example a forwarded port) never shows a browser error page.
+  // App が初期化されるまで隠しておく。サンドボックスのオリジンにまだ到達できない場合（例: ポート転送）でも、
+  // ブラウザのエラーページが見えないようにするため。
   const [appReady, setAppReady] = useState(false);
   const [error, setError] = useState<string>();
+  // 【補足】通常モードのサンドボックスが 10 秒以内に応答しなければ true にして data モードで再試行する。
   const [dataSandbox, setDataSandbox] = useState(false);
   const cspKey = display.csp ? JSON.stringify(display.csp) : '';
   const toolArgumentsKey = JSON.stringify(display.toolArguments);
@@ -447,6 +529,8 @@ export function McpAppRuntime({
     return applySandboxCspQuery(resolved, cspKey);
   }, [daemonBaseUrl, cspKey, dataSandbox]);
 
+  // 【補足】App 1 回分のライフサイクルを管理するメインの effect。依存（URL・表示内容・ホスト機能）が
+  // 変わるたびに、古いブリッジを片付けて作り直す。active はこの実行がまだ有効かを示すフラグ。
   useEffect(() => {
     setError(undefined);
     setAppReady(false);
@@ -475,6 +559,9 @@ export function McpAppRuntime({
           )
         : undefined;
     viewStateRef.current = viewState;
+    // 【補足】第 3 引数はホストが App に提供する機能の宣言。条件付きスプレッド `...(cond ? {...} : {})` で、
+    // 使える機能だけを含める（serverTools=ツール呼び出し、message=メッセージ送信、updateModelContext=
+    // モデルへの文脈追加、downloadFile、experimental=独自拡張（状態保存・コピー）、sandbox=CSP）。
     const bridge = new AppBridge(
       null,
       { name: 'qwen-code-web-shell', version: '0.0.1' },
@@ -482,6 +569,7 @@ export function McpAppRuntime({
         ...(callTool ? { serverTools: {} } : {}),
         ...(requestMessage ? { message: { text: {} } } : {}),
         // Only the built-in card attaches its values to the next message.
+        // 次のメッセージに値を添付できるのは同梱カードだけ。
         ...(builtInGeneratedUi && requestMessage
           ? { updateModelContext: { text: {} } }
           : {}),
@@ -510,6 +598,10 @@ export function McpAppRuntime({
     bridgeRef.current = bridge;
     const appAbort = new AbortController();
     let messagePending = false;
+    // 【補足】App からの「ユーザーメッセージを送信」要求。App 側を信用せず、ここで検証する:
+    // 中断済み・送信中・role が user 以外・テキスト 1 ブロック以外・空白のみ・16 KiB（文字数/バイト数）超は
+    // エラーで拒否。同時に 1 件しか送れない（messagePending）。AbortSignal.any で、要求自体・この effect・
+    // 保持インスタンスのいずれかの中断で中断されるシグナルを作る。
     if (requestMessage) {
       bridge.onmessage = async (params, extra) => {
         const signal = AbortSignal.any([
@@ -548,6 +640,8 @@ export function McpAppRuntime({
         }
       };
     }
+    // 【補足】同梱カードが「次のメッセージに添える文脈」を更新する要求。カードがまだ有効・セッション一致・
+    // 可視・documentId があり・テキストが 16 KiB 以内のときだけ、ホストの modelContext に添付する。
     if (builtInGeneratedUi && requestMessage) {
       bridge.onupdatemodelcontext = async (params) => {
         const host = modelContextRef.current;
@@ -580,12 +674,16 @@ export function McpAppRuntime({
     }
     // One effect at a time, only for a card the user can see; the request is
     // validated here whatever the App checked.
+    // 副作用（コピー・ダウンロード）は一度に 1 つだけ、かつユーザーが見ているカードに対してのみ許可する。
+    // App がどう検査したかに関わらず、リクエストはここで検証する。
     let effectBusy = false;
     const admitEffect = () =>
       active && !effectBusy && (!retained || retained.isVisible());
     const report = (status: EffectStatus, filename?: string) => {
       if (active) reportEffectRef.current(status, filename);
     };
+    // 【補足】クリップボードへの書き込み。ブラウザがユーザー操作なしのコピーを拒否した場合は
+    // 'copy-pending' としてテキストを保持し、バーの「コピー」ボタンで再試行させる。
     const copy = async (text: string, retry = false) => {
       effectBusy = true;
       try {
@@ -621,6 +719,8 @@ export function McpAppRuntime({
     }
     if (viewState || effectsAllowed) {
       // The App names no card: the host answers for the one it mounted.
+      // App はカードを指定しない。ホストは自分がマウントしたカードについて応答する。
+      // 【補足】ライブラリが知らない独自メソッド（コピー、状態の読込/保存）は fallbackRequestHandler に届く。
       bridge.fallbackRequestHandler = async (request, extra) => {
         if (!active) throw new Error('The card was unmounted.');
         if (effectsAllowed && request.method === COPY_WRITE) {
@@ -648,6 +748,9 @@ export function McpAppRuntime({
         throw new Error(`Unsupported request: ${request.method}`);
       };
     }
+    // 【補足】App からの MCP ツール呼び出し。progressToken があれば 30 秒ごとに進捗通知（ハートビート）を
+    // 送り、App 側のタイムアウトを防ぐ。同時実行数は acquireAppToolSlot() で制限し、finally で必ず
+    // 枠の解放とハートビート停止を行う。
     if (callTool) {
       bridge.oncalltool = async (params, extra) => {
         const signal = AbortSignal.any([
@@ -658,6 +761,7 @@ export function McpAppRuntime({
         let progress = 0;
         const progressToken = params._meta?.progressToken;
         // ext-apps omits the base MCP progress notification from its union.
+        // ext-apps は基本の MCP 進捗通知をユニオン型から省いているため、型を差し替えて送る。
         const sendProgress =
           extra.sendNotification as unknown as (notification: {
             method: 'notifications/progress';
@@ -698,6 +802,8 @@ export function McpAppRuntime({
       };
     }
 
+    // 【補足】初期化失敗時の後始末。ハンドラ解除・中断・iframe の src 除去・ブリッジを閉じてエラー表示にする。
+    // 世代が変わっていれば（既に次の実行に移っていれば）何もしない。
     const failInitialization = () => {
       if (!active || mountGenerationRef.current !== generation) return;
       active = false;
@@ -712,6 +818,8 @@ export function McpAppRuntime({
       void bridge.close().catch(() => {});
       setError('sandbox-load-failed');
     };
+    // 【補足】サンドボックスが 10 秒以内に準備完了しなければ、通常モードなら data モードに切り替えて
+    // （dataSandbox → sandboxUrl が変わり effect が再実行される）再試行し、既に data モードなら失敗とする。
     let readyTimeout = setTimeout(() => {
       if (!active) return;
       if (new URL(sandboxUrl).searchParams.get('mode') !== 'data') {
@@ -746,12 +854,15 @@ export function McpAppRuntime({
         })
         .catch(failInitialization);
     };
+    // 【補足】App が報告した高さを、120px 〜 maxHeight の範囲に丸めて iframe に反映する。
     bridge.onsizechange = ({ height: requestedHeight, width }) => {
       if (
         typeof requestedHeight === 'number' &&
         Number.isFinite(requestedHeight) &&
         // While the page reflows the App can briefly lay out at zero width
         // and report a height thousands of pixels tall; ignore that report.
+        // ページの再レイアウト中、App が一瞬幅 0 でレイアウトされ、数千ピクセルの高さを報告することが
+        // ある。その報告は無視する。
         width !== 0 &&
         (!retained || (retained.isVisible() && requestedHeight > 0))
       ) {
@@ -761,6 +872,7 @@ export function McpAppRuntime({
       }
     };
 
+    // 【補足】先にブリッジを接続してから iframe.src を設定する（最初のメッセージを取りこぼさないため）。
     void bridge
       .connect(
         new PostMessageTransport(
@@ -773,6 +885,8 @@ export function McpAppRuntime({
       })
       .catch(failInitialization);
 
+    // 【補足】クリーンアップ。初期化済みなら App に teardownResource を送り（最大 500ms 待つ）、
+    // その後 iframe を空にしてブリッジを閉じる。
     return () => {
       active = false;
       clearTimeout(readyTimeout);
@@ -787,6 +901,8 @@ export function McpAppRuntime({
       const unload = () => {
         // Compare against later effect runs so a superseded teardown
         // does not blank the iframe the next mount already owns.
+        // 後続の effect 実行と比較し、置き換えられた後始末が、次のマウントが既に所有している
+        // iframe を空にしないようにする。
         // eslint-disable-next-line react-hooks/exhaustive-deps -- live generation, not a stale copy
         if (mountGenerationRef.current === generation) {
           iframe.removeAttribute('src');
@@ -822,6 +938,7 @@ export function McpAppRuntime({
     effectsAllowed,
   ]);
 
+  // 【補足】テーマ・言語の変更は App を作り直さず、ホストコンテキストの更新だけを送る。
   useEffect(() => {
     bridgeRef.current?.setHostContext(
       mcpAppHostContext(
@@ -837,12 +954,18 @@ export function McpAppRuntime({
     return <div className={styles.fallback}>{display.fallbackText}</div>;
   }
 
+  // 【補足】描画。同梱カードは MCP の枠（ヘッダー）を出さず、状態保存・コピー/ダウンロード結果・
+  // リセットボタンを並べる控えめなバーだけを出す。
+  // 通常の MCP App はサーバー名入りのヘッダーを出す。iframe の sandbox 属性で、スクリプト・フォームを
+  // 許可しつつ、オリジン分離はサンドボックス URL 側（別オリジン / data URL）で担保する。
   return (
     <div ref={cardRef} className={styles.card} data-testid="mcp-app">
       {builtInGeneratedUi ? (
         // No MCP framing: one quiet row for the host's own reset action and
         // its save, copy and download outcomes, which the generated content
         // cannot imitate.
+        // MCP の枠は出さない。ホスト自身のリセット操作と、保存・コピー・ダウンロードの結果を示す
+        // 控えめな 1 行だけを出す（生成されたコンテンツはこれを偽装できない）。
         import.meta.env.MODE !== 'transcript' &&
         (retained || viewStateStatus || effectOutcome) && (
           <div className={styles.builtInBar}>
@@ -894,6 +1017,8 @@ export function McpAppRuntime({
                   const viewState = viewStateRef.current;
                   // Reset also clears what the card saved; if that fails,
                   // the card stays as it is and the bar says so.
+                  // リセットはカードが保存した内容も消去する。失敗した場合、カードはそのまま残り、
+                  // バーがその旨を表示する。
                   retained.reset(
                     viewState ? () => viewState.clear() : undefined,
                   );
@@ -953,6 +1078,7 @@ export function McpAppRuntime({
           height,
           display: error ? 'none' : undefined,
           // Keep loading off-screen in layout terms but out of sight.
+          // 読み込み中はレイアウト上は画面外扱いにしつつ、見えないようにしておく。
           ...(appReady
             ? {}
             : { position: 'absolute', visibility: 'hidden' as const }),

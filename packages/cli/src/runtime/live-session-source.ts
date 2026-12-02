@@ -243,7 +243,8 @@ export async function readLoadableConversationSession(
 
 // 【補足】live 会話（またはそれと互換な旧形式）として読み込める場合のみメタデータを返す。
 // explicit standalone は live の経路では扱わないので除外。旧形式の standalone 子は、
-// 親も旧形式 standalone の場合だけ許可する。呼び出し元: serve/server/session-restore.ts、serve/acp-http/dispatch.ts。
+// 親も旧形式 standalone の場合だけ許可する。呼び出し元: serve/server/session-restore.ts、serve/acp-http/dispatch.ts、
+// serve/routes/session.ts、serve/live/live-task-service.ts。
 export async function readLoadableLiveConversationMetadata(
   sessionId: string,
   store: ConversationSessionMetadataStore,

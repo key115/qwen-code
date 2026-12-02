@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: モデル（LLM）向けに提示する Browser Use の利用ガイド
+// （Markdown 文字列）を定義する。PlaywrightRuntime（src/playwright/playwright-runtime.ts）が
+// options.documentation の既定値として使い、src/runtime.ts の Chrome ランタイム生成時にも
+// 明示的に渡される。内容は「ユーザーの既存 Chrome を拡張機能 + Native Messaging 経由で操作する」
+// 前提の制御範囲・API・待機・ダイアログ・スクリーンショット等の説明。
+// この文字列はプロンプトの一部（実行時の値）なので、編集すればモデルの振る舞いが変わる点に注意。
+// locator-operations.test.ts で一部の文言が含まれることを検証している。
 export const DEFAULT_CHROME_DOCUMENTATION = `# Qwen Browser Use
 
 This runtime controls the user's existing Chrome through an explicitly installed extension and a local Native Messaging bridge.

@@ -4,6 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./workspace-extensions-controller.ts の createExtensionsController()
+// （拡張機能ルート用コントローラー）と redactExtensionDisplaySource() の単体テスト。
+// コントローラーは ./workspace-extensions.ts の registerWorkspaceExtensionRoutes() から生成される。
+// 主な検証観点:
+//   1. 設定読み込みの安全性: 状態取得（status poll）がワークスペースの .env を daemon 共有の
+//      process.env に書き込まない／設定破損マーカー（一度きりの環境変数）を消費しない／
+//      未信頼ワークスペースの設定を読まない・書き換えない
+//   2. テレメトリ同意（usageStatisticsEnabled）とプロキシを「そのワークスペース自身」の
+//      設定・ランタイム環境から解決し、他ワークスペースや daemon 全体の環境変数を誤って帰属させない
+//   3. 変更操作（install/enable 等）のキュー制御: commit レーンの解放、タイムアウト、世代クローズ、
+//      operation の phase/status 遷移、同時実行枠（スロット）の解放
+//   4. 拡張状態（status）キャッシュ: 同時リクエストの合流（coalesce）、2 秒 TTL、失敗の共有と再試行、
+//      ロケール・信頼状態・変更操作による無効化
+// 多くのテストは一時ディレクトリ（mkdtemp）に実ファイルを作り、QWEN_HOME を空ディレクトリに
+// 差し替えて開発者自身の ~/.qwen 設定が結果に影響しないようにしている。
+
 import {
   mkdir,
   mkdtemp,
@@ -32,6 +48,10 @@ import {
   redactExtensionDisplaySource,
 } from './workspace-extensions-controller.js';
 
+// 【補足】i18n モジュールを部分モック: 実装はそのまま（...actual）使い、resolveLanguageSetting だけを
+// 既定で 'en' を返す vi.fn() に置き換える。どの言語設定値で呼ばれたか（toHaveBeenCalledWith）を
+// 検証したり、ロケール変更を mockReturnValue で模擬したりするため。
+// vi.mock() はファイル先頭に巻き上げ（hoist）られ、import より先に実行される。
 vi.mock('../../i18n/index.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../i18n/index.js')>();
   return {
@@ -43,6 +63,13 @@ vi.mock('../../i18n/index.js', async (importOriginal) => {
 // Spied (not stubbed) so tests can count settings loads. The file-wide
 // afterEach restoreAllMocks clears vi.fn implementations, so the describe
 // beforeEach re-installs the real one.
+//
+// 日本語
+// （置き換えではなく）スパイにしているので、テストから設定の読み込み回数を数えられる。
+// ファイル全体の afterEach で呼ぶ restoreAllMocks が vi.fn の実装をクリアしてしまうため、
+// describe の beforeEach で本物の実装を付け直している。
+// 【補足】vi.hoisted() は vi.mock() のファクトリと同じく巻き上げられるので、ファクトリ内から
+// 参照できる。ここに本物の loadSettings を保存しておき、beforeEach で mockImplementation に渡す。
 const actualLoadSettings = vi.hoisted(() => ({
   fn: undefined as unknown as typeof import('../../config/settings.js').loadSettings,
 }));
@@ -57,6 +84,9 @@ vi.mock('../../config/settings.js', async (importOriginal) => {
   };
 });
 
+// 【補足】アップロード由来の拡張のソース表示 `upload:v1:<UUID>:<ファイル名>` から識別トークン（UUID）
+// を伏せ、ファイル名だけを残すことを検証する。旧形式（v1 トークン無し）はそのまま返す。
+// 非 ASCII 文字や `?#` を含むファイル名も URL として解釈されず原文のまま残ることを確認している。
 describe('redactExtensionDisplaySource', () => {
   it('keeps uploaded filenames readable while hiding their identity token', () => {
     expect(
@@ -74,6 +104,13 @@ describe('createExtensionsController', () => {
   // The daemon shares one process.env across every hosted workspace; pin the
   // keys these tests read out of the assertions so the runner's own env does
   // not decide the outcome.
+  //
+  // 日本語
+  // daemon はホストしているすべてのワークスペースで 1 つの process.env を共有する。テストが
+  // 読むキーをアサーションの外で固定（削除）しておき、テスト実行環境自身の環境変数で結果が
+  // 変わらないようにする。
+  // 【補足】pinAmbientEnvCleared() は対象キーを退避して削除し、元に戻す関数を返す。
+  // 各テストの finally で restoreEnv() として呼ぶ。
   const AMBIENT_ENV_KEYS = [
     'QWEN_USAGE_STATISTICS_ENABLED',
     'HTTPS_PROXY',
@@ -104,6 +141,8 @@ describe('createExtensionsController', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】コントローラーが生成する ExtensionManager に「公開ネットワークのみ」等の
+  // networkPolicy を課していないこと（ローカル daemon ではプライベートな取得元も使えるべき【推測】）。
   it('does not impose a public-only extension network policy', () => {
     const controller = createExtensionsController({
       boundWorkspace: '/work/bound',
@@ -119,12 +158,17 @@ describe('createExtensionsController', () => {
     expect(manager.networkPolicy).toBeUndefined();
   });
 
+  // 【補足】設定ファイル破損の通知は環境変数のペア（ENV_CORRUPTED_PATH / ENV_WAS_RECOVERED）で
+  // 一度だけ受け渡される。loadSettings は既定でこれを読んで消費（削除）するため、頻繁に呼ばれる
+  // 状態取得で消費されると、本来報告すべき箇所（acpAgent.ts）で通知が失われる。それを防ぐ検証。
   it('does not spend the one-shot settings-corruption markers on the status poll', async () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), 'qwen-ext-corruption-'));
     const emptyHome = await mkdtemp(join(tmpdir(), 'qwen-ext-home-'));
     vi.stubEnv('QWEN_HOME', emptyHome);
     // The env pair is only read when the user settings file exists, so give it
     // one, and derive the marker from the same helper `loadSettings` uses.
+    // （この環境変数ペアはユーザー設定ファイルが存在するときだけ読まれるので、ファイルを用意する。
+    // マーカーの値も `loadSettings` が使うのと同じヘルパーから導出する。）
     await writeFile(join(emptyHome, 'settings.json'), '{}');
     const marker = `${getUserSettingsPath()}${CORRUPTED_SUFFIX}`;
     const saved = [ENV_CORRUPTED_PATH, ENV_WAS_RECOVERED].map(
@@ -132,6 +176,8 @@ describe('createExtensionsController', () => {
     );
     process.env[ENV_CORRUPTED_PATH] = marker;
     process.env[ENV_WAS_RECOVERED] = '1';
+    // 【補足】ExtensionManager のプロトタイプをスパイし、実際の拡張探索（ディスク走査）を省いて
+    // 空の拡張一覧を返させる。検証したいのは設定読み込みの副作用だけなので。
     vi.spyOn(ExtensionManager.prototype, 'refreshCache').mockResolvedValue(
       undefined,
     );
@@ -142,6 +188,8 @@ describe('createExtensionsController', () => {
       // The status poll is the most frequently hit load in the daemon and it
       // surfaces neither the corruption marker nor the recovery notice, so it
       // must not spend the one-shot pair that `acpAgent.ts` reports from.
+      // （状態取得は daemon の中で最も頻繁に行われる読み込みであり、破損マーカーも復旧通知も
+      // 表示しない。したがって `acpAgent.ts` が報告に使う一度きりのペアを消費してはならない。）
       await createExtensionsController({
         boundWorkspace: workspaceDir,
         bridge: {} as AcpSessionBridge,
@@ -162,6 +210,8 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】状態取得中にワークスペースの .qwen/.env の値（HTTPS_PROXY 等）が daemon 共有の
+  // process.env に書き込まれないこと。書き込まれると他のワークスペースの通信やテレメトリに漏れる。
   it('does not publish the workspace env to the daemon while building status', async () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), 'qwen-ext-status-env-'));
     const emptyHome = await mkdtemp(join(tmpdir(), 'qwen-ext-home-'));
@@ -171,6 +221,9 @@ describe('createExtensionsController', () => {
     // ship these values. Loading them without `skipLoadEnvironment` writes
     // them into the process.env every other hosted workspace resolves against,
     // for the process lifetime — nothing restores them.
+    // （状態取得ルートは信頼不要で、単一の GET に応答するだけなので、どのリポジトリでもこれらの値を
+    // 同梱できてしまう。`skipLoadEnvironment` 無しで読み込むと、ホストされている他のすべての
+    // ワークスペースが参照する process.env に書き込まれ、プロセスが終わるまで残る。元に戻す処理は無い。）
     await writeFile(
       join(workspaceDir, '.qwen', '.env'),
       'HTTPS_PROXY=http://workspace-env:8080\nQWEN_USAGE_STATISTICS_ENABLED=1\n',
@@ -202,6 +255,8 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】未信頼ワークスペースの .qwen/settings.json にある general.language（zh-CN）が状態表示の
+  // ロケール解決に渡らないこと（undefined で呼ばれる）。信頼済みなら zh-CN が使われることも対照として確認。
   it('does not let an untrusted workspace pick the status locale', async () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), 'qwen-ext-locale-'));
     const emptyHome = await mkdtemp(join(tmpdir(), 'qwen-ext-home-'));
@@ -228,6 +283,8 @@ describe('createExtensionsController', () => {
       await untrusted.buildLocalExtensionsStatus();
       // The untrusted branch re-loads with `skipWorkspaceSettings`, so the
       // workspace's own `general.language` never reaches the locale resolve.
+      // （未信頼の分岐では `skipWorkspaceSettings` 付きで読み直すので、ワークスペース自身の
+      // `general.language` はロケール解決に届かない。）
       expect(languageSetting).toHaveBeenCalledWith(undefined);
       expect(languageSetting).not.toHaveBeenCalledWith('zh-CN');
 
@@ -247,6 +304,9 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】未信頼ワークスペースの壊れた settings.json を状態取得がパースしない（＝破損復旧処理で
+  // ファイルを `{}` に書き換えたり `.corrupted` を作ったりしない）こと、さらに loadSettings の
+  // 呼び出し回数が 2 回であること（余計な非ゲート読み込みが無いこと）を検証する。
   it('never parses or rewrites an untrusted workspace settings file from the status poll', async () => {
     const workspaceDir = await mkdtemp(
       join(tmpdir(), 'qwen-ext-untrusted-poll-'),
@@ -260,6 +320,9 @@ describe('createExtensionsController', () => {
     // resets the file to `{}` and writes a `.corrupted` sibling beside it — a
     // recovery designed to run at startup with a dialog, here inside a daemon
     // that answers a trust-free GET. The poll must not parse it at all.
+    // （途中で切れた JSON。これをパースすると破損復旧の経路が走り、ファイルを `{}` にリセットして
+    // 隣に `.corrupted` ファイルを書き出す。これは起動時にダイアログ付きで行う前提の復旧であり、
+    // 信頼不要の GET に応答する daemon の中で行うものではない。状態取得はこれを一切パースしてはならない。）
     await writeFile(settingsPath, '{');
     vi.spyOn(ExtensionManager.prototype, 'refreshCache').mockResolvedValue(
       undefined,
@@ -282,10 +345,12 @@ describe('createExtensionsController', () => {
       const status = await controller.buildLocalExtensionsStatus();
 
       // The poll still answers, with a user-scope locale.
+      // （状態取得自体は、ユーザースコープのロケールで応答する。）
       expect(status).toBeDefined();
       expect(languageSetting).toHaveBeenCalledWith(undefined);
       // The untrusted workspace's own file is byte-identical, with no
       // `.corrupted` sibling written next to it.
+      // （未信頼ワークスペース自身のファイルはバイト単位で変わらず、隣に `.corrupted` も作られていない。）
       expect(await readFile(settingsPath, 'utf8')).toBe('{');
       expect((await readdir(join(workspaceDir, '.qwen'))).sort()).toEqual([
         'settings.json',
@@ -293,6 +358,9 @@ describe('createExtensionsController', () => {
       // Two loads, not three: the status builder's own gated load plus the one
       // `createExtensionManager` performs inside `loadLocalExtensionsStatus`.
       // The discarded ungated probe is gone (ungating it makes this 3).
+      // （3 回ではなく 2 回: 状態構築処理自身のゲート付き読み込みと、`loadLocalExtensionsStatus` 内で
+      // `createExtensionManager` が行う読み込み。結果を捨てていたゲート無しのプローブは無くなった
+      // （ゲートを外すとここが 3 になる）。）
       expect(loadSettingsSpy).toHaveBeenCalledTimes(2);
     } finally {
       vi.unstubAllEnvs();
@@ -301,6 +369,8 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】isWorkspaceTrusted が渡されない（信頼状態が未解決 = undefined）構成でも、
+  // createExtensionManager() が .env を process.env に公開せず、破損マーカーも消費しないこと。
   it('keeps the workspace env unpublished and the corruption markers unspent when trust is unresolved', async () => {
     const workspaceDir = await mkdtemp(
       join(tmpdir(), 'qwen-ext-undefined-trust-'),
@@ -310,6 +380,9 @@ describe('createExtensionsController', () => {
     // The marker pair is only read when the user settings file exists, so give
     // it one — and derive the marker AFTER the QWEN_HOME stub, since
     // `getUserSettingsPath()` resolves through it at call time.
+    // （マーカーのペアはユーザー設定ファイルがあるときだけ読まれるので用意する。また
+    // `getUserSettingsPath()` は呼び出し時点で QWEN_HOME を参照して解決するため、マーカーは
+    // QWEN_HOME のスタブの「後で」導出する。）
     await writeFile(join(emptyHome, 'settings.json'), '{}');
     const marker = `${getUserSettingsPath()}${CORRUPTED_SUFFIX}`;
     await mkdir(join(workspaceDir, '.qwen'), { recursive: true });
@@ -327,6 +400,8 @@ describe('createExtensionsController', () => {
       // No `isWorkspaceTrusted` dep — the direct `createServeApp` embed shape —
       // so a no-override `createExtensionManager()` takes the
       // `workspaceTrusted === undefined` arm of the load.
+      // （`isWorkspaceTrusted` の依存を渡さない — `createServeApp` に直接組み込む場合の形 — ので、
+      // 上書き無しの `createExtensionManager()` は読み込みの `workspaceTrusted === undefined` 分岐を通る。）
       const controller = createExtensionsController({
         boundWorkspace: workspaceDir,
         bridge: {} as AcpSessionBridge,
@@ -350,6 +425,9 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】ExtensionManager 1 つの生成につき loadSettings は 1 回だけで、テレメトリ同意・プロキシ・
+  // ロケールをすべて同じマージ結果から解決すること（複数回読むと値の食い違いや無駄な I/O が生じる）。
+  // createExtensionManager(dir, true) の第 2 引数は「信頼済み」の上書き。
   it('loads settings once per manager and resolves consent and proxy from that same merge', async () => {
     const extensionDir = await mkdtemp(
       join(tmpdir(), 'qwen-ext-controller-telemetry-'),
@@ -384,6 +462,8 @@ describe('createExtensionsController', () => {
 
       // One load total: the locale read must reuse the same merged object
       // instead of loading again (#12770 follow-up).
+      // （読み込みは合計 1 回: ロケールの読み取りは再読み込みせず、同じマージ済みオブジェクトを再利用する
+      // 必要がある（#12770 の追加対応）。）
       expect(loadSettingsSpy).toHaveBeenCalledTimes(1);
       expect(manager.usageStatisticsEnabled).toBe(false);
       expect(manager.proxy).toBe('http://workspace-settings:8080');
@@ -395,12 +475,20 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】テレメトリ用プロキシはワークスペースの settings.json の proxy からのみ解決されること。
+  // .env の HTTPS_PROXY や daemon の環境変数 HTTPS_PROXY は使われず、未信頼なら settings.proxy も使わない。
   it('resolves telemetry proxy and consent from the workspace settings only', async () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), 'qwen-ext-telemetry-'));
     // The untrusted branch loads with `skipWorkspaceSettings`, so its merged
     // proxy comes from the SystemDefaults → User → System scopes of the home
     // directory: point QWEN_HOME at an empty one or a developer's real
     // `~/.qwen/settings.json` proxy decides this assertion.
+    //
+    // 日本語
+    // 未信頼の分岐は `skipWorkspaceSettings` 付きで読み込むので、マージ後のプロキシはホーム
+    // ディレクトリ側の SystemDefaults → User → System スコープから来る。QWEN_HOME を空の
+    // ディレクトリに向けておかないと、開発者の実際の `~/.qwen/settings.json` のプロキシが
+    // このアサーションの結果を左右してしまう。
     const emptyHome = await mkdtemp(join(tmpdir(), 'qwen-ext-home-'));
     vi.stubEnv('QWEN_HOME', emptyHome);
     await mkdir(join(workspaceDir, '.qwen'), { recursive: true });
@@ -411,6 +499,9 @@ describe('createExtensionsController', () => {
     // A workspace's own env file must never be written into the daemon's
     // shared process.env, and the daemon's ambient proxy env must never
     // become this workspace's telemetry proxy.
+    // （ワークスペース自身の env ファイルは daemon 共有の process.env に決して書き込まれてはならず、
+    // また daemon の周囲（ambient）のプロキシ環境変数がこのワークスペースのテレメトリ用プロキシに
+    // なってもならない。）
     await writeFile(
       join(workspaceDir, '.qwen', '.env'),
       'HTTPS_PROXY=http://workspace-env:8080\n',
@@ -439,6 +530,8 @@ describe('createExtensionsController', () => {
 
       // The settings load is trust-gated, so an untrusted workspace's
       // settings.proxy cannot reach the telemetry Config.
+      // （設定の読み込みは信頼でゲートされているので、未信頼ワークスペースの settings.proxy は
+      // テレメトリ用 Config に届かない。）
       expect(
         readProxy(controller.createExtensionManager(workspaceDir, false)),
       ).toBeUndefined();
@@ -450,6 +543,11 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】テレメトリ同意を、daemon 全体の process.env ではなく、そのワークスペースを所有する
+  // ランタイムの env（deps.env として注入される）から解決すること。優先順位は
+  // 「ランタイム env > ワークスペース設定」。env が注入されない場合は ambient の値も考慮される
+  // （オペレーターが daemon 全体でオプトアウトしたなら、それを尊重するため）。
+  // readConsent は、指定ディレクトリ用コントローラーを作り、生成されたマネージャーの同意値を読むヘルパー。
   it('resolves telemetry consent from the owning runtime env, not the ambient one', async () => {
     const optedOutDir = await mkdtemp(join(tmpdir(), 'qwen-ext-consent-off-'));
     const optedInDir = await mkdtemp(join(tmpdir(), 'qwen-ext-consent-on-'));
@@ -483,13 +581,19 @@ describe('createExtensionsController', () => {
     try {
       // A value some other workspace published process-wide: the ambient env
       // is shared by every workspace the daemon hosts, so it is not this one's.
+      // （他のワークスペースがプロセス全体に公開した値。ambient の env は daemon がホストする
+      // すべてのワークスペースで共有されるので、このワークスペースのものではない。）
       process.env['QWEN_USAGE_STATISTICS_ENABLED'] = '1';
 
       // This workspace's own opt-out survives the ambient `1` because the
       // consent read resolves against the injected runtime env (#12770).
+      // （同意の読み取りは注入されたランタイム env に対して解決されるので、このワークスペース自身の
+      // オプトアウトは ambient の `1` に負けない（#12770）。）
       expect(readConsent(optedOutDir, {})).toBe(false);
       // The runtime's own env still outranks its settings, exactly as it does
       // for a session Config, so an operator opt-out reaches this path too.
+      // （セッションの Config と同じく、ランタイム自身の env は設定より優先される。したがって
+      // オペレーターによるオプトアウトはこの経路にも届く。）
       expect(
         readConsent(optedInDir, { QWEN_USAGE_STATISTICS_ENABLED: '0' }),
       ).toBe(false);
@@ -497,6 +601,9 @@ describe('createExtensionsController', () => {
       // With no injected env (a non-primary workspace controller) the ambient
       // term still applies: dropping it would re-open telemetry an operator
       // switched off daemon-wide.
+      // （env が注入されない場合（プライマリ以外のワークスペース用コントローラー）は、ambient の項が
+      // 引き続き適用される。これを外すと、オペレーターが daemon 全体で無効にしたテレメトリが再び
+      // 有効になってしまう。）
       process.env['QWEN_USAGE_STATISTICS_ENABLED'] = '0';
       expect(readConsent(optedInDir)).toBe(false);
     } finally {
@@ -508,6 +615,8 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】設定に proxy が無い場合、テレメトリ用プロキシは所有ランタイムの env の HTTPS_PROXY から
+  // 解決され、daemon の ambient な HTTPS_PROXY は使われないこと。
   it('resolves the telemetry proxy from the owning runtime env when settings declare none', async () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), 'qwen-ext-proxy-env-'));
     const emptyHome = await mkdtemp(join(tmpdir(), 'qwen-ext-home-'));
@@ -534,10 +643,13 @@ describe('createExtensionsController', () => {
 
       // The runtime's own resolved proxy reaches the upload, so lifecycle
       // events honour the same egress control the session telemetry does.
+      // （ランタイム自身が解決したプロキシが送信処理に届くので、拡張のライフサイクルイベントも
+      // セッションのテレメトリと同じ外向き通信（egress）の制御に従う。）
       expect(readProxy({ HTTPS_PROXY: 'http://runtime:3128' })).toBe(
         'http://runtime:3128',
       );
       // The ambient value is still never attributed to this workspace.
+      // （ambient の値は依然としてこのワークスペースのものとは見なされない。）
       expect(readProxy({})).toBeUndefined();
       expect(readProxy()).toBeUndefined();
     } finally {
@@ -548,6 +660,9 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】注入されたランタイム env はコントローラーの boundWorkspace（バインド先）にだけ適用され、
+  // 同じコントローラーが別ディレクトリ用に作るマネージャーには適用されないこと。さらに env が
+  // 読み取り時に例外を投げる（ランタイムが閉じた）場合でもルートが失敗せず、設定から解決されること。
   it('attributes the injected runtime env only to its own workspace and never throws out of a route', async () => {
     const boundDir = await mkdtemp(join(tmpdir(), 'qwen-ext-env-bound-'));
     const otherDir = await mkdtemp(join(tmpdir(), 'qwen-ext-env-other-'));
@@ -582,6 +697,8 @@ describe('createExtensionsController', () => {
 
       // The bound workspace reads the injected runtime env: its `1` outranks
       // that workspace's own opt-out, and its proxy reaches the upload.
+      // （バインド先ワークスペースは注入されたランタイム env を読む: その `1` はワークスペース自身の
+      // オプトアウトより優先され、そのプロキシが送信処理に届く。）
       const bound = readTelemetry(primaryEnv, boundDir);
       expect(bound.usageStatisticsEnabled).toBe(true);
       expect(bound.proxy).toBe('http://primary-runtime:3128');
@@ -589,6 +706,8 @@ describe('createExtensionsController', () => {
       // A manager for ANOTHER hosted workspace, built by that same controller,
       // inherits neither term: both resolve from that directory's own settings,
       // which opt out and declare no proxy.
+      // （同じコントローラーが作った「別の」ホスト中ワークスペース用のマネージャーは、どちらの値も
+      // 引き継がない: 両方ともそのディレクトリ自身の設定（オプトアウト・プロキシ無し）から解決される。）
       const other = readTelemetry(primaryEnv, otherDir);
       expect(other.usageStatisticsEnabled).toBe(false);
       expect(other.proxy).toBeUndefined();
@@ -597,6 +716,12 @@ describe('createExtensionsController', () => {
       // move out of `active`, after which every read throws. A property read
       // must not be able to fail a route, so the bound workspace still
       // resolves — from its own settings.
+      // （`deps.env` は、信頼状態の調停処理（trust reconciler）が `active` から外しうるランタイムへの
+      // ライブな委譲オブジェクトで、外れた後はあらゆる読み取りが例外を投げる。プロパティ読み取りで
+      // ルートが失敗してはならないので、バインド先ワークスペースも自身の設定から解決される。）
+      // 【補足】Proxy（JS の組み込みメタプログラミング機能。Java の動的プロキシに近い）で、
+      // get / ownKeys / getOwnPropertyDescriptor のどれを触っても WorkspaceGenerationClosedError を
+      // 投げる env を作り、閉じたランタイムを模擬している。
       const closed = (): never => {
         throw Object.assign(new Error('Workspace runtime is not active.'), {
           name: 'WorkspaceGenerationClosedError',
@@ -620,6 +745,9 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】帰属可能なランタイム env が無い場合（別ワークスペース用、または env が例外を投げる場合）、
+  // ambient のオプトイン（`1`）でワークスペース自身のオプトアウトを上書きしないこと。一方 ambient の
+  // オプトアウト（`0`）は daemon 全体へのオペレーター判断として尊重される（制限は一方向のみ）。
   it('refuses an ambient opt-in this workspace did not choose, without injected env', async () => {
     const boundDir = await mkdtemp(join(tmpdir(), 'qwen-ext-ambient-bound-'));
     const otherDir = await mkdtemp(join(tmpdir(), 'qwen-ext-ambient-other-'));
@@ -638,6 +766,11 @@ describe('createExtensionsController', () => {
     // `process.env`, so a manager with no attributable runtime env must not be
     // handed that default — otherwise this workspace's own opt-out loses to a
     // value that is not its own.
+    // （あえて `pinAmbientEnvCleared()` を使わない: ホストされている他のリポジトリがプロセス全体に公開した
+    // ambient のオプトインこそ、ここで固定したい漏えいだから。`resolveUsageStatisticsEnabled` の
+    // `env` 引数は既定で `process.env` になるので、帰属可能なランタイム env を持たないマネージャーに
+    // その既定値を渡してはならない — さもないと、このワークスペース自身のオプトアウトが、自分のもの
+    // ではない値に負けてしまう。）
     vi.stubEnv('QWEN_USAGE_STATISTICS_ENABLED', '1');
     const readConsent = (manager: unknown): boolean | undefined =>
       (manager as { usageStatisticsEnabled?: boolean }).usageStatisticsEnabled;
@@ -645,6 +778,8 @@ describe('createExtensionsController', () => {
       // A manager for ANOTHER hosted workspace, built by a controller that
       // does have the primary's env: nothing is attributable to `otherDir`, so
       // its own settings must decide.
+      // （プライマリの env を持つコントローラーが作った、「別の」ホスト中ワークスペース用マネージャー:
+      // `otherDir` に帰属できるものは何も無いので、そのワークスペース自身の設定で決まるべき。）
       expect(
         readConsent(
           createExtensionsController({
@@ -658,6 +793,8 @@ describe('createExtensionsController', () => {
 
       // The bound workspace whose runtime env delegate throws (the runtime
       // left `active`): same absence of an attributable env, same answer.
+      // （ランタイム env の委譲が例外を投げる（ランタイムが `active` を離れた）バインド先ワークスペース:
+      // 帰属可能な env が無いのは同じなので、答えも同じ。）
       const closed = (): never => {
         throw Object.assign(new Error('Workspace runtime is not active.'), {
           name: 'WorkspaceGenerationClosedError',
@@ -682,6 +819,8 @@ describe('createExtensionsController', () => {
 
       // The narrowing is one-directional: an ambient OPT-OUT still closes the
       // gate, because that one is an operator decision about this daemon.
+      // （この絞り込みは一方向のみ: ambient のオプトアウトは、この daemon に関するオペレーターの判断なので、
+      // 依然としてゲートを閉じる。）
       vi.stubEnv('QWEN_USAGE_STATISTICS_ENABLED', '0');
       await writeFile(
         join(otherDir, '.qwen', 'settings.json'),
@@ -711,6 +850,17 @@ describe('createExtensionsController', () => {
     // primary controller, `runtimeEnv` is undefined for every manager it
     // builds, and consent silently falls back to ambient env — the #12770
     // leak shape — while the whole suite stays green.
+    //
+    // 日本語
+    // `routes/workspace-extensions.ts` での受け渡し（1 ホップ）を固定する: `controllerDeps` に
+    // `env: deps.env` が無いと、プライマリのコントローラーで `deps.env` が undefined になり、
+    // それが作るすべてのマネージャーで `runtimeEnv` が undefined になって、同意判定が黙って
+    // ambient の env にフォールバックする — #12770 の漏えいと同じ形 — にもかかわらず、スイート全体は
+    // 緑のままになってしまう。
+    // 【補足】vi.doMock() は巻き上げされない動的モック。ここでコントローラーモジュールを包み、
+    // createExtensionsController に渡された deps を記録してから本物を呼ぶ。その後 dynamic import で
+    // workspace-extensions.js を読み込むと、包んだ版が使われる。app はルート登録メソッドが何もしない
+    // 最小のスタブ。
     const runtimeEnv = Object.freeze({ QWEN_USAGE_STATISTICS_ENABLED: '1' });
     const controllerDepsSeen: unknown[] = [];
     vi.doMock(
@@ -764,6 +914,10 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】手動の全セッション再読み込み（refreshExtensionsForAllSessions）が 30 秒で終わらない場合、
+  // タイムアウトエラーで失敗し、直列化用のレーンを解放して次の呼び出しが実行できること。
+  // 1 回目は永遠に解決しない Promise、2 回目は即時解決を返すモック。偽タイマー（vi.useFakeTimers）で
+  // 時間を進め、Promise.race で「まだ未決（pending）でないこと」を確認している。
   it('releases the commit lane when a manual refresh times out', async () => {
     vi.useFakeTimers();
     let refreshCalls = 0;
@@ -810,6 +964,10 @@ describe('createExtensionsController', () => {
     await vi.advanceTimersByTimeAsync(0);
   });
 
+  // 【補足】commit レーン（同時実行数 1 の FIFO キュー）は、commit タスク全体の完了ではなく
+  // onCommitted() が呼ばれた時点（永続的な確定の境界）で解放されること。1 つ目の操作が確定後の
+  // 後処理（postCommit）で止まっている間に、2 つ目の操作の commit が開始できる（secondStarted）
+  // ことで検証する。`let x!: T` は「後で必ず代入される」と TS に伝える明確代入アサーション。
   it('releases the commit lane at the durable commit boundary', async () => {
     let finishPostCommit!: () => void;
     const postCommit = new Promise<void>((resolve) => {
@@ -883,6 +1041,9 @@ describe('createExtensionsController', () => {
     await Promise.all([firstOperationFinished, secondOperationFinished]);
   });
 
+  // 【補足】操作受付時に captureGenerationAssertion() で捕捉したランタイム世代が、commit 前に
+  // 閉じられた（ワークスペースのランタイムが入れ替わった等）場合、commit を実行せず operation を
+  // 'failed' にすること。古い世代に対して変更を確定させないための安全策。
   it('does not commit after the captured runtime generation closes', async () => {
     let generationOpen = true;
     const controller = createExtensionsController({
@@ -927,6 +1088,8 @@ describe('createExtensionsController', () => {
     expect(commit).not.toHaveBeenCalled();
   });
 
+  // 【補足】状態キャッシュの有効期限（2 秒）は読み込み「完了時」から数えること。読み込みに 3 秒
+  // かかっても、直後の 2 回目の呼び出しはキャッシュヒットし refreshCache は 1 回だけ。
   it('starts the status cache lifetime after a slow refresh completes', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
@@ -950,6 +1113,9 @@ describe('createExtensionsController', () => {
     expect(refreshCache).toHaveBeenCalledOnce();
   });
 
+  // 【補足】キャッシュが空（cold）または期限切れの状態で 5 件同時に要求しても、読み込み
+  // （refreshCache）は 1 回にまとめられ（coalesce）、全員が同一オブジェクトを受け取ること。
+  // 完了後はキャッシュヒットし、2,001ms 進めて期限切れにした 2 周目でも同じ挙動になることを確認する。
   it('coalesces cold and expired status loads while preserving cache hits', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
@@ -985,6 +1151,8 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】進行中の読み込みが失敗した場合、合流していた全リクエストが同じエラーで reject され、
+  // 失敗結果はキャッシュされず次のリクエストで再試行（2 回目の refreshCache）されること。
   it('shares a failed load and retries on the next request', async () => {
     let reject!: (error: Error) => void;
     const refresh = vi
@@ -1021,6 +1189,10 @@ describe('createExtensionsController', () => {
     expect(refresh).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】進行中の読み込みは、ロケール・信頼状態が変わった場合や別のコントローラー（別ワークスペース）
+  // からの要求とは共有されないこと（条件の違う結果を返さないため）。新しい読み込みの結果がキャッシュに
+  // 残り、古い読み込みが後から完了しても上書きしないことも確認する。
+  // it.each は引数ごとに同じテストを繰り返すパラメータ化テスト（JUnit の @ParameterizedTest 相当）。
   it.each(['locale', 'trust', 'controller'] as const)(
     'does not share pending status loads across %s changes',
     async (change) => {
@@ -1067,6 +1239,7 @@ describe('createExtensionsController', () => {
     },
   );
 
+  // 【補足】完了済みのキャッシュも、信頼状態が変われば使われず再読み込みされること。
   it('invalidates a completed status cache when trust changes', async () => {
     let trusted = true;
     const refresh = vi
@@ -1087,6 +1260,10 @@ describe('createExtensionsController', () => {
     expect(refresh).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】手動再読み込み（refreshExtensionsForAllSessions）で無効化された古い読み込みが、
+  // 後から完了・失敗しても、置き換え後の新しい読み込み（進行中または完了済み）を上書きしたり
+  // 消したりしないこと。完了順（古い方が先 / 新しい方が先 / 古い方が失敗）の 3 通りで検証する。
+  // 実装側の `extensionsStatusInFlight === load` という同一性チェックがこれを保証している。
   it.each(['old-first', 'new-first', 'old-fails'] as const)(
     'does not let an invalidated status load overwrite or clear its replacement (%s)',
     async (order) => {
@@ -1137,6 +1314,10 @@ describe('createExtensionsController', () => {
     },
   );
 
+  // 【補足】変更操作が commit（onCommitted）まで到達したら、確定後に失敗した場合も含めて、
+  // 進行中の状態読み込みを無効化すること。古い読み込みは確定前の拡張一覧を見ている可能性があるため。
+  // 確定後失敗時は operation が 'succeeded_with_warnings' になることも確認している。
+  // stderr への警告出力はテストログを汚さないよう抑止している。
   it.each([false, true])(
     'invalidates pending status after a committed mutation (post-commit failure: %s)',
     async (failAfterCommit) => {
@@ -1205,6 +1386,8 @@ describe('createExtensionsController', () => {
     },
   );
 
+  // 【補足】拡張マニフェスト（qwen-extension.json）の多言語 displayName を解決する際、設定の言語
+  // `zh_TW` を正規化して `zh-TW` キーの値（繁體名稱）を選ぶこと。
   it('normalizes the current language when resolving extension metadata', async () => {
     vi.mocked(resolveLanguageSetting).mockImplementation((language) =>
       language === 'zh_TW' ? 'zh_TW' : 'en',
@@ -1243,6 +1426,8 @@ describe('createExtensionsController', () => {
     }
   });
 
+  // 【補足】キャッシュキーにロケールが含まれるため、言語が変わると再読み込みされること
+  // （同じ言語の 2 回目はキャッシュヒットなので、refreshCache は合計 2 回）。
   it('invalidates the status cache when the current language changes', async () => {
     const refreshCache = vi
       .spyOn(ExtensionManager.prototype, 'refreshCache')
@@ -1264,6 +1449,9 @@ describe('createExtensionsController', () => {
     expect(refreshCache).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】受け付けた（202 応答済みの）操作は、実行前のマネージャーのキャッシュ更新中も
+  // status 'running' / phase 'preparing' として報告され、完了後 'succeeded' になること。
+  // operationId は res.json() に渡された応答ボディ（モックの呼び出し記録）から取り出す。
   it('reports an accepted operation as running while its cache refreshes', async () => {
     let finishRefresh!: () => void;
     const refreshPending = new Promise<void>((resolve) => {
@@ -1306,6 +1494,9 @@ describe('createExtensionsController', () => {
     );
   });
 
+  // 【補足】1 つの操作が context.prepare() を並列に 2 つ実行し、そのうち 1 つでも実行中なら phase は
+  // 'preparing' のままであること。preparationQueue（同時実行数 2）の一方を blocker で塞ぎ、
+  // 1 つ目の準備だけが動いている状態を作る。最終的に 'succeeded' かつ phase が消えることも確認する。
   it('reports an operation as preparing while any parallel preparation is active', async () => {
     let releaseBlocker!: () => void;
     const blocker = new Promise<void>((resolve) => {
@@ -1371,6 +1562,8 @@ describe('createExtensionsController', () => {
     );
   });
 
+  // 【補足】終了状態（succeeded / succeeded_with_warnings / failed）のいずれでも phase が
+  // undefined にクリアされること。run() は 1 件の操作を投入し終了状態になるまで待つヘルパー。
   it('clears phase from every terminal operation state', async () => {
     vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const controller = createExtensionsController({
@@ -1442,6 +1635,9 @@ describe('createExtensionsController', () => {
     ).resolves.toMatchObject({ status: 'failed', phase: undefined });
   });
 
+  // 【補足】準備（prepare）が期限（deadlineMs: 100）を超えたら、中断シグナル（AbortSignal）で準備を
+  // 中断し、commit せずに 'extension_prepare_timeout' で失敗させ、準備キューの枠を解放すること。
+  // 枠の解放は、後から投入した probe タスクが期限後に実行されることで確認する。
   it('aborts timed-out preparation without committing and releases its slot', async () => {
     vi.useFakeTimers();
     vi.spyOn(process.stderr, 'write').mockReturnValue(true);
@@ -1509,6 +1705,8 @@ describe('createExtensionsController', () => {
     await held;
   });
 
+  // 【補足】中断シグナルを無視する準備処理が期限の「後」に正常完了しても、その結果を commit せず
+  // タイムアウト失敗として扱うこと（期限切れの準備結果を確定させない）。
   it('does not commit preparation that settles after its deadline', async () => {
     vi.useFakeTimers();
     vi.spyOn(process.stderr, 'write').mockReturnValue(true);
@@ -1561,6 +1759,9 @@ describe('createExtensionsController', () => {
     expect(commit).not.toHaveBeenCalled();
   });
 
+  // 【補足】受付応答（res.json）の送信が例外（ソケット切断など）を投げても、runQueuedExtensionMutation は
+  // 例外を外に漏らさず、operation を登録せず、同時実行枠を解放すること。上限
+  // （MAX_UNFINISHED_EXTENSION_OPERATIONS = 10）まで再び枠を取得できることで、枠のリークが無いと確認する。
   it('releases the operation slot when the acceptance response throws', () => {
     let operationId: string | undefined;
     const throwingResponse = {

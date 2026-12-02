@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 成果物パネル等がワークスペースのファイルを読み書きするための
+// 「対象ワークスペース（target）」と、その操作群（actions）を解決する。daemon は複数ワークスペースを
+// 扱えるため、指定 cwd が「信頼済みで一意に特定できるワークスペースか」を capabilities から検証し、
+// 主（primary）ワークスペースなら既存の主ワークスペース用 actions を、そうでなければ
+// workspaceByCwd() で得たワークスペース限定クライアントを使い分ける。
+// 主な利用元: useArtifactWorkspaceTarget.ts（React コンテキストから呼ぶ薄いラッパー）、
+// TurnOutputs.tsx・messages/ToolFilePreviewButton.tsx（useArtifactWorkspaceTargetFromRuntime を直接使用）、
+// ArtifactPanel.tsx・readContextInstructionFile.ts（resolveArtifactWorkspaceOwner を使用）。
+// 【補足】セキュリティ上の要点: 各操作は実行前後に「所有者（authority）がまだ有効か」を確認し、
+// ワークスペース切替後に古い参照から誤ったワークスペースを操作しないようにしている。
+
 import type {
   DaemonCapabilities,
   DaemonWorkspaceCapability,
@@ -18,6 +29,10 @@ import type {
 import { useEffect, useMemo, useRef } from 'react';
 import type { FileUploadClient } from '../../hooks/useFileUpload';
 
+// 【補足】成果物機能が使うワークスペース操作の型。Pick で daemon の操作群から必要なものだけを選び、
+// 削除・アップロード・作成系は Partial（任意）にしている。daemon の機能（features）や
+// ワークスペースの種類によっては提供されないため、利用側は存在確認してからボタンを出す。
+// `&` は交差型（intersection type）で、複数の型のメンバーをすべて持つ型を表す。
 export type ArtifactWorkspaceActions = Pick<
   DaemonWorkspaceActions,
   | 'readWorkspaceFile'
@@ -35,16 +50,21 @@ export type ArtifactWorkspaceActions = Pick<
     deleteDirectory?(path: string): Promise<void>;
   };
 
+// 【補足】解決されたワークスペースの所有者情報。id は複数ワークスペース対応 daemon のみが持ち、
+// primary は daemon 起動時の主ワークスペースかどうか。
 export interface ArtifactWorkspaceOwner {
   cwd: string;
   id?: string;
   primary: boolean;
 }
 
+// 【補足】「この所有者に対して操作してよい」という権限トークン。オブジェクトの参照同一性で
+// 有効性を判定するため、わざわざ owner を包んだ別オブジェクトにしている。
 interface ArtifactWorkspaceAuthority {
   owner: ArtifactWorkspaceOwner;
 }
 
+// 【補足】フックの戻り値。cwd・workspaceId・主ワークスペースか・操作群をまとめたもの。
 export interface ArtifactWorkspaceTarget {
   workspaceCwd: string;
   workspaceId?: string;
@@ -52,6 +72,13 @@ export interface ArtifactWorkspaceTarget {
   actions: ArtifactWorkspaceActions;
 }
 
+// 【補足】capabilities（daemon が公開する機能・ワークスペース一覧）から、cwd に対応する所有者を解決する。
+// 複数ワークスペース対応（workspaces が広告されている）場合は、次をすべて満たすときだけ採用する:
+// 1. cwd が一致するエントリがちょうど 1 件で、id を持ち、信頼済み（trusted === true）である。
+// 2. その id を持つエントリも 1 件だけ（id の重複が無い）。
+// 3. primary フラグが「daemon の主 cwd と一致するか」と矛盾しない。
+// 曖昧・未信頼の場合は undefined を返し、主ワークスペースへ黙ってフォールバックしない（誤操作防止）。
+// workspaces 非対応の旧 daemon では、主 cwd と一致する場合だけ主ワークスペースとして扱う。
 export function resolveArtifactWorkspaceOwner(
   capabilities: DaemonCapabilities | undefined,
   workspaceCwd: string | undefined,
@@ -89,6 +116,8 @@ function workspaceOwner(
   };
 }
 
+// 【補足】cwd・id・primary がすべて一致するか。型ガード（`current is ...`）なので、
+// true のとき current が undefined でないと TS が理解する。
 function isSameWorkspaceOwner(
   current: ArtifactWorkspaceOwner | undefined,
   expected: ArtifactWorkspaceOwner,
@@ -100,6 +129,9 @@ function isSameWorkspaceOwner(
   );
 }
 
+// 【補足】ワークスペースのランタイム情報（capabilities・client）と主ワークスペースの操作群から、
+// 指定 cwd 用の ArtifactWorkspaceTarget を作る React フック。解決できなければ undefined。
+// React コンテキストに依存しないため、コンテキストが任意（optional）の場所（TurnOutputs.tsx など）でも使える。
 export function useArtifactWorkspaceTargetFromRuntime(
   workspace:
     | Pick<DaemonWorkspaceContextValue, 'capabilities' | 'client'>
@@ -113,6 +145,12 @@ export function useArtifactWorkspaceTargetFromRuntime(
     () => resolveArtifactWorkspaceOwner(capabilities, workspaceCwd),
     [capabilities, workspaceCwd],
   );
+  // 【補足】書き込み系の操作（削除・作成）を許可するかの判定。条件:
+  // - トランスクリプト閲覧専用ビルド（MODE === 'transcript'）ではない。
+  // - id 付きワークスペースで、daemon がワークスペース限定 REST（workspace_qualified_rest_core）に対応。
+  // - SSH 経由のリモートワークスペースではない。
+  // さらに操作ごとに対応する feature（workspace_file_delete 等）が必要。
+  // 各 ...Ref は「最新の許可状態」を保持し、実行中の非同期操作が完了時点で許可が外れていないか再確認するために使う。
   const localOwner =
     import.meta.env.MODE !== 'transcript' &&
     Boolean(
@@ -153,6 +191,9 @@ export function useArtifactWorkspaceTargetFromRuntime(
     );
   const uploadAllowedRef = useRef(canUpload);
   uploadAllowedRef.current = canUpload;
+  // 【補足】権限トークンの管理。所有者が変わったときだけ新しいトークンを作り（参照が変わる）、
+  // 所有者・クライアント・主 actions のいずれかが無くなったら即座に無効化する。
+  // レンダー中に ref を書き換えているのは、次の操作から即座に新しい所有者を反映するため。
   const authorityRef = useRef<ArtifactWorkspaceAuthority | undefined>(
     undefined,
   );
@@ -162,6 +203,8 @@ export function useArtifactWorkspaceTargetFromRuntime(
     authorityRef.current = { owner };
   }
   const authority = authorityRef.current;
+  // 【補足】アンマウント時にトークンを失効させるエフェクト。lifetime は毎回新しく作る空オブジェクトで、
+  // 「どのセットアップに属するクリーンアップか」を参照比較で識別する印として使う。
   const authorityLifetimeRef = useRef<object | undefined>(undefined);
   useEffect(() => {
     if (!authority) {
@@ -174,6 +217,11 @@ export function useArtifactWorkspaceTargetFromRuntime(
       // StrictMode immediately replays setup after cleanup. Defer revocation so
       // that replay can replace the lifetime token; a real unmount still
       // revokes the authority as soon as that replay window closes.
+      // 日本語
+      // StrictMode はクリーンアップの直後にセットアップを即座に再実行する。失効を遅らせることで、
+      // その再実行が lifetime トークンを置き換えられるようにする。本当のアンマウントでは、
+      // その再実行の猶予期間が終わり次第すぐに権限を失効させる。
+      // 【補足】queueMicrotask は現在の同期処理の直後（マイクロタスクキュー）にコールバックを実行する。
       queueMicrotask(() => {
         if (
           authorityLifetimeRef.current === lifetime &&
@@ -185,6 +233,13 @@ export function useArtifactWorkspaceTargetFromRuntime(
     };
   }, [authority]);
 
+  // 【補足】操作群の生成。共通パターンは「実行前に requireOwner() → 非同期処理 → 実行後に再度 requireOwner()」。
+  // 処理中にワークスペースが切り替わる・アンマウントされる・権限が外れると、結果を返さずに例外にする
+  // （古いワークスペースの結果を新しい画面に反映させないため）。
+  // - 読み取り系（listDirectory / readWorkspaceFile / readFileBytes / stat）: 主ワークスペースなら主 actions、
+  //   それ以外は workspaceByCwd() のワークスペース限定クライアントを使う（listDirectory は id の有無で分岐）。
+  // - スケジュールタスク系: 常に主 actions を使うが、workspaceId が所有者と一致することを確認する。
+  // - 書き込み系（削除・作成・アップロード）: 許可されているときだけプロパティ自体を含める。
   const actions = useMemo<ArtifactWorkspaceActions | undefined>(() => {
     if (!authority || !workspaceClient || !primaryActions) return undefined;
     const expectedAuthority = authority;
@@ -356,6 +411,7 @@ export function useArtifactWorkspaceTargetFromRuntime(
     canUpload,
   ]);
 
+  // 【補足】権限が有効なときだけターゲットを返す。workspaceId は id があるときだけ含める。
   if (!authority || !actions) return undefined;
   return {
     workspaceCwd: authority.owner.cwd,

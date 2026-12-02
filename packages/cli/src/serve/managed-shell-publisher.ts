@@ -10,7 +10,8 @@
 // - RemoteShellCapture: 1 回のシェル実行分の出力を publisher へ順序どおり書き込むシンク。
 // - ManagedShellPublisherRegistry: セッションごとの publisher 登録/解除ルートと、
 //   Phase 3b のワーカー所有バックグラウンド実行（観測 pull ルート）を管理する。
-// 主な利用元: packages/cli/src/serve/managed-runtime-attestation-worker.ts（レジストリ生成）、
+// 主な利用元: packages/cli/src/serve/managed-runtime-attestation-worker.ts と
+// managed-runtime-ssh-worker.ts（レジストリ生成）、
 // managed-runtime-worker-routes.ts、hosted-shell-publisher.ts（publisher 側の実装）、
 // hosted-workspace-tool-turn.ts（boundedShellPreview）。
 import type { Application, Request, Response } from 'express';
@@ -258,7 +259,8 @@ export function boundedShellPreview(parts: readonly unknown[]): unknown[] {
 // 主な状態:
 // - offsets: ストリームごとに publisher へ送信済みのバイト位置（冪等な追記のため offset を送る）
 // - failed: 一度でも RPC が失敗したら以後の書き込みを止め、finalize で failed として報告
-// - lostCaptureResult/finalizedResult: publisher 消失時に代替結果を返したかの記録
+// - finalizedResult: finalize() で確定したエンベロープ
+// - lostCaptureResult: publisher 消失時に自前で組み立てた（または喪失を記録した）代替結果
 class RemoteShellCapture implements ManagedShellCaptureSink {
   private started = false;
   private startedPid?: number;
@@ -283,7 +285,7 @@ class RemoteShellCapture implements ManagedShellCaptureSink {
     private readonly descriptor: ShellPublisherDescriptor,
   ) {}
   // 【補足】プロセス起動を記録する。pid は安全な整数かつ 1 より大きい場合のみ保持
-  // （0/1 はプロセスグループ判定に使えないため）。
+  // 【推測】0/1 はプロセスグループ判定（processGroupLiveness）に使えないため。
   setStarted(pid: number): void {
     this.started = true;
     this.startedPid = Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
@@ -492,7 +494,8 @@ class RemoteShellCapture implements ManagedShellCaptureSink {
 
 // 【補足】セッションごとの Shell publisher を管理するレジストリ。ManagedShellCapturePublisher
 // （managed-runtime-tool-executor.ts）の実装として、ツール実行側から prepare()/accept() が呼ばれる。
-// managed-runtime-attestation-worker.ts で生成され、register() で Express アプリに内部ルートを追加する。
+// managed-runtime-attestation-worker.ts / managed-runtime-ssh-worker.ts で生成され、
+// register() で Express アプリに内部ルートを追加する。
 // - sessions: sessionId → 登録中の publisher 記述子
 // - sessionGenerations: sessionId → 書き手世代（writerGeneration）の最高水位。古い世代の
 //   登録/解除をフェンス（拒否）するために、detach 後も保持し続ける
@@ -859,7 +862,7 @@ export class ManagedShellPublisherRegistry
   }
 
   // 【補足】シェル実行の開始前に capture を準備し、期待される結果 ID（identity）とシンクを返す。
-  // - バックグラウンド実行かつ観測モードなら prepareWorkerOwned()（ワーカー所有）へ。
+  // - バックグラウンド実行かつ観測モード（workspaceId 指定あり）なら prepareWorkerOwned()（ワーカー所有）へ。
   // - それ以外は publisher に prepare RPC を送り、返された identity が要求と完全一致するか検証する
   //   （publisher による ID のすり替え防止）。同じ executionCallId の再 prepare では既存シンクを再利用する。
   async prepare(request: LocalShellCaptureRequest): Promise<{
@@ -910,7 +913,8 @@ export class ManagedShellPublisherRegistry
    * まったく同じ方法でローカル計算するので、prepare の往復なしでも適用側の決定的な captureId 検査と一致する。
    * 【補足】captureId = sha256(JSON[sessionKey, executionCallId, bindingGeneration]) の先頭 32 桁（16 進）。
    * monitoring フラグで 'monitor_run'（Monitor ツール）か 'child_run' かを分け、
-   * BackgroundDeliveryRun（managed-background-delivery.ts）を生成する。publisher 登録済みなら即 attach する。 */
+   * BackgroundDeliveryRun（managed-background-delivery.ts）を生成する。フェンス付き登録（世代 > 0）の
+   * publisher が既にあれば即 attach する。 */
   private prepareWorkerOwned(request: LocalShellCaptureRequest): {
     identity: ToolResultExpectedIdentity;
     sink: ManagedShellCaptureSink;

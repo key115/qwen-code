@@ -4,12 +4,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/review` がレビュー対象コードを実行する際の「ハードウェア隔離バックエンド」
+// （Linux の Firecracker microVM、macOS Apple Silicon の vfkit、クラウドの provider-vm）を選ぶ。
+// 1) probeHostReviewBackends() でホストの能力（/dev/kvm、firecracker/jailer/vfkit コマンド、カーネル/rootfs 等）を調べ、
+// 2) buildReviewBackendPlan() でバックエンドごとの前提条件の不足（missing）を列挙し、
+// 3) selectReviewSandboxBackend() で実行クラス（sandbox-trust.ts の分類）に応じて
+//    container / hardware-bridge / hardware-planned / refused のいずれかを返す。
+// 原則は fail-closed: hardware-isolated が必要な実行を、コンテナやホストへ黙って格下げしない。
+// 主な利用元: lib/sandboxed-exec.ts の sandboxVerdict()。前提条件は scripts/verify-pr-vm-runner.mjs の契約に合わせている。
+// 【補足】設定はすべて運用者の環境変数（QWEN_REVIEW_*）から読み、リポジトリの .env 由来の値は無視する
+// （レビュー対象のリポジトリが自分の隔離方法を選べないようにするため）。
+
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { isFileSourcedEnvKey } from '../../../config/environment.js';
 import { validateBridgeSocketEndpoint } from './guest-exec-bridge.js';
 import type { ReviewExecutionClass } from './sandbox-trust.js';
 
+// 【補足】以下は文字列リテラルのユニオン型。Java の enum に近いが、実行時は単なる文字列として扱われる。
+// RequestedSandboxBackend は運用者が QWEN_REVIEW_SANDBOX_BACKEND で要求できる値。
 export type ContainerRuntime = 'docker' | 'podman';
 
 export type HardwareSandboxBackend = 'firecracker' | 'vfkit' | 'provider-vm';
@@ -29,6 +42,8 @@ const VALID_REQUESTED_BACKENDS: ReadonlySet<string> = new Set([
   'provider-vm',
 ]);
 
+// 【補足】ホストを調べた結果。has* はコマンドやデバイスが使えるか、*Kernel/*Rootfs は読み取り可能な
+// VM カーネル・ルートファイルシステムのパス、providerVm* はクラウド VM の設定。
 export interface ReviewBackendProbe {
   platform: NodeJS.Platform;
   arch: string;
@@ -44,12 +59,14 @@ export interface ReviewBackendProbe {
   providerVmDriver?: ProviderVmDriver;
   providerVmTemplate?: string;
   providerVmEndpoint?: string;
-  /** Operator-supplied local UDS endpoint speaking `guest-exec-v1` (never from repo `.env`). */
+  /** Operator-supplied local UDS endpoint speaking `guest-exec-v1` (never from repo `.env`). （運用者が指定する、`guest-exec-v1` プロトコルを話すローカルの Unix ドメインソケット（UDS）のエンドポイント。リポジトリの `.env` からは決して取らない。） */
   bridgeSocketPath?: string;
-  /** Optional VMM worker PID file used for identity-checked teardown on timeout/fault. */
+  /** Optional VMM worker PID file used for identity-checked teardown on timeout/fault. （任意。タイムアウトや障害時に、プロセスの同一性を確認したうえで VMM ワーカーを終了させるための PID ファイル。） */
   workerPidFile?: string;
 }
 
+// 【補足】1 つのバックエンドについての準備状況。ready は前提条件がすべて満たされたか、missing は不足項目、
+// summary は人（とレポート）向けの説明文。
 export interface ReviewBackendPlan {
   backend: HardwareSandboxBackend;
   ready: boolean;
@@ -58,6 +75,11 @@ export interface ReviewBackendPlan {
   summary: string;
 }
 
+// 【補足】バックエンド選択の結果（kind で判別するユニオン型）:
+// - container: 共有カーネルのコンテナで実行（trusted-shared-kernel のときのみ）
+// - hardware-bridge: microVM の準備ができ、ゲスト実行ブリッジのソケットもある → 実際に VM 内で実行できる
+// - hardware-planned: 前提条件は揃ったがブリッジが未接続 → 実行はできない（呼び出し側では拒否扱い）
+// - refused: 実行を拒否（reason と、検査したプラン checked を含む）
 export type ReviewBackendSelection =
   | {
       kind: 'container';
@@ -88,6 +110,8 @@ export type ReviewBackendSelection =
       checked: ReviewBackendPlan[];
     };
 
+// 【補足】運用者の環境変数の値を返す。リポジトリの .env など「ファイル由来」の値（fileSourced が true）は無視し、
+// 空白のみの値は未設定として undefined を返す。
 function operatorEnvValue(
   key: string,
   env: NodeJS.ProcessEnv,
@@ -101,6 +125,10 @@ function operatorEnvValue(
 /**
  * Operator backend preference from `QWEN_REVIEW_SANDBOX_BACKEND`.
  * Ignores repository `.env` values.
+ *
+ * 日本語
+ * `QWEN_REVIEW_SANDBOX_BACKEND` から読む、運用者が希望するバックエンド。
+ * リポジトリの `.env` の値は無視する。未設定や不正な値なら 'auto'。
  */
 export function requestedSandboxBackend(
   env: NodeJS.ProcessEnv = process.env,
@@ -117,6 +145,7 @@ export function requestedSandboxBackend(
   return 'auto';
 }
 
+// 【補足】PATH の各ディレクトリを調べ、実行可能な通常ファイルとして cmd が存在するかを確かめる（`which` 相当）。
 function commandExists(
   cmd: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -132,11 +161,13 @@ function commandExists(
       }
     } catch {
       // Not present or not executable in this PATH entry.
+      // この PATH エントリには存在しないか、実行可能ではない。
     }
   }
   return false;
 }
 
+// 【補足】p が読み取り可能な通常ファイルならそのパスを、そうでなければ undefined を返す。
 function readableFilePath(p: string | undefined): string | undefined {
   if (!p) return undefined;
   try {
@@ -148,6 +179,8 @@ function readableFilePath(p: string | undefined): string | undefined {
   }
 }
 
+// 【補足】fcsandbox で使用を禁止するテンプレート名。既定・汎用テンプレートはネットワーク隔離（VPC 隔離）が
+// 保証されないため、専用に用意した非既定のテンプレートを要求する（【推測】missing の文言から判断）。
 const DISALLOWED_FCSANDBOX_TEMPLATES = new Set([
   'default',
   'base',
@@ -165,6 +198,8 @@ function isValidHttpsEndpoint(raw: string | undefined): boolean {
   }
 }
 
+// 【補足】ホストの能力と運用者の環境変数を調べて ReviewBackendProbe を作る。副作用はファイルの stat/access のみ。
+// カーネルと rootfs は Firecracker と vfkit で同じ環境変数（QWEN_REVIEW_VM_KERNEL / QWEN_REVIEW_VM_ROOTFS）を共用する。
 export function probeHostReviewBackends(
   env: NodeJS.ProcessEnv = process.env,
   fileSourced: (key: string) => boolean = isFileSourcedEnvKey,
@@ -238,6 +273,13 @@ export function probeHostReviewBackends(
 /**
  * Pure prerequisite validator and launch-plan descriptor for one hardware
  * backend (mirrors `scripts/verify-pr-vm-runner.mjs` contract).
+ *
+ * 日本語
+ * 1 つのハードウェアバックエンドについて、前提条件を検証し起動計画を記述する純粋関数
+ * （`scripts/verify-pr-vm-runner.mjs` の契約に合わせている）。
+ * 【補足】必要条件: firecracker は Linux + /dev/kvm + firecracker + jailer + カーネル + rootfs、
+ * vfkit は macOS arm64 + vfkit + sandbox-exec（Seatbelt）+ カーネル + rootfs、
+ * provider-vm はドライバー + https のエンドポイント（fcsandbox なら非既定テンプレートも）。
  */
 export function buildReviewBackendPlan(
   backend: HardwareSandboxBackend,
@@ -283,6 +325,7 @@ export function buildReviewBackendPlan(
   }
 
   // provider-vm (Aliyun fcsandbox with custom isolated VPC template, or ephemeral ECS)
+  // provider-vm（独自の隔離 VPC テンプレートを使う Aliyun fcsandbox、または使い捨ての ECS）
   if (!probe.providerVmDriver) {
     missing.push('QWEN_REVIEW_PROVIDER_VM_DRIVER (fcsandbox|aliyun-ecs)');
   }
@@ -313,6 +356,7 @@ export function buildReviewBackendPlan(
   };
 }
 
+// 【補足】backend が 'auto' のとき試す候補の順序。ローカルの microVM を優先し、最後にクラウド VM。
 function hardwareCandidateOrder(
   platform: NodeJS.Platform,
   arch: string,
@@ -331,6 +375,10 @@ export interface SelectReviewBackendOptions {
   hostProbe?: ReviewBackendProbe;
 }
 
+// 【補足】準備のできたプランについて、ゲスト実行ブリッジ（QWEN_REVIEW_VM_BRIDGE_SOCKET）が使えるかを判定する。
+// - firecracker/vfkit でソケットが指定され、検証（guest-exec-bridge.ts の validateBridgeSocketEndpoint）に通れば hardware-bridge。
+// - ソケットが不正なら格下げせずに refused。
+// - ソケットがない（provider-vm も含む）なら hardware-planned（実際には実行できず、呼び出し側で拒否される）。
 function resolveHardwareBridgeOrPlan(
   plan: ReviewBackendPlan,
   executionClass: ReviewExecutionClass,
@@ -382,6 +430,11 @@ function resolveHardwareBridgeOrPlan(
  * - `hardware-isolated` NEVER downgrades to `container` or `direct`.
  * - `trusted-shared-kernel` allows `container`, or an explicitly requested
  *   hardware backend.
+ *
+ * 日本語
+ * 与えられた `executionClass` について、サンドボックスの実行バックエンドを fail-closed で選ぶ。
+ * - `hardware-isolated` は決して `container` や `direct` に格下げしない。
+ * - `trusted-shared-kernel` は `container`、または明示的に要求されたハードウェアバックエンドを許す。
  */
 export function selectReviewSandboxBackend(
   opts: SelectReviewBackendOptions,
@@ -409,6 +462,7 @@ export function selectReviewSandboxBackend(
       };
     }
     // Operator explicitly requested hardware isolation even for a trusted PR.
+    // 信頼できる PR でも、運用者がハードウェア隔離を明示的に要求した場合。
     const plan = buildReviewBackendPlan(requested, probe);
     if (plan.ready) {
       return resolveHardwareBridgeOrPlan(plan, 'trusted-shared-kernel', probe, [
@@ -425,6 +479,7 @@ export function selectReviewSandboxBackend(
   }
 
   // executionClass === 'hardware-isolated'
+  // ここからは executionClass が 'hardware-isolated' の場合。
   if (requested === 'container') {
     return {
       kind: 'refused',

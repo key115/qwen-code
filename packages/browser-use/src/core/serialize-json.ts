@@ -4,7 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 値を厳格に JSON 文字列化する serializeJson() を提供する。
+// JSON.stringify と違い、NaN/Infinity・undefined・関数・循環参照・クラスインスタンス
+// （プレーンオブジェクト/配列以外）・列挙可能な Symbol キー・疎配列などを黙って変換せず
+// TypeError で拒否する。evaluate の結果を「JSON 化可能な値だけ」に制限するために使われる。
+// 呼び出し元: src/playwright/locator-operations.ts（serializeJson.toString() で関数のソースを
+// 文字列化し、ページ内で実行するスクリプトに埋め込む）。
+// 【補足】重要: 関数本体はソース文字列としてページに送られるため、念のため本体の内側には
+// 説明コメントを追加していない（ビルド方法によっては送信されるスクリプト文字列に含まれ得るため）。
+// 処理の概要: ancestors（現在たどっている祖先オブジェクトの集合）で循環参照を検出し、
+// プリミティブは JSON.stringify、配列/オブジェクトは要素を再帰的に encode して連結する。
+
 // This function is also sent to the page; keep it independent of module bindings.
+// この関数はページにも送られるため、モジュールの束縛（import や外部変数）に依存させないこと。
 export function serializeJson(value: unknown): string {
   const ancestors = new Set<object>();
   function encode(item: unknown): string {

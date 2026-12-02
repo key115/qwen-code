@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CSI ファイルワーカー（プロトコル 'managed-csi/2'）向けの JSON 文書
+// （boot v4〜v6、ready、context ラッパー、attest、drain）の型定義・解析・検証。
+// 'managed-csi/1'（managed-csi-envelope.ts）の検証ロジックを再利用し、identity（プロファイル・
+// セッション ID・ケイパビリティダイジェスト）を加えた v2 形式を v1 形式に変換してから検証する。
+// 主な利用元: managed-csi-file-worker.ts（boot 解析・各 HTTP ルート）、
+// managed-csi-file-history-protocol.ts / managed-csi-file-finalize-protocol.ts /
+// managed-csi-native-readback.ts（parseManagedCsiFileJson による JSON 厳格解析）。
 import { isDeepStrictEqual } from 'node:util';
 import { parseManagedSessionRecordJson } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-records.js';
 import {
@@ -27,6 +34,8 @@ import {
 } from './managed-csi-file-profile.js';
 import { resolveManagedRuntimeBrokerBaseUrl } from './managed-runtime-broker-url.js';
 
+// 【補足】プロトコル名・内部 HTTP パスの接頭辞・退役確定（finalization）形式の識別子。
+// MANAGED_CSI_FILE_ROUTES は認証ゲートやルート一覧に使う POST ルートの宣言（不変配列）。
 export const MANAGED_CSI_FILE_PROTOCOL = 'managed-csi/2';
 export const MANAGED_CSI_FILE_PREFIX = '/internal/managed-runtime/csi/v2';
 export const CSI_FILE_FINALIZATION_FORMAT = 'qwen-csi-file-finalize/1';
@@ -53,11 +62,18 @@ interface ManagedCsiFileBootFields {
   readonly storage: ManagedCsiStorage;
 }
 
+// 【補足】boot v5 以降で指定される「ネイティブ権限サーバー（authority）」の接続先。
+// origin は正規化済みの URL オリジン（readManagedCsiNativeAuthority で検証）。
 export interface ManagedCsiNativeAuthority {
   readonly protocolVersion: 1;
   readonly origin: string;
 }
 
+// 【補足】交差型（&）と判別可能ユニオン（discriminated union）の組み合わせ。共通フィールドに加え、
+// version の値で追加フィールドが決まる:
+//   v4: 追加なし / v5: authority あり / v6: authority + finalization あり。
+// boot.version === 6 と判定すれば TypeScript が自動で finalization の存在を推論する
+// （Java の sealed interface + パターンマッチに近い）。
 export type ManagedCsiFileBoot = ManagedCsiFileBootFields &
   (
     | { readonly version: 4 }
@@ -69,6 +85,7 @@ export type ManagedCsiFileBoot = ManagedCsiFileBootFields &
       }
   );
 
+// 【補足】ワーカー起動完了時に親プロセスへ返す ready 文書。version は boot と同じ値を返す。
 export interface ManagedCsiFileReady {
   readonly type: 'ready';
   readonly version: 4 | 5 | 6;
@@ -77,6 +94,11 @@ export interface ManagedCsiFileReady {
   readonly context: ManagedContextReady;
 }
 
+// 【補足】CSI ファイル系の JSON バイト列を厳格に解析する共通関数。
+//   1. バイト長が limit を超えたら拒否。
+//   2. 不正 UTF-8 を拒否し、parseManagedSessionRecordJson で共通検証（重複キー等）。
+//   3. reviver で数値を「安全な整数（2^53 未満）かつ元の表記が 0 または先頭 0 なしの 10 進整数」に限定
+//      （小数・指数表記・-0 などを排除し、表記ゆれでダイジェストが変わる事故を防ぐ）。
 export function parseManagedCsiFileJson(
   bytes: Uint8Array,
   limit: number,
@@ -99,6 +121,13 @@ export function parseManagedCsiFileJson(
   ) as unknown;
 }
 
+// 【補足】boot v4/v5/v6 文書を解析する。呼び出し元: managed-csi-file-worker.ts の起動処理。
+// 手順:
+//   1. version を先読みして、期待するキー集合（authority / finalization の有無）を決める。
+//   2. context / storage は v3 形式（parseManagedCsiBoot）に詰め替えて既存ロジックで検証。
+//   3. identity はプロファイルとダイジェストの整合、sessionId が UUID（バージョン 1〜8、
+//      バリアント 8/9/a/b）であること、context が 'session' 分離かつ同じダイジェストであることを確認。
+//   4. version に応じた不変オブジェクトを返す。失敗はすべて固定メッセージの Error。
 export function parseManagedCsiFileBoot(value: unknown): ManagedCsiFileBoot {
   try {
     const authorityBoot =
@@ -173,6 +202,11 @@ export function parseManagedCsiFileBoot(value: unknown): ManagedCsiFileBoot {
   }
 }
 
+// 【補足】authority.origin が「正規形の URL オリジン」であることを厳格に確認する。
+// 拒否する例: パスや末尾スラッシュ付き（url.origin と不一致）、Punycode（xn--）を含むホスト名、
+// 大文字や不正文字を含むホスト名、TLD が数字始まりのドメイン（IPv4 表記以外）、ポート 0。
+// ホスト名の解釈ずれ（IDN 偽装や数値ホスト）による接続先すり替えを防ぐ目的と考えられる【推測】。
+// URL の解決自体は managed-runtime-broker-url.ts の resolveManagedRuntimeBrokerBaseUrl() に委ねる。
 export function readManagedCsiNativeAuthority(
   value: unknown,
 ): ManagedCsiNativeAuthority {
@@ -203,6 +237,7 @@ export function readManagedCsiNativeAuthority(
   return Object.freeze({ protocolVersion: 1, origin });
 }
 
+// 【補足】v2 の boot を、managed-csi-envelope.ts の検証関数が受け付ける v3（managed-csi/1）形式へ変換する。
 function dataBoot(boot: ManagedCsiFileBoot): ManagedCsiBoot {
   return {
     type: 'boot',
@@ -226,6 +261,8 @@ export function createManagedCsiFileReady(
   });
 }
 
+// 【補足】context ルートのレスポンス本体を identity 付きの v2 ラッパーで包む（ジェネリクス T は中身の型）。
+// readManagedCsiFileContext はその逆で、受信したラッパーの identity を検証して中身を取り出す。
 export function wrapManagedCsiFileContext<T>(
   boot: ManagedCsiFileBoot,
   context: T,
@@ -252,6 +289,8 @@ export function readManagedCsiFileContext(
   return body['context'];
 }
 
+// 【補足】v1 の attest リクエストに protocolVersion: 2・managedCsi・identity を上書き/追加した期待値。
+// validateManagedCsiFileAttestationRequest はこれとの深い等価比較（isDeepStrictEqual）で検証する。
 export function createManagedCsiFileAttestationRequest(
   boot: ManagedCsiFileBoot,
 ) {
@@ -271,6 +310,9 @@ export function validateManagedCsiFileAttestationRequest(
     throw new Error('CSI file identity conflicts.');
 }
 
+// 【補足】attest レスポンスの検証。identity を確認・除去したうえで v1 形式に戻し、
+// validateManagedCsiAttestationResponse（マウント証明の詳細検証）に委ねる。
+// `const { identity: _identity, ...data } = body` は分割代入の残余（rest）構文で、identity 以外を data に集める。
 export function validateManagedCsiFileAttestationResponse(
   value: unknown,
   boot: ManagedCsiFileBoot,
@@ -294,6 +336,9 @@ export function validateManagedCsiFileAttestationResponse(
   );
 }
 
+// 【補足】drain リクエストの解析。attest と同様に identity を検証・除去して v1 形式に戻し、
+// parseManagedCsiDrainRequest（managed-csi-envelope.ts）に委ねる。
+// 呼び出し元: managed-csi-file-worker.ts の drain ルート。
 export function readManagedCsiFileDrain(
   value: unknown,
   boot: ManagedCsiFileBoot,
@@ -318,6 +363,7 @@ export function readManagedCsiFileDrain(
   );
 }
 
+// 【補足】v2 ラッパーの共通検証: protocolVersion 2、プロトコル名、identity が boot と深く等しいこと。
 function checkIdentity(
   body: Record<string, unknown>,
   boot: ManagedCsiFileBoot,
@@ -330,6 +376,8 @@ function checkIdentity(
     throw new Error('CSI file identity conflicts.');
 }
 
+// 【補足】キー集合の完全一致を確認し、浅いコピーを返す（managed-csi-envelope.ts の closed() と
+// 異なり、元オブジェクトではなくコピーを返す点に注意）。keys はソート済みで渡す前提。
 function closed(value: unknown, keys: string[]): Record<string, unknown> {
   if (
     !value ||

@@ -9,7 +9,14 @@ import { mcpCommand } from './mcp.js';
 import { type Argv } from 'yargs';
 import yargs from 'yargs';
 
+// 【補足】このファイルの役割: `qwen mcp` 親コマンド（packages/cli/src/commands/mcp.ts の mcpCommand）の
+// yargs 定義を検証するユニットテスト。
+// - コマンド名・説明文・builder/handler の型が正しいこと
+// - グローバルフラグが混入せず help のみが定義されること
+// - add/remove/list/reconnect/approve/reject の 6 サブコマンドが登録されること
+// mcpCommand は packages/cli/src/commands/register-top-level-commands.ts からトップレベルに登録される。
 describe('mcp command', () => {
+  // 【補足】commandMetadata.mcp から展開された command/describe と、builder/handler が関数であることを確認する。
   it('should have correct command definition', () => {
     expect(mcpCommand.command).toBe('mcp');
     expect(mcpCommand.describe).toBe('Manage MCP servers');
@@ -25,6 +32,7 @@ describe('mcp command', () => {
     if (typeof builder !== 'function') {
       throw new Error('mcp command builder must be a function');
     }
+    // 【補足】builder は Argv を返すが、型上は Promise の可能性もあるため await している。
     const builtYargs = await builder(yargsInstance);
     const options = builtYargs.getOptions();
 
@@ -34,6 +42,9 @@ describe('mcp command', () => {
     expect(options.key).toHaveProperty('help');
   });
 
+  // 【補足】本物の yargs ではなく、メソッドチェーン（mockReturnThis で自分自身を返す）だけを
+  // 再現したモックを builder に渡し、command() の呼び出し回数と引数を記録して検証する。
+  // `as unknown as Argv` は Java の強制キャストに近く、型チェックを意図的に回避している。
   it('should register add, remove, and list subcommands', () => {
     const mockYargs = {
       command: vi.fn().mockReturnThis(),

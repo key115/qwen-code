@@ -11,7 +11,8 @@ import { useKeypress } from '../hooks/useKeypress.js';
 import { theme } from '../semantic-colors.js';
 import { t } from '../../i18n/index.js';
 
-// 【補足】このファイルの役割: 設定ファイル（settings.json）が不正な JSON で読み込めなかったときに
+// 【補足】このファイルの役割: ワークスペースの設定ファイル（.qwen/settings.json）が不正な JSON で
+// 読み込めなかったときに（ユーザー設定など他スコープの破損はこのダイアログの対象外で、読み込み時にエラーになる）
 // 起動時に表示する警告ダイアログ。選択肢は 2 つ:
 //   - 「終了して破損ファイルを復元」(onExit)
 //   - 「復旧した設定 / 空の設定で続行」(onContinue)

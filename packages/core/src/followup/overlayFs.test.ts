@@ -12,6 +12,14 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 
+// 【補足】このファイルの役割: packages/core/src/followup/overlayFs.ts の OverlayFs（コピーオンライト方式の
+// オーバーレイファイルシステム）の単体テスト。OverlayFs は先行実行（speculation）中のツールによる書き込みを
+// 一時ディレクトリへ逃がし、ユーザーが提案を採用したときだけ実ファイルへ反映するための仕組み。
+// 主な利用元: packages/core/src/followup/speculation.ts（作成・applyToReal・cleanup）と
+// speculationToolGate.ts（ツール引数のパスを redirectWrite / resolveReadPath で書き換え）。
+// テストは実際の一時ディレクトリ（overlay-test-XXXX）を「実の作業ディレクトリ（realCwd）」として使う。
+
+// 【補足】各テストごとに新しい作業ディレクトリと OverlayFs を作り、後片付けでオーバーレイと作業ディレクトリの両方を消す。
 describe('OverlayFs', () => {
   let testDir: string;
   let overlay: OverlayFs;
@@ -27,7 +35,11 @@ describe('OverlayFs', () => {
     await rm(testDir, { recursive: true, force: true });
   });
 
+  // 【補足】redirectWrite(): 書き込み先の実パスを受け取り、オーバーレイ上のパスを返す。
+  // 既存ファイルなら初回だけ中身をオーバーレイへコピーする（コピーオンライト）。作業ディレクトリ外は拒否する。
   describe('redirectWrite', () => {
+    // 【補足】既存ファイルへの初回書き込み時、元の内容がオーバーレイへコピーされること
+    // （部分編集ツールが「元の内容」を前提に編集できるようにするため）。
     it('copies existing file to overlay on first write', async () => {
       // Create a real file
       //
@@ -48,6 +60,7 @@ describe('OverlayFs', () => {
       expect(content).toBe('original content');
     });
 
+    // 【補足】同じファイルへの 2 回目以降の書き込みは同じオーバーレイパスを返すこと（再コピーで変更を上書きしない）。
     it('returns same overlay path on subsequent writes', async () => {
       const realFile = join(testDir, 'file.ts');
       await writeFile(realFile, 'content');
@@ -58,6 +71,7 @@ describe('OverlayFs', () => {
       expect(path1).toBe(path2);
     });
 
+    // 【補足】まだ存在しない新規ファイルの場合はコピーせずにパスだけ用意し、書き込み済みファイル一覧には登録されること。
     it('creates overlay path for new files without copying', async () => {
       const newFile = join(testDir, 'new-file.ts');
 
@@ -73,6 +87,8 @@ describe('OverlayFs', () => {
       expect(overlay.getWrittenFiles().has('new-file.ts')).toBe(true);
     });
 
+    // 【補足】以下 2 つはセキュリティ上の境界: 作業ディレクトリ外の絶対パスや、`..` によるディレクトリトラバーサルは
+    // 'Cannot redirect write outside cwd' で拒否されること。
     it('throws for paths outside cwd', async () => {
       await expect(overlay.redirectWrite('/etc/passwd')).rejects.toThrow(
         'Cannot redirect write outside cwd',
@@ -86,6 +102,8 @@ describe('OverlayFs', () => {
     });
   });
 
+  // 【補足】resolveReadPath(): 読み取り時のパス解決。先行実行中に書いたファイルはオーバーレイ側を、
+  // それ以外（未変更ファイル・作業ディレクトリ外）は実パスをそのまま返す。同期メソッドなので await 不要。
   describe('resolveReadPath', () => {
     it('returns overlay path for previously written files', async () => {
       const realFile = join(testDir, 'file.ts');
@@ -114,6 +132,7 @@ describe('OverlayFs', () => {
     });
   });
 
+  // 【補足】内部では realCwd からの相対パスをキーに管理しているため、その対応付けが正しく働くことを確認する。
   describe('resolveReadPath with relative paths', () => {
     it('resolves relative paths against realCwd', async () => {
       const realFile = join(testDir, 'src', 'app.ts');
@@ -125,6 +144,8 @@ describe('OverlayFs', () => {
       //
       // 日本語
       // 相対パスを使って解決します。
+      // 【注意: 実装との差異】実際に渡しているのは join(testDir, ...) による絶対パスで、相対パス文字列ではない。
+      // 内部で realCwd 基準の相対パスに変換されて照合される点を間接的に検証している。
       const resolved = overlay.resolveReadPath(join(testDir, 'src', 'app.ts'));
 
       expect(resolved).not.toBe(realFile);
@@ -132,6 +153,8 @@ describe('OverlayFs', () => {
     });
   });
 
+  // 【補足】applyToReal(): ユーザーが先行実行の結果を採用したときに、オーバーレイ上の変更を実ファイルへ書き戻し、
+  // 反映した実パスの配列を返す。新規ファイルの親ディレクトリも作成する。
   describe('applyToReal', () => {
     it('copies overlay files back to real filesystem', async () => {
       const realFile = join(testDir, 'file.ts');
@@ -166,6 +189,8 @@ describe('OverlayFs', () => {
     });
   });
 
+  // 【補足】cleanup(): オーバーレイの一時ディレクトリを削除する。冪等（2 回呼んでも安全）であることも確認する。
+  // 先行実行の破棄時やエラー時に何度呼ばれても問題が起きないようにするため。
   describe('cleanup', () => {
     it('removes the overlay directory', async () => {
       const realFile = join(testDir, 'file.ts');
@@ -190,6 +215,8 @@ describe('OverlayFs', () => {
     });
   });
 
+  // 【補足】getWrittenFiles(): 書き込み済みファイル（相対パス → オーバーレイパス）の Map を「コピー」で返すこと。
+  // 呼び出し側が返り値を変更しても OverlayFs の内部状態が壊れない（防御的コピー）ことを検証する。
   describe('getWrittenFiles', () => {
     it('returns a copy of written files map', async () => {
       const realFile = join(testDir, 'file.ts');

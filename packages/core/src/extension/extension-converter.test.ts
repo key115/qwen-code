@@ -14,6 +14,12 @@ import {
   AGENT_PLUGIN_SCHEMA_PREFIX,
 } from './agent-plugins-v1/index.js';
 
+// 【補足】このファイルの役割: インストール対象ディレクトリの形式判定と変換を行う
+// packages/core/src/extension/extension-converter.ts の convertCompatibleExtension() のうち、
+// Agent Plugins v1 形式（ルートの plugin.json）に関わる優先順位を検証する単体テスト。
+// convertCompatibleExtension() は packages/core/src/extension/extensionManager.ts（インストール/更新）
+// と github.ts（GitHub からの取得）から呼ばれる。戻り値の originSource が後続の読み込み方法を決める。
+
 describe('Agent Plugins extension conversion', () => {
   let pluginRoot: string;
 
@@ -25,6 +31,8 @@ describe('Agent Plugins extension conversion', () => {
     fs.rmSync(pluginRoot, { recursive: true, force: true });
   });
 
+  // 【補足】対応版スキーマの plugin.json があれば変換せずそのまま採用し（originSource='AgentPlugins'）、
+  // plugin.json を書き換えず、qwen-extension.json も生成しないことを確認する。
   it('selects a supported Agent Plugin without converting it', async () => {
     const manifest = JSON.stringify({
       $schema: AGENT_PLUGIN_SCHEMA,
@@ -45,6 +53,9 @@ describe('Agent Plugins extension conversion', () => {
     );
   });
 
+  // 【補足】未対応バージョン（2.0.0）の Agent Plugins スキーマがあれば、qwen-extension.json が
+  // 同居していても Qwen 形式へフォールバックせずエラーにする。作者の意図（新しい仕様で書いた）を
+  // 無視して別形式として黙って読み込まないため。
   it('gives an unsupported Agent Plugins schema priority over Qwen format', async () => {
     fs.writeFileSync(
       path.join(pluginRoot, 'plugin.json'),
@@ -63,6 +74,8 @@ describe('Agent Plugins extension conversion', () => {
     );
   });
 
+  // 【補足】Agent Plugins と無関係な $schema の plugin.json は判定に影響せず、
+  // qwen-extension.json によりネイティブ形式（'QwenCode'）として扱われる。
   it('leaves an unrelated plugin.json out of format detection', async () => {
     fs.writeFileSync(
       path.join(pluginRoot, 'plugin.json'),
@@ -80,6 +93,11 @@ describe('Agent Plugins extension conversion', () => {
     });
   });
 
+  // 【補足】プラグイン名を明示指定した場合（Claude マーケットプレイスからの選択）は、ルートに
+  // Agent Plugins マニフェストがあっても Claude プラグインとして変換する（originSource='Claude'）。
+  // 前半は対応版スキーマ、後半は未対応版スキーマで同じことを確認し、どちらの場合も
+  // 変換結果に持ち込まれた plugin.json が削除されている（後段で agent-plugins-v1 と誤判定されない）ことを検証する。
+  // 変換結果は一時ディレクトリに作られるため、テスト内で都度削除している。
   it('honors an explicit marketplace selection over a root Agent Plugin manifest', async () => {
     fs.writeFileSync(
       path.join(pluginRoot, 'plugin.json'),

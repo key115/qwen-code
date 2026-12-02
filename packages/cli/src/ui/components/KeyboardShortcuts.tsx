@@ -33,12 +33,13 @@ const getPasteKey = () => {
   // CLI に画像貼り付けキーとして届く Ctrl+V と Option+V を案内する。
   return process.platform === 'darwin' ? 'ctrl+v / option+v' : 'ctrl+v';
 };
+// 【補足】darwin でもそれ以外でも 'ctrl+x' で同じ値（分岐は将来の差し替え用と思われる【推測】）。
 const getExternalEditorKey = () =>
   process.platform === 'darwin' ? 'ctrl+x' : 'ctrl+x';
 
-// 【補足】darwin でもそれ以外でも 'ctrl+x' で同じ値（分岐は将来の差し替え用と思われる【推測】）。
 // Generate shortcuts with translations (called at render time)
-// 翻訳済みのショートカット一覧を生成する（描画時に呼ばれるので、言語切り替えが即座に反映される）
+// 翻訳付きのショートカット一覧を生成する（描画時に呼ばれる）。
+// 【補足】モジュール読み込み時に固定せず描画のたびに t() を呼ぶので、【推測】言語切り替えが次の描画で反映される。
 const getShortcuts = (): Shortcut[] => [
   { key: '!', description: t('for shell mode') },
   { key: '/', description: t('for commands') },

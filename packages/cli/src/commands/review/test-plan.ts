@@ -61,6 +61,16 @@
 // 文章を含む計画の全 PR が永久に承認不能になり、作者には文章を減らす以外に対処できないからだ。
 // script-lint が実行を見送った検査を明示しつつ判定を制限しないのも同じ理由による。
 
+// 【補足】このファイルの役割: `qwen review test-plan` サブコマンドの実装。
+// PR 本文（GitHub は gh pr view、Aone は a1 の MR 説明）から Test Plan 節を取り出し、
+// そこに書かれた「パス」「npm スクリプト」「テスト件数」の3種類の主張を、レビュー用 worktree と
+// Agent 7 の build-test レポート（build-test.ts の BuildTestReport）に照らして判定し、JSON レポートを出力する。
+// 登録元は packages/cli/src/commands/review.ts（`.command(testPlanCommand)`）。
+// 出力 JSON（qwen-review-pr-<n>-test-plan.json）は compose-review.ts の testPlanGate() が読み、
+// レビュー本文の「Test Plan (not a blocker)」注記に変換する（承認を妨げない）。
+// 実行手順は packages/core/src/skills/bundled/review/SKILL.md の review test-plan 呼び出し例を参照。
+// 処理の流れ: runTestPlan() → extractTestPlanSection() → extractClaims() → rulePath()/ruleCommand()/ruleCount()。
+
 import type { CommandModule } from 'yargs';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, normalize, resolve } from 'node:path';
@@ -86,6 +96,8 @@ import type { FileMetric } from './lib/report.js';
 
 /** What kind of assertion a claim is, which decides how it can be ruled. */
 // 主張をどう判定できるかを決める、主張の種類。
+// 【補足】TypeScript の文字列リテラルのユニオン型。Java の enum に近いが、実行時は単なる文字列で、
+// JSON にそのまま出力できる。path=ファイル/ディレクトリの存在、command=実行コマンド、count=テスト合格件数。
 export type ClaimKind = 'path' | 'command' | 'count';
 
 export type ClaimVerdict =
@@ -203,6 +215,11 @@ const BOLD_LINE_RE = /^\*\*([^*\n]+)\*\*:?\s*$/;
 // PR 本文から Test Plan 節を取り出す。
 // 同じレベルか上位の次の見出しで終えるので、レベル3の見出しの下のレベル4は節内に残り、次のレベル3や2で閉じる。
 // 太字形式には階層情報がないため、次の見出しか、次の太字だけの行で閉じる。
+// 【補足】処理手順:
+// 1. 本文を行に分け、各行がコードフェンス（``` または ~~~）の内側かを先に配列 fenced に記録する。
+// 2. フェンス外の行を上から見て、# 見出しまたは太字行のテキストが PLAN_NAME_RE に一致する最初の行を節の見出しとする。
+// 3. 見出しの次行から、終了条件（同等以上の # 見出し、太字形式なら任意の見出しか太字行）まで収集する。
+// 戻り値は見出し原文と節本文。見つからなければ null（runTestPlan() で found: false になる）。
 export function extractTestPlanSection(
   body: string,
 ): { heading: string; content: string } | null {
@@ -415,6 +432,11 @@ function codeSpans(section: string): string[] {
 // 抽出するのは3種類だけで、通常の文章に決定的な判定は下せないので抽出しない。
 // すべて unchecked として並べても、計画自体を読めば分かることが増えるだけ。
 // unchecked は件数の比較対象がない場合など、原則として確認できる種類の主張を今回の実行では確定できなかったことを伝える。
+// 【補足】入力は extractTestPlanSection() が返した節本文。処理は2段階:
+// (a) codeSpans() で得たコード片ごとに、ランナー名で始まれば command、パス形式なら path として登録し、
+//     コマンド行の引数に含まれるパスも（先頭 cd があればその基準ディレクトリを付けて）path として登録する。
+// (b) 節全体（ファイル数部分をマスクしたもの）に COUNT_RES を順に適用し、count を登録する。
+// seen（Set）で kind+text の重複を除くので、同じ主張は1件だけ判定される。
 export function extractClaims(section: string): Array<{
   kind: ClaimKind;
   text: string;
@@ -657,8 +679,16 @@ function isGitIgnoredCached(worktree: string, path: string): boolean {
   return ignored;
 }
 
+// 【補足】キーは worktree と path を NUL 文字で連結した文字列。モジュールスコープの Map なので
+// 同一プロセス（1回の CLI 実行）の間だけ有効なキャッシュになる。
 const ignoreCache = new Map<string, boolean>();
 
+// 【補足】パスの主張を判定する。判定順:
+// 1. 差分（plan.files）が変更したファイル → reproduces
+// 2. リポジトリ外（.. で始まる）→ unchecked
+// 3. worktree に存在 → reproduces（gitignore 対象なら「今回のビルド生成物」と注記）
+// 4. 存在せず gitignore 対象 → unchecked（ビルド出力はコミットに含まれないのが当然）
+// 5. それ以外 → contradicted（計画が別コミットの状態を記述している）
 function rulePath(
   text: string,
   worktree: string,
@@ -758,6 +788,13 @@ export function npmScriptOf(command: string): string | null {
   return alias ? alias[1] : null;
 }
 
+// 【補足】コマンドの主張を判定する。判定順:
+// 1. build-test レポートに同じコマンド（または vitest related で絞った同スイート）の実行記録があれば、
+//    終了コードで reproduces / contradicted を決める（失敗を優先）。
+// 2. 実行記録がなく npm スクリプト形式でもなければ unchecked。
+// 3. ルートと各ワークスペースの package.json の scripts を集め、定義されていれば reproduces。
+// 4. 読めないマニフェストや未対応の workspace glob があれば、不在を断定できないので unchecked。
+// 5. どこにも定義がなければ contradicted。
 function ruleCommand(
   text: string,
   worktree: string,
@@ -948,6 +985,11 @@ function ruleCommand(
   };
 }
 
+// 【補足】件数の主張を判定する。observed は build-test の各テストコマンドが出力した合格件数の一覧、
+// narrowed は vitest related で差分関連テストだけに絞って実行したディレクトリの一覧（注記用）。
+// 観測値のどれかと一致すれば reproduces、一致しなければ differs（contradicted にはしない）、
+// 観測値がなければ unchecked。`narrowed: readonly string[] = []` は既定値付き引数で、
+// Java のオーバーロードを書かずに省略可能にできる TypeScript の書き方。
 function ruleCount(
   text: string,
   observed: number[],
@@ -1040,6 +1082,8 @@ export function fetchPrBody(ownerRepo: string, prNumber: string): string {
 // Aone では既存の a1 repo mr view の取得メタデータにある MR の説明を使い、新しい API を加えずに計画を読める。
 // GitHub は上の gh pr view を使う。
 // レジストリは --host のヒント、なければカレントディレクトリのクローンの origin から判定する。
+// 【補足】戻り値は「(ownerRepo, prNumber) => 本文」という関数（高階関数）。runTestPlan() の第2引数に渡され、
+// テストではこの引数を差し替えて gh/a1 を呼ばずに本文を注入できる（依存性注入の簡易版）。
 export function platformBodyFetcher(
   host?: string,
 ): (ownerRepo: string, prNumber: string) => string {
@@ -1078,6 +1122,13 @@ export function platformBodyFetcher(
   };
 }
 
+// 【補足】test-plan の本体。処理手順:
+// 1. Step 1 の plan レポート（JSON）を読み、変更ファイル一覧と差分ハッシュ（diffHashOf）を得る。読めなければ例外。
+// 2. fetchBody で PR 本文を取得する。失敗しても例外にせず、found: false と理由を注記して返す。
+// 3. Test Plan 節を抽出し、なければ found: false。
+// 4. --build-test のレポートがあれば読み、テスト件数を集計する（読めなければ null で続行）。
+// 5. 主張を抽出し、種類ごとに rulePath / ruleCommand / ruleCount で判定して、集計の note を付けて返す。
+// 同期関数（async ではない）で、gh や git も同期の子プロセスとして呼ばれる。
 export function runTestPlan(
   args: TestPlanArgs,
   fetchBody: (ownerRepo: string, pr: string) => string = fetchPrBody,
@@ -1175,6 +1226,9 @@ export function runTestPlan(
   };
 }
 
+// 【補足】yargs のコマンド定義。builder で CLI オプションを宣言し、handler で実行する。
+// handler はレポートを stdout に JSON で出し（--out 指定時はファイルにも保存）、stderr に1行の要約を出す。
+// 例外時は process.exitCode = 1 を設定するだけで process.exit() は呼ばない（出力のフラッシュを妨げないため）。
 export const testPlanCommand: CommandModule = {
   command: 'test-plan',
   describe:

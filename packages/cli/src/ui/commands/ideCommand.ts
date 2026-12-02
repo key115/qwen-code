@@ -28,6 +28,18 @@ import { CommandKind } from './types.js';
 import { SettingScope } from '../../config/settings.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/ide` の定義。VS Code（およびその派生エディター）との
+// 連携を管理する。連携ではコンパニオン拡張（IDE 側にインストールする拡張機能）と接続し、
+// 開いているファイルやカーソル位置などの文脈を受け取ったり、差分を IDE 側で表示したりする。
+// 他のコマンドと違い ideCommand は「SlashCommand を返す非同期関数」で、
+// packages/cli/src/services/BuiltinCommandLoader.ts がコマンド読み込み時に await して実体を得る。
+// 現在の IDE と接続状態に応じて、サブコマンドの構成をその時点で決める:
+//   未対応環境      → エラーを返すだけのコマンド
+//   接続済み        → status / disable
+//   未接続          → enable / status / install
+// IDE との通信はコアの IdeClient（シングルトン。packages/core/src/ide/）が担う。
+
+// 【補足】接続状態を 1 行のメッセージにする（✓ 接続済み / ◐ 接続中 / ✗ 切断。切断理由があれば付ける）。
 function getIdeStatusMessage(ideClient: IdeClient): {
   messageType: 'info' | 'error';
   content: string;
@@ -57,6 +69,9 @@ function getIdeStatusMessage(ideClient: IdeClient): {
   }
 }
 
+// 【補足】IDE で開いているファイルの一覧を整形する。同じファイル名（basename）が複数ある場合だけ
+// 親ディレクトリ名を添えて区別する。アクティブなファイルには (active) を付ける。
+// 1 周目で basename ごとの件数を数え、2 周目で表示名を決める 2 パス方式。
 function formatFileList(openFiles: File[]): string {
   const basenameCounts = new Map<string, number>();
   for (const file of openFiles) {
@@ -83,6 +98,8 @@ function formatFileList(openFiles: File[]): string {
   return `\n\nOpen files:\n${fileList}\n${infoMessage}`;
 }
 
+// 【補足】getIdeStatusMessage() と同様だが、接続済みなら ideContextStore（IDE から受け取った
+// 最新の文脈を保持するストア）から開いているファイル一覧も付け加える。`/ide status` で使う。
 async function getIdeStatusMessageWithFiles(ideClient: IdeClient): Promise<{
   messageType: 'info' | 'error';
   content: string;
@@ -119,6 +136,8 @@ async function getIdeStatusMessageWithFiles(ideClient: IdeClient): Promise<{
   }
 }
 
+// 【補足】Config の IDE モードを切り替え、実際の接続状態も合わせる。有効化時は接続して、
+// 接続イベントをテレメトリーに記録（logIdeConnection）する。無効化時は切断する。
 async function setIdeModeAndSyncConnection(
   config: Config,
   value: boolean,
@@ -139,6 +158,12 @@ async function setIdeModeAndSyncConnection(
  * only constructs this command when `config.isInteractive() !== false`, so
  * widening these modes requires widening that gate too, otherwise the command
  * would be admitted by `filterCommandsForMode` but never built.
+ *
+ * 日本語
+ * `/ide` と以下のすべてのサブコマンドは `supportedModes: ['interactive']` を宣言している。
+ * `BuiltinCommandLoader` はこれを前提にしており、`config.isInteractive() !== false` の場合にだけ
+ * このコマンドを構築する。したがって対応モードを広げるときはその条件も広げる必要がある。
+ * そうしないと、`filterCommandsForMode` には受け入れられるのに、コマンドが構築されないことになる。
  */
 export const ideCommand = async (): Promise<SlashCommand> => {
   const ideClient = await IdeClient.getInstance();
@@ -162,6 +187,8 @@ export const ideCommand = async (): Promise<SlashCommand> => {
     };
   }
 
+  // 【補足】親コマンド。subCommands は後で接続状態に応じて差し替えるため、ここでは空配列で作る。
+  // action が無いので、`/ide` 単体ではサブコマンドの選択を促す扱いになる【推測】。
   const ideSlashCommand: SlashCommand = {
     name: 'ide',
     get description() {
@@ -200,6 +227,12 @@ export const ideCommand = async (): Promise<SlashCommand> => {
     },
     kind: CommandKind.BUILT_IN,
     supportedModes: ['interactive'] as const,
+    // 【補足】install の action。手順:
+    // 1. サンドボックス（コンテナ）内からはホストの IDE に拡張を入れられないので案内のみ。
+    // 2. 自動インストーラーが無い IDE なら、マーケットプレイスから手動で入れるよう案内する。
+    // 3. インストール成功時は設定 ide.enabled=true を保存し、拡張が起動するまで最大 5 秒（500ms × 10 回）
+    //    接続を試みる（ポーリング）。それでも接続できなければ、新しいターミナルでの再実行を促す。
+    // `context.services.config!` の `!` は非 null アサーション（ここでは Config が必ずある前提）。
     action: async (context) => {
       const installer = getIdeInstaller(currentIDE);
       const isSandBox = !!process.env['SANDBOX'];
@@ -248,6 +281,7 @@ export const ideCommand = async (): Promise<SlashCommand> => {
           true,
         );
         // Poll for up to 5 seconds for the extension to activate.
+        // 拡張機能が有効になるまで、最大 5 秒間ポーリングする。
         for (let i = 0; i < 10; i++) {
           await setIdeModeAndSyncConnection(context.services.config!, true);
           if (
@@ -281,6 +315,7 @@ export const ideCommand = async (): Promise<SlashCommand> => {
     },
   };
 
+  // 【補足】enable / disable はユーザー設定 ide.enabled を保存してから接続状態を切り替え、結果を表示する。
   const enableCommand: SlashCommand = {
     name: 'enable',
     get description() {
@@ -331,6 +366,8 @@ export const ideCommand = async (): Promise<SlashCommand> => {
     },
   };
 
+  // 【補足】コマンド構築時点（読み込み時）の接続状態でサブコマンドを決める。
+  // 接続状態が変わった後に正しい候補を出すには、コマンドの再読み込みが必要になる。
   const { status } = ideClient.getConnectionStatus();
   const isConnected = status === IDEConnectionStatus.Connected;
 

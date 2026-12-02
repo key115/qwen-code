@@ -561,7 +561,7 @@ function isWorkspaceTrustedFastPath(
 
 // 【補足】1 つの settings.json を読み、fast path に必要なキーだけの要約を返す。
 // - includeServe: serve.channels を採用するか（信頼されたワークスペースのみ true）
-// - includeOperatorServe: 運用者専用キー（serve.tokenQr 等）を採用するか（system/user のみ true）
+// - includeOperatorServe: 運用者専用キー（serve.tokenQr 等）を採用するか（system/system-defaults/user のみ true）
 // - ignoredKeys: 渡された場合、workspace が運用者専用キーを設定していたら名前だけを記録する
 // JSONC（コメント付き JSON）と UTF-8 BOM を許容し、解析失敗やオブジェクト以外は例外。
 function readSettingsSummary(

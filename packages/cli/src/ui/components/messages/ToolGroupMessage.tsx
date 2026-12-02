@@ -708,8 +708,9 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
         (t) => t.args != null && Object.keys(t.args).length > 0,
       ).length * TOOL_ARGS_INLINE_MAX_LINES
     : 0;
+  // 【補足】`/* marginBottom */ 1` はコンテナの下マージン 1 行分を表す。
   const staticHeight =
-    /* marginBottom （下マージン） */ 1 +
+    /* marginBottom */ 1 +
     collapsibleSummaryHeight +
     memoryBadgeHeight +
     inlineArgsHeight;
@@ -747,9 +748,11 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
         )
       : undefined;
 
+  // 【補足】JSX 内の英語コメント「Summary line for collapsible tools」の訳: 折りたたみ可能なツール
+  // （読み取り/検索/一覧）の要約行。
   return (
     <Box flexDirection="column" width={contentWidth} gap={0}>
-      {/* Summary line for collapsible tools (read/search/list) （折りたたみ可能なツール（読み取り/検索/一覧）の要約行） */}
+      {/* Summary line for collapsible tools (read/search/list) */}
       {collapsibleTools.length > 0 && (
         <CompactToolGroupDisplay
           toolCalls={collapsibleTools}

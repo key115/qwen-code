@@ -14,9 +14,18 @@ import {
 } from './session-recovery.js';
 import { fnCall, modelText, userText } from '../test-utils/model-fixtures.js';
 
+// 【補足】このファイルの役割: session-recovery.ts（保存済みセッション再開時の「中断検出と補修計画」）の
+// ユニットテスト。会話履歴の末尾の形から、clean（正常終了）/ interrupted_prompt（ユーザー入力が未応答）/
+// interrupted_turn（ツール実行中に中断）/ degraded_history（履歴欠落）のどれかに分類し、
+// 再開時に送り直す内容（continuation）と API に送れる形へ補修した履歴（apiHistory）が正しいかを検証する。
+// 本体は packages/cli/src/ui/hooks/useResumeCommand.ts、packages/cli/src/acp-integration/session/Session.ts 等から呼ばれ、
+// 結果は Web Shell / TUI の「前回中断しました。続行しますか」バナーや Retry/Continue ボタンの表示に使われる。
+// 後半は、バックグラウンドタスク完了通知（<task-notification>）が履歴末尾に残っている場合の誤判定防止を検証する。
+
+// 【補足】全レコード共通のタイムスタンプ（時刻は判定に影響しないので固定値）。
 const TIMESTAMP = '2026-07-11T00:00:00.000Z';
 
-/** A record at `index`, parented on the one before it; type follows role. */
+/** A record at `index`, parented on the one before it; type follows role. （`index` 番目のレコードを作る。親は 1 つ前のレコードで、type は role に従う。） */
 function record(index: number, message: Content): ChatRecord {
   return {
     uuid: `m-${index}`,
@@ -30,6 +39,7 @@ function record(index: number, message: Content): ChatRecord {
   };
 }
 
+// 【補足】レコード列を保存済み会話（ConversationRecord）の形に包むヘルパー。
 function conversationFromRecords(messages: ChatRecord[]): ConversationRecord {
   return {
     sessionId: 'session-1',
@@ -40,13 +50,15 @@ function conversationFromRecords(messages: ChatRecord[]): ConversationRecord {
   };
 }
 
+// 【補足】Content の配列から、親子リンクが連続した会話を作るヘルパー。
 const conversation = (messages: Content[]) =>
   conversationFromRecords(messages.map((message, i) => record(i, message)));
 
+// 【補足】固定のセッション ID で再開計画を作るヘルパー。
 const planFor = (conversation: ConversationRecord) =>
   buildSessionRecoveryPlan({ sessionId: 'session-1', conversation });
 
-/** The envelope the background registries emit as a notification's modelText. */
+/** The envelope the background registries emit as a notification's modelText. （バックグラウンドタスクのレジストリが、通知の modelText として出力する包み（envelope）。） */
 function taskNotification(summary: string): string {
   return (
     '<task-notification>' +
@@ -64,6 +76,13 @@ function taskNotification(summary: string): string {
  * `Content`, so the api history projection holds a plain `role: 'user'` entry
  * that role alone cannot tell apart from a real prompt — the projection
  * therefore reports the stamp separately as `trailingSystemNotifications`.
+ *
+ * 日本語
+ * `ChatRecordingService.createNotificationRecord` の出力と同じ形のレコード:
+ * user ロール、`subtype: 'notification'`、`provenance: 'system'` で、包み（envelope）が唯一のパーツ。
+ * subtype も provenance も `Content` には載せられないので、API 履歴への射影では普通の `role: 'user'`
+ * エントリになり、ロールだけでは本物のプロンプトと区別できない。そのため射影はこの印を
+ * `trailingSystemNotifications`（末尾に連続するシステム通知の件数）として別途報告する。
  */
 function notificationRecord(index: number, summary: string): ChatRecord {
   return {
@@ -75,6 +94,7 @@ function notificationRecord(index: number, summary: string): ChatRecord {
 }
 
 describe('buildSessionRecoveryPlan', () => {
+  // 【補足】ユーザー入力 → モデルのテキスト応答で終わっていれば clean。継続不要で補修も無い。
   it('returns clean for a completed model text tail', () => {
     const plan = planFor(conversation([userText('hello'), modelText('done')]));
 
@@ -83,6 +103,9 @@ describe('buildSessionRecoveryPlan', () => {
     expect(plan.repairs).toEqual([]);
   });
 
+  // 【補足】末尾がユーザー入力（モデル未応答）なら interrupted_prompt と判定し、
+  // その入力パーツを再送する（mode: 'retry_user_parts'）計画になること。
+  // `toMatchObject` は期待値に書いたプロパティだけを部分一致で比較する。
   it('detects an interrupted prompt before applying provider-safe repair', () => {
     const plan = planFor(
       conversation([modelText('ready'), userText('do the thing')]),
@@ -95,6 +118,11 @@ describe('buildSessionRecoveryPlan', () => {
     });
   });
 
+  // 【補足】末尾がツール呼び出し（結果が無い＝dangling）なら interrupted_turn と判定し、
+  // 1. 合成したツール結果（functionResponse）を continuation として送る計画になる
+  // 2. 補修内容 repairs に synthesized_tool_result が記録される
+  // 3. originalApiHistory（補修前）の末尾は model のまま、apiHistory（補修後）の末尾には合成結果の user が追加される
+  // ことを確認する。tool_use に対応する tool_result が無い履歴はプロバイダーが API エラーで拒否するため補修が必要。
   it('detects dangling tool calls from original history and repairs apiHistory', () => {
     const plan = planFor(
       conversation([
@@ -132,6 +160,8 @@ describe('buildSessionRecoveryPlan', () => {
     );
   });
 
+  // 【補足】buildSessionRecoveryPlanFromApiHistory()（ACP・非対話 CLI 用の入口）に渡した履歴配列が
+  // 補修で書き換えられないこと。structuredClone() で深いコピーを取っておき、呼び出し後に比較している。
   it('leaves a caller-supplied history unmutated while repairing its own copy', () => {
     const apiHistory: Content[] = [
       userText('read file'),
@@ -150,11 +180,18 @@ describe('buildSessionRecoveryPlan', () => {
     expect(plan.kind).toBe('interrupted_turn');
     // The repair must land on the plan's own copy: a builder that mutated the
     // argument would corrupt the live chat history the caller passed in.
+    //
+    // 日本語
+    // 補修は計画自身が持つ複製に対して行わなければならない。引数を書き換える実装だと、
+    // 呼び出し元が渡した稼働中のチャット履歴を壊してしまう。
     expect(apiHistory).toEqual(supplied);
     expect(plan.originalApiHistory.at(-1)?.role).toBe('model');
     expect(plan.apiHistory.at(-1)?.role).toBe('user');
   });
 
+  // 【補足】親レコードが見つからない欠落（historyGaps）がある場合は degraded_history と判定し、
+  // 自動継続も継続も不可・ユーザー確認が必要とし、repairs に history_gap を記録すること。
+  // 履歴が欠けた状態で勝手に続行すると、文脈を失ったまま誤った作業をする恐れがあるため。
   it('marks sessions with history gaps as degraded and disables continuation', () => {
     const plan = buildSessionRecoveryPlan({
       sessionId: 'session-1',
@@ -181,11 +218,20 @@ describe('buildSessionRecoveryPlan', () => {
  * projection tail that nothing ever answers — which used to classify as
  * `interrupted_prompt` with `canContinue: true`, pinning the Web Shell recovery
  * banner on a session whose last real turn ended with `end_turn`.
+ *
+ * 日本語
+ * 記録されたが応答されていない `<task-notification>` が末尾にあっても、それは中断されたターンではない。
+ * デーモンはすべてのバックグラウンド通知を、それに対する自動ターンを実行する前に永続化する。
+ * そのため自動ターンが実行されなかった通知は、何も応答しない `role: 'user'` の末尾を射影に残す。
+ * 以前はこれが `canContinue: true` の `interrupted_prompt` に分類され、最後の本当のターンが
+ * `end_turn` で正常終了したセッションに、Web Shell の再開バナーが出たままになっていた。
  */
 describe('buildSessionRecoveryPlan with unanswered notifications', () => {
+  // 【補足】可変長引数（`...records`、Java の可変長引数 `ChatRecord... records` に相当）でレコードを受け取り計画を作る。
   const planForRecords = (...records: ChatRecord[]) =>
     planFor(conversationFromRecords(records));
 
+  // 【補足】正常終了したターンの後ろに未応答の通知が 2 件続いても clean（再開バナーを出さない）こと。
   it('reports clean for a completed turn followed by unanswered notifications', () => {
     const plan = planForRecords(
       record(0, userText('run the agent in the background')),
@@ -199,6 +245,7 @@ describe('buildSessionRecoveryPlan with unanswered notifications', () => {
     expect(plan.continuation).toBeUndefined();
   });
 
+  // 【補足】逆方向の確認: 通知の後ろに本物のユーザー入力が未応答で残っていれば、interrupted_prompt と判定すること。
   it('still recovers a genuinely interrupted prompt sitting after a notification', () => {
     const plan = planForRecords(
       notificationRecord(0, 'Agent "explore" completed.'),
@@ -209,6 +256,11 @@ describe('buildSessionRecoveryPlan with unanswered notifications', () => {
     // a real orphaned prompt that follows it. `toEqual`, not `toContainEqual`:
     // the continuation re-submits the whole trailing user run the Retry send
     // path strips, so the leading notification belongs in `parts` too.
+    //
+    // 日本語
+    // 逆方向のガード: 末尾の通知を取り除く処理が、その後ろにある本物の孤立したプロンプトの検出を
+    // 妨げてはならない。`toContainEqual` ではなく `toEqual` を使う理由: continuation は、Retry の送信経路が
+    // 取り除く末尾の user エントリの連続全体を再送するので、先頭の通知も `parts` に含まれるべきだから。
     expect(plan.kind).toBe('interrupted_prompt');
     expect(plan.canContinue).toBe(true);
     expect(plan.continuation?.mode).toBe('retry_user_parts');
@@ -218,6 +270,7 @@ describe('buildSessionRecoveryPlan with unanswered notifications', () => {
     ]);
   });
 
+  // 【補足】結果の無いツール呼び出しの後ろに通知があっても、interrupted_turn のまま（ツール結果を合成して再開）であること。
   it('keeps a dangling tool call interrupted when a notification follows it', () => {
     const plan = planForRecords(
       record(0, userText('read file')),
@@ -243,6 +296,13 @@ describe('buildSessionRecoveryPlan with unanswered notifications', () => {
     // model turn became the tail, and the plan certified `clean` for a session
     // that died with an unanswered prompt: no banner, no Retry, and the next
     // send popped it out of live history.
+    //
+    // 日本語
+    // `notificationRecord` と形はまったく同じ（user ロールで、包みのパーツが 1 つ）だが、
+    // `provenance: 'real_user'` の印が付いている＝ユーザーが実際に入力したプロンプト。
+    // 射影が provenance を報告するようになる前は、末尾の除去処理がこれを食べてしまい、前のモデルのターンが末尾になって、
+    // 未応答のプロンプトで止まったセッションを `clean` と認定していた。その結果バナーも Retry も出ず、
+    // 次の送信でこのプロンプトが稼働中の履歴から押し出されていた。
     const plan = planForRecords(
       record(0, userText('earlier prompt')),
       record(1, modelText('earlier answer')),
@@ -271,6 +331,15 @@ describe('buildSessionRecoveryPlan with unanswered notifications', () => {
     // textbook `interrupted_prompt`. Trimming it as if it were cold
     // certifies `clean`, offers no Continue, and the background agent's
     // terminal result never reaches the model.
+    //
+    // 日本語
+    // 通知に対する実際のターンが失敗したときに残るトランスクリプト: デーモンが送信前に記録する
+    // 「コールド」なレコード（`recordNotificationStrict`、`deliveredTurn` の印なし）の後に、
+    // ターンが実際に送信されたときに `client.ts` が記録するターンのエントリ（`deliveredTurn: true`）が続く。
+    // プランモード・出力スタイル・進行中の TODO が無ければ、このエントリは包みが 1 つだけの形になり、
+    // コールドなレコードと形が同じになる。ターンが実行されてエラーになったことを示すのは `deliveredTurn` の
+    // 印だけで、これは典型的な `interrupted_prompt` である。コールドなものとして取り除いてしまうと `clean` と
+    // 認定され、Continue が出ず、バックグラウンドエージェントの最終結果がモデルに届かない。
     const plan = buildSessionRecoveryPlan({
       sessionId: 'session-1',
       conversation: conversationFromRecords([
@@ -290,6 +359,10 @@ describe('buildSessionRecoveryPlan with unanswered notifications', () => {
     // The Retry send path strips the WHOLE trailing user run, so the
     // continuation carries both entries — the cold copy and the delivered
     // turn entry — exactly like the leading-notification case above.
+    //
+    // 日本語
+    // Retry の送信経路は末尾の user エントリの連続「全体」を取り除くので、continuation には
+    // コールドなコピーと送信済みターンのエントリの両方が入る（上の「先頭に通知がある」ケースと同じ）。
     expect(plan.continuation?.parts).toEqual([
       { text: taskNotification('Agent "explore" completed.') },
       { text: taskNotification('Agent "explore" completed.') },
@@ -300,6 +373,10 @@ describe('buildSessionRecoveryPlan with unanswered notifications', () => {
     // The no-regression half of shape A: with a reminder part the shape
     // predicate never matched, so this classified correctly even before the
     // `deliveredTurn` stamp existed. The stamp must not change that.
+    //
+    // 日本語
+    // 形 A の「退行していないこと」の確認側: リマインダーのパーツがあると形の判定条件に一致しないので、
+    // `deliveredTurn` の印が導入される前から正しく分類されていた。印の導入でそれが変わってはならない。
     const plan = buildSessionRecoveryPlan({
       sessionId: 'session-1',
       conversation: conversationFromRecords([
@@ -332,6 +409,10 @@ describe('buildSessionRecoveryPlan with unanswered notifications', () => {
   it('stays clean when the delivered notification turn was answered', () => {
     // The `deliveredTurn` stamp must not manufacture an interruption: the
     // turn ran and the model answered, so the tail is the model entry.
+    //
+    // 日本語
+    // `deliveredTurn` の印が中断をでっち上げてはならない: ターンは実行されモデルが応答したので、
+    // 末尾はモデルのエントリである。
     const plan = buildSessionRecoveryPlan({
       sessionId: 'session-1',
       conversation: conversationFromRecords([
@@ -351,6 +432,11 @@ describe('buildSessionRecoveryPlan with unanswered notifications', () => {
   it('honours a caller-supplied trailingSystemNotifications in both directions', () => {
     // Pins the thread-through itself: the same apiHistory, opposite verdicts,
     // decided only by the count the caller passes.
+    //
+    // 日本語
+    // 引数の受け渡しそのものを固定する: 同じ apiHistory でも、呼び出し元が渡す件数だけで正反対の判定になる。
+    // 【補足】件数 0 なら末尾の通知を本物のプロンプトとみなして interrupted_prompt、1 なら未応答の通知として
+    // 取り除き clean（通知文 visibleNotice も無し）になる。
     const apiHistory: Content[] = [
       modelText('earlier answer'),
       userText(taskNotification('Agent done.')),

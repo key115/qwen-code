@@ -15,6 +15,18 @@ import { useI18n } from '../../i18n';
 import { isDiscontinuedSettingsModel } from '../../utils/composerModels';
 import styles from './ModelManagementSection.module.css';
 
+// 【補足】このファイルの役割: Web Shell の設定画面（Settings）にある「モデル管理」セクションの UI。
+// - デーモン（daemon）から取得したプロバイダー一覧（DaemonWorkspaceProviderStatus[]）と、
+//   設定ファイルに保存済みのモデル設定（DaemonModelConfiguration[]）をマージして、プロバイダーごとにモデル行を表示する。
+// - 各行で「現在のモデルに設定」「削除（インライン確認付き）」「コンテキストウィンドウ（context window）サイズの編集」ができる。
+// - 呼び出し元: packages/web-shell/client/components/messages/SettingsMessage.tsx が
+//   modelManagementSectionProps を渡して <ModelManagementSection> を描画する。
+// - 実際の選択・削除・保存処理はコールバック（onSelectModel / onDeleteModel / onUpdateContextWindow）として
+//   親から注入され、このコンポーネント自身は通信を行わない（表示と入力検証のみ）。
+// - テスト: 同ディレクトリの ModelManagementSection.dom.test.tsx。
+
+// 【補足】削除対象モデルを特定するための情報。key は保存済み設定のキー（ある場合のみ）。
+// 同じ modelId でも baseUrl（エンドポイント）が違えば別モデルなので baseUrl も持つ。
 export interface ModelDeleteTarget {
   key?: string;
   authType: string;
@@ -22,6 +34,9 @@ export interface ModelDeleteTarget {
   baseUrl?: string;
 }
 
+// 【補足】WebShellModelManagementOptions（allowAdd / allowDelete）を継承（extends）し、
+// ホストアプリ側のポリシーで「追加」「削除」ボタンの表示可否を切り替えられるようにしている。
+// onUpdateContextWindow は省略可能（?）で、未指定ならウィンドウサイズ編集 UI 自体を出さない。
 export interface ModelManagementProps extends WebShellModelManagementOptions {
   providers: DaemonWorkspaceProviderStatus[];
   configurations?: DaemonModelConfiguration[];
@@ -29,17 +44,19 @@ export interface ModelManagementProps extends WebShellModelManagementOptions {
     key: string,
     size: number | null,
   ) => Promise<DaemonModelConfigurationUpdateResult>;
-  /** Effective current model id (ACP or base form), for the "current" badge. */
+  /** Effective current model id (ACP or base form), for the "current" badge. （「現在」バッジ表示用の、実際に有効な現在のモデル ID。ACP 形式または base 形式） */
   currentModelId: string | undefined;
   loading: boolean;
   error: Error | undefined;
-  /** True while a select/delete request is in flight. */
+  /** True while a select/delete request is in flight. （選択・削除リクエストの処理中は true） */
   busy: boolean;
   onSelectModel: (modelId: string) => void;
   onDeleteModel: (target: ModelDeleteTarget) => void;
   onAddModel: () => void;
 }
 
+// 【補足】モデル行を一意に識別するキー（React の key と「現在行」「削除確認中の行」の判定に使う）。
+// authType・modelId・baseUrl を連結し、同一モデル ID でもエンドポイントが違えば別行として扱う。
 function rowKeyFor(
   provider: DaemonWorkspaceProviderStatus,
   model: DaemonWorkspaceProviderModel,
@@ -52,6 +69,18 @@ function rowKeyFor(
  * provider-qualified `modelId` match identifies an endpoint variant precisely.
  * A bare id is used only when it has one possible row; ambiguous ids defer to
  * the server's `isCurrent` flag instead of guessing the first endpoint.
+ *
+ * 日本語
+ * 「現在のモデル」に該当する行を 1 つだけ決め、その行キーを返す。プロバイダー修飾付きの
+ * `modelId` との完全一致を優先することで、どのエンドポイントのバリアントかを正確に特定できる。
+ * 修飾なしの素の ID（base id）は候補が 1 行しかない場合にだけ使い、曖昧な場合は先頭の
+ * エンドポイントを推測で選ばずに、サーバーが付けた `isCurrent` フラグに従う。
+ *
+ * 【補足】判定順序:
+ * 1. currentModelId と model.modelId の完全一致
+ * 2. currentModelId と model.baseModelId が一致する行がちょうど 1 つ
+ * 3. サーバー側の isCurrent が true の行
+ * どれにも該当しなければ undefined（「現在」バッジを出さない）。
  */
 function findCurrentRowKey(
   providers: DaemonWorkspaceProviderStatus[],
@@ -89,14 +118,22 @@ export function ModelManagementSection({
   onAddModel,
 }: ModelManagementProps) {
   const { t } = useI18n();
+  // 【補足】削除の確認表示中の行キー。null なら確認中の行は無い（同時に確認できるのは 1 行だけ）。
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
 
+  // 【補足】ホストのポリシーで削除が禁止に切り替わったら、表示中の確認 UI も閉じる。
   useEffect(() => {
     if (!allowDelete) setConfirmKey(null);
   }, [allowDelete]);
 
   // Escape dismisses the inline delete confirmation — the conventional gesture,
   // so keyboard users don't have to Tab to Cancel.
+  //
+  // 日本語
+  // Escape キーでインラインの削除確認を閉じる（一般的な操作慣習）。これによりキーボード利用者が
+  // Tab で「キャンセル」ボタンまで移動しなくて済む。
+  // 【補足】確認中のときだけ document に keydown リスナーを登録し、useEffect の戻り値（クリーンアップ関数）で
+  // 解除する。確認が終わる・アンマウントされると自動で外れるのでリスナーが漏れない。
   useEffect(() => {
     if (confirmKey === null) return;
     const onKey = (event: KeyboardEvent) => {
@@ -106,6 +143,13 @@ export function ModelManagementSection({
     return () => document.removeEventListener('keydown', onKey);
   }, [confirmKey]);
 
+  // 【補足】表示用リストの組み立て手順:
+  // 1. providers を浅くコピー（models 配列も複製）して displayProviders とする（props を直接変更しないため）。
+  // 2. 保存済み設定を key で重複排除（Map に入れると同じ key は後勝ちで 1 件になる）。
+  // 3. どのプロバイダーのモデルにも紐付いていない設定（missing）を探し、
+  //    同じ authType のプロバイダーに行として追加する。該当プロバイダーが無ければ仮のプロバイダーを作る。
+  //    こうすることで「保存はされているが現在のランタイムには無い」設定も一覧に表示・削除できる。
+  // 4. 廃止済みの組み込み OAuth モデルを除外する（下のコメント参照）。
   const displayProviders = providers.map((provider) => ({
     ...provider,
     models: [...provider.models],
@@ -150,6 +194,14 @@ export function ModelManagementSection({
   // filter runs on the merged list, not on `providers`, because the loop above
   // recreates the row from a persisted configuration after the provider input
   // has been read (issue #13965).
+  //
+  // 日本語
+  // 廃止された組み込み OAuth のエントリを除外しなければならない画面は 3 つあり、設定画面はその 3 つ目。
+  // そのためルールをここで書き直さず、共通のポリシー関数（isDiscontinuedSettingsModel）に問い合わせる。
+  // フィルターを `providers` ではなくマージ後のリストに適用するのは、上のループが provider 入力を
+  // 読み終えた後に、保存済み設定から行を作り直してしまうため（issue #13965）。
+  // 【補足】isDiscontinuedSettingsModel は packages/web-shell/client/utils/composerModels.ts にあり、
+  // コンポーザーで表示対象外かつ現在使用中でないモデルを「廃止」と判定する（使用中なら残す）。
   for (const provider of displayProviders) {
     provider.models = provider.models.filter(
       (model) => !isDiscontinuedSettingsModel(provider, model),
@@ -158,6 +210,13 @@ export function ModelManagementSection({
   const hasModels = displayProviders.some((p) => p.models.length > 0);
   const currentRowKey = findCurrentRowKey(providers, currentModelId);
 
+  // 【補足】描画内容:
+  // - ヘッダー（タイトルと、allowAdd 時の「追加」ボタン）
+  // - エラー / 読み込み中 / 空 の各メッセージ
+  // - プロバイダーごとのモデル行。各行は情報欄（名前・バッジ・説明・baseUrl・コンテキスト長・
+  //   モダリティ・認証用環境変数名・用途・ウィンドウ編集）と操作欄（現在に設定・削除）から成る。
+  // - baseUrl は表示時に `?` や `#` 以降（クエリ文字列など）を切り落とす。
+  //   【推測】クエリにトークン等が含まれる可能性を考え、画面に出さないため。
   return (
     <div className={styles.section} data-testid="model-management">
       <div className={styles.header}>
@@ -186,17 +245,24 @@ export function ModelManagementSection({
         provider.models.length === 0 ? null : (
           // Include the index: two providers can share an authType (e.g. two
           // OpenAI-compatible endpoints), which would collide on authType alone.
+          // インデックスも含める: 2 つのプロバイダーが同じ authType を持つことがあり（例: OpenAI 互換の
+          // エンドポイントが 2 つ）、authType だけだとキーが衝突するため。
           <div
             className={styles.provider}
             key={`${provider.authType}:${providerIndex}`}
           >
             <div className={styles.providerName}>{provider.authType}</div>
             {provider.models.map((model) => {
+              // 【補足】この行に対応する保存済み設定。同じ key の設定がちょうど 1 件の場合だけ採用し、
+              // 0 件や複数件（曖昧）のときは undefined にして用途表示・ウィンドウ編集を出さない。
               const candidates = configurations.filter(
                 (config) => config.key === model.configurationKey,
               );
               const configuration =
                 candidates.length === 1 ? candidates[0] : undefined;
+              // 【補足】元の providers（ランタイム由来）に含まれる行だけ「現在に設定」できる。
+              // 上で保存済み設定から補った行は includes で見つからないので選択不可となり、
+              // 「保存済み設定（savedConfiguration）」バッジが付く。
               const canSelect = providers.some((source) =>
                 source.models.includes(model),
               );
@@ -205,7 +271,13 @@ export function ModelManagementSection({
               const confirming = confirmKey === rowKey;
               // Screen-reader label so identically-named row actions are
               // distinguishable by which model they target.
+              // スクリーンリーダー用のラベル。同じ名前の行操作ボタン（「削除」など）が、どのモデルを
+              // 対象にしているかで区別できるようにする（aria-label に連結して使う）。
               const modelLabel = model.name || model.baseModelId;
+              // 【補足】削除は 2 段階: 「削除」→ 同じ位置に「削除を確定」「キャンセル」を表示。
+              // 確定時は configurationKey・baseUrl がある場合だけスプレッド構文（...）で
+              // オブジェクトに含める（undefined のプロパティを送らないための書き方）。
+              // ランタイム由来（isRuntime）のモデルは設定ファイルに無いため削除ボタン自体を出さない。
               return (
                 <div className={styles.modelRow} key={rowKey}>
                   <div className={styles.modelInfo}>
@@ -369,6 +441,12 @@ export function ModelManagementSection({
   );
 }
 
+// 【補足】保存済みモデル設定のコンテキストウィンドウ（context window）サイズを編集する小さなフォーム。
+// - 非編集時は「編集」ボタンと、直前の保存結果メッセージ（notice）だけを表示する。
+// - 入力値は空（= 自動 / null を送る）か、1〜10,000,000 の整数のみ有効。
+// - 送信時は onSave（親の onUpdateContextWindow）の Promise を待ち、結果に応じて
+//   「ランタイムへの同期失敗」「再起動が必要な保存」「保存完了」のいずれかを通知する。
+//   失敗（reject）時はエラーメッセージを role="alert" で表示し、finally で保存中フラグを戻す。
 function ModelWindowEditor({
   configuration,
   busy,
@@ -379,6 +457,7 @@ function ModelWindowEditor({
   onSave: NonNullable<ModelManagementProps['onUpdateContextWindow']>;
 }) {
   const { t } = useI18n();
+  // 【補足】useId は React が生成する一意 ID。label の htmlFor と input の id、説明文の aria-describedby を結ぶ。
   const id = useId();
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');

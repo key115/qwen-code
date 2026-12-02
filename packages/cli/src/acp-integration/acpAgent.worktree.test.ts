@@ -14,6 +14,21 @@
  * VP3 / VP4 (Session.prompt consumption) are in Session.worktree.test.ts.
  */
 
+// 【補足】このファイルの役割: ACP セッション再開時の worktree 文脈復元（Phase C）を、
+// エージェント（QwenAgent）レベルで検証する統合テスト。
+// 上のライセンスヘッダー内の説明の訳:
+//   Phase C ACP worktree 文脈復元 — エージェントレベルの統合テスト。
+//   VP1: 古い（stale）サイドカーで loadSession した場合、pendingWorktreeNotice は null のまま。
+//   VP2: 生きている（live）サイドカーで loadSession した場合、pendingWorktreeNotice に
+//        restoreWorktreeContext が返した contextMessage が設定される。
+//   VP2b: restoreWorktreeContext が例外を投げてもセッションは読み込まれ、通知は null のまま。
+//   VP3 / VP4（Session.prompt 側での消費）は Session.worktree.test.ts にある。
+// 検証対象は packages/cli/src/acp-integration/acpAgent.ts の #restoreWorktreeOnResume()
+// （loadSession / unstable_resumeSession から呼ばれる）。サイドカー（sidecar）とは
+// `<sessionId>.worktree.json` という、セッション JSONL の横に置かれる worktree 情報ファイル。
+// 設定された pendingWorktreeNotice は Session.ts の prompt() で <system-reminder> として
+// 次のユーザープロンプトの先頭に注入される。
+
 import {
   describe,
   it,
@@ -27,7 +42,12 @@ import {
 // ---------------------------------------------------------------------------
 // Hoisted mocks
 // ---------------------------------------------------------------------------
+// 巻き上げ（hoisted）モック
+// 【補足】vi.mock() はファイル先頭に巻き上げられ import より先に実行されるため、
+// モックファクトリーが参照する変数は vi.hoisted() で同じく先に作っておく必要がある。
 
+// 【補足】終了時クリーンアップ処理（process 終了時のフック登録）をモック化し、
+// テスト中に本物の終了処理が走らないようにする。
 const { mockRunExitCleanup, mockRegisterCleanup } = vi.hoisted(() => ({
   mockRunExitCleanup: vi.fn().mockResolvedValue(undefined),
   mockRegisterCleanup: vi.fn(),
@@ -37,6 +57,9 @@ vi.mock('../utils/cleanup.js', () => ({
   registerCleanup: mockRegisterCleanup,
 }));
 
+// 【補足】ACP 接続の `closed` Promise をテスト側から解決（resolve）できるようにする状態。
+// runAcpAgent() は接続が閉じるまで await し続けるので、各テストの最後に resolve() して
+// エージェントのメインループを終わらせる。reset() は毎テスト新しい未解決 Promise を作る。
 const { mockConnectionState } = vi.hoisted(() => {
   const state = {
     resolve: () => {},
@@ -51,6 +74,9 @@ const { mockConnectionState } = vi.hoisted(() => {
   return { mockConnectionState: state };
 });
 
+// 【補足】ACP SDK のモック。AgentSideConnection は beforeEach で差し替え、
+// コンストラクタに渡されるエージェント生成関数（factory）を捕捉する。
+// RequestError の静的ファクトリーは data をマージした Error を返すだけの簡易版。
 vi.mock('@agentclientprotocol/sdk', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@agentclientprotocol/sdk')>()),
   AgentSideConnection: vi.fn().mockImplementation(() => ({
@@ -77,6 +103,8 @@ vi.mock('@agentclientprotocol/sdk', async (importOriginal) => ({
   PROTOCOL_VERSION: '1.0.0',
 }));
 
+// 【補足】以下 3 つは stdin/stdout を ACP 用の Web Stream / NDJSON ストリームに変換する部分の
+// モック。実際の標準入出力に触れずにエージェントを起動するため。
 vi.mock('./acp-output.js', () => ({
   createAcpOutput: () => ({
     stream: new WritableStream<Uint8Array>(),
@@ -103,6 +131,9 @@ vi.mock('node:stream', async (importOriginal) => {
 });
 
 // Core mock — includes restoreWorktreeContext controllable per-test.
+// core のモック — テストごとに挙動を変えられる restoreWorktreeContext を含む。
+// 【補足】既定では { contextMessage: null, session: null }（＝復元するものなし）を返す。
+// withDaemonSpan はトレーシング用スパンで包む関数だが、ここでは fn をそのまま実行するだけ。
 const { mockRestoreWorktreeContext, mockWithDaemonSpan } = vi.hoisted(() => {
   const daemonSpan = { setAttribute: vi.fn() };
   return {
@@ -122,6 +153,14 @@ const { mockRestoreWorktreeContext, mockWithDaemonSpan } = vi.hoisted(() => {
 // The agent imports the peer-messaging transport statically; its own core
 // imports would reach past this suite's exhaustive core mock. Messaging is
 // on by default, so the session settings below turn it off.
+//
+// 日本語
+// エージェントはピア間メッセージング（peer-messaging）のトランスポートを静的に import しており、
+// その中の core の import はこのスイートの網羅的な core モックをすり抜けてしまう。
+// メッセージングは既定で有効なので、下のセッション設定で無効にしている。
+// 【補足】`@qwen-code/qwen-code-core` のモックは importOriginal で本物を展開せず、必要な export を
+// 列挙した「網羅的」な置き換えになっている。足りない export を参照するとテストが壊れるため、
+// acpAgent.ts が新たに core の値を import したらここへの追加が必要になる。
 vi.mock('../peerMessaging/peer-messaging.js', () => ({
   PeerMessaging: { start: vi.fn() },
 }));
@@ -173,6 +212,8 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
   ).isOpenRouterHostname,
   // The real parser: `model-configuration` gates every reasoning control on it,
   // and a stand-in would decide capability validity differently from the wire.
+  // 本物のパーサーを使う: `model-configuration` はすべての推論（reasoning）コントロールを
+  // これで判定しており、代用品だと実際の通信と異なる基準で能力の有効性を判断してしまうため。
   parseModelReasoningCapabilities: (
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>()
   ).parseModelReasoningCapabilities,
@@ -285,11 +326,14 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
   },
   // Real pass-through: newSessionConfig binds the session's debug-log context
   // via sessionIdContext.run, so the mock must expose the actual store.
+  // 本物をそのまま通す: newSessionConfig は sessionIdContext.run でセッションのデバッグログ文脈を
+  // 束縛するので、モックでも実際のストア（AsyncLocalStorage）を公開する必要がある。
   sessionIdContext: (
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>()
   ).sessionIdContext,
 }));
 
+// 【補足】ランタイム出力ディレクトリ文脈は素通し（fn をそのまま実行）にする。
 vi.mock('./runtimeOutputDirContext.js', () => ({
   runWithAcpRuntimeOutputDir: vi.fn(
     async <T>(
@@ -300,6 +344,8 @@ vi.mock('./runtimeOutputDirContext.js', () => ({
   ),
 }));
 
+// 【補足】pickAuthMethodsForAuthRequired は本物と同じロジック（選択中の認証タイプに一致する
+// メソッドだけ返し、無ければ全件）をモック内で再現している。
 vi.mock('./authMethods.js', () => {
   const buildAuthMethods = vi.fn();
   return {
@@ -325,6 +371,8 @@ vi.mock('../config/settings.js', () => ({
 }));
 // Passthrough: the real cache would serve the first mockReturnValue to every
 // later same-cwd call, breaking tests that re-point loadSettings per call.
+// 素通し: 本物のキャッシュだと最初の mockReturnValue を同じ cwd の後続呼び出しすべてに返してしまい、
+// 呼び出しごとに loadSettings の戻り値を差し替えるテストが壊れるため。
 vi.mock('../config/settings-cache.js', async () => {
   const settings = await import('../config/settings.js');
   return {
@@ -337,6 +385,8 @@ vi.mock('../config/config.js', () => ({
   buildEnabledSkillNamesProvider: vi.fn(() => () => new Set<string>()),
   // newSessionConfig's catch narrows on this class; without the export an
   // unrelated error in the try block surfaces as a confusing mock error.
+  // newSessionConfig の catch はこのクラスで instanceof による絞り込みをしている。export が無いと、
+  // try ブロック内の無関係なエラーが紛らわしいモックエラーとして表に出てしまう。
   SessionIdConflictError: class SessionIdConflictError extends Error {},
 }));
 vi.mock('./session/Session.js', () => ({
@@ -346,6 +396,9 @@ vi.mock('./session/Session.js', () => ({
 // ---------------------------------------------------------------------------
 // Imports
 // ---------------------------------------------------------------------------
+// インポート
+// 【補足】モック定義の後に import しているが、vi.mock は巻き上げられるので順序に意味はなく、
+// 読みやすさのための配置。ここで import されるものはすべてモック済みの版になる。
 
 import { runAcpAgent } from './acpAgent.js';
 import type { Config } from '@qwen-code/qwen-code-core';
@@ -360,6 +413,7 @@ import { Session } from './session/Session.js';
 // ---------------------------------------------------------------------------
 // Test suite — VP1, VP2, VP2b
 // ---------------------------------------------------------------------------
+// テストスイート — VP1, VP2, VP2b
 
 describe('QwenAgent loadSession — Phase C worktree context restore', () => {
   type AgentSideConnectionLike = { closed: Promise<void> };
@@ -379,6 +433,11 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
   // accept the heterogeneous Node.js prototype signatures (process.exit:
   // never, stdin.destroy: ReadStream, stdout.destroy: WriteStream) under
   // a single covariant type. We only call .mockRestore() on them.
+  //
+  // 日本語
+  // これらのスパイには `any` を使う。vitest の MockInstance<T> は Node.js のプロトタイプの
+  // 異なるシグネチャ（process.exit: never、stdin.destroy: ReadStream、stdout.destroy: WriteStream）を
+  // 単一の共変な型では受け付けないため。使うのは .mockRestore() だけ。
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let processExitSpy: any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -391,6 +450,10 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
   const SESSION_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
   const SIDECAR_PATH = `/fake/chats/${SESSION_ID}.worktree.json`;
 
+  // 【補足】loadSession 内で loadCliConfig() が返す「セッション用 Config」のモックを作る。
+  // getWorktreeSessionPath() が SIDECAR_PATH を返すので、restoreWorktreeContext には
+  // このパスが渡されることを各テストで確認する。getWorktreeRoot は定義していないため、
+  // acpAgent.ts 側は 3 引数版の restoreWorktreeContext 呼び出しを通る。
   function makeInnerConfig() {
     const mockSessionService = {
       sessionExists: vi.fn().mockResolvedValue(true),
@@ -447,6 +510,8 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
       // Messaging is on by default, and on it registers every loaded
       // session through a config this suite does not stage. The suite is
       // about worktree restore, so it turns the switch off.
+      // メッセージングは既定で有効で、有効だと読み込んだ全セッションを、このスイートが
+      // 用意していない config 経由で登録しようとする。このスイートは worktree 復元が主題なので無効にする。
       merged: { mcpServers: {}, agents: { crossSessionMessaging: false } },
       getSystemHooks: vi.fn().mockReturnValue(undefined),
       getUserHooks: vi.fn().mockReturnValue({}),
@@ -454,6 +519,9 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
     } as unknown as LoadedSettings;
   }
 
+  // 【補足】各テスト前の準備: モック履歴をクリアし、接続 Promise を作り直し、
+  // AgentSideConnection のコンストラクタに渡されるエージェント生成関数を捕捉する。
+  // process.exit / stdin・stdout の destroy はテストランナー自体を止めないよう無害化する。
   beforeEach(() => {
     vi.clearAllMocks();
     mockConnectionState.reset();
@@ -511,6 +579,13 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
     mockConnectionState.resolve();
   });
 
+  // 【補足】エージェントを起動して loadSession を呼べる状態にするヘルパー。
+  // 1. loadSettings / loadCliConfig が innerConfig を返すように設定する。
+  // 2. Session コンストラクタをモックし、生成されたインスタンスを lastSessionMock に保存する
+  //    （pendingWorktreeNotice の値をテストから検査するため）。
+  // 3. runAcpAgent() を起動し（接続が閉じるまで終わらないので await しない）、
+  //    AgentSideConnection に渡された factory が捕捉されるまで vi.waitFor で待つ。
+  // 4. factory を呼んでエージェント実体を得て返す。
   async function bootAgentWithLoadSession(
     innerConfig: ReturnType<typeof makeInnerConfig>,
   ) {
@@ -553,6 +628,9 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
 
   it('VP1: stale sidecar — pendingWorktreeNotice stays null', async () => {
     // mockRestoreWorktreeContext defaults to { contextMessage: null, session: null }
+    // mockRestoreWorktreeContext の既定値は { contextMessage: null, session: null }
+    // 【補足】VP1: worktree が既に消えている等で復元対象がない場合、restoreWorktreeContext は
+    // サイドカーパス・警告コールバック・セッション ID で呼ばれるが、通知は設定されないことを確認する。
     const innerConfig = makeInnerConfig();
     const { agent, agentPromise } = await bootAgentWithLoadSession(innerConfig);
 
@@ -574,6 +652,8 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
   });
 
   it('VP2: live sidecar — pendingWorktreeNotice is set to contextMessage', async () => {
+    // 【補足】VP2: worktree が生きている場合、restoreWorktreeContext が返した contextMessage が
+    // そのまま Session.pendingWorktreeNotice に入ることを確認する（次のプロンプトでモデルに伝わる）。
     const contextMessage =
       '[Resumed] Active worktree: "my-feature" at /repo/.qwen/worktrees/my-feature ' +
       '(branch: worktree-my-feature). Continue using this path for all file operations.';
@@ -610,6 +690,8 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
   });
 
   it('VP2b: restoreWorktreeContext throws — loadSession succeeds and notice stays null', async () => {
+    // 【補足】VP2b: 復元はベストエフォートなので、I/O エラー等で例外が出ても loadSession 自体は
+    // 成功し（acpAgent.ts の try/catch で握りつぶして debug ログのみ）、通知は null のままであることを確認する。
     mockRestoreWorktreeContext.mockRejectedValueOnce(
       new Error('disk I/O error'),
     );

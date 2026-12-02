@@ -408,7 +408,8 @@ async function fireUserPromptExpansionHook(
 // 【補足】「モデルが呼び出せるコマンド」（スキル等をツールとして LLM から実行させる仕組み）を Config に登録する。
 // - provider: モデルに見せるコマンド名と説明の一覧（ポリシーで許可されたものだけ）
 // - executor: モデルがコマンドを指名したときに action を実行し、submit_prompt の内容を文字列で返す。
-//   UserPromptExpansion フックでブロックされたら { error } を返す。
+//   UserPromptExpansion フックでメッセージ付きでブロックされたら { error } を返す。
+//   コマンドが見つからない・submit_prompt 以外の結果・その他のブロックでは null を返す。
 // 最後に SkillManager に設定変更を通知し、スキル一覧を再構築させる。settings が無い場合は何もしない。
 async function registerModelInvocableCommands(
   commandService: CommandServiceInstance,

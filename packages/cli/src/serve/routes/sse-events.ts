@@ -271,7 +271,7 @@ type OmitId<T> = Omit<T, 'id'>;
 
 // 【補足】BridgeEvent を SSE のテキストフレーム（`id: ...\nevent: ...\ndata: {...}\n\n`）に整形する。
 // workspaceTrusted=false（信頼されていないワークスペース）のときは利用可能コマンド一覧から
-// ワークフローを伏せ、さらに SDK 向けにスキル詳細を省く（情報露出を抑えるための加工）。
+// ワークフローを伏せる。SDK 向けのスキル詳細の省略（omitSkillDetailsForSdkSurface）は信頼状態に関係なく常に行う。
 function formatSseFrame(
   event: BridgeEvent | OmitId<BridgeEvent>,
   workspaceTrusted = false,
@@ -426,7 +426,8 @@ export function registerSseEventsRoutes(
     // - 'slow_client_warning': キューが閾値を超えた（遅いクライアント）。警告ログのみ。
     // - それ以外（追い出し / eviction）: キューのフレーム数またはバイト数が上限を超えたので、
     //   `client_evicted` フレームを書いてから RST で強制切断する。クライアントは再接続して再送を受ける。
-    // 戻り値 true はログ出力に成功したこと（EventBus 側が自前のフォールバックログを省くかの判断に使う【推測】）。
+    // 戻り値 true はログ出力に成功したこと。false なら EventBus（packages/acp-bridge/src/eventBus.ts）が
+    // 従来の stderr 出力にフォールバックする。
     const onSubscriberDiagnostic = (
       diagnostic: EventBusSubscriberDiagnostic,
     ): boolean => {
@@ -1331,8 +1332,8 @@ export function registerSseEventsRoutes(
           }
           // Log ring eviction events for operator observability.
           // 運用者が観測できるよう、リングバッファからの追い出し（再送できない欠落）イベントをログに出す。
-          // 【補足】`state_resync_required` は、再開カーソル以降のイベントがリングバッファから既に消えていて
-          // 再送できないことを示す。クライアントは loadSession を呼んで状態全体を読み直す必要がある。
+          // 【補足】`state_resync_required` は、再開カーソル以降のイベントを再送できない（リングバッファから既に
+          // 消えた、エポック不一致、再送予算超過など）ことを示す。クライアントは loadSession で状態を読み直して回復する。
           if (next.value.type === 'state_resync_required') {
             const data = next.value.data as {
               lastDeliveredId?: number;

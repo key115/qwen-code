@@ -159,7 +159,8 @@ export function registerHostedHarnessSessionRoutes(
     reconciliations: 0,
   };
 
-  // 【補足】イベント ID 等に埋め込むブートごとの世代識別子。'-' を '_' に置き換えて区切り文字と衝突しないようにする。
+  // 【補足】ブート（デーモン起動）ごとの世代識別子。turn.ts などがレスポンスの eventEpoch として返す。
+  // '-' を '_' に置き換えるのは、区切り文字との衝突を避けるためと思われる【推測】。
   const epoch = contract.bootId.replaceAll('-', '_');
 
   // 【補足】所有権解放（ownership:release）済みセッションの領収書（receipt）を記録しておく。
@@ -340,9 +341,10 @@ export function registerHostedHarnessSessionRoutes(
     void pass();
   }
 
-  // 【補足】以下で各ルートモジュールを登録する。登録順は Express のマッチ順に影響するため、
+  // 【補足】以下で各ルートモジュールを登録する。登録順は
   // オープン → ライフサイクル → プロンプト → 設定 → 対話 → 引き継ぎ → 観測 → イベント受信 →
-  // キャンセル → ファイル/タイトル → オートメーション → close の順で並べている。
+  // キャンセル → ファイル/タイトル → オートメーション → close。Express は登録順にマッチするので、
+  // 順序を変えるとパスの重なるルートの挙動が変わりうる。
   // freeColdOpenSlots は、同時コールドオープン数の上限に対する空き数を返す関数。
   const { freeColdOpenSlots } = registerHostedSessionOpenRoutes({
     app,

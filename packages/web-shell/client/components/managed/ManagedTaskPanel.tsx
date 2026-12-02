@@ -23,10 +23,22 @@ import type {
   useManagedTaskCancel,
 } from './use-managed-task-cancel';
 
+// 【補足】このファイルの役割: マネージドセッションの「バックグラウンドタスク」パネル。
+// 子エージェント（child_agent）、ワークフロー、バックグラウンドシェル、モニター等、セッションが
+// 非同期に走らせているタスクの一覧・詳細・イベント履歴・成果物（artifact）を表示し、キャンセル操作を提供する。
+// - 一覧/詳細/イベントの取得とポーリング: ./use-managed-tasks.ts の useManagedTasks()
+// - キャンセル要求（確認・再送・状態管理）: ./use-managed-task-cancel.ts の useManagedTaskCancel()
+// 呼び出し元: ./ManagedSessionsPage.tsx が <ManagedTaskPanel> を描画し、taskCancelMessage() も同ファイルで再利用する。
+// 画面幅が広いとき（wide）は右側の aside として、狭いときはモーダルダイアログとして表示する。
+
+// 【補足】キャンセル状態（submitting / stopping / unconfirmed / failed）を i18n キーに変換する。
+// 例: status が 'stopping' なら 'managed.tasks.cancel.stopping'。
 export function taskCancelMessage(state: ManagedTaskCancelState): string {
   return `managed.tasks.cancel.${state.status}`;
 }
 
+// 【補足】サーバー（Java managed-agent-server）が返すエラーコードを、ユーザー向け文言の i18n キーに対応付ける。
+// 権限系（task_forbidden / actor_*）は「権限なし」、未知のコードや code なしは汎用の「読み込み失敗」にまとめる。
 function taskErrorKey(code?: string): string {
   switch (code) {
     case 'task_forbidden':
@@ -54,6 +66,12 @@ function taskErrorKey(code?: string): string {
 
 // Typed by the generated union, so a label for a kind the contract does
 // not name fails the type check; a newer server's kind still reads as other.
+//
+// 日本語
+// 要素の型を生成コード（OpenAPI から生成した ManagedTask['kind'] のユニオン型）で縛っているので、
+// API 契約に存在しない kind を書くと型チェックで失敗する。一方、より新しいサーバーが
+// 未知の kind を返しても、実行時には 'other' として表示される。
+// 【補足】ManagedTask['kind'] は「ManagedTask 型の kind プロパティの型」を取り出すインデックスアクセス型。
 const TASK_KINDS = new Set<ManagedTask['kind']>([
   'child_agent',
   'workflow',
@@ -63,10 +81,19 @@ const TASK_KINDS = new Set<ManagedTask['kind']>([
   'channel_delivery',
 ]);
 
+// 【補足】タスク種別を表示用 i18n キーに変換する（既知でなければ 'managed.tasks.kind.other'）。
 function taskKindKey(kind: ManagedTask['kind']): string {
   return `managed.tasks.kind.${TASK_KINDS.has(kind) ? kind : 'other'}`;
 }
 
+// 【補足】タスクパネル本体。主な props:
+// - wide: true なら横並びの aside、false ならダイアログで表示。
+// - tasks / cancel: それぞれ useManagedTasks() / useManagedTaskCancel() の戻り値（状態と操作関数）。
+// - canCancel: このセッションでキャンセル操作が許可されているか。
+// - reader: 成果物（artifact）を読み出す API。無ければ成果物ボタンは無効。
+// - onClose / restoreFocus: 閉じる処理と、閉じた後にフォーカスを元のボタンへ戻す処理（アクセシビリティ）。
+// - waitingSessions: 承認待ちになっている子セッション ID の集合（「承認待ち」バッジ表示用）。
+// - onOpenChild: 子エージェントのセッションを開くコールバック。
 export function ManagedTaskPanel({
   wide,
   tasks,
@@ -97,31 +124,44 @@ export function ManagedTaskPanel({
   const listRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const scroll = useRef(0);
+  // 【補足】scroll: 一覧のスクロール位置を覚えておく ref。詳細から一覧に戻ったとき位置を復元する。
+  // confirm: キャンセル確認 UI を出している taskId（undefined なら確認中のタスクなし）。
+  // artifactId: 詳細画面で表示中の成果物 ID。
   const [confirm, setConfirm] = useState<string>();
   const confirmRef = useRef<HTMLButtonElement>(null);
   const [artifactId, setArtifactId] = useState<string>();
+  // 【補足】選択タスクが変わったら、キャンセル確認と成果物表示をリセットする。
   useEffect(() => {
     setConfirm(undefined);
     setArtifactId(undefined);
   }, [tasks.selectedId]);
+  // 【補足】useLayoutEffect は DOM 更新直後・画面描画前に同期実行されるフック。
+  // 一覧に戻ったときのスクロール復元とフォーカス移動を、ちらつき無く行うために useEffect ではなくこちらを使う。
   useLayoutEffect(() => {
     if (!tasks.selectedId && listRef.current)
       listRef.current.scrollTop = scroll.current;
     bodyRef.current?.focus();
   }, [tasks.selectedId]);
+  // 【補足】確認 UI を出したら「キャンセルを確定」ボタンへ、閉じたら本文コンテナへフォーカスを移す。
   useLayoutEffect(() => {
     if (confirm) confirmRef.current?.focus();
     else bodyRef.current?.focus();
   }, [confirm]);
+  // 【補足】エポックミリ秒を UI 言語のロケールで日時表示する。未設定なら「未開始」。
   const time = (value?: number) =>
     value === undefined
       ? t('managed.tasks.notStarted')
       : new Date(value).toLocaleString(language);
   const task = tasks.task;
+  // 【補足】aside 表示（wide）のときは自前でフォーカスを戻す。ダイアログ表示時は
+  // DialogContent の onCloseAutoFocus 側で restoreFocus() を呼ぶので、ここでは呼ばない。
   const close = () => {
     onClose();
     if (wide) restoreFocus();
   };
+  // 【補足】タスクごとのキャンセル状態表示。状態が無ければ何も描画しない。
+  // pendingTaskIds は sessionStorage に記録済みで結果が未確定のキャンセル要求。処理中（busy）でなければ
+  // 「続行」ボタンで同じ要求を再送（resume）できる（リロードや通信断の後でも二重送信を避けて再開するため）。
   const status = (taskId: string) => {
     const state = cancel.states[taskId];
     if (!state) return null;
@@ -143,6 +183,11 @@ export function ManagedTaskPanel({
       </div>
     );
   };
+  // 【補足】キャンセル操作 UI。誤操作防止のため 2 段階:
+  //   1. 「キャンセルを要求」ボタン → confirm にこの taskId をセットして確認 UI を表示
+  //   2. 「キャンセルを確定」で cancel.submit(task)、「実行を続ける」で確認を閉じる
+  // 表示条件: canCancel が true、タスクの actionCapabilities に 'cancel' があり（サーバーが許可）、
+  // かつ既に停止要求済み（stopRequested）でないこと。未確定の要求があるときは状態表示だけを返す。
   const cancelControl = (task: ManagedTask) => {
     const state = cancel.states[task.taskId];
     if (cancel.pendingTaskIds.includes(task.taskId)) return status(task.taskId);
@@ -190,6 +235,8 @@ export function ManagedTaskPanel({
     );
   };
 
+  // 【補足】一覧・詳細で共通の付加情報: 子セッションが承認待ちならバッジ、停止要求済みで
+  // まだ終了状態（completed/failed/cancelled）でなければ「停止中」、承認モードがあればその値を表示する。
   const childStatus = (task: ManagedTask) => (
     <>
       {task.childSessionId && waitingSessions?.has(task.childSessionId) && (
@@ -207,6 +254,15 @@ export function ManagedTaskPanel({
     </>
   );
 
+  // 【補足】パネル本文（aside とダイアログで共用）。構成:
+  //   - 上部ボタン: 戻る（詳細表示時のみ）、再読み込み、閉じる。エラー・稼働中の子エージェント数・読み込み中表示。
+  //   - selectedId なし（一覧）: タスクカード（種別 + taskId 先頭 8 文字、状態バッジ、作成日時、キャンセル UI）、
+  //     空表示、前後ページ送り、現在ページに無い未確定キャンセル要求の状態表示。
+  //   - selectedId あり（詳細）: 種別・ID・状態・子セッションを開くボタン、作成/開始/終了日時、経過秒数
+  //     （未終了なら現在時刻まで）、ランタイム状態、キャンセル UI。続いてイベント履歴（state_changed /
+  //     output / artifact のみ表示。output は制御文字を除去してから表示）、カーソル期限切れで履歴が
+  //     欠けた場合の注意（historyGap）、さらに読み込み、成果物一覧と選択した成果物の内容（TaskArtifact）。
+  // tabIndex={-1} はスクリプトからのフォーカスだけを許可し、Tab 移動の対象にはしない指定。
   const body = (
     <div
       ref={bodyRef}
@@ -457,6 +513,8 @@ export function ManagedTaskPanel({
     </div>
   );
 
+  // 【補足】広い画面では右側の常設パネル、狭い画面では常時 open のモーダルとして描画する。
+  // ダイアログを閉じたときの既定のフォーカス移動は preventDefault で止め、restoreFocus() で呼び出し元へ戻す。
   if (wide)
     return (
       <aside
@@ -502,6 +560,8 @@ export function ManagedTaskPanel({
   );
 }
 
+// 【補足】タスクの成果物（artifact）1 件を読み込んで表示するコンポーネント。
+// 呼び出し側は key に `${sessionId}:${artifactId}` を指定しており、対象が変わると再マウントされて状態がリセットされる。
 function TaskArtifact({
   sessionId,
   artifactId,
@@ -516,6 +576,10 @@ function TaskArtifact({
   const { t } = useI18n();
   const [artifact, setArtifact] = useState<ManagedArtifact>();
   const [error, setError] = useState(false);
+  // 【補足】非同期読み込みの流れ:
+  //   1. AbortController を作り、その signal を API 呼び出しに渡す（Java の Future.cancel に近い中断手段）。
+  //   2. 応答の session_id / id が要求と一致しなければ例外にする（別セッションの成果物を誤表示しない防御）。
+  //   3. アンマウントや依存値の変化時にはクリーンアップで abort() し、以降の setState を抑止する。
   useEffect(() => {
     const abort = new AbortController();
     void reader

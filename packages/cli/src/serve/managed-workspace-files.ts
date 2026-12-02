@@ -208,7 +208,7 @@ export async function workspaceFileDirectories(
 //   O_NONBLOCK（FIFO 等で固まらない）で開き、読み取り前後とパス側の指紋が一致すること、
 //   厳格な UTF-8（fatal: true）で NUL を含まないことを確認して、テキストと sha256 を返す。
 //   応答 JSON が 48KiB を超える場合は too_large。
-// ■ operation 'query': directory 以下を幅優先（BFS）で走査し、query を含むファイル名（大小無視）を返す。
+// ■ operation 'query': directory 以下を幅優先（BFS）で走査し、相対パスに query を含む（大小無視）ファイルを返す。
 //   query が空なら直下の一覧のみ。上限: 走査 4096 件、2 秒、50 件、応答 24KiB、深さ 32。
 //   上限に達したら truncated=true。最後に verify() で走査中にディレクトリが差し替わっていないか確認する。
 export async function readWorkspaceFiles(

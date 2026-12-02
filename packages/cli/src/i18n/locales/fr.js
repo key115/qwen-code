@@ -16,6 +16,8 @@
 // 値が英語のままのエントリ（例: ' (not in model registry)'）は未翻訳で、英語表示と同じになる。
 // 【補足】このファイル内のセクション見出しコメントはフランス語で書かれている（英語ではない）。
 
+// 【補足】キーは英語の UI 文言そのもの。呼び出し側の英語文言を変えたらここのキーも合わせて変えないと、
+// 一致するキーが見つからず t() が英語を表示してしまう（エラーにはならない）。
 export default {
   user: 'utilisateur',
   assistant: 'assistant',
@@ -1265,7 +1267,7 @@ export default {
   // Needs translation
   //
   // 日本語
-  // 要翻訳
+  // 翻訳が必要（値がまだ英語のまま）
   ' (not in model registry)': ' (not in model registry)',
 
   // ============================================================================
@@ -1637,7 +1639,7 @@ export default {
 
   // ============================================================================
   // Écran de sortie / Stats
-  // 終了画面 / 統計
+  // 終了時の画面 / 統計（Stats）
   // ============================================================================
   'Agent powering down. Goodbye!': "Agent en cours d'arrêt. Au revoir !",
   'To continue this session, run': 'Pour continuer cette session, exécutez',
@@ -1863,6 +1865,7 @@ export default {
 
   // ============================================================================
   // Boîte de dialogue Auth - Titres et étiquettes
+  // 認証ダイアログ - 画面タイトルとラベル
   // ============================================================================
   'Coding Plan': 'Coding Plan',
   Custom: 'Personnalisé',
@@ -1873,6 +1876,7 @@ export default {
 
   // ============================================================================
   // Mises à jour internationales Coding Plan
+  // Coding Plan の国際版（リージョン別）の更新
   // ============================================================================
   'New model configurations are available for {{region}}. Update now?':
     'De nouvelles configurations de modèle sont disponibles pour {{region}}. Mettre à jour maintenant ?',
@@ -1880,6 +1884,7 @@ export default {
     'Configuration {{region}} mise à jour avec succès. Modèle changé en "{{model}}".',
   // ============================================================================
   // Composant d'utilisation du contexte
+  // コンテキスト使用量の表示コンポーネント
   // ============================================================================
   'Context Usage': 'Utilisation du contexte',
   'No API response yet. Send a message to see actual usage.':
@@ -2190,7 +2195,8 @@ export default {
   // === Same-as-English optimization ===
   //
   // 日本語
-  // === 英語と同じ文言の重複を省く ===
+  // === 英語と同じ値（Same-as-English）だった項目の最適化 ===
+  // 【推測】以前は値が英語と同じだったキーに、フランス語訳を与え直したまとまり。
   Auth: 'Authentification',
   Auto: 'Automatique',
   Tokens: 'Jetons',

@@ -573,6 +573,9 @@ export function RewindSelector({
 
   // Pick-list phase
   // 選択リストフェーズの描画
+  // 【補足】以下の JSX 内にある英語コメント（{/* ... */}）の訳:
+  // Header = ヘッダー（タイトルとターン数）、Separator = 区切り線、
+  // Turn list = ターン一覧、Footer = フッター（操作ヒント）
   return (
     <Box
       flexDirection="column"
@@ -588,7 +591,7 @@ export function RewindSelector({
         height={height - 1}
         overflow="hidden"
       >
-        {/* Header （ヘッダー: タイトルとターン数） */}
+        {/* Header */}
         <Box paddingX={1}>
           <Text bold color={theme.text.primary}>
             {t('Rewind Conversation')}
@@ -599,12 +602,12 @@ export function RewindSelector({
           </Text>
         </Box>
 
-        {/* Separator （区切り線） */}
+        {/* Separator */}
         <Box>
           <Text color={theme.border.default}>{'─'.repeat(boxWidth - 2)}</Text>
         </Box>
 
-        {/* Turn list （ターン一覧） */}
+        {/* Turn list */}
         <Box flexDirection="column" flexGrow={1} paddingX={1} overflow="hidden">
           {visibleTurns.map((item, visibleIndex) => {
             const actualIndex = scrollOffset + visibleIndex;
@@ -624,12 +627,12 @@ export function RewindSelector({
           })}
         </Box>
 
-        {/* Separator （区切り線） */}
+        {/* Separator */}
         <Box>
           <Text color={theme.border.default}>{'─'.repeat(boxWidth - 2)}</Text>
         </Box>
 
-        {/* Footer （フッター: 操作ヒント） */}
+        {/* Footer */}
         <Box paddingX={1}>
           <Text color={theme.text.secondary}>
             {t('↑↓ to navigate · Enter to select · Esc to cancel')}

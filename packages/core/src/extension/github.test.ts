@@ -51,9 +51,26 @@ import { assertTarArchiveLinksAreSafe } from './archive-safety.js';
 import { AGENT_PLUGIN_SCHEMA } from './agent-plugins-v1/index.js';
 import { prepareStoredGitCredential } from './extension-git-credentials.js';
 
+// 【補足】このファイルの役割: github.ts（拡張機能を Git / GitHub Release / アーカイブ URL から取得・展開し、
+// 更新を確認する処理群）の単体テスト。主な対象:
+// - cloneFromGit(): git clone → ref の fetch → checkout。simple-git をモックし、渡すオプション（安全な git 設定、
+//   認証ヘッダー、環境変数の許可リスト）を厳密に検証する。
+// - downloadPublicGitHubArchiveFallback() / shouldUsePublicGitHubArchiveFallback(): 古い Git では 'public'
+//   ネットワークポリシー（SSRF 対策の接続先固定）を守れないため、codeload.github.com のアーカイブで代替する経路。
+// - checkForExtensionUpdate(): インストール種別ごとの更新確認。
+// - downloadFromGitHubRelease() / findReleaseAsset() / parseGitHubRepoForReleases(): GitHub Release からの取得。
+// - extractFile() / extractArchiveFile() / downloadFromArchiveUrl(): アーカイブの安全な展開とダウンロード。
+// 本番の主な呼び出し元は extensionManager.ts のインストール・更新処理と managed-package.ts。
+// https.get は mockHttpsGet、os.platform/arch は mockPlatform/mockArch で差し替え、アーカイブは tar / archiver で
+// 実際に作って一時ディレクトリに展開する（展開処理の安全性は実ファイルで検証する）。
+
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される変数を作る仕組み。vi.mock() は import より前に
+// 巻き上げられるため、通常の const をファクトリ内で参照すると未初期化エラーになる。これを避けるために使う。
 const mockPlatform = vi.hoisted(() => vi.fn());
 const mockArch = vi.hoisted(() => vi.fn());
 const mockHttpsGet = vi.hoisted(() => vi.fn());
+// 【補足】node:os と node:https は実モジュールを読み込んだうえで platform / arch / get だけを差し替える部分モック。
+// simple-git は自動モック（全エクスポートが vi.fn() になる）。
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof os>();
   return {
@@ -73,16 +90,23 @@ vi.mock('simple-git');
 
 describe('git extension helpers', () => {
   beforeEach(() => {
+    // 【補足】GITHUB_TOKEN を空にし、開発者の環境のトークンが Authorization ヘッダーに混入しないようにする。
     vi.stubEnv('GITHUB_TOKEN', '');
     // The simple-git loader enumerates the ambient indexed operator config
     // (GIT_CONFIG_COUNT/KEY_n/VALUE_n/PARAMETERS — CI runners set these for
     // safe.directory) into every client's allowlist, so clear it here: the
     // pinned-options assertions must not depend on the runner's environment.
+    //
+    // 日本語
+    // simple-git のローダーは、環境にある番号付きの運用者設定（GIT_CONFIG_COUNT/KEY_n/VALUE_n/PARAMETERS。
+    // CI ランナーは safe.directory のためにこれらを設定する）をすべてのクライアントの許可リストに列挙する。
+    // そのためここで消しておく。固定オプションのアサーションが実行環境に依存してはならないからだ。
     for (const key of Object.keys(process.env)) {
       if (/^GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)$/i.test(key)) {
         vi.stubEnv(key, undefined);
       }
     }
+    // 【補足】ローカル Git のバージョン判定結果はモジュール内でキャッシュされるため、テストごとにリセットする。
     resetLocalGitVersionCacheForTesting();
   });
 
@@ -92,9 +116,11 @@ describe('git extension helpers', () => {
     mockHttpsGet.mockReset();
   });
 
+  // 【補足】以下はテスト用のヘルパー群。https.get のモック応答を組み立てるものと、一時ディレクトリ・アーカイブ作成用のもの。
   type GetOptions = https.RequestOptions | undefined;
   type Body = IncomingMessage | string | Buffer;
 
+  // 【補足】本文を 1 チャンクだけ流す Readable ストリームに statusCode / headers を付け、IncomingMessage に見せかける。
   function createResponse(
     responseBody: string | Buffer | undefined,
     statusCode = 200,
@@ -109,6 +135,7 @@ describe('git extension helpers', () => {
     return response;
   }
 
+  // 【補足】read() を自前で実装したストリーミング応答。少しずつ流す・止まる・巨大な応答などを再現するのに使う。
   function streamingResponse(read: (this: Readable) => void): IncomingMessage {
     return Object.assign(new Readable({ read }), {
       statusCode: 200,
@@ -117,6 +144,7 @@ describe('git extension helpers', () => {
   }
 
   // A redirect response; omit `location` to model a missing header.
+  // リダイレクト応答。`location` を省略すると Location ヘッダーが無い状態を表す。
   function redirect(location?: string, statusCode = 302): IncomingMessage {
     return createResponse(
       undefined,
@@ -125,6 +153,8 @@ describe('git extension helpers', () => {
     );
   }
 
+  // 【補足】https.get は get(url, callback) と get(url, options, callback) の 2 通りで呼べるため、
+  // どちらの形でもレスポンスコールバックを呼べるようにする。
   function callResponseCallback(
     _options: GetOptions | ((res: IncomingMessage) => void),
     callback: ((res: IncomingMessage) => void) | undefined,
@@ -133,6 +163,7 @@ describe('git extension helpers', () => {
     (typeof _options === 'function' ? _options : callback)?.(response);
   }
 
+  // 【補足】ClientRequest のスタブ。on / setTimeout / destroy はメソッドチェーンできるよう自身を返す。
   function createRequestMock(): ReturnType<typeof https.get> {
     return {
       on: vi.fn().mockReturnThis(),
@@ -143,6 +174,8 @@ describe('git extension helpers', () => {
 
   // Header names are case-insensitive, so anonymity checks must not depend
   // on the exact casing the client used for a header key.
+  // ヘッダー名は大文字小文字を区別しないので、匿名性（認証ヘッダーを送らないこと）の検査は
+  // クライアントがヘッダーキーに使った大文字小文字の違いに依存してはならない。
   function headerNames(
     options: GetOptions | ((res: IncomingMessage) => void),
   ): string[] {
@@ -151,10 +184,13 @@ describe('git extension helpers', () => {
     return Object.keys(headers ?? {}).map((key) => key.toLowerCase());
   }
 
+  // 【補足】呼ばれるたびに配列の先頭から順に応答本文を返す。
   const mockHttpsResponses = (...responses: Array<string | Buffer>) =>
     replyAlways(() => createResponse(responses.shift()));
 
   // Queues one https.get answer; `inspect` (asserts, aborts) runs first.
+  // https.get の応答を 1 件キューに積む。`inspect`（アサーションや中断）が先に実行される。
+  // 【補足】mockImplementationOnce は 1 回分の実装を積むので、replyOnce を複数回呼ぶと呼び出し順に消費される。
   function replyOnce(
     response: Body,
     inspect?: (url: string, options: GetOptions) => void,
@@ -173,6 +209,7 @@ describe('git extension helpers', () => {
     }) as typeof https.get);
   }
 
+  // 【補足】複数の応答を順番どおりに積む。replyAlways は以降すべての呼び出しに同じ作り方の応答を返す。
   const replyEach = (...responses: Body[]) =>
     responses.forEach((response) => replyOnce(response));
 
@@ -184,21 +221,25 @@ describe('git extension helpers', () => {
   }
 
   // Serves `response` once; the returned resume() spy shows it was drained.
+  // `response` を 1 回返す。戻り値の resume() のスパイで、応答が読み捨てられたことを確認できる。
   function replyDrained(response: IncomingMessage) {
     const resumeSpy = vi.spyOn(response, 'resume');
     replyOnce(response);
     return resumeSpy;
   }
 
+  // 【補足】call 回目（0 始まり）の https.get に渡された options を取り出す。
   const getOptions = (call: number) =>
     mockHttpsGet.mock.calls[call][1] as GetOptions;
 
   // Resolves every host to a public address so network-policy checks pass.
+  // すべてのホストを公開アドレスに解決させ、ネットワークポリシーの検査を通過させる。
   const mockPublicDns = () =>
     vi
       .spyOn(dns, 'lookup')
       .mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
 
+  // 【補足】偽タイマーを有効にして fn を実行し、例外の有無にかかわらず実タイマーに戻す。
   async function withFakeTimers(fn: () => Promise<void>): Promise<void> {
     vi.useFakeTimers();
     try {
@@ -208,6 +249,7 @@ describe('git extension helpers', () => {
     }
   }
 
+  // 【補足】一時ディレクトリを作って fn に渡し、終了後に必ず削除する（Java の try-with-resources に近い使い方）。
   async function withTempDir<T>(
     prefix: string,
     fn: (dir: string) => Promise<T>,
@@ -220,6 +262,7 @@ describe('git extension helpers', () => {
     }
   }
 
+  // 【補足】fn が投げた例外を戻り値として返す（投げなければ undefined）。例外オブジェクトの中身を細かく検査するため。
   async function caught(fn: () => unknown): Promise<unknown> {
     try {
       await fn();
@@ -229,15 +272,18 @@ describe('git extension helpers', () => {
     return undefined;
   }
 
+  // 【補足】メッセージに伏せ字済み URL が含まれ、元の認証情報（'user' / 'token'）が含まれないことを検証する。
   function expectRedacted(message: string, redactedUrl: string): void {
     expect(message).toContain(redactedUrl);
     expect(message).not.toContain('user');
     expect(message).not.toContain('token');
   }
 
+  // 【補足】cwd 配下の entries から gzip 圧縮の tar（.tar.gz）を作る。
   const tgz = (file: string, cwd: string, entries: string[]) =>
     tar.c({ gzip: true, file, cwd }, entries);
 
+  // 【補足】archiver で ZIP（既定）や tar のアーカイブをファイルに書き出す。出力ストリームの 'close' を待って完了とする。
   async function writeArchive(
     file: string,
     add: (archive: archiver.Archiver) => void,
@@ -258,6 +304,7 @@ describe('git extension helpers', () => {
 
   type ZipEntry = { name: string; content: string };
 
+  // 【補足】指定エントリの ZIP を作ってバイト列（Buffer）として返す。https.get の応答本文に使う。
   async function createZipBuffer(
     tempDir: string,
     entries: ZipEntry[],
@@ -277,6 +324,12 @@ describe('git extension helpers', () => {
     name = EXTENSIONS_CONFIG_FILENAME,
   ) => createZipBuffer(dir, [{ name, content: JSON.stringify(config) }]);
 
+  // 【補足】OLD_GIT は 'public' ポリシーに必要な機能を持たない古い Git のバージョン（2.34.1）。
+  // PINNED_GIT_OPTIONS は 'public' ポリシーで git を実行するときに simple-git へ渡されるべき安全なオプション:
+  // - http.curloptResolve で github.com を検証済み IP（8.8.8.8）に固定し、DNS の再解決による接続先すり替えを防ぐ。
+  // - リダイレクト追従を無効化、プロキシを無効化、https 以外のプロトコルを禁止。
+  // - core.fsmonitor を空にし、リポジトリ側の設定で任意コマンドが実行されるのを防ぐ。
+  // - unsafe: simple-git が既定で拒否する危険な設定を、上記の安全化のために明示的に許可するフラグ。
   const exampleZip = 'https://example.com/extension.zip';
   const OLD_GIT = { major: 2, minor: 34, patch: 1 };
   const PINNED_GIT_OPTIONS = {
@@ -296,6 +349,8 @@ describe('git extension helpers', () => {
     },
     // simple-git v4 throws on guarded env keys unless the client names them;
     // the loader unions in the keys gitEnv() restores.
+    // simple-git v4 は、保護対象の環境変数キーをクライアントが明示しない限り例外を投げる。
+    // ローダーは gitEnv() が復元するキーを和集合として加える。
     allowEnvironment: [
       ...LOADER_ALLOWED_ENVIRONMENT_KEYS,
       'GIT_CONFIG_NOSYSTEM',
@@ -303,6 +358,8 @@ describe('git extension helpers', () => {
       'GIT_TERMINAL_PROMPT',
     ],
   };
+  // 【補足】保存済みの Git 認証情報を使う場合の unsafe フラグ。認証ヘッダーを GIT_CONFIG_COUNT 系の環境変数で
+  // 渡すため allowUnsafeConfigEnvCount も必要になる。basicAuth は期待される Basic 認証ヘッダーの文字列を作る。
   const CREDENTIALED_UNSAFE = {
     allowUnsafeConfigPaths: true,
     allowUnsafeProtocolOverride: true,
@@ -311,6 +368,8 @@ describe('git extension helpers', () => {
   };
   const basicAuth = (userPass: string) =>
     `Authorization: Basic ${Buffer.from(userPass).toString('base64')}`;
+  // 【補足】git clone に渡される引数。core.symlinks でシンボリックリンクをリンクとして作るか（false なら
+  // リンク先パスを書いた通常ファイルになる）を指定し、--depth 1 で最新コミットだけの浅いクローンにする。
   const cloneArgs = (symlinks: boolean) => [
     '-c',
     `core.symlinks=${symlinks}`,
@@ -318,6 +377,7 @@ describe('git extension helpers', () => {
     '1',
   ];
 
+  // 【補足】cloneFromGit() の検証。simple-git のメソッドをすべてモックし、呼び出し引数を検査する。
   describe('cloneFromGit', () => {
     const mockGit = {
       clone: vi.fn(),
@@ -329,6 +389,8 @@ describe('git extension helpers', () => {
       env: vi.fn(),
     };
 
+    // 【補足】simpleGit() が常に mockGit を返すようにし、env() はチェーンできるよう自身を返す。
+    // 既定の Git バージョンは十分新しい 2.52、revparse（コミット SHA の取得）は 'local-hash' を返す。
     beforeEach(() => {
       vi.mocked(simpleGit).mockReturnValue(mockGit as unknown as SimpleGit);
       mockGit.env.mockReturnValue(mockGit);
@@ -336,6 +398,7 @@ describe('git extension helpers', () => {
       mockGit.revparse.mockResolvedValue('local-hash');
     });
 
+    // 【補足】テストで使うリポジトリ URL。credentialedRepo は認証情報入り、redactedRepo はその伏せ字化後の期待値。
     const myRepo = 'http://my-repo.com';
     const githubRepo = 'https://github.com/owner/repo.git';
     const scpRepo = 'git@github.com:owner/repo.git';
@@ -343,6 +406,9 @@ describe('git extension helpers', () => {
     const redactedRepo = 'https://***REDACTED***@my-repo.com/org/repo.git';
 
     // Clones into /dest with getRemotes reporting the source as origin.
+    // getRemotes が source を origin として報告する状態で /dest にクローンする。
+    // 【補足】`...rest: [AbortSignal?, ...]` はオプショナル要素付きのタプル型の可変長引数。
+    // Parameters<typeof cloneFromGit>[3] で cloneFromGit の第 4 引数（認証情報）の型を取り出している。
     function cloneOrigin(
       metadata: Omit<ExtensionInstallMetadata, 'type'>,
       ...rest: [AbortSignal?, Parameters<typeof cloneFromGit>[3]?]
@@ -353,6 +419,9 @@ describe('git extension helpers', () => {
       return cloneFromGit({ ...metadata, type: 'git' }, '/dest', ...rest);
     }
 
+    // 【補足】基本の流れ: simple-git を最小限の安全設定（core.fsmonitor 無効化など）で作成し、
+    // clone → getRemotes → 指定 ref を fetch → FETCH_HEAD を checkout → revparse で得た SHA を返すこと。
+    // AbortSignal が simple-git の abort オプションに渡されることも確認する。
     it('should clone, fetch and checkout a repo', async () => {
       mockPlatform.mockReturnValue('linux');
       const controller = new AbortController();
@@ -375,6 +444,7 @@ describe('git extension helpers', () => {
       expect(commit).toBe('local-hash');
     });
 
+    // 【補足】Windows ではシンボリックリンク作成に特権が要ることが多いため core.symlinks=false、他の OS では true になること。
     it.each([
       [
         'should use core.symlinks=false on Windows to avoid permission errors',
@@ -396,11 +466,15 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】ref 未指定ならデフォルトブランチの HEAD を fetch すること。
     it('should use HEAD if ref is not provided', async () => {
       await cloneOrigin({ source: myRepo });
       expect(mockGit.fetch).toHaveBeenCalledWith(myRepo, 'HEAD');
     });
 
+    // 【補足】'public' ポリシーでは PINNED_GIT_OPTIONS で接続先 IP を固定し、リダイレクトとプロキシを無効化すること。
+    // また git の子プロセス環境ではシステム設定・グローバル設定を無効化（GIT_CONFIG_NOSYSTEM / GIT_CONFIG_GLOBAL）し、
+    // 環境に存在した GIT_CONFIG_COUNT は引き継がない（任意の git 設定を注入させない）ことを確認する。
     it('pins public HTTPS Git traffic and disables redirects and proxies', async () => {
       vi.stubEnv('GIT_CONFIG_COUNT', '1');
       mockPublicDns();
@@ -414,6 +488,8 @@ describe('git extension helpers', () => {
           // The stubbed ambient GIT_CONFIG_COUNT is enumerated into the
           // loader's allowance — permits-only, so the restricted child
           // environment below still never carries it.
+          // スタブで設定した環境の GIT_CONFIG_COUNT はローダーの許可リストに列挙される。
+          // これは許可するだけなので、下の制限された子プロセス環境には決して含まれない。
           'git_config_count',
           'GIT_CONFIG_NOSYSTEM',
           'GIT_CONFIG_GLOBAL',
@@ -432,6 +508,8 @@ describe('git extension helpers', () => {
       expect(mockGit.fetch).toHaveBeenCalledWith(githubRepo, 'HEAD');
     });
 
+    // 【補足】Git 2.37 未満では接続先固定（http.curloptResolve）が使えないため、'public' ポリシーでは clone せずに
+    // 対処方法（Git の更新、または匿名の公開 GitHub リポジトリなら代替経路が使える旨）を説明するエラーにすること。
     it('explains how to install public extensions when Git is too old for DNS pinning', async () => {
       mockGit.version.mockResolvedValue(OLD_GIT);
 
@@ -446,6 +524,7 @@ describe('git extension helpers', () => {
       expect(mockGit.clone).not.toHaveBeenCalled();
     });
 
+    // 【補足】境界値: Git 2.37.0 ちょうどなら受け付け、接続先固定のオプションも付けること。
     it('accepts Git 2.37 while preserving public network pinning', async () => {
       mockGit.version.mockResolvedValue({ major: 2, minor: 37, patch: 0 });
       mockPublicDns();
@@ -456,6 +535,10 @@ describe('git extension helpers', () => {
       expect(mockGit.clone).toHaveBeenCalled();
     });
 
+    // 【補足】明示的に渡された認証情報（ユーザー名・パスワード）は URL に埋め込まず、そのリポジトリ URL にだけ効く
+    // `http.<URL>.extraHeader` の Basic 認証ヘッダーとして GIT_CONFIG_COUNT/KEY_0/VALUE_0 環境変数で渡すこと。
+    // URL に入れるとプロセス一覧やログに漏れるため。さらに HOME やプロキシなど不要な環境変数を引き継がず、
+    // clone の引数のどこにもトークンが現れないことを確認する。
     it('passes explicit credentials through scoped Git config without changing the URL', async () => {
       mockPublicDns();
       const source = 'https://git.example.com/owner/repo.git';
@@ -491,6 +574,8 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】`-` で始まる ref（例: --upload-pack=任意コマンド）は git のオプションとして解釈され任意コマンド実行に
+    // つながるため（引数インジェクション）、Git クライアントを作る前の段階で拒否すること。
     it('rejects an option-shaped ref before creating a credentialed Git client', async () => {
       await expect(
         cloneFromGit(
@@ -508,6 +593,7 @@ describe('git extension helpers', () => {
       expect(mockGit.clone).not.toHaveBeenCalled();
     });
 
+    // 【補足】環境変数 GITHUB_TOKEN がある場合も、URL ではなく Basic 認証ヘッダー（`トークン:` 形式）として渡すこと。
     it('injects GITHUB_TOKEN without adding it to the clone URL', async () => {
       vi.stubEnv('GITHUB_TOKEN', 'ambient-token');
       mockPublicDns();
@@ -533,6 +619,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】'public' ポリシーでは SSH（git@）は接続先検査ができないため拒否し、HTTPS を要求すること。
     it('rejects SSH Git traffic under the public network policy', async () => {
       await expect(
         cloneFromGit(
@@ -543,6 +630,7 @@ describe('git extension helpers', () => {
       expect(mockGit.clone).not.toHaveBeenCalled();
     });
 
+    // 【補足】ポリシー無しなら SCP 形式（git@host:path）の SSH ソースもそのまま clone できること。
     it('allows SCP-like SSH Git sources without the public network policy', async () => {
       await cloneOrigin({ source: scpRepo });
 
@@ -554,6 +642,7 @@ describe('git extension helpers', () => {
       expect(mockGit.fetch).toHaveBeenCalledWith(scpRepo, 'HEAD');
     });
 
+    // 【補足】clone 後にリモートが見つからなければ失敗扱いにすること。
     it('should throw if no remotes are found', async () => {
       mockGit.getRemotes.mockResolvedValue([]);
 
@@ -564,6 +653,9 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】以下 3 件は、clone 失敗時のエラーメッセージと、その原因（cause）となった git のエラーのメッセージの
+    // どちらでも URL の認証情報が伏せられることを確認する。原因エラーは伏せ字化した複製に置き換えるが、
+    // code や task などの診断用プロパティは保持する（元のエラーオブジェクトはそのまま渡さない）。
     it('should redact URL credentials in clone failures', async () => {
       mockGit.getRemotes.mockResolvedValue([]);
 
@@ -608,6 +700,7 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】clone 自体が失敗した場合も、リポジトリ URL を含む分かりやすいメッセージで失敗すること。
     it('should throw on clone error', async () => {
       mockGit.clone.mockRejectedValue(new Error('clone failed'));
 
@@ -618,6 +711,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】git 操作の直後に中断された場合は、一般的な clone 失敗ではなく中断理由（reason）そのもので reject されること。
     it('preserves abort errors raised after a git operation', async () => {
       const controller = new AbortController();
       const reason = new Error('download cancelled');
@@ -634,6 +728,8 @@ describe('git extension helpers', () => {
       ).rejects.toBe(reason);
     });
 
+    // 【補足】逆に、git が本当に失敗し、その副作用として signal が中断された場合（理由無しの abort()）は、
+    // 中断ではなく git の失敗として報告されること（本当の原因を隠さない）。
     it('preserves a git failure when the signal aborts as a side effect', async () => {
       const controller = new AbortController();
       mockGit.clone.mockImplementationOnce(async () => {
@@ -653,7 +749,14 @@ describe('git extension helpers', () => {
     });
   });
 
+  // 【補足】古い Git（2.37 未満）で 'public' ポリシーを守るための代替経路 downloadPublicGitHubArchiveFallback() の検証。
+  // 流れ: 1) GitHub API で ref をコミット SHA に解決 → 2) git tree API で全ファイル一覧を取得してサブモジュール等を検査
+  // → 3) codeload.github.com から SHA 指定の tar.gz を匿名で取得・展開。
+  // git clone と同じ内容にならないもの（サブモジュール、Git LFS、一覧の切り詰め、外へ出るシンボリックリンク）は
+  // 安全側に倒して拒否（fail closed）する。
   describe('old-Git public GitHub archive fallback', () => {
+    // 【補足】テスト共通の値: 解決後のコミット SHA、tree API と codeload の期待 URL、空の tree 一覧、
+    // マニフェストの有無判定、Git LFS のポインタファイル（実体の代わりにハッシュとサイズだけを書いたテキスト）の例。
     const fallbackSha = 'abcdef0123456789abcdef0123456789abcdef01';
     const treeUrl = `https://api.github.com/repos/owner/repo/git/trees/${fallbackSha}?recursive=1`;
     const codeloadUrl = `https://codeload.github.com/owner/repo/tar.gz/${fallbackSha}`;
@@ -669,6 +772,9 @@ describe('git extension helpers', () => {
 
     // Tars `source/repo-archive` (a manifest plus what `populate` adds) and
     // creates an empty `destination`, both under `tempDir`.
+    // `source/repo-archive`（マニフェストと `populate` が追加するもの）を tar にし、
+    // 空の `destination` を作る。どちらも `tempDir` 配下に作る。
+    // 【補足】codeload のアーカイブは `<repo>-<sha>/` のような 1 階層のディレクトリで包まれているため、それを再現している。
     async function tarRepoArchive(
       tempDir: string,
       populate?: (root: string, sourceDir: string) => Promise<void>,
@@ -692,6 +798,8 @@ describe('git extension helpers', () => {
       return { archive: await fs.readFile(archivePath), destination };
     }
 
+    // 【補足】runFallback は既定で匿名の公開 GitHub リポジトリを 'public' ポリシーで取得する。
+    // serveFallback は 3 回の https.get（コミット SHA → tree 一覧 → アーカイブ）への応答を順に用意する。
     const runFallback = (
       destination: string,
       metadata: Partial<ExtensionInstallMetadata> = {},
@@ -718,12 +826,17 @@ describe('git extension helpers', () => {
         archive,
       );
 
+    // 【補足】匿名（Authorization ヘッダー無し）で、接続先固定用の lookup 関数が設定され、
+    // 接続を使い回すエージェント（agent: false）を使わないことを検証する。
     function expectAnonymousPinned(options: GetOptions): void {
       expect(headerNames(options)).not.toContain('authorization');
       expect(typeof options?.lookup).toBe('function');
       expect(options?.agent).toBe(false);
     }
 
+    // 【補足】ref が HEAD / ブランチ / タグ / コミット SHA のいずれでも、まず commits API で SHA に解決し
+    // （ref は URL エンコードされる）、tree と codeload を順に取得して展開できること。
+    // GITHUB_TOKEN が設定されていても 3 回とも匿名で送ること（公開リポジトリ専用の経路なのでトークンを外部に出さない）。
     it.each([
       ['HEAD', undefined],
       ['branch', 'feature/test'],
@@ -762,6 +875,8 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】リポジトリ名変更などで commits API が 301 リダイレクトを返した場合、回数制限付きで追い、
+    // 追った先にも認証ヘッダーを付けないこと。
     it('follows a limited GitHub API redirect when resolving the commit SHA', async () => {
       vi.stubEnv('GITHUB_TOKEN', 'must-not-be-sent');
       mockPublicDns();
@@ -776,6 +891,8 @@ describe('git extension helpers', () => {
         });
         // The tree check targets the source owner/repo; rename redirects
         // are followed inside fetchJson, not by the caller.
+        // tree の検査は元の owner/repo を対象にする。名前変更のリダイレクトは
+        // 呼び出し側ではなく fetchJson の内部で追われる。
         replyOnce(emptyTree, (url, options) => {
           expect(url).toBe(treeUrl);
           expect(headerNames(options)).not.toContain('authorization');
@@ -787,6 +904,7 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】API が SHA として不正な値を返したら、以降の通信をせずに失敗すること（https.get は 1 回のみ）。
     it('rejects an invalid commit SHA before downloading the archive', async () => {
       vi.stubEnv('GITHUB_TOKEN', 'must-not-be-sent');
       mockPublicDns();
@@ -801,6 +919,8 @@ describe('git extension helpers', () => {
       expect(mockHttpsGet).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】コミット SHA の取得中に中断された場合、リクエストを destroy() して中断理由で reject し、
+    // 後続の通信を行わないこと。
     it('aborts the commit SHA resolution when the signal aborts mid-request', async () => {
       vi.stubEnv('GITHUB_TOKEN', 'must-not-be-sent');
       mockPublicDns();
@@ -808,12 +928,15 @@ describe('git extension helpers', () => {
       const reason = new Error('download cancelled');
       // A response body that never completes: only the abort wiring can
       // settle this request, so a dropped signal hangs instead of aborting.
+      // 決して完了しない応答本文: このリクエストを決着させられるのは中断の配線だけなので、
+      // signal の受け渡しが抜けていれば中断されずにハングする。
       const hangingResponse = streamingResponse(() => {});
       const request = createRequestMock();
       mockHttpsGet.mockImplementationOnce(((_url, options, callback) => {
         expect(String(_url)).toContain('/commits/HEAD');
         callResponseCallback(options, callback, hangingResponse);
         // Abort while the commit SHA request is still in flight.
+        // コミット SHA のリクエストがまだ実行中のうちに中断する。
         controller.abort(reason);
         return request;
       }) as typeof https.get);
@@ -823,9 +946,12 @@ describe('git extension helpers', () => {
       );
       expect(request.destroy).toHaveBeenCalled();
       // The archive download and every later request must be skipped.
+      // アーカイブのダウンロードとそれ以降のすべてのリクエストは行われてはならない。
       expect(mockHttpsGet).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】代替経路の対象外のソース（http、GitHub 以外、認証情報付き、ポート指定、サブパス、クエリ、フラグメント）は
+    // ネットワークに一切アクセスせずに拒否すること。代替経路は「匿名の公開 GitHub リポジトリのルート」専用。
     it.each([
       'http://github.com/owner/repo',
       'https://gitlab.com/owner/repo',
@@ -847,6 +973,9 @@ describe('git extension helpers', () => {
     // Runs the real fallback download against an archive whose repo root holds
     // `files`. The mocked commit-tree listing mirrors `files` unless
     // overridden, e.g. to model `export-ignore` hiding a path from the archive.
+    // リポジトリのルートに `files` を持つアーカイブに対して、実際の代替ダウンロードを実行する。
+    // モックのコミット tree 一覧は、上書きしない限り `files` と同じ内容になる。上書きは、例えば
+    // `export-ignore` によってアーカイブからパスが隠されている状況を表すのに使う。
     async function runFallbackAgainstArchive(
       files: Record<string, string>,
       treeOverride?: {
@@ -880,6 +1009,8 @@ describe('git extension helpers', () => {
       });
     }
 
+    // 【補足】git clone なら取得されるはずの内容がアーカイブでは欠けるケースを拒否する:
+    // ルートの .gitmodules（サブモジュール）、Git LFS のポインタファイル（ルート直下・入れ子の両方）。
     it.each([
       [
         'a root .gitmodules file',
@@ -894,6 +1025,9 @@ describe('git extension helpers', () => {
         // repository can hide its attributes file from the archive; the raw
         // pointer content must still be rejected (and no `.gitattributes`
         // means no grammar-only check could have seen the LFS config).
+        // codeload のアーカイブは `.gitattributes` の `export-ignore` に従うので、リポジトリは
+        // 属性ファイルをアーカイブから隠せる。それでもポインタの生の内容は拒否しなければならない
+        // （`.gitattributes` が無ければ、構文だけを見る検査では LFS 設定に気付けなかったはず）。
         'a Git LFS pointer file without any .gitattributes',
         { 'payload.bin': gitLfsPointer },
         'Git LFS',
@@ -916,6 +1050,9 @@ describe('git extension helpers', () => {
       // codeload strips `export-ignore` paths from the archive, so the
       // extracted tree carries no `.gitmodules`; the commit tree still lists
       // it (with the submodule gitlink) and the tree check must fail closed.
+      // codeload は `export-ignore` のパスをアーカイブから取り除くので、展開後のツリーには
+      // `.gitmodules` が無い。コミットの tree 一覧には（サブモジュールの gitlink とともに）まだ載っているので、
+      // tree の検査で安全側に失敗しなければならない。
       await expect(
         runFallbackAgainstArchive(
           {},
@@ -929,6 +1066,7 @@ describe('git extension helpers', () => {
       ).rejects.toThrow('submodules');
     });
 
+    // 【補足】.gitmodules が無くても tree 一覧に type: 'commit'（サブモジュールを指す gitlink）があれば拒否すること。
     it('rejects a repo with a bare submodule gitlink and no .gitmodules', async () => {
       await expect(
         runFallbackAgainstArchive(
@@ -938,6 +1076,7 @@ describe('git extension helpers', () => {
       ).rejects.toThrow('submodules');
     });
 
+    // 【補足】GitHub が tree 一覧を切り詰めた（truncated: true）場合は全体を検査できないので拒否すること。
     it('rejects a repo when GitHub truncates the tree listing', async () => {
       await expect(
         runFallbackAgainstArchive({}, { tree: [], truncated: true }),
@@ -947,6 +1086,7 @@ describe('git extension helpers', () => {
     it('still rejects a root .gitmodules absent from the tree listing', async () => {
       // Defense in depth: even if the tree listing under-reports, the
       // extracted-tree scan must keep rejecting a root `.gitmodules`.
+      // 多層防御: tree 一覧が過少報告しても、展開後のツリーの走査でルートの `.gitmodules` を拒否し続けなければならない。
       await expect(
         runFallbackAgainstArchive(
           { '.gitmodules': '[submodule "nested"]\n\tpath = nested\n' },
@@ -961,6 +1101,16 @@ describe('git extension helpers', () => {
     // for this fallback: a target that resolves inside the archive root now
     // installs, while anything escaping it still fails closed. The escape
     // case below must fail if that containment is ever silently removed.
+    //
+    // 日本語
+    // Issue #8993 の再現用リポジトリ（obra/superpowers）はルートにシンボリックリンク
+    // `AGENTS.md -> CLAUDE.md` を持ち、GitHub codeload のアーカイブはリポジトリのシンボリックリンクを保持する。
+    // Issue #9724 で、この代替経路でのリンクの一律禁止を解除した: アーカイブのルート内に解決されるリンク先なら
+    // インストールでき、外に出るものは引き続き安全側に失敗する。もしこの封じ込めが黙って削除されたら、
+    // 下の脱出ケースのテストが失敗しなければならない。
+    // 【補足】it.runIf() は条件が真のときだけ実行する（Windows はシンボリックリンク作成に特権が要るため除外）。
+    // 展開後はリンクのまま残り、Gemini 形式への変換と copyExtension() によるインストールの後は
+    // 実体ファイル（中身は CLAUDE.md と同じ）としてコピーされることまで確認する。
     it.runIf(process.platform !== 'win32')(
       'installs an archive with a root symlink like the issue #8993 repro repo',
       async () => {
@@ -981,6 +1131,7 @@ describe('git extension helpers', () => {
             await expect(runFallback(destination)).resolves.toBe(fallbackSha);
             // The extracted tree preserves the repository symlink for the
             // format converter and installer to process.
+            // 展開後のツリーは、形式変換器とインストーラーが処理できるよう、リポジトリのシンボリックリンクを保持する。
             const installedLink = path.join(destination, 'AGENTS.md');
             expect((await fs.lstat(installedLink)).isSymbolicLink()).toBe(true);
             expect(await fs.readlink(installedLink)).toBe('CLAUDE.md');
@@ -1012,6 +1163,9 @@ describe('git extension helpers', () => {
           // Contained before flattening because `pwn` is an archive entry,
           // but moving the link out of the wrapper makes `../pwn` escape the
           // destination. The post-flatten check must reject it.
+          // `pwn` はアーカイブのエントリなので、平坦化（包んでいるディレクトリを外す処理）の前はアーカイブ内に収まっている。
+          // しかしリンクを包みディレクトリの外へ移すと `../pwn` は展開先から外に出てしまう。
+          // 平坦化後の検査でこれを拒否しなければならない。
           const { archive, destination } = await tarRepoArchive(
             tempDir,
             async (root, sourceDir) => {
@@ -1032,6 +1186,8 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】以下 2 件は誤検出しないことの確認: 入れ子の .gitmodules（git は無視する）や、
+    // コメントアウトされた LFS 設定だけでポインタの実体が無い場合は受け付ける。
     it('accepts an archive whose only .gitmodules file is nested', async () => {
       await expect(
         runFallbackAgainstArchive({
@@ -1051,16 +1207,21 @@ describe('git extension helpers', () => {
     // A ustar header for a zero-content file (as in archive-safety.test.ts):
     // `tar.t` parses headers without entry content, so a header declaring a
     // huge size exercises the expanded-size ceiling without gigabytes of data.
+    // 中身ゼロのファイルの ustar ヘッダー（archive-safety.test.ts と同じ）:
+    // `tar.t` はエントリの中身無しでヘッダーを解析するので、巨大なサイズを宣言したヘッダーだけで
+    // 何 GB ものデータを用意せずに展開後サイズの上限を検証できる。
+    // 【補足】tar のヘッダーは 512 バイト固定長で、各フィールドは 8 進数の文字列。チェックサム欄を空白で埋めて
+    // 全バイトの和を計算し、最後にその値を書き込む（tar の仕様どおり）。
     function createTarFileHeader(name: string, size: number): Buffer {
       const header = Buffer.alloc(512);
       header.write(name, 0, 100, 'utf8');
-      header.write('0000644\0', 100, 8); // mode
-      header.write('0000000\0', 108, 8); // uid
-      header.write('0000000\0', 116, 8); // gid
+      header.write('0000644\0', 100, 8); // mode （パーミッション）
+      header.write('0000000\0', 108, 8); // uid （所有者のユーザー ID）
+      header.write('0000000\0', 116, 8); // gid （所有グループ ID）
       header.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 12);
-      header.write('14763423360\0', 136, 12); // mtime
-      header.write('        ', 148, 8); // checksum placeholder (spaces)
-      header.write('0', 156, 1); // typeflag: regular file
+      header.write('14763423360\0', 136, 12); // mtime （更新日時）
+      header.write('        ', 148, 8); // checksum placeholder (spaces) （チェックサム欄の仮埋め。空白）
+      header.write('0', 156, 1); // typeflag: regular file （種別フラグ: 通常ファイル）
       header.write('ustar\0', 257, 6);
       header.write('00', 263, 2);
       let checksum = 0;
@@ -1071,6 +1232,8 @@ describe('git extension helpers', () => {
       return header;
     }
 
+    // 【補足】展開後のサイズ上限（1 GiB）を超えるアーカイブを拒否すること。ヘッダーで巨大サイズを宣言するだけで
+    // 実データは持たない tar を gzip して渡し、実際に巨大データを作らずに上限チェックを検証している（zip bomb 対策）。
     it('enforces the expanded-size limit on the downloaded fallback archive', async () => {
       mockPublicDns();
       await withTempDir('old-git-fallback-size-test-', async (tempDir) => {
@@ -1081,7 +1244,7 @@ describe('git extension helpers', () => {
           gzipSync(
             Buffer.concat([
               createTarFileHeader('big.bin', maxExpandedBytes + 1),
-              Buffer.alloc(1024), // tar trailer
+              Buffer.alloc(1024), // tar trailer （tar の終端ブロック）
             ]),
           ),
         );
@@ -1093,6 +1256,8 @@ describe('git extension helpers', () => {
     });
   });
 
+  // 【補足】shouldUsePublicGitHubArchiveFallback(): 代替経路を使うかの判定。古い Git かつ
+  // 「匿名・公開 GitHub のルートリポジトリ・'public' ポリシー・git 型」のすべてを満たすときだけ true。
   describe('shouldUsePublicGitHubArchiveFallback', () => {
     const gateGit = { version: vi.fn() };
 
@@ -1115,6 +1280,7 @@ describe('git extension helpers', () => {
       };
     }
 
+    // 【補足】古い Git で条件を満たせば代替経路を使い、新しい Git なら通常の（接続先固定付き）git を使う。
     it('uses the fallback for old Git with an anonymous public GitHub root', async () => {
       gateGit.version.mockResolvedValue(OLD_GIT);
       await expect(
@@ -1129,6 +1295,9 @@ describe('git extension helpers', () => {
       ).resolves.toBe(false);
     });
 
+    // 【補足】古い Git でも代替経路を使わない（＝ cloneFromGit 側で Git 更新を促すエラーになる）条件の一覧:
+    // 保存済み認証情報、マーケットプレイス設定、プラグイン名指定、外部コンテンツ、ポリシー無し、git 以外の型、
+    // GitHub 以外、サブパス。アーカイブでは git clone と同じ結果を保証できないため安全側に倒す。
     const failClosedCases: Array<[string, Partial<ExtensionInstallMetadata>]> =
       [
         ['stored credentials', { credentialPersistence: 'stored' }],
@@ -1164,16 +1333,21 @@ describe('git extension helpers', () => {
     );
   });
 
+  // 【補足】checkForExtensionUpdate(): インストール種別（local / git / github-release / archive-url / npm 等）ごとに
+  // 更新の有無を判定する処理の検証。戻り値は ExtensionUpdateState の UP_TO_DATE / UPDATE_AVAILABLE /
+  // NOT_UPDATABLE / ERROR のいずれか。ExtensionManager は loadExtensionConfig だけを持つスタブで代用する。
   describe('checkForExtensionUpdate', () => {
     const { UP_TO_DATE, UPDATE_AVAILABLE, NOT_UPDATABLE, ERROR } =
       ExtensionUpdateState;
 
+    // 【補足】常に指定の設定を返す ExtensionManager のスタブ。
     const managerReturning = (config: { name: string; version: string }) =>
       ({
         loadExtensionConfig: vi.fn().mockReturnValue(config),
       }) as unknown as ExtensionManager;
 
     // Reads the real extracted/converted manifest (asserting it exists first).
+    // 実際に展開・変換されたマニフェストを読む（先に存在することを検証する）。
     function readingManager(checkExtracted = false): ExtensionManager {
       const loadExtensionConfig = vi.fn(
         ({ extensionDir }: { extensionDir: string }) => {
@@ -1185,6 +1359,9 @@ describe('git extension helpers', () => {
       return { loadExtensionConfig } as unknown as ExtensionManager;
     }
 
+    // 【補足】アップロード由来のソース（`upload:v1:<ID>:<名前>`）は、同名のファイルがカレントディレクトリにあっても
+    // ローカルパスとして展開・読み込みせず NOT_UPDATABLE とすること（アップロードは再取得できない一回限りのソース）。
+    // process.chdir() でカレントディレクトリを一時的に変え、finally で必ず元に戻している。
     it.skipIf(process.platform === 'win32')(
       'does not try to extract uploaded archive metadata sources',
       async () => {
@@ -1214,6 +1391,7 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】更新確認で使う simple-git のメソッド（リモート一覧、ls-remote、ローカルの SHA、バージョン、環境変数）のモック。
     const mockGit = {
       getRemotes: vi.fn(),
       listRemote: vi.fn(),
@@ -1232,6 +1410,8 @@ describe('git extension helpers', () => {
       mockGit.env.mockReturnValue(mockGit);
     });
 
+    // 【補足】createExtension はインストール済み拡張機能（バージョン 1.0.0）のスタブを作り、
+    // check はそれに installMetadata を付けて checkForExtensionUpdate() を呼ぶヘルパー。
     function createExtension(overrides: Partial<Extension> = {}): Extension {
       return {
         id: 'test-id',
@@ -1258,6 +1438,8 @@ describe('git extension helpers', () => {
       );
     }
 
+    // 【補足】通常の git 更新確認の準備: origin の URL、ls-remote が返すリモートの HEAD の SHA、
+    // ローカルの SHA（revparse）を設定する。両者が一致すれば最新、異なれば更新あり。
     function mockRemoteCheck(fetch: string, remote: string, local: string) {
       mockGit.getRemotes.mockResolvedValue([
         { name: 'origin', refs: { fetch } },
@@ -1268,6 +1450,8 @@ describe('git extension helpers', () => {
 
     const pinnedCommit = '0123456789abcdef0123456789abcdef01234567';
     // Old Git: the remote HEAD SHA comes from the GitHub API, not ls-remote.
+    // 古い Git の場合: リモートの HEAD の SHA は ls-remote ではなく GitHub API から得る。
+    // 【補足】古い Git では接続先固定ができないので、更新確認でも git コマンドを使わず API で確認する。
     function checkOldGitSha(remoteSha: string) {
       mockGit.version.mockResolvedValue(OLD_GIT);
       mockPublicDns();
@@ -1280,6 +1464,8 @@ describe('git extension helpers', () => {
       });
     }
 
+    // 【補足】古い Git の代替経路でインストールしたものは、記録済みのコミット（pinnedCommit）と API の SHA を比べて判定し、
+    // ls-remote は使わないこと。
     it.each([
       ['same', pinnedCommit, UP_TO_DATE],
       [
@@ -1295,11 +1481,13 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】API が不正な SHA を返したら ERROR。
     it('returns ERROR when the old-Git update check receives an invalid SHA', async () => {
       expect(await checkOldGitSha('not-a-valid-sha')).toBe(ERROR);
       expect(mockGit.listRemote).not.toHaveBeenCalled();
     });
 
+    // 【補足】比較元のコミットが記録されていなければ判定できないので NOT_UPDATABLE とし、通信もしない。
     it('returns NOT_UPDATABLE when the old-Git install has no stored commit', async () => {
       mockGit.version.mockResolvedValue(OLD_GIT);
       const result = await check({
@@ -1313,10 +1501,12 @@ describe('git extension helpers', () => {
       expect(mockGit.listRemote).not.toHaveBeenCalled();
     });
 
+    // 【補足】シンボリックリンクでインストールした（type: 'link'）拡張機能は更新確認の対象外。
     it('should return NOT_UPDATABLE for non-git extensions', async () => {
       expect(await check({ type: 'link', source: '' })).toBe(NOT_UPDATABLE);
     });
 
+    // 【補足】以下は通常の git 更新確認の基本ケース（リモート無しは ERROR、SHA が異なれば更新あり）。
     it('should return ERROR if no remotes found', async () => {
       mockGit.getRemotes.mockResolvedValue([]);
       expect(await check({ type: 'git', source: '' })).toBe(ERROR);
@@ -1329,6 +1519,9 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】保存済みの Git 認証情報（credentialPersistence: 'stored'）を使う更新確認。
+    // QWEN_HOME を一時ディレクトリに向け、ファイル保存方式を強制して実際に認証情報を保存・確定（commit）してから、
+    // ls-remote がそのリポジトリ URL 限定の extraHeader（Basic 認証）付きで実行され、引数にトークンが現れないことを確認する。
     it('uses stored credentials for a clean exact-scope remote check', async () => {
       await withTempDir('stored-git-update-test-', async (tempDir) => {
         vi.stubEnv('QWEN_HOME', path.join(tempDir, 'qwen-home'));
@@ -1375,6 +1568,7 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】`-` で始まる ref は引数インジェクションになるため、Git クライアントを作る前に ERROR とすること。
     it('rejects an option-shaped ref before a credentialed remote check', async () => {
       vi.stubEnv('GITHUB_TOKEN', 'ambient-token');
       const result = await check({
@@ -1389,6 +1583,8 @@ describe('git extension helpers', () => {
       expect(mockGit.listRemote).not.toHaveBeenCalled();
     });
 
+    // 【補足】'stored' なのに保存済み認証情報が見つからない場合は、git を実行せずに
+    // code 'extension_credential_unavailable' のエラーで失敗すること（認証無しで試行して誤判定しない）。
     it('fails a stored update check before Git when its selector is missing', async () => {
       await withTempDir('missing-git-credential-test-', async (tempDir) => {
         await expect(
@@ -1411,6 +1607,8 @@ describe('git extension helpers', () => {
 
     const qoderPlugin = 'https://github.com/example/sample-qoder-plugin';
 
+    // 【補足】Qoder / Claude 形式から変換してインストールしたものは、インストール先が git の作業ツリーではないため
+    // getRemotes を使わず、記録済みのコミットと元ソース URL への ls-remote の結果を比べること。
     it.each(['Qoder', 'Claude'] as const)(
       'checks a converted %s Git extension using its recorded commit',
       async (originSource) => {
@@ -1429,6 +1627,8 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】注釈付きタグ（annotated tag）の場合、ls-remote はタグオブジェクト自体の SHA と、`^{}` 付きの
+    // 「剥がした（peeled）」コミットの SHA の両方を返す。比較にはコミット側（local-hash）を使うこと。
     it('uses the peeled commit when checking a recorded annotated tag', async () => {
       mockGit.listRemote.mockResolvedValue(
         'tag-hash\trefs/tags/v1.0.0\nlocal-hash\trefs/tags/v1.0.0^{}',
@@ -1450,6 +1650,7 @@ describe('git extension helpers', () => {
       ]);
     });
 
+    // 【補足】コミットを記録していなかった旧バージョンでのインストールは判定できないので NOT_UPDATABLE。
     it.each(['Qoder', 'Claude'] as const)(
       'does not update-check legacy %s Git installs without a recorded commit',
       async (originSource) => {
@@ -1466,6 +1667,8 @@ describe('git extension helpers', () => {
 
     const marketplace = 'https://github.com/example/sample-marketplace';
 
+    // 【補足】マーケットプレイス経由で外部リポジトリの内容（externalContent: true）をインストールしたものは、
+    // マーケットプレイスのリポジトリを調べても正しく判定できないため更新確認しない（通信も行わない）。
     it.each(['git', 'github-release'] as const)(
       'does not update-check external marketplace content installed through %s',
       async (type) => {
@@ -1492,11 +1695,13 @@ describe('git extension helpers', () => {
       releaseTag: 'v1.0.0',
     } as const;
 
+    // 【補足】内容の出所（externalContent）が記録されていない旧形式のマーケットプレイス由来リリースも判定しない。
     it('does not update-check legacy Claude marketplace releases without content provenance', async () => {
       expect(await check({ ...marketplaceRelease })).toBe(NOT_UPDATABLE);
       expect(mockHttpsGet).not.toHaveBeenCalled();
     });
 
+    // 【補足】出所がそのリポジトリ自身と確認できる（externalContent: false）場合は、最新リリースのタグを API で取得して比較する。
     it('update-checks marketplace releases with confirmed repository content', async () => {
       mockHttpsResponses(JSON.stringify({ tag_name: 'v2.0.0' }));
 
@@ -1509,6 +1714,7 @@ describe('git extension helpers', () => {
       expect(mockHttpsGet).toHaveBeenCalledOnce();
     });
 
+    // 【補足】'public' ポリシーの更新確認でも、clone と同じ接続先固定のオプションで ls-remote を実行すること。
     it('pins public Git update checks and disables redirects and proxies', async () => {
       mockPublicDns();
       const source = 'https://github.com/owner/repo.git';
@@ -1525,6 +1731,7 @@ describe('git extension helpers', () => {
       expect(mockGit.listRemote).toHaveBeenCalledWith([source, 'HEAD']);
     });
 
+    // 【補足】ポリシー無しなら SSH のリモートでも更新確認できること。
     it('checks SCP-like SSH Git remotes without the public network policy', async () => {
       const source = 'git@github.com:owner/repo.git';
       mockRemoteCheck(source, 'same-hash', 'same-hash');
@@ -1538,11 +1745,13 @@ describe('git extension helpers', () => {
       expect(await check({ type: 'git', source: 'my/ext' })).toBe(UP_TO_DATE);
     });
 
+    // 【補足】git 操作が例外を投げたら ERROR（例外は外に伝えない）。
     it('should return ERROR on git error', async () => {
       mockGit.getRemotes.mockRejectedValue(new Error('git error'));
       expect(await check({ type: 'git', source: 'my/ext' })).toBe(ERROR);
     });
 
+    // 【補足】ローカルパスからのインストールは、ソース側のマニフェストのバージョンと比較して判定する。
     it.each([
       [
         'should return UPDATE_AVAILABLE for local extension with different version',
@@ -1564,6 +1773,8 @@ describe('git extension helpers', () => {
       ).toBe(expected);
     });
 
+    // 【補足】ローカルの Qoder プラグインは一時ディレクトリに変換してからバージョンを読むこと。
+    // ソースディレクトリには何も書き込まない（.qoder-plugin だけが残っている）ことも確認する。
     it('should convert a local Qoder plugin before checking for updates', async () => {
       await withTempDir('local-qoder-update-test-', async (tempDir) => {
         await fs.mkdir(path.join(tempDir, '.qoder-plugin'));
@@ -1582,6 +1793,7 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】ローカルのマーケットプレイス（pluginName 指定あり）は変換せず、ソースディレクトリを直接読んで判定する。
     it('does not convert a local marketplace checkout during update checks', async () => {
       await withTempDir('local-marketplace-update-test-', async (tempDir) => {
         const manager = managerReturning({
@@ -1607,6 +1819,7 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】ソースのマニフェストが読めない（移動・削除された等）場合は NOT_UPDATABLE。
     it('should return NOT_UPDATABLE for local extension when source cannot be loaded', async () => {
       const manager = {
         loadExtensionConfig: vi.fn().mockImplementation(() => {
@@ -1619,6 +1832,7 @@ describe('git extension helpers', () => {
       ).toBe(NOT_UPDATABLE);
     });
 
+    // 【補足】マニフェストだけを含む ZIP を作るヘルパー群（Gemini 形式と Qwen 形式）。
     async function writeManifestZip(
       dir: string,
       file: string,
@@ -1646,6 +1860,8 @@ describe('git extension helpers', () => {
         version: '2.0.0',
       });
 
+    // 【補足】throwIfAborted() が n 回目に呼ばれたときに error を投げる偽の AbortSignal。
+    // 処理の途中の特定のチェックポイントで中断された状況を再現するために使う。
     function abortOnCheck(n: number, error: unknown): AbortSignal {
       let abortChecks = 0;
       return {
@@ -1656,6 +1872,7 @@ describe('git extension helpers', () => {
       } as unknown as AbortSignal;
     }
 
+    // 【補足】ローカルのアーカイブ（.zip）も一時ディレクトリに展開（Gemini 形式なら変換も）してからバージョンを比較する。
     it('should convert a local Gemini archive before checking for updates', async () => {
       await withTempDir('local-archive-update-test-', async (tempDir) => {
         const source = await geminiArchive(tempDir);
@@ -1682,6 +1899,8 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】ローカルアーカイブの展開後（3 回目のチェック）に中断が検出されたら、その中断エラーで reject し、
+    // マニフェストの読み込みに進まないこと。
     it('should propagate an abort observed after extracting a local archive', async () => {
       await withTempDir('local-archive-abort-test-', async (tempDir) => {
         const source = await qwenArchive(tempDir);
@@ -1701,6 +1920,8 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】変換後（4 回目のチェック）に中断された場合、変換用に作った一時ディレクトリを削除して後始末すること。
+    // ExtensionStorage.createTmpDir を spyOn で差し替え、作成された一時ディレクトリの場所を把握している。
     it('should clean up a converted local archive when aborted after conversion', async () => {
       await withTempDir('converted-archive-abort-test-', async (tempDir) => {
         const convertedDir = path.join(tempDir, 'converted');
@@ -1726,6 +1947,7 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】アーカイブ URL（type: 'archive-url'）の更新確認: ダウンロードした ZIP を展開してバージョンを比較する。
     const checkArchiveUrl = (
       source: string,
       config: { name: string; version: string },

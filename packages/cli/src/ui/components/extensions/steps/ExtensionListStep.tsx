@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: インストール済み拡張機能を 1 行ずつ（名前・有効/無効・更新状態・説明 2 行まで）
+// 一覧表示し、↑↓ で選択、Enter/Space で選択した拡張機能のインデックスを onExtensionSelect で親へ通知する。
+// - 列を揃えるため、全拡張機能の名前と状態ラベルの最大幅を事前に計算する。
+// - 旧ステップ型 UI の一部で、現在は steps/ExtensionListStep.test.tsx からのみ参照されている
+//   （本番の一覧表示は tabs/InstalledTab.tsx が担当）。
 import { useState, useEffect, useMemo } from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../../../semantic-colors.js';
@@ -34,6 +39,8 @@ export const ExtensionListStep = ({
   const { columns: termWidth } = useTerminalSize();
 
   // Calculate max widths for each column for alignment
+  // 列を揃えるため、各列の最大幅を計算する。
+  // 【補足】分割代入 `const { a, b } = ...` でオブジェクトの複数プロパティを一度に変数へ取り出している。
   const { maxNameWidth, maxStatusWidth } = useMemo(() => {
     let maxName = 0;
     let maxStatus = 0;
@@ -54,6 +61,8 @@ export const ExtensionListStep = ({
   }, [extensions]);
 
   // Reset selection when extensions change
+  // 拡張機能一覧が変わったら選択位置をリセットする。
+  // 【補足】実際には、選択位置が一覧の範囲外になった場合（アンインストールで件数が減ったときなど）だけ先頭へ戻す。
   useEffect(() => {
     if (extensions.length > 0 && selectedIndex >= extensions.length) {
       setSelectedIndex(0);
@@ -61,6 +70,9 @@ export const ExtensionListStep = ({
   }, [extensions, selectedIndex]);
 
   // Keyboard navigation
+  // キーボード操作。
+  // 【補足】↑↓ は端で反対側へ回り込む（循環選択）。setSelectedIndex に関数を渡す形式は、
+  // 直前の state 値（prev）を基に更新するための React の書き方。
   useKeypress(
     (key) => {
       if (keyMatchers[Command.SELECTION_UP](key)) {
@@ -93,6 +105,8 @@ export const ExtensionListStep = ({
     );
   }
 
+  // 【補足】更新状態（ExtensionUpdateState）ごとの表示色を返す。
+  // 確認中/更新中 = 控えめ、更新あり/再起動が必要/警告付き更新 = 警告色、エラー = エラー色、最新・更新済み = 成功色。
   const getUpdateStateColor = (state: string | undefined): string => {
     if (!state) return theme.text.secondary;
 
@@ -118,6 +132,9 @@ export const ExtensionListStep = ({
   const getLocalizedUpdateState = (state: string | undefined): string => {
     if (!state) return '';
     // Map internal state values to translation keys
+    // 内部の状態値を翻訳キー（翻訳済み文字列）に対応づける。
+    // 【補足】Record<string, string> は Java の Map<String, String> に近いオブジェクト型。
+    // 対応表に無い状態は `||` により元の値をそのまま表示する。
     const stateMap: Record<string, string> = {
       'up to date': t('up to date'),
       'update available': t('update available'),
@@ -128,6 +145,8 @@ export const ExtensionListStep = ({
     return stateMap[state] || state;
   };
 
+  // 【補足】説明文を maxWidth 文字ごとに分割し、最大 maxLines 行に収める。
+  // 最終行で収まらない場合は末尾を「…」に置き換えて切り詰める。幅が 0 以下なら説明を表示しない。
   const truncateDescription = (
     text: string,
     maxWidth: number,
@@ -168,6 +187,9 @@ export const ExtensionListStep = ({
 
     const description = getExtensionDescription(extension, locale);
     // selector(2) + name + gap(2) + status + gap(2) + update state
+    // 選択記号(2) + 名前 + 間隔(2) + 状態 + 間隔(2) + 更新状態
+    // 【補足】説明文に使える幅 = 端末幅 − 固定列の幅。コード上は「+ 4」（状態の括弧ぶんを含むと思われる）と
+    // 「+ 15」（更新状態ラベルの想定幅）を足しており、コメントの内訳とは数値が完全には一致しない【推測】。
     const fixedWidth = 2 + maxNameWidth + 2 + maxStatusWidth + 4 + 15;
     const descWidth = Math.max(0, termWidth - fixedWidth);
     const descLines = description

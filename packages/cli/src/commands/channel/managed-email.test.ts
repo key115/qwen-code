@@ -6,6 +6,12 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: managed-email.ts（隠しサブコマンド `qwen channel managed-email`）のハンドラーが
+// --cwd をどう扱うかを検証するテスト。チャネル設定の読み込み、制御プレーンのクライアント、
+// Email アダプター本体はモックにし、アダプターに渡る cwd（＝アダプターの状態ディレクトリの基準）だけを観察する。
+// managed-dingtalk.test.ts などと同じ構成で、ハンドラーは SIGINT を受けるまで待つため各テストで送って終了させる。
+
+// 【補足】チャネル設定の読み込みを差し替え、要求された名前で Email 設定を 1 件返す（cwd は defaultCwd）。
 vi.mock('./runtime.js', () => ({
   loadChannelsConfig: vi.fn(() => ({})),
   parseConfiguredChannels: vi.fn(
@@ -25,6 +31,7 @@ vi.mock('./managed-channel-client.js', () => ({
   HttpManagedChannelControlPlane: vi.fn(),
 }));
 
+// 【補足】生成された ManagedEmailAdapter に渡された cwd を記録する。
 const adapterInstances: Array<{ cwd: string }> = [];
 vi.mock('@qwen-code/channel-email', () => ({
   ManagedEmailAdapter: vi
@@ -66,6 +73,7 @@ beforeEach(() => {
 });
 
 describe('managed-email command workspace resolution', () => {
+  // 【補足】--cwd が設定読み込みとチャネル解析の既定 cwd に使われ、アダプターには解決済みの cwd が渡ることを検証する。
   it('threads --cwd through channel config resolution, matching the Legacy daemon', async () => {
     // Keep the resolved config cwd distinct from the raw --cwd so a swap of the
     // two in the adapter factory is observable (R1-5).
@@ -87,6 +95,8 @@ describe('managed-email command workspace resolution', () => {
     expect(adapterInstances).toEqual([{ cwd: '/configured/workspace' }]);
   });
 
+  // 【補足】同じチャネル名でも --cwd が違えば別の cwd（＝別の状態ディレクトリ）でアダプターが作られることを検証する。
+  // ワークスペースごとに状態（既読位置など）が分かれることを固定する。
   it('resolves a different state directory per --cwd, pinning the diverge', async () => {
     for (const cwd of ['/workspace-a', '/workspace-b']) {
       const running = handler(argv(cwd));

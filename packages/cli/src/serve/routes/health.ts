@@ -145,8 +145,9 @@ export function createHealthRoutes(deps: CreateHealthRoutesDeps): HealthRoutes {
 
       // 【補足】管理対象の各ランタイム（ワークスペース）のブリッジからカウンタを読み、
       // 件数は合計、activeWork / channelAlive は OR、oldestReportAt は最小、lastActivity は最大を取る。
-      // 先にすべてローカル変数へ読み出してから合算するのは、途中の読み取りで例外が出た場合に
-      // 中途半端な加算を残さないため【推測】。
+      // 読み取り中に例外が出た場合は catch で全体を 503 degraded にするため、部分的な合計は返らない。
+      // 各ランタイムの値を先にローカル変数へ読み出してから合算しているのは、読み取りと集計を分けて
+      // 見通しをよくするためと考えられる【推測】。
       for (const runtime of runtimes) {
         failedWorkspaceId = runtime.workspaceId;
         const bridge = runtime.bridge;

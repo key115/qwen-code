@@ -8,6 +8,13 @@ import { describe, expect, it } from 'vitest';
 import { initializeI18n } from '../i18n/index.js';
 import { commandMetadata } from './command-metadata.js';
 
+// 【補足】このファイルの役割: command-metadata.ts の commandMetadata（トップレベルコマンドの
+// 名前・説明・別名だけを集めた軽量な表）と、各コマンド実装（mcp.ts, daemon.ts, update.ts など）の
+// yargs コマンド定義が食い違っていないかを確かめる「契約テスト」。
+// register-top-level-commands.ts は、実行されないコマンドを実装モジュールを読み込まずにこの表だけで
+// ヘルプ登録するため、表と実装がずれると `qwen --help` の表示と実際の動作が一致しなくなる。
+
+// 【補足】期待値の一覧。順序も検証対象なので、commandMetadata のキーの並びと同じ順に並べている。
 const expected = [
   {
     key: 'mcp',
@@ -104,6 +111,13 @@ const expected = [
 ];
 
 describe('top-level command metadata contract', () => {
+  // 【補足】検証内容:
+  // 1. commandMetadata のキー集合と順序が期待どおりか。
+  // 2. 各実装モジュールを動的 import（import() は Promise を返す）し、command/describe/aliases が表と一致するか。
+  // 3. update だけは describe が getter（翻訳 t() を呼ぶアクセサ）で、他は値プロパティであること。
+  //    Object.getOwnPropertyDescriptor でプロパティの定義方法（get か value か）を直接調べている。
+  // 4. deprecated や middlewares といった余分な yargs 設定が付いていないこと。
+  // describe の英語文字列を比較するため、先に i18n を英語で初期化している。
   it('matches all original registrations and keeps update as a getter', async () => {
     await initializeI18n('en');
     const originals = await Promise.all([

@@ -155,7 +155,7 @@ function parseSessionId(value: string): string {
   return parsed.sessionId;
 }
 
-// 【補足】device が一致し、inode 検証可能なら inode も一致すれば同一ディレクトリとみなす。
+// 【補足】device と inodeVerifiable が一致し、inode 検証可能なら inode も一致すれば同一ディレクトリとみなす。
 function sameDirectoryIdentity(
   left: DirectoryIdentity,
   right: DirectoryIdentity,

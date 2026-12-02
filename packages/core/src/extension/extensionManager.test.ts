@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: extensionManager.ts の ExtensionManager（拡張機能のインストール/更新/
+// アンインストール/有効化/読み込みを担う中心クラス）のユニットテスト。
+// - git（simple-git）、GitHub/アーカイブ/npm からのダウンロード、テレメトリ、os.homedir() をモックし、
+//   一時ディレクトリ上の実ファイルで拡張機能の配置・読み込みを検証する。
+// - 主な検証対象: ワークフロー/スキル/コマンド/フック/MCP サーバーの読み込み、インストール
+//   （ローカル・git・アーカイブ・npm・Agent Plugin 形式）、prepare → commit/dispose の 2 段階更新、
+//   有効/無効化とワークスペースごとの有効化（activation）、テレメトリ、更新チェック、各種ユーティリティ関数。
+// - ExtensionManager は packages/core/src/config/config.ts や packages/cli/src/commands/extensions/*.ts
+//   などから生成・利用される。
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -51,6 +60,8 @@ import * as subagentLoad from '../subagents/subagent-manager.js';
 import * as workflowLoad from '../agents/runtime/workflow-extension.js';
 import { getGlobalDispatcher } from 'undici';
 
+// 【補足】simple-git が返す git クライアントのモック。clone/fetch/checkout などを vi.fn() にし、
+// 各テストで戻り値を設定する。path には simpleGit(path) に渡された作業ディレクトリを記録する。
 const mockGit = {
   clone: vi.fn(),
   getRemotes: vi.fn(),
@@ -62,6 +73,9 @@ const mockGit = {
   env: vi.fn(),
   path: vi.fn(),
 };
+// 【補足】vi.hoisted() は vi.mock() のファクトリーと一緒にファイル先頭へ巻き上げられるため、
+// ファクトリー内から参照するモック関数はこの形で定義する必要がある（通常の const だと未初期化で参照エラーになる）。
+// GitHub Release からのダウンロードは既定で失敗させ、フォールバック経路を通るようにしている。
 const mockDownloadFromArchiveUrl = vi.hoisted(() => vi.fn());
 const mockDownloadPublicGitHubArchiveFallback = vi.hoisted(() => vi.fn());
 const mockDownloadFromGitHubRelease = vi.hoisted(() =>
@@ -72,6 +86,7 @@ const mockDownloadFromGitHubRelease = vi.hoisted(() =>
 const mockExtractArchiveFile = vi.hoisted(() => vi.fn());
 const mockDownloadFromNpmRegistry = vi.hoisted(() => vi.fn());
 
+// 【補足】simple-git を置き換え、simpleGit(path) が常に mockGit を返すようにする。
 vi.mock('simple-git', () => ({
   CheckRepoActions: { IS_REPO_ROOT: 'is-repo-root' },
   simpleGit: vi.fn((path: string) => {
@@ -80,6 +95,8 @@ vi.mock('simple-git', () => ({
   }),
 }));
 
+// 【補足】github.js は本物をベースに、ネットワークやアーカイブ展開を伴う関数だけを差し替える
+// （部分モック）。
 vi.mock('./github.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./github.js')>();
   return {
@@ -94,6 +111,10 @@ vi.mock('./github.js', async (importOriginal) => {
 
 // Wraps the real check: scenarios keep validation, only wiring is asserted.
 // restoreAllMocks() blanks a bare vi.fn(); beforeEach re-attaches the real one.
+//
+// 日本語
+// 本物のチェック処理をラップする: 各シナリオでは検証処理そのものは残し、呼び出し配線だけを確認する。
+// restoreAllMocks() は素の vi.fn() の実装を空にしてしまうので、beforeEach で本物の実装を付け直す。
 const mockAssertDirectorySymlinksAreSafe = vi.hoisted(() => vi.fn());
 const realAssertDirectorySymlinksAreSafe = vi.hoisted(() => ({
   current: undefined as
@@ -113,6 +134,7 @@ vi.mock('./archive-safety.js', async (importOriginal) => {
   };
 });
 
+// 【補足】npm レジストリからのダウンロードだけをモックに差し替える。
 vi.mock('./npm.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./npm.js')>();
   return {
@@ -121,6 +143,7 @@ vi.mock('./npm.js', async (importOriginal) => {
   };
 });
 
+// 【補足】os.homedir() を一時ディレクトリに向け、ユーザーの本物の ~/.qwen を汚さないようにする。
 const mockHomedir = vi.hoisted(() => vi.fn());
 vi.mock('os', async (importOriginal) => {
   const mockedOs = await importOriginal<typeof os>();
@@ -130,6 +153,9 @@ vi.mock('os', async (importOriginal) => {
   };
 });
 
+// 【補足】テレメトリ（利用状況ログ）送信関数のモック。インストール/有効化等で正しいイベントが
+// 記録されるかを後半の 'telemetry config for lifecycle events' で検証する。
+// '../telemetry/loggers.js' と '../index.js' の両方の経路を同じモックに差し替えている。
 const mockLogExtensionEnable = vi.hoisted(() => vi.fn());
 const mockLogExtensionInstallEvent = vi.hoisted(() => vi.fn());
 const mockLogExtensionUninstall = vi.hoisted(() => vi.fn());
@@ -154,6 +180,10 @@ vi.mock('../index.js', async (importOriginal) => {
   };
 });
 
+// 【補足】以下はテスト用の型・ヘルパー関数群。
+// - Writer: 渡されたディレクトリにファイルを書き出す関数。
+// - Consent: インストール時の同意確認（requestConsent）関数の型。
+// - LoaderInternals: private メソッドをテストから呼ぶためのキャスト用の型。
 const EXTENSIONS_DIRECTORY_NAME = path.join(QWEN_DIR, 'extensions');
 
 type Writer = (destination: string) => unknown;
@@ -162,7 +192,7 @@ type LoaderInternals = {
   loadExtensionsFromExtensionsDir: (...args: unknown[]) => Promise<unknown>;
 };
 
-/** Writes each file (strings as-is, anything else as JSON) under `root`. */
+/** Writes each file (strings as-is, anything else as JSON) under `root`. （`root` 配下に各ファイルを書き出す（文字列はそのまま、それ以外は JSON として）） */
 function writeTree(root: string, files: Record<string, unknown> = {}): string {
   fs.mkdirSync(root, { recursive: true });
   for (const [relative, body] of Object.entries(files)) {
@@ -178,7 +208,7 @@ function writeTree(root: string, files: Record<string, unknown> = {}): string {
 
 const writeManifest = (dir: string, config: object) =>
   writeTree(dir, { [EXTENSIONS_CONFIG_FILENAME]: config });
-/** A writer of a bare `name` manifest at `version`. */
+/** A writer of a bare `name` manifest at `version`. （`name` と `version` だけの最小マニフェストを書き出す Writer を返す） */
 const extracted =
   (name: string, version = '1.0.0'): Writer =>
   (destination) =>
@@ -186,7 +216,7 @@ const extracted =
 const readText = (...segments: string[]) =>
   fs.readFileSync(path.join(...segments), 'utf8');
 
-/** A download/extract mock body that writes into its destination. */
+/** A download/extract mock body that writes into its destination. （書き込み先ディレクトリにファイルを書き出す、ダウンロード/展開モック用の実装本体） */
 const writesTo =
   (write: Writer, result?: unknown) =>
   async (_source: unknown, destination: string) => {
@@ -194,6 +224,9 @@ const writesTo =
     return result;
   };
 
+// 【補足】外から resolve() できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// 非同期処理の途中で止めて、並行実行時の振る舞いを検証するのに使う。
+// `let resolve!:` の `!` は「後で必ず代入される」ことをコンパイラに伝える明確な代入アサーション。
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {
@@ -211,13 +244,15 @@ const refreshFailed = (error: string) => ({
   code: 'extension_runtime_refresh_failed',
   error,
 });
-/** The start/end event pair of each mutation, numbered in order. */
+/** The start/end event pair of each mutation, numbered in order. （各変更操作の start/end イベントの組を、順番に番号付けして返す） */
 const lifecycle = (...operations: string[]) =>
   operations.flatMap((operation, index) => [
     { id: index + 1, phase: 'start', operation },
     { id: index + 1, phase: 'end', operation },
   ]);
 
+// 【補足】古い git（2.34.1）を想定したバージョン。【推測】一部の clone オプションに未対応な
+// 古い git では、GitHub の公開アーカイブ経由のフォールバックに切り替わるため、その経路を試すのに使う。
 const OLD_GIT = { major: 2, minor: 34, patch: 1 };
 const FALLBACK_SHA = '0123456789abcdef0123456789abcdef01234567';
 
@@ -233,7 +268,7 @@ const remote = (url: string) =>
     { name: 'origin', refs: { fetch: url } },
   ]);
 
-/** A clone of `url` that writes its tree with `write`. */
+/** A clone of `url` that writes its tree with `write`. （`url` を clone すると `write` でファイルツリーを書き出すように git モックを設定する） */
 function gitRepo(url: string, write: Writer) {
   mockGit.clone.mockImplementation(async () => {
     write(mockGit.path());
@@ -243,6 +278,8 @@ function gitRepo(url: string, write: Writer) {
   mockGit.checkout.mockResolvedValue(undefined);
 }
 
+// 【補足】インストール済み拡張機能のディレクトリ（マニフェスト・コンテキストファイル・
+// インストールメタデータ）を直接作るヘルパー。インストール処理を通さずに読み込み側をテストするために使う。
 function createExtension({
   extensionsDir = 'extensions-dir',
   name = 'my-extension',
@@ -270,6 +307,9 @@ function createExtension({
   return extDir;
 }
 
+// 【補足】Agent Plugin（agent-plugins-v1）形式のプラグインを作るヘルパー。plugin.json、
+// スキル（SKILL.md）、MCP 定義（mcp.json。stdio / streamable-http / sse の 3 種）を書き出す。
+// '${PLUGIN_ROOT}' などはテンプレートリテラルではなく通常の文字列で、読み込み時に展開されるプレースホルダー。
 function createAgentPlugin(
   pluginRoot: string,
   {
@@ -301,6 +341,8 @@ function createAgentPlugin(
   });
 }
 
+// 【補足】ExtensionManager 全体のテストのルート describe。各テストで一時的なホーム/ワークスペース
+// ディレクトリを作り、モックをリセットしてから実行する。
 describe('extension tests', () => {
   let tempHomeDir: string;
   let tempWorkspaceDir: string;
@@ -330,6 +372,7 @@ describe('extension tests', () => {
     mockDownloadFromNpmRegistry.mockReset();
     mockGit.revparse.mockResolvedValue('sample-commit');
     // Re-attach the real passthrough (see the archive-safety mock).
+    // 本物の実装へ素通しする関数を付け直す（archive-safety のモック定義を参照）。
     mockAssertDirectorySymlinksAreSafe
       .mockReset()
       .mockImplementation(realAssertDirectorySymlinksAreSafe.current!);
@@ -341,6 +384,8 @@ describe('extension tests', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】テスト用の ExtensionManager を生成する。ワークスペースは信頼済み（isWorkspaceTrusted: true）、
+  // ExtensionStore は一時ディレクトリの拡張機能フォルダを使う。Partial<T> で必要なオプションだけ上書きできる。
   function createExtensionManager(
     options: Partial<ExtensionManagerOptions> = {},
   ): ExtensionManager {
@@ -357,7 +402,7 @@ describe('extension tests', () => {
   const addPlugin = (name: string, version?: string) =>
     createAgentPlugin(path.join(userExtensionsDir, name), { name, version });
 
-  /** A manager with a mutation-event recorder, after its first refresh. */
+  /** A manager with a mutation-event recorder, after its first refresh. （変更イベントを記録するリスナー付きで、初回の refreshCache() まで済ませたマネージャーを返す） */
   async function ready(options: Partial<ExtensionManagerOptions> = {}) {
     const manager = createExtensionManager(options);
     const events: ExtensionMutationEvent[] = [];
@@ -370,7 +415,7 @@ describe('extension tests', () => {
   const localSource = (source: ExtensionInstallMetadata | string) =>
     typeof source === 'string' ? { type: 'local' as const, source } : source;
 
-  /** `ready()` then one install with a consent spy (a string is a local source). */
+  /** `ready()` then one install with a consent spy (a string is a local source). （`ready()` の後、同意確認スパイ付きで 1 回インストールする（文字列はローカルソースとみなす）） */
   async function readyInstall(
     source: ExtensionInstallMetadata | string,
     options: Partial<ExtensionManagerOptions> = {},
@@ -395,7 +440,7 @@ describe('extension tests', () => {
     source: ExtensionInstallMetadata | string,
     consent: Consent = async () => {},
   ) => manager.installExtension(localSource(source), consent);
-  /** An install over `previous` (an update), optionally from `cwd`. */
+  /** An install over `previous` (an update), optionally from `cwd`. （`previous` の上に重ねてインストールする（=更新）。`cwd` も任意で指定できる） */
   const reinstall = (
     manager: ExtensionManager,
     source: ExtensionInstallMetadata | string,
@@ -410,6 +455,8 @@ describe('extension tests', () => {
       previous,
     );
 
+  // 【補足】prepareExtensionInstall() はインストールを「準備（ステージング）」だけ行い、
+  // 返された PreparedExtensionMutation を後で commitPreparedExtension()/disposePreparedExtension() で確定/破棄する。
   const prepare = (
     manager: ExtensionManager,
     source: ExtensionInstallMetadata | string,
@@ -433,7 +480,7 @@ describe('extension tests', () => {
       callback,
     );
 
-  /** Writes an archive file whose mocked extraction runs `write` (a name writes a 1.0.0 manifest). */
+  /** Writes an archive file whose mocked extraction runs `write` (a name writes a 1.0.0 manifest). （モック化された展開処理で `write` が実行されるアーカイブファイルを書き出す（名前を渡すと 1.0.0 のマニフェストを書く）） */
   function archive(file: string, write?: string | Writer): string {
     const archivePath = path.join(tempWorkspaceDir, file);
     fs.writeFileSync(archivePath, 'archive');
@@ -455,6 +502,8 @@ describe('extension tests', () => {
       expect.any(String),
       undefined,
     );
+  // 【補足】refreshTools()（拡張変更後にツール/スキル等を再読み込みする処理）を成功/失敗させるスタブ。
+  // stubCommitSettings は準備済みオブジェクトの commitSettings（設定値の確定処理）を差し替える。
   const stubRefreshTools = (manager: ExtensionManager) =>
     vi.spyOn(manager, 'refreshTools').mockResolvedValue();
   const failRefreshTools = (manager: ExtensionManager, message: string) =>
@@ -468,6 +517,8 @@ describe('extension tests', () => {
     return commitSettings;
   };
 
+  // 【補足】ExtensionStorage.createTmpDir() をスパイし、作られた一時ディレクトリを記録する。
+  // 失敗時や破棄時に一時ディレクトリが掃除されるかを確認するために使う。
   function trackTmpDirs(): string[] {
     const tempDirs: string[] = [];
     vi.spyOn(ExtensionStorage, 'createTmpDir').mockImplementation(async () => {
@@ -480,12 +531,14 @@ describe('extension tests', () => {
     return tempDirs;
   }
 
+  // 【補足】拡張機能が同梱するワークフロー（workflows/*.js）の読み込みと、インストール時の同意確認
+  // （consent）への開示内容を検証する。シンボリックリンクの扱いもここで確認する。
   describe('extension workflows', () => {
     const workflowSource = (name: string) =>
       `export const meta = { name: '${name}', description: 'Runs ${name}' };\nreturn 1;\n`;
     const workflowNames = (extension: Extension) =>
       extension.workflows?.map((workflow) => workflow.name);
-    /** A `wf-ext` source tree under the workspace. */
+    /** A `wf-ext` source tree under the workspace. （ワークスペース配下に `wf-ext` のソースツリーを作る） */
     const workflowTree = (
       dir: string,
       files: Record<string, unknown>,
@@ -499,7 +552,7 @@ describe('extension tests', () => {
         },
         ...files,
       });
-    /** A source whose workflows/audit.js is a symlink into shared/. */
+    /** A source whose workflows/audit.js is a symlink into shared/. （workflows/audit.js が shared/ へのシンボリックリンクになっているソースを作る） */
     function linkedWorkflowTree(dir: string): string {
       const sourcePath = workflowTree(dir, {
         'shared/audit.js': workflowSource('audit'),
@@ -512,6 +565,7 @@ describe('extension tests', () => {
       return sourcePath;
     }
 
+    // 【補足】既定の workflows ディレクトリから読み込まれ、名前が <拡張名>:<meta.name> になることを検証する。
     it('loads workflows from the default directory as <extension>:<meta.name>', async () => {
       const directory = writeTree(addExt({ name: 'suite' }), {
         'workflows/audit.js': workflowSource('audit'),
@@ -524,6 +578,7 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】マニフェストに workflows パスがあれば、既定ディレクトリではなくそのパスだけを読むことを検証する。
     it('reads only the paths the manifest declares in workflows', async () => {
       writeTree(addExt({ name: 'suite' }), {
         [EXTENSIONS_CONFIG_FILENAME]: {
@@ -539,6 +594,7 @@ describe('extension tests', () => {
       expect(workflowNames(extension)).toEqual(['suite:custom']);
     });
 
+    // 【補足】インストール時の同意確認に同梱ワークフローが提示され、実際に読み込まれるのはソースではなくインストール先のコピーであることを検証する。
     it('offers the workflows it ships for consent on install', async () => {
       const sourcePath = workflowTree('workflow-source', {
         'workflows/audit.js': workflowSource('audit'),
@@ -557,11 +613,13 @@ describe('extension tests', () => {
       });
       expect(workflowNames(extension)).toEqual(['wf-ext:audit']);
       // The installed copy, not the source, is what loads.
+      // 読み込まれるのはソースではなく、インストールされたコピーである。
       expect(extension.workflows?.[0]?.scriptPath).toBe(
         fs.realpathSync(path.join(extension.path, 'workflows', 'audit.js')),
       );
     });
 
+    // 【補足】シンボリックリンクのワークフローはインストール時に通常ファイルとしてコピーされるので、同意確認でも開示されることを検証する（Windows ではスキップ）。
     it.skipIf(process.platform === 'win32')(
       'discloses a symlinked workflow that the install copies as a regular file',
       async () => {
@@ -581,6 +639,7 @@ describe('extension tests', () => {
       },
     );
 
+    // 【補足】link 型インストール（ソースをそのまま参照）ではシンボリックリンクが拒否されるため、同意確認にも読み込み結果にも出ないことを検証する。
     it.skipIf(process.platform === 'win32')(
       'keeps runtime symlink rules for a linked extension, in consent and at load',
       async () => {
@@ -591,11 +650,14 @@ describe('extension tests', () => {
 
         // A linked extension loads its source as-is, where links are refused,
         // so consent must not list what will never load.
+        // リンク型の拡張機能はソースをそのまま読み込み、そこではリンクは拒否される。
+        // そのため同意確認に、決して読み込まれないものを載せてはならない。
         expectConsent(requestConsent, { workflows: [] });
         expect(extension.workflows).toEqual([]);
       },
     );
 
+    // 【補足】workflows の指定方法（相対パス・${extensionPath} 変数・環境変数 $VAR / ${VAR}）が違っても、同意確認と読み込みで同じワークフローになることを検証する。
     it.each([
       'flows',
       '${extensionPath}${/}flows',
@@ -619,6 +681,7 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】スキル（SKILL.md）の解析エラーは skillsDiscoveryHasErrors として保持され、修正後や削除後の再読み込みで解除されることを検証する。
   it('retains extension skill discovery errors until the next successful load', async () => {
     const skillDirectory = writeTree(
       path.join(addExt({ name: 'broken-skill' }), 'skills', 'review'),
@@ -644,6 +707,7 @@ describe('extension tests', () => {
     );
   });
 
+  // 【補足】Agent Plugin の skills ディレクトリが外部へのシンボリックリンクに変わると発見エラーとして SkillManager まで伝わり、元に戻すと回復し、削除後はエラーなしの空になることを検証する。
   it('propagates Agent Plugin root discovery failures through recovery and confirmed removal', async () => {
     const pluginDirectory = addPlugin('portable-plugin');
     const skillsDirectory = path.join(pluginDirectory, 'skills');
@@ -696,6 +760,10 @@ describe('extension tests', () => {
     expect(skillManager.hasDiscoveryErrors()).toBe(false);
   });
 
+  // 【補足】拡張機能内スキルの有効/無効状態（skillStates）のテスト群。マニフェストの既定値
+  // （defaultEnabled）とワークスペースごとの上書き（workspaceEnabled。null は未設定）を検証する。
+  // 'constructor' や '__proto__' のような JavaScript のプロトタイプと衝突する名前のスキルも
+  // 正しく扱えるか（プロトタイプ汚染 prototype pollution を起こさないか）を重点的に確認している。
   describe('extension skill states', () => {
     let manager: ExtensionManager;
     let extensionDirectory: string;
@@ -724,6 +792,7 @@ describe('extension tests', () => {
       extensionId = manager.getLoadedExtensions()[0]!.id;
     });
 
+    // 【補足】skillStates が未指定/空なら、すべてのスキルが既定で有効（ワークスペース上書きなし）になることを検証する。
     it.each([undefined, {}])(
       'defaults undeclared skill states to enabled: %j',
       async (skillStates) => {
@@ -736,6 +805,7 @@ describe('extension tests', () => {
       },
     );
 
+    // 【補足】スキル名は前後空白除去・小文字化で正規化され、'__proto__' などの名前も既定値を失わずに読めることを検証する。
     it('parses normalized boolean defaults without losing prototype-named skills', async () => {
       writeSuite({
         skillStates: Object.fromEntries([
@@ -755,6 +825,7 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】skillStates が null・配列・文字列・真偽値以外の値・不正なスキル名を含む場合、loadExtensionConfig() が例外を投げることを検証する。
     it.each([
       null,
       [],
@@ -768,6 +839,9 @@ describe('extension tests', () => {
       ).toThrow();
     });
 
+    // 【補足】無効化中の拡張でもスキル状態を一括保存でき、世代番号（generation）が 1 増えて onCommitted が呼ばれ、
+    // スキルだけが再読み込みされる（refreshTools は呼ばれない）こと、ワークスペース上書きが別ワークスペースに漏れず、
+    // マニフェスト更新や再起動後も保持されることを検証する。
     it('saves a mixed batch on an inactive extension without changing activation or refreshing other resources', async () => {
       const refreshTools = stubRefreshTools(manager);
       await manager.setExtensionDefaultActivation(extensionId, 'disabled');
@@ -814,6 +888,7 @@ describe('extension tests', () => {
       ).toBe(false);
     });
 
+    // 【補足】他の拡張のスキルや重複名を含む一括更新は全体が拒否され、ストアの状態が変わらず再読み込みも起きないこと（全か無か）を検証する。
     it('rejects the entire batch for foreign ownership or duplicate names and does not refresh skills', async () => {
       writeTree(addExt({ name: 'other' }), {
         'skills/foreign/SKILL.md':
@@ -839,6 +914,7 @@ describe('extension tests', () => {
       expect(refreshCache).not.toHaveBeenCalled();
     });
 
+    // 【補足】保存（コミット）後のスキル再読み込みが失敗しても、保存結果は維持され、失敗は warnings として報告されることを検証する。
     it('retains committed states and reports skill-only refresh failure', async () => {
       useSkillRefresh(rejectingWith('skill refresh failed'));
       const result = await manager.setExtensionSkillStates(
@@ -854,6 +930,10 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】installExtension() / prepareExtensionInstall() のテスト群。Agent Plugin・Qoder・Claude・
+  // Gemini 形式の取り込み、ローカル/アーカイブ/git/GitHub Release/npm からのインストール、古い git での
+  // アーカイブフォールバック、git 認証情報の保存方式、ステージング → commit/dispose の流れ、
+  // 失敗時の後始末などを幅広く検証する。
   describe('installExtension', () => {
     const writeQoderPlugin = (destination: string) =>
       writeTree(destination, {
@@ -884,6 +964,9 @@ describe('extension tests', () => {
     const pluginDataOf = (extension: Extension) =>
       extension.mcpServers?.['local']?.env?.['PLUGIN_DATA'];
 
+    // 【補足】Agent Plugin 形式は変換せずにファイルをそのままコピーしてインストールされ、仕様外の
+    // commands/agents/hooks/workflows/QWEN.md は無視、拡張外を指すシンボリックリンクはコピーされず、
+    // MCP サーバーは stdio と streamable-http だけ採用され（sse は除外）、PLUGIN_DATA 用ディレクトリが作られることを検証する。
     it('installs an Agent Plugin without converting package files', async () => {
       const sourcePath = path.join(tempWorkspaceDir, 'portable-source');
       createAgentPlugin(sourcePath);
@@ -894,6 +977,8 @@ describe('extension tests', () => {
         'QWEN.md': 'ignored context',
         // The Agent Plugins v1 schema defines no workflows, so a shipped
         // workflows/ directory must neither be disclosed nor loaded.
+        // Agent Plugins v1 のスキーマにはワークフローの定義がないので、同梱の
+        // workflows/ ディレクトリは開示も読み込みもされてはならない。
         'workflows/audit.js':
           "export const meta = { name: 'audit', description: 'Audit' };\nreturn 1;\n",
       });
@@ -955,6 +1040,7 @@ describe('extension tests', () => {
       expect(fs.statSync(pluginData!).isDirectory()).toBe(true);
     });
 
+    // 【補足】ソースのルート自体がシンボリックリンクでもインストールでき、メタデータにはリンクのパスが記録されることを検証する（Windows 以外）。
     it.runIf(process.platform !== 'win32')(
       'installs an Agent Plugin through a symlinked source root',
       async () => {
@@ -974,6 +1060,7 @@ describe('extension tests', () => {
       },
     );
 
+    // 【補足】PLUGIN_DATA ディレクトリ（プラグインの永続データ置き場）が更新でもアンインストール→再インストールでも保持されることを検証する。
     it('preserves Agent Plugin data across update and reinstall', async () => {
       const sourcePath = path.join(tempWorkspaceDir, 'persistent-source');
       const plugin = { name: 'persistent-plugin', version: '1.0.0' };
@@ -997,6 +1084,8 @@ describe('extension tests', () => {
       expectDataKept(await install(manager, metadata));
     });
 
+    // 【補足】link 型インストールではソースを直接参照し（インストール先にはメタデータだけ置く）、
+    // refreshCacheIfSourcesChanged() が plugin.json の変更（指紋 fingerprint の変化）を検出して再読み込みすることを検証する。
     it('links an Agent Plugin and fingerprints its native manifest', async () => {
       const sourcePath = path.join(tempWorkspaceDir, 'linked-source');
       createAgentPlugin(sourcePath, {
@@ -1031,6 +1120,7 @@ describe('extension tests', () => {
       ]);
     });
 
+    // 【補足】link メタデータの source が不正（未定義・数値・空文字）な拡張があっても、他の拡張の読み込みは失敗しないことを検証する。
     it.each([undefined, 42, ''])(
       'isolates link metadata with invalid source %s during refresh',
       async (source) => {
@@ -1045,6 +1135,7 @@ describe('extension tests', () => {
       },
     );
 
+    // 【補足】アーカイブ（zip）から Agent Plugin をインストールでき、qwen-extension.json は生成されないことを検証する。
     it('installs an Agent Plugin from an archive', async () => {
       const archivePath = archive('portable-plugin.zip', (destination) =>
         createAgentPlugin(destination, { name: 'archived-plugin' }),
@@ -1057,6 +1148,7 @@ describe('extension tests', () => {
       expect(exists(installed.path, 'qwen-extension.json')).toBe(false);
     });
 
+    // 【補足】git リポジトリから Agent Plugin をインストールでき、コミット ID がメタデータに記録されることを検証する。
     it('installs an Agent Plugin from Git', async () => {
       const source = 'https://github.com/example/portable-plugin';
       gitRepo(source, (dir) =>
@@ -1076,9 +1168,12 @@ describe('extension tests', () => {
       expect(exists(installed.path, 'qwen-extension.json')).toBe(false);
     });
 
+    // 【補足】networkPolicy: 'public'（公開 GitHub 向けのネットワーク方針）で git インストールするヘルパー。
     const readyPublicGit = (source: string) =>
       readyInstall({ type: 'git', source }, { networkPolicy: 'public' });
 
+    // 【補足】古い git でアーカイブフォールバックを使った場合、検証済みの（拡張内に閉じた）シンボリックリンクは
+    // 実ファイルとして具体化されること、GitHub Release が先に試され clone は呼ばれないことを検証する。
     it('materializes validated Agent Plugin symlinks from the old-Git archive fallback', async () => {
       const source = 'https://github.com/example/agent-plugin';
       oldGitFallback((destination) => {
@@ -1104,14 +1199,19 @@ describe('extension tests', () => {
         expect(fs.readFileSync(installedAgents, 'utf8')).toBe('# agents\n');
       }
       // Releases stay preferred over the archive fallback on older Git.
+      // 古い git でも、アーカイブフォールバックより Release の方が優先される。
       expect(mockDownloadFromGitHubRelease).toHaveBeenCalled();
       expectArchiveFallbackFor(source);
       expect(mockGit.clone).not.toHaveBeenCalled();
     });
 
+    // 【補足】アーカイブフォールバックの結果を Gemini 形式などの変換器に通した場合、変換後の（別の一時ディレクトリに
+    // 移った）ツリーに対してもシンボリックリンク安全性チェックが再実行されることを検証する（過去のバグの回帰テスト）。
     it('re-validates symlinks on the post-conversion tree when the old-Git archive fallback feeds a converter', async () => {
       // The fallback only validated sourceBeforeConversion; when conversion
       // relocates the tree (AgentPlugins never does), re-validate the result.
+      // フォールバックが検証したのは sourceBeforeConversion（変換前のソース）だけ。変換によって
+      // ツリーの場所が変わる場合（AgentPlugins では起きない）は、その結果を再検証する。
       let fallbackDestination: string | undefined;
       oldGitFallback((destination) => {
         fallbackDestination = destination;
@@ -1131,6 +1231,12 @@ describe('extension tests', () => {
       // the guard's `localSourcePath !== sourceBeforeConversion` half is
       // reachable, which gating it on `isAgentPlugin` (the bug) prevents.
       // Escape the path: raw Windows backslashes would match nothing and pass.
+      //
+      // 日本語
+      // Gemini の変換は新しい一時ディレクトリへコピーするので、このテストが通るのは、ガード条件の
+      // `localSourcePath !== sourceBeforeConversion` 側に到達できる場合だけ。条件を `isAgentPlugin` で
+      // 絞ってしまう（バグ）と、そこへ到達できなくなる。
+      // パスはエスケープする: Windows の生のバックスラッシュのままだと何にもマッチせず、テストが素通りしてしまう。
       const escapedFallbackDestination = fallbackDestination!.replace(
         /[.*+?^${}()|[\]\\]/g,
         '\\$&',
@@ -1143,9 +1249,12 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】変換後の再検証が失敗（危険なリンクを検出）した場合、インストールが中止され拡張が配置されないことを検証する。
     it('aborts the install when post-conversion re-validation rejects the relocated tree', async () => {
       // The guard above pins that re-validation is CALLED; this pins that its
       // rejection (the stale-trust case) aborts the install.
+      // 上のテストは再検証が「呼ばれる」ことを固定する。こちらは、その拒否（古い信頼のまま
+      // 進んでしまうケース）がインストールを中止させることを固定する。
       oldGitFallback(writeGemini('old-git-gemini-extension-unsafe'));
       mockAssertDirectorySymlinksAreSafe.mockRejectedValueOnce(
         new Error('Tar archive contains unsupported link entry: escape'),
@@ -1164,6 +1273,7 @@ describe('extension tests', () => {
       ).toBe(false);
     });
 
+    // 【補足】古い git でも GitHub Release から取得できればそれを使い、アーカイブフォールバックや clone は使わないことを検証する。
     it('keeps release installs ahead of the old-Git archive fallback', async () => {
       mockGit.version.mockResolvedValue(OLD_GIT);
       mockDownloadFromGitHubRelease.mockImplementation(
@@ -1186,6 +1296,8 @@ describe('extension tests', () => {
       expect(mockGit.clone).not.toHaveBeenCalled();
     });
 
+    // 【補足】認証付き git インストールのヘルパー。persistence は認証情報の扱い:
+    // 'one_time' = 今回だけ使い保存しない、'stored' = 安全な保存領域に保存して更新時にも使う。
     const gitSource = 'https://git.example.com/team/extension.git';
     const prepareWithCredential = (
       manager: ExtensionManager,
@@ -1205,6 +1317,9 @@ describe('extension tests', () => {
     const stagedMetadataOf = (prepared: PreparedExtensionMutation) =>
       readText(prepared.stagingDirectory, INSTALL_METADATA_FILENAME);
 
+    // 【補足】one_time の認証情報で入れた拡張は、ソース URL も認証情報も残さない「スナップショット」として保存され
+    // （.git や認証情報セレクターもコピーしない）、テレメトリにも URL/トークンが漏れず、後から更新できない
+    // （extension_not_updatable）ことを検証する。
     it('persists a credentialed one-time install as a source-free snapshot', async () => {
       mockGit.env.mockReturnValue(mockGit);
       gitRepo(gitSource, (destination) =>
@@ -1261,6 +1376,8 @@ describe('extension tests', () => {
       await manager.disposePreparedExtension(prepared);
     });
 
+    // 【補足】stored の認証情報はインストールメタデータとは別の保存領域（FileTokenStorage）に保存され、
+    // 更新時の clone で extraHeader として使われること、壊れて読み込めない拡張でもアンインストールで秘密情報が消えることを検証する。
     it('stores managed Git credentials separately from install metadata', async () => {
       vi.stubEnv('QWEN_HOME', tempHomeDir);
       vi.stubEnv('QWEN_CODE_FORCE_FILE_STORAGE', 'true');
@@ -1316,6 +1433,7 @@ describe('extension tests', () => {
       await manager.disposePreparedExtension(prepared);
     });
 
+    // 【補足】注入した別の拡張機能ルートディレクトリにインストール/アンインストールできることを検証する。
     it('installs and uninstalls within an injected extension store root', async () => {
       const archivePath = archive('custom-root.zip', 'custom-root');
       const customExtensionsDir = path.join(tempHomeDir, 'custom-extensions');
@@ -1332,6 +1450,7 @@ describe('extension tests', () => {
       expect(fs.existsSync(installed.path)).toBe(false);
     });
 
+    // 【補足】初期有効化スコープを 'workspace' にしてインストールすると、既定は無効・そのワークスペースだけ有効として確定されることを検証する。
     it('commits workspace initial activation with the installed artifact', async () => {
       const archivePath = archive('workspace-ext.zip', 'workspace-ext');
       const { manager } = await ready();
@@ -1354,6 +1473,8 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】prepare 段階ではストア（拡張ディレクトリ・世代番号・イベント）を一切変更せず、commit で初めて反映されること、
+    // 2 回目の commit は prepared_extension_consumed で拒否され、dispose は複数回呼んでも安全なことを検証する。
     it('prepares without mutating the store and commits exactly once', async () => {
       const archivePath = archive('prepared-ext.zip', 'prepared-ext');
       const { manager, events } = await ready();
@@ -1378,6 +1499,7 @@ describe('extension tests', () => {
       expect(events).toEqual(lifecycle('installExtension'));
     });
 
+    // 【補足】アップロードされたアーカイブは localSourcePath から読むが、メタデータには 'upload:...' の論理名だけが保存され、元ファイルも削除されないことを検証する。
     it('reads an uploaded archive from a local path without persisting that path', async () => {
       const archivePath = archive('uploaded.zip', 'uploaded-extension');
       const manager = createExtensionManager();
@@ -1402,6 +1524,7 @@ describe('extension tests', () => {
       expect(fs.existsSync(archivePath)).toBe(true);
     });
 
+    // 【補足】localSourcePath は local 型インストール専用で、git など他の型に渡すと拒否されることを検証する。
     it('rejects a local source path for non-local installs', async () => {
       const localSourcePath = archive('uploaded.zip');
 
@@ -1414,6 +1537,8 @@ describe('extension tests', () => {
       ).rejects.toThrow('A local source path requires a local install.');
     });
 
+    // 【補足】commit のコールバック（永続化完了の通知）が、ランタイムの再読み込み（refreshTools）完了を待たずに呼ばれることを検証する。
+    // deferred() で refreshTools を止めておき、Promise.race でコールバックが先に来ることを確認する。
     it('signals the durable commit before runtime refresh completes', async () => {
       const archivePath = archive('commit-boundary.zip', 'commit-boundary');
       const manager = createExtensionManager();
@@ -1445,6 +1570,7 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】ステージングした拡張は commit 前に完全検証され（contextFileName が数値など）、不正ならストアが変わらないことを検証する。
     it('fully validates the staged extension before commit', async () => {
       const archivePath = archive('invalid-context.zip', (destination) =>
         writeManifest(destination, {
@@ -1462,6 +1588,7 @@ describe('extension tests', () => {
       expect(exists(userExtensionsDir, 'invalid-context')).toBe(false);
     });
 
+    // 【補足】version を省略したマニフェストでも検証を通り、既定値 '1.0.0' で確定されることを検証する。
     it('commits a fully validated extension without an explicit version', async () => {
       const archivePath = archive('default-version.zip', (destination) =>
         writeManifest(destination, { name: 'default-version' }),
@@ -1478,6 +1605,7 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】ダウンロード直後に AbortController で中断されると、準備処理がその中断理由（reason）で reject されることを検証する。
     it('stops archive preparation when cancellation follows download', async () => {
       const controller = new AbortController();
       const reason = new Error('preparation expired');
@@ -1494,6 +1622,7 @@ describe('extension tests', () => {
       ).rejects.toBe(reason);
     });
 
+    // 【補足】Claude プラグインの ${CLAUDE_PLUGIN_ROOT} は、ステージング先ではなく最終的なインストール先パスに置換されることを検証する。
     it('uses the installed path for Claude plugin root replacement', async () => {
       const archivePath = archive('claude-ext.zip', (destination) => {
         writeTree(destination, {
@@ -1515,6 +1644,7 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】hooks ディレクトリが無い Claude プラグインでも、Markdown 内の ${CLAUDE_PLUGIN_ROOT} が置換されることを検証する（以前は hooks の有無で処理が分岐していた）。
     it('replaces ${CLAUDE_PLUGIN_ROOT} in markdown for a hooks-less Claude plugin', async () => {
       const archivePath = archive('claude-no-hooks.zip', (destination) => {
         writeTree(destination, {
@@ -1528,6 +1658,7 @@ describe('extension tests', () => {
 
       try {
         // The gate used to require a hooks directory: assert this one has none.
+        // 以前はこの処理の条件に hooks ディレクトリが必要だった。このプラグインには無いことを確認しておく。
         expect(exists(prepared.destinationDirectory, 'hooks')).toBe(false);
         await manager.commitPreparedExtension(prepared);
 
@@ -1540,6 +1671,8 @@ describe('extension tests', () => {
         expect(skill).not.toContain('${CLAUDE_PLUGIN_ROOT}');
         // The "/" is part of the markdown text, not a path separator, so the
         // expectation concatenates the real installed dir rather than path.join.
+        // この "/" はパス区切りではなく Markdown テキストの一部なので、期待値は path.join ではなく
+        // 実際のインストール先ディレクトリを文字列連結して作る。
         expect(skill).toContain(
           `${prepared.destinationDirectory}/scripts/hello.sh`,
         );
@@ -1548,6 +1681,7 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】plugin.json の hooks がインライン指定でもファイルパス指定でも、${CLAUDE_PLUGIN_ROOT} が置換されることを検証する。
     it.each([
       { shape: 'inline hooks', hooks: {}, extra: {} },
       {
@@ -1595,10 +1729,11 @@ describe('extension tests', () => {
       },
     );
 
-    /** Markdown carrying the plugin-root token plus the hook-gated rewrites. */
+    /** Markdown carrying the plugin-root token plus the hook-gated rewrites. （プラグインルートのトークンと、hooks がある場合だけ行う書き換えの対象を含む Markdown） */
     const rewriteProbeMd =
       '${CLAUDE_PLUGIN_ROOT}/run.sh\n```!\nnpm install\n```\nSee ~/.claude/settings.json\n';
 
+    // 【補足】hooks の無い Claude プラグインでは、プラグインルートは置換されるが、hooks 前提の書き換え（```! ブロックや ~/.claude パス）は行われないことを検証する。
     it('leaves hook-gated markdown rewrites off for a hooks-less Claude plugin', async () => {
       const archivePath = archive('claude-gated-off.zip', (destination) => {
         writeTree(destination, {
@@ -1615,8 +1750,10 @@ describe('extension tests', () => {
         const readme = readText(prepared.destinationDirectory, 'README.md');
 
         // The plugin root resolves on every Claude install...
+        // プラグインルートはどの Claude インストールでも解決される……
         expect(readme).toContain(`${prepared.destinationDirectory}/run.sh`);
         // ...but the rewrites that stay hook-gated must not run here.
+        // ……しかし hooks の有無で制御される書き換えは、ここでは実行されてはならない。
         expect(readme).toContain('```!\nnpm install\n```');
         expect(readme).toContain('~/.claude/settings.json');
       } finally {
@@ -1624,6 +1761,7 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】hooks ディレクトリがあれば、```! ブロックを !{...} 形式へ、~/.claude/settings.json を ~/.qwen/settings.json へ書き換えることを検証する。
     it('still applies hook-gated markdown rewrites when a hooks directory exists', async () => {
       const archivePath = archive('claude-gated-on.zip', (destination) => {
         writeTree(destination, {
@@ -1648,7 +1786,7 @@ describe('extension tests', () => {
       }
     });
 
-    /** `ready()` then a prepared local-archive install of extension `name`. */
+    /** `ready()` then a prepared local-archive install of extension `name`. （`ready()` の後、拡張 `name` のローカルアーカイブからのインストールを準備した状態を返す） */
     async function readyPrepared(name: string) {
       const archivePath = archive(`${name}.zip`, name);
       const loaded = await ready();
@@ -1658,6 +1796,7 @@ describe('extension tests', () => {
       };
     }
 
+    // 【補足】一時ディレクトリの削除が 1 回失敗しても即時リトライで成功すれば、警告を出さずに後始末が完了することを検証する。
     it('does not report a temp cleanup warning when an immediate retry succeeds', async () => {
       const { manager, prepared } = await readyPrepared('cleanup-warning');
       const cleanupPath = prepared.cleanupPaths[0]!;
@@ -1684,6 +1823,7 @@ describe('extension tests', () => {
       expect(fs.existsSync(cleanupPath)).toBe(false);
     });
 
+    // 【補足】遅延していた設定値の確定（commitSettings）が失敗しても commit 自体は成功し、警告として報告されることを検証する。
     it('reports deferred settings failure as a post-commit warning', async () => {
       const { manager, prepared } = await readyPrepared('settings-warning');
       stubCommitSettings(prepared, rejectingWith('keychain unavailable'));
@@ -1696,6 +1836,7 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】commit のコールバック（onCommitted）は、遅延していた設定値の確定（commitSettings）より先に呼ばれることを、呼び出し順（invocationCallOrder）で検証する。
     it('signals the durable commit before deferred settings finish', async () => {
       const { manager, prepared } = await readyPrepared('settings-deferred');
       const settings = deferred();
@@ -1726,6 +1867,7 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】インストール確定後のランタイム再読み込みが失敗すると、installExtension() は「確定済みだが警告あり」（extension_committed_with_warnings, committed: true）として reject することを検証する。
     it('surfaces committed runtime refresh warnings after install reloads', async () => {
       const archivePath = archive('refresh-warning.zip', 'refresh-warning');
       const { manager } = await ready();
@@ -1739,6 +1881,7 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】ストアへの確定（commitArtifact）が失敗したらエラーのテレメトリを記録し、設定値の確定は実行しないことを検証する。
     it('records error telemetry when a prepared install commit fails', async () => {
       const { manager, prepared } = await readyPrepared('commit-failure');
       const commitSettings = stubCommitSettings(prepared, vi.fn());
@@ -1762,6 +1905,7 @@ describe('extension tests', () => {
       await manager.disposePreparedExtension(prepared);
     });
 
+    // 【補足】マネージャーが発行していない偽の準備済みオブジェクトは commit/dispose とも invalid_prepared_extension で拒否され、指定パスが削除されないことを検証する（任意パス削除の防止）。
     it('rejects forged prepared handles without deleting their paths', async () => {
       const manager = createExtensionManager();
       const protectedPath = path.join(tempWorkspaceDir, 'keep-me');
@@ -1781,6 +1925,7 @@ describe('extension tests', () => {
       expect(fs.existsSync(protectedPath)).toBe(true);
     });
 
+    // 【補足】ローカルのアーカイブファイルから展開してインストールでき、メタデータに local 型とパスが記録されることを検証する。
     it('should install an extension from a local archive', async () => {
       const archivePath = archive(
         'local-extension.zip',
@@ -1801,6 +1946,7 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】Qoder プラグイン（.qoder-plugin/plugin.json）を変換してインストールし、system-prompt.md がコンテキストファイルに、スキルが読み込まれ、${CLAUDE_PLUGIN_ROOT} が置換されることを検証する。
     it('should install a Qoder plugin with skills and system context', async () => {
       const sourcePath = writeTree(
         writeQoderPlugin(path.join(tempWorkspaceDir, 'sample-qoder-plugin')),
@@ -1832,6 +1978,7 @@ describe('extension tests', () => {
       expectConsent(requestConsent, { originSource: 'Qoder' });
     });
 
+    // 【補足】Qoder プラグインをローカルアーカイブ・アーカイブ URL・npm のいずれからでもインストールできることを検証する。
     it.each([
       { type: 'local' as const, source: 'sample-qoder-plugin.zip' },
       {
@@ -1862,6 +2009,7 @@ describe('extension tests', () => {
       ]);
     });
 
+    // 【補足】Qoder プラグインを git からインストールでき、コミット ID が記録されることを検証する。
     it('should install a Qoder plugin from Git', async () => {
       const source = 'https://github.com/example/sample-qoder-plugin';
       gitRepo(source, writeQoderPlugin);
@@ -1873,6 +2021,7 @@ describe('extension tests', () => {
       expect(extension.installMetadata?.gitCommit).toBe('sample-commit');
     });
 
+    // 【補足】Claude 形式から変換した git プラグインでも、コミット ID が保持されることを検証する。
     it('should retain the recorded commit for a converted Claude Git plugin', async () => {
       const source = 'https://github.com/example/sample-claude-plugin';
       gitRepo(source, (dir) =>
@@ -1885,6 +2034,8 @@ describe('extension tests', () => {
       expect(extension.installMetadata?.gitCommit).toBe('sample-commit');
     });
 
+    // 【補足】Claude のマーケットプレイス（.claude-plugin/marketplace.json に複数プラグインを列挙する
+    // リポジトリ）から pluginName を指定してインストールするためのヘルパー。
     const marketplaceSource = 'https://github.com/example/sample-marketplace';
     const marketplaceInstall = () => ({
       type: 'git' as const,
@@ -1892,6 +2043,8 @@ describe('extension tests', () => {
       pluginName: 'sample-plugin',
     });
 
+    // 【補足】プラグイン本体がマーケットプレイスと同じリポジトリ内にあればコミット ID を保持し externalContent=false になること、
+    // Claude 形式が優先され、同梱の Agent Plugin 用 plugin.json はコピーされないことを検証する。
     it('should retain the recorded commit when a marketplace plugin lives in the marketplace repo', async () => {
       gitRepo(marketplaceSource, (dir) =>
         writeTree(dir, {
@@ -1920,6 +2073,7 @@ describe('extension tests', () => {
       expect(exists(extension.path, 'plugin.json')).toBe(false);
     });
 
+    // 【補足】プラグイン本体が外部リポジトリにある場合、マーケットプレイス側のコミット ID は意味を持たないので記録せず、externalContent=true になることを検証する。
     it('should drop the recorded commit when a marketplace plugin resolves from an external source', async () => {
       let cloneCalls = 0;
       gitRepo(marketplaceSource, (dir) =>
@@ -1939,6 +2093,7 @@ describe('extension tests', () => {
       expect(extension.installMetadata?.externalContent).toBe(true);
     });
 
+    // 【補足】GitHub Release で取得したマーケットプレイスが外部プラグインを指す場合も externalContent=true となり、コミット ID を持たないことを検証する。
     it('should mark external marketplace content downloaded from a GitHub release as not independently updatable', async () => {
       mockDownloadFromGitHubRelease.mockImplementationOnce(
         writesTo(
@@ -1961,6 +2116,7 @@ describe('extension tests', () => {
       expect(extension.installMetadata?.gitCommit).toBeUndefined();
     });
 
+    // 【補足】インストールの前後で start/end の変更イベントが 1 組発行されることを検証する。
     it('should emit mutation lifecycle events around install', async () => {
       const { events } = await readyInstall(
         archive('local-extension.zip', 'local-archive-extension'),
@@ -1969,10 +2125,14 @@ describe('extension tests', () => {
       expect(events).toEqual(lifecycle('installExtension'));
     });
 
+    // 【補足】GitHub Release のダウンロード失敗で一時ディレクトリにゴミが残っても、git clone へのフォールバックは空のディレクトリで実行されることを検証する（Issue #6334 の回帰テスト）。
     it('should not reuse a dirty tempDir when falling back from GitHub release to git clone', async () => {
       // Regression for #6334: a failed release download can leave a partial
       // file in tempDir, and the fallback `git clone` then fails with
       // "destination path '.' already exists" unless it gets a clean directory.
+      // #6334 の回帰テスト: Release のダウンロードが失敗すると tempDir に途中までのファイルが残ることがあり、
+      // フォールバックの `git clone` は、きれいなディレクトリを渡されない限り
+      // "destination path '.' already exists" で失敗する。
       trackTmpDirs();
       mockDownloadFromGitHubRelease.mockImplementation(
         async (_meta: ExtensionInstallMetadata, destination: string) => {
@@ -1983,6 +2143,8 @@ describe('extension tests', () => {
       let cloneRanOnCleanDir = false;
       // cloneFromGit runs `git clone <url> ./` in the tempDir it gave
       // simpleGit(); mirror real git failing on a non-empty directory.
+      // cloneFromGit は simpleGit() に渡した tempDir で `git clone <url> ./` を実行する。
+      // 空でないディレクトリでは失敗する本物の git の挙動を再現する。
       gitRepo('https://github.com/owner/repo', (dir) => {
         const isEmpty = fs.readdirSync(dir).length === 0;
         cloneRanOnCleanDir = isEmpty;
@@ -2001,10 +2163,12 @@ describe('extension tests', () => {
 
       expect(mockDownloadFromGitHubRelease).toHaveBeenCalled();
       // Without the cleanup the clone throws and the install rejects.
+      // 掃除が無ければ clone が例外を投げ、インストールは reject される。
       expect(cloneRanOnCleanDir).toBe(true);
       expect(extension.name).toBe('git-extension');
     });
 
+    // 【補足】Gemini 形式のアーカイブでは展開用と変換用の 2 つの一時ディレクトリが作られ、インストール後に両方とも削除されることを検証する。
     it('should clean up converted temp dir for local archive installs', async () => {
       const archivePath = archive(
         'gemini-extension.zip',
@@ -2032,6 +2196,7 @@ describe('extension tests', () => {
       type: 'archive-url' as const,
     });
 
+    // 【補足】アーカイブ URL からダウンロードしてインストールでき、中断シグナル（AbortSignal）がダウンロード関数まで渡されることを検証する。
     it('should install an extension from an archive URL', async () => {
       mockDownloadFromArchiveUrl.mockImplementation(
         writesTo(extracted('archive-url-extension')),
@@ -2053,6 +2218,7 @@ describe('extension tests', () => {
       expect(extension.installMetadata).toMatchObject(archiveUrlInstall());
     });
 
+    // 【補足】マネージャーに設定した networkPolicy が、リモート取得処理のメタデータに強制的に付与されることを検証する。
     it('forces the manager network policy onto remote operations', async () => {
       mockDownloadFromArchiveUrl.mockImplementation(
         writesTo(extracted('policy-extension')),
@@ -2070,7 +2236,7 @@ describe('extension tests', () => {
       );
     });
 
-    /** A download/extract body that records its destination, then throws. */
+    /** A download/extract body that records its destination, then throws. （書き込み先を記録してから例外を投げる、ダウンロード/展開モック用の実装本体） */
     const failIn =
       (message: string, seen: { dir?: string }) =>
       async (_source: unknown, destination: string) => {
@@ -2078,6 +2244,7 @@ describe('extension tests', () => {
         throw new Error(message);
       };
 
+    // 【補足】アーカイブ URL のダウンロードが失敗したら一時ディレクトリが削除されることを検証する。
     it('should clean up the temp dir when archive URL download fails', async () => {
       const seen: { dir?: string } = {};
       mockDownloadFromArchiveUrl.mockImplementation(
@@ -2092,6 +2259,7 @@ describe('extension tests', () => {
       expect(fs.existsSync(seen.dir!)).toBe(false);
     });
 
+    // 【補足】ローカルアーカイブの展開が失敗したら一時ディレクトリが削除されることを検証する。
     it('should clean up the temp dir when local archive extraction fails', async () => {
       const seen: { dir?: string } = {};
       const archivePath = archive('local-extension.zip');
@@ -2104,6 +2272,8 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】uninstallExtension() / uninstallExtensionById() のテスト群。後始末の一部が失敗しても
+  // アンインストール自体は確定し警告として返ること、読み込めない拡張や宣言だけのエントリーの扱いを検証する。
   describe('uninstallExtension', () => {
     async function readyInstalled() {
       addExt({
@@ -2116,6 +2286,7 @@ describe('extension tests', () => {
       return ready();
     }
 
+    // 【補足】お気に入り等の設定（ExtensionPreferencesStore）の掃除に失敗しても、アンインストールは確定し警告が返ることを検証する。
     it('returns a committed warning when preference cleanup fails', async () => {
       const { manager } = await readyInstalled();
       vi.spyOn(ExtensionPreferencesStore.prototype, 'clear').mockImplementation(
@@ -2134,6 +2305,7 @@ describe('extension tests', () => {
       ]);
     });
 
+    // 【補足】アンインストール後のランタイム再読み込みが失敗しても、確定済みとして警告が返ることを検証する。
     it('returns a committed warning when uninstall runtime refresh fails', async () => {
       const { manager } = await readyInstalled();
       failRefreshTools(manager, 'refresh failed');
@@ -2143,6 +2315,7 @@ describe('extension tests', () => {
       expect(result.warnings).toEqual([refreshFailed('refresh failed')]);
     });
 
+    // 【補足】アンインストールの前後で start/end の変更イベントが 1 組発行されることを検証する。
     it('should emit mutation lifecycle events around uninstall', async () => {
       const { manager, events } = await readyInstalled();
 
@@ -2151,6 +2324,7 @@ describe('extension tests', () => {
       expect(events).toEqual(lifecycle('uninstallExtension'));
     });
 
+    // 【補足】マニフェストが壊れて読み込めない拡張でも、ID 指定でストアから外しディレクトリを削除できることを検証する。
     it('uninstalls a committed extension by id when it cannot be loaded', async () => {
       const identity = { id: 'a9'.repeat(32), name: 'broken-extension' };
       const extensionStore = storeAt(userExtensionsDir);
@@ -2167,6 +2341,7 @@ describe('extension tests', () => {
       expect(fs.existsSync(destination)).toBe(false);
     });
 
+    // 【補足】有効化設定だけが宣言された（実体のない declarationOnly）エントリーは、ID 指定のアンインストールでは「存在しない」扱いになりストアが変わらないことを検証する。
     it('treats a declaration as absent when uninstalling by id', async () => {
       const identity = { id: 'aa'.repeat(32), name: 'declared-extension' };
       const extensionStore = storeAt(userExtensionsDir);
@@ -2182,6 +2357,7 @@ describe('extension tests', () => {
       expect(snapshot.extensions[identity.id]?.declarationOnly).toBe(true);
     });
 
+    // 【補足】ディレクトリ名とマニフェスト名が違っても、読み込み済みの実ディレクトリを使って ID 指定で削除できることを検証する。
     it('uninstalls by id using the loaded artifact directory', async () => {
       const destination = path.join(userExtensionsDir, 'artifact-directory');
       fs.renameSync(addExt({ name: 'manifest-name' }), destination);
@@ -2194,7 +2370,11 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】loadExtensionsFromDir() の並列度制限（同時に最大 4 件まで読み込む）のテスト群。
+  // deferred() のゲートで各拡張の読み込みを止め、完了順を操作して挙動を観察する。
   describe('bounded directory loading', () => {
+    // 【補足】同時実行は最大 4 件で、4 件のバッチ全体が終わってから次のバッチを開始すること、
+    // 完了順に関係なく結果はディレクトリ順で返り、壊れた拡張（ext-4）は読み飛ばされることを検証する。
     it('overlaps at most four loads and preserves directory order and skips', async () => {
       for (let index = 0; index < 9; index++) {
         createExtension({
@@ -2262,6 +2442,8 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】バッチ内で失敗があっても実行中の兄弟タスクの完了を待ってから（drain）、ディレクトリ順で最初のエラーを投げ、
+    // 次のバッチは開始しないことを検証する（先に失敗した laterError ではなく firstError が投げられる）。
     it('drains a failed batch and throws its first directory-order error', async () => {
       for (let index = 0; index < 6; index++) addExt({ name: `ext-${index}` });
       const names = fs.readdirSync(userExtensionsDir);
@@ -2309,15 +2491,23 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】refreshCacheIfSourcesChanged(): 拡張機能ディレクトリの変化（追加・削除・マニフェスト編集・
+  // 有効化ファイル更新）を指紋で検出したときだけ再読み込みする関数のテスト群。
   describe('refreshCacheIfSourcesChanged', () => {
     // Sources have no watcher: read-only consumers rely on this to see outside
     // mutations (`qwen extensions install` in a terminal) without scanning on
     // every read. See docs/design/workspace-skills-read-model.md.
+    //
+    // 日本語
+    // ソース（拡張機能ディレクトリ）にはファイル監視（watcher）が無い。読み取り専用の利用側はこの関数に頼って、
+    // 外部での変更（ターミナルでの `qwen extensions install` など）を、読み取りのたびにスキャンせずに検知する。
+    // docs/design/workspace-skills-read-model.md を参照。
     async function readyWithExtA() {
       addExt({ name: 'ext-a' });
       return (await ready()).manager;
     }
 
+    // 【補足】ソースが変わらなければ何度呼んでも再読み込みしない（false を返す）ことを検証する。
     it('does not refresh while the sources are unchanged', async () => {
       const manager = await readyWithExtA();
       expect(manager.getLoadedExtensions()).toHaveLength(1);
@@ -2331,6 +2521,7 @@ describe('extension tests', () => {
       expect(manager.getLoadedExtensions()).toHaveLength(1);
     });
 
+    // 【補足】新しい拡張がディスクに現れると再読み込みし、その後は新しい基準で no-op に戻ることを検証する。
     it('refreshes once a new extension appears on disk', async () => {
       const manager = await readyWithExtA();
       expect(manager.getLoadedExtensions()).toHaveLength(1);
@@ -2340,9 +2531,11 @@ describe('extension tests', () => {
       expect(await manager.refreshCacheIfSourcesChanged()).toBe(true);
       expect(loadedNames(manager).sort()).toEqual(['ext-a', 'ext-b']);
       // The refresh commits a new baseline, so the next call is a no-op again.
+      // 再読み込みで新しい基準（baseline）が確定するので、次の呼び出しは再び何もしない。
       expect(await manager.refreshCacheIfSourcesChanged()).toBe(false);
     });
 
+    // 【補足】拡張がディスクから削除されたら再読み込みすることを検証する。
     it('refreshes after an extension is removed', async () => {
       const manager = await readyWithExtA();
 
@@ -2355,12 +2548,15 @@ describe('extension tests', () => {
       expect(manager.getLoadedExtensions()).toHaveLength(0);
     });
 
+    // 【補足】ディレクトリ構成が変わらないマニフェストの書き換えも検出して再読み込みすることを検証する。
     it('refreshes after an in-place manifest edit', async () => {
       const manager = await readyWithExtA();
       expect(manager.getLoadedExtensions()[0]?.version).toBe('1.0.0');
 
       // Manifests are fingerprinted since a rewrite need not touch dir mtimes;
       // the longer version changes the size, so mtime granularity is moot.
+      // 書き換えでディレクトリの mtime が変わるとは限らないため、マニフェストは指紋（fingerprint）で管理している。
+      // バージョン文字列を長くしてサイズを変えているので、mtime の分解能の問題は関係しない。
       writeManifest(path.join(userExtensionsDir, 'ext-a'), {
         name: 'ext-a',
         version: '10.0.0',
@@ -2371,6 +2567,7 @@ describe('extension tests', () => {
       expect(manager.getLoadedExtensions()[0]?.version).toBe('10.0.0');
     });
 
+    // 【補足】同時に呼ばれた複数の呼び出しが 1 回の再読み込みを共有する（refreshCache が 1 回だけ呼ばれる）ことを検証する。
     it('shares one refresh between concurrent callers', async () => {
       const manager = await readyWithExtA();
 
@@ -2387,9 +2584,12 @@ describe('extension tests', () => {
       expect(refreshSpy).toHaveBeenCalledOnce();
     });
 
+    // 【補足】再読み込み中に発生した変更は、次回のチェックで確実に検出される（基準を読み込み前に取るため見逃さない）ことを検証する。
     it('does not mask a change that lands while a refresh is running', async () => {
       // Taking the baseline before the load keeps a racing write visible next
       // time; stamping after the load would hide it until something else moved.
+      // 読み込みの前に基準を取れば、競合して書き込まれた変更も次回に見える。読み込みの後に
+      // 基準を記録すると、別の何かが変わるまでその変更が隠れてしまう。
       const manager = await readyWithExtA();
       expect(manager.getLoadedExtensions()).toHaveLength(1);
 
@@ -2402,6 +2602,7 @@ describe('extension tests', () => {
           if (!raced) {
             raced = true;
             // Lands after this refresh has already read the directory.
+            // この再読み込みがディレクトリを読み終えた後に追加される。
             addExt({ name: 'ext-b' });
           }
           return loaded;
@@ -2413,6 +2614,13 @@ describe('extension tests', () => {
       // an outside legacy-projection change whose timestamps cannot be ordered,
       // and at `now` it often shares the store's tick (3 of 6 runs failed,
       // blocking unrelated CI). An older one is orderable; the guard stays.
+      //
+      // 日本語
+      // 有効化ファイルの更新で再読み込みが起動されるが、1 回目の再読み込みは ext-b を見逃す。このファイルの
+      // mtime はわざと 1 秒前にしている: `ExtensionStore` は、タイムスタンプで順序付けできない外部からの
+      // レガシー投影（legacy projection）の変更に対して安全側に失敗する（fail closed）。`now` のままだと
+      // ストアの時刻刻みと重なることが多い（6 回中 3 回失敗し、無関係な CI を止めていた）。
+      // 古い時刻なら順序付けでき、ガード自体はそのまま残せる。
       const enablementFile = path.join(
         userExtensionsDir,
         'extension-enablement.json',
@@ -2429,12 +2637,18 @@ describe('extension tests', () => {
       vi.restoreAllMocks();
 
       // The racing install is still visible to the next check.
+      // 競合したインストールは、次のチェックで依然として検出できる。
       expect(await manager.refreshCacheIfSourcesChanged()).toBe(true);
       expect(loadedNames(manager).sort()).toEqual(['ext-a', 'ext-b']);
     });
   });
 
+  // 【補足】refreshExtensionDetailsSnapshot(name): 1 つの拡張だけ詳細（コンテキストファイル等の
+  // サブリソース）を読み込み、他の拡張は ID 等の同一性情報だけ揃えたスナップショットを返す関数のテスト群。
+  // マネージャーのキャッシュは更新しない（詳細画面用の軽量読み込み）。
   describe('refreshExtensionDetailsSnapshot', () => {
+    // 【補足】名前は大文字小文字を区別せず（'EXT-B'）、選択した拡張だけサブリソースを読み、スナップショットには全拡張の
+    // 名前が揃っていること、キャッシュには何も残さず次の refreshCacheIfSourcesChanged() で全件読み込むことを検証する。
     it('loads only the selected resources while preserving all snapshot identities', async () => {
       for (const name of ['ext-a', 'ext-b', 'ext-c']) {
         createExtension({
@@ -2473,6 +2687,7 @@ describe('extension tests', () => {
       ).toBe(true);
     });
 
+    // 【補足】存在しない名前なら null を返し、他の拡張のサブリソースも読まないことを検証する。
     it('returns null for a missing extension without loading other resources', async () => {
       createExtension({
         extensionsDir: userExtensionsDir,
@@ -2492,6 +2707,7 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】Agent Plugin の詳細を読むだけでは plugin-data ディレクトリを作らない（読み取りに副作用がない）ことを検証する。
     it('reads plugin details without creating its data directory', async () => {
       createAgentPlugin(path.join(userExtensionsDir, 'plugin-ext'), {
         name: 'plugin-ext',
@@ -2509,6 +2725,7 @@ describe('extension tests', () => {
       expect(fs.existsSync(path.join(storeDir, 'plugin-data'))).toBe(false);
     });
 
+    // 【補足】拡張ディレクトリに壊れたシンボリックリンクなど読めないエントリーがあると、例外で失敗する（安全側に倒す）ことを検証する。
     it('fails closed on an unreadable installed entry', async () => {
       createExtension({ extensionsDir: userExtensionsDir, name: 'ext-a' });
       fs.symlinkSync(
@@ -2521,7 +2738,11 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】refreshCatalogSnapshot(): 一覧（カタログ）表示用に、マニフェストの先頭情報（名前・バージョン・
+  // インストールメタデータ等）だけを読む軽量な読み込みのテスト群。スキル・コマンド等のサブリソースは読まず、
+  // キャッシュや指紋の基準も更新しないが、除外・失敗の判定はフル読み込みと一致させる。
   describe('refreshCatalogSnapshot', () => {
+    // 【補足】qwen 形式と Agent Plugin 形式の両方で名前・バージョン・メタデータが読め、skills/commands/agents/hooks は未読み込み（undefined）であることを検証する。
     it('loads manifest identity fields without subresources', async () => {
       addExt({
         name: 'qwen-ext',
@@ -2559,6 +2780,7 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】カタログ読み込み後もキャッシュは空のままで、次の refreshCacheIfSourcesChanged() が変更ありと判定することを検証する。
     it('leaves the manager cache and fingerprint baseline untouched', async () => {
       addExt({ name: 'ext-a' });
       const manager = createExtensionManager();
@@ -2567,11 +2789,14 @@ describe('extension tests', () => {
 
       // The catalog is stateless (no cache entry, no fingerprint baseline), so
       // a manifest-only result must not mask a later refresh.
+      // カタログは状態を持たない（キャッシュエントリーも指紋の基準も作らない）ので、
+      // マニフェストだけの結果が後の再読み込みを妨げてはならない。
       expect(manager.getLoadedExtensions()).toEqual([]);
       expect(await manager.refreshCacheIfSourcesChanged()).toBe(true);
       expect(manager.getLoadedExtensions()).toHaveLength(1);
     });
 
+    // 【補足】スキルファイルだけの変更ではカタログの入力は変わらないが、マニフェストの編集は次のカタログ読み込みに反映されることを検証する。
     it('does not re-read subresources between catalog refreshes but picks up manifest edits', async () => {
       const extensionDir = addExt({ name: 'ext-a', addContextFile: true });
       const manager = createExtensionManager();
@@ -2582,6 +2807,8 @@ describe('extension tests', () => {
 
       // A skill-file-only edit leaves the catalog's inputs unchanged (the
       // fingerprint never covers skill files), so the same head reloads.
+      // スキルファイルだけの編集ではカタログの入力は変わらない（指紋はスキルファイルを
+      // 対象にしない）ので、同じ先頭情報が再読み込みされる。
       writeTree(extensionDir, {
         'skills/s/SKILL.md': '---\nname: s\ndescription: d\n---\nbody',
       });
@@ -2594,6 +2821,7 @@ describe('extension tests', () => {
       expect(third.extensions.map((e) => e.version)).toEqual(['9.9.9']);
     });
 
+    // 【補足】フル読み込みと同じ失敗の扱い（壊れたマニフェストは読み飛ばし、壊れたエントリーの stat 失敗は全体を失敗させる）であることを検証する。
     it('keeps the full-load fail semantics: corrupt manifest skipped, broken entry stat throws', async () => {
       addExt({ name: 'good-ext' });
       const badExtDir = writeTree(path.join(userExtensionsDir, 'bad-ext'), {
@@ -2606,16 +2834,25 @@ describe('extension tests', () => {
 
       // A dangling symlink at the extensions root must fail the whole load,
       // mirroring `loadExtensionsFromExtensionsDir` fail-closed behavior.
+      // 拡張ルートにぶら下がったシンボリックリンク（リンク先なし）があれば、読み込み全体を失敗させなければならない。
+      // `loadExtensionsFromExtensionsDir` の安全側に倒す（fail-closed）挙動と同じにする。
       fs.rmSync(badExtDir, { recursive: true });
       fs.symlinkSync(path.join(userExtensionsDir, 'missing-target'), badExtDir);
       await expect(manager.refreshCatalogSnapshot()).rejects.toThrow();
     });
 
+    // 【補足】マニフェスト先頭の処理（ここでは Agent Plugin の MCP 読み込み）で例外になる拡張は、フル読み込みと同様にカタログからも除外されることを検証する。
     it('excludes an extension whose manifest head throws, matching the full load', async () => {
       // The head's throws (manifest parse, id, v1 MCP load) define what the
       // full load rejects; the catalog must exclude the same or it advertises
       // ids that detail/enable/update reject. Subresource/MCP loaders swallow
       // errors, so the head throws via the MCP dependency, not a disk shape.
+      //
+      // 日本語
+      // 先頭処理で投げられる例外（マニフェストのパース、ID、v1 の MCP 読み込み）が、フル読み込みで拒否される
+      // ものを決める。カタログも同じものを除外しなければ、詳細表示/有効化/更新で拒否される ID を一覧に出してしまう。
+      // サブリソースや MCP のローダーはエラーを握りつぶすので、ディスク上の形ではなく MCP 依存関数のモックで
+      // 先頭処理に例外を投げさせる。
       addExt({ name: 'good-ext' });
       addPlugin('broken-plugin');
       const mcpSpy = vi
@@ -2637,6 +2874,7 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】カタログ読み込みでは Agent Plugin のデータルートディレクトリを作らないことを検証する。
     it('does not create the agent plugin data root', async () => {
       addPlugin('plugin-ext');
       const storeDir = path.join(tempHomeDir, 'catalog-store');
@@ -2652,6 +2890,7 @@ describe('extension tests', () => {
       expect(exists(storeDir, 'plugin-data')).toBe(false);
     });
 
+    // 【補足】names を指定すると、その拡張だけを返しキャッシュは変えないことを検証する。
     it('a name-filtered catalog only returns the requested extensions', async () => {
       addExt({ name: 'ext-a' });
       addExt({ name: 'ext-b' });
@@ -2665,7 +2904,11 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】loadExtension() / refreshCache() による拡張機能 1 件の読み込みのテスト群。コマンド・スキル・
+  // サブエージェント・ワークフロー・コンテキストファイル・MCP サーバー・環境変数展開などの解決を検証する。
   describe('loadExtension', () => {
+    // 【補足】スキル・サブエージェント・ワークフローなど独立したリソースは並行して読まれる（スキル読み込みを止めていても
+    // agents/workflows が先に完了する）こと、壊れたスキルのエラー情報や実行バックエンド拒否（agentExecutorRefusals）が保持されることを検証する。
     it('overlaps independent resource reads and retains discovery metadata', async () => {
       const extensionDir = writeTree(
         addExt({ name: 'parallel-suite', addContextFile: true }),
@@ -2743,6 +2986,8 @@ describe('extension tests', () => {
       }
     });
 
+    // 【補足】リソース読み込みで失敗しても並行中の読み込みの完了を待ってから、定められた順序で最初のエラー（skills のもの）を扱うことを検証する。
+    // throwOnError=true なら例外、false なら null を返す。
     it.each([false, true])(
       'drains resource reads before handling the first ordered error (throwOnError=%s)',
       async (throwOnError) => {
@@ -2794,6 +3039,7 @@ describe('extension tests', () => {
       },
     );
 
+    // 【補足】注入した拡張機能ルートから拡張を発見することを検証する。
     it('uses the injected extension store root for discovery', async () => {
       const customExtensionsDir = path.join(tempHomeDir, 'custom-extensions');
       createExtension({
@@ -2811,6 +3057,7 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】読み込んだ拡張にディレクトリパスとマニフェスト名が含まれることを検証する。
     it('should include extension path in loaded extension', async () => {
       const extensionDir = addExt({ name: 'test-extension' });
 
@@ -2821,6 +3068,7 @@ describe('extension tests', () => {
       expect(extensions[0].config.name).toBe('test-extension');
     });
 
+    // 【補足】既定のコンテキストファイル（QWEN.md と AGENTS.md）が存在するものだけ、この順で読み込まれることを検証する。
     it('should load each default context file when present', async () => {
       addExt({ name: 'ext1', addContextFile: true });
       addExt({ name: 'ext2', version: '2.0.0' });
@@ -2847,6 +3095,7 @@ describe('extension tests', () => {
       ]);
     });
 
+    // 【補足】マニフェストの contextFileName を指定すると、既定ファイルではなくそのファイルだけを使うことを検証する。
     it('should load context file path from the extension config', async () => {
       const dir = addExt({
         name: 'ext1',
@@ -2864,6 +3113,7 @@ describe('extension tests', () => {
       ]);
     });
 
+    // 【補足】contextFileName が空配列なら既定のコンテキストファイルに戻ることを検証する。
     it('should use default context files when contextFileName is an empty array', async () => {
       writeTree(path.join(userExtensionsDir, 'ext-empty-context'), {
         [EXTENSIONS_CONFIG_FILENAME]: {
@@ -2885,6 +3135,7 @@ describe('extension tests', () => {
       ]);
     });
 
+    // 【補足】contextFileName が空文字列でも既定のコンテキストファイルに戻ることを検証する。
     it('should use default context files when contextFileName is an empty string', async () => {
       writeTree(path.join(userExtensionsDir, 'ext-empty-string-context'), {
         [EXTENSIONS_CONFIG_FILENAME]: {
@@ -2908,6 +3159,7 @@ describe('extension tests', () => {
       ]);
     });
 
+    // 【補足】Qoder など他形式から変換したプラグインは従来どおり QWEN.md だけを既定とし、AGENTS.md（プラグイン開発者向けの説明である可能性が高い）は読み込まないことを検証する。
     it('should retain the existing default for converted plugins', async () => {
       const dir = addExt({
         name: 'converted',
@@ -2925,6 +3177,7 @@ describe('extension tests', () => {
       expect(extensions[0]?.contextFiles).toEqual([path.join(dir, 'QWEN.md')]);
     });
 
+    // 【補足】暗黙の AGENTS.md がシンボリックリンクの場合も QWEN.md と同じ規則で扱い、リンク先が存在しないものは除外することを検証する（Windows ではスキップ）。
     it.skipIf(process.platform === 'win32')(
       'should treat implicit AGENTS.md links the same as QWEN.md',
       async () => {
@@ -2947,11 +3200,12 @@ describe('extension tests', () => {
       },
     );
 
+    // 【補足】マニフェストが不正な JSON・name 欠落の拡張は読み飛ばされ、他の拡張は読み込まれることを検証する（it.each の各行は [タイトル, 拡張名, マニフェスト内容]）。
     it.each([
       [
         'should skip extensions with invalid JSON and log a warning',
         'bad-ext',
-        '{ "name": "bad-ext"', // Malformed
+        '{ "name": "bad-ext"', // Malformed （不正な形式）
       ],
       [
         'should skip extensions with missing name and log a warning',
@@ -2970,6 +3224,7 @@ describe('extension tests', () => {
       expect(extensions[0].config.name).toBe('good-ext');
     });
 
+    // 【補足】settings の envVar に不正な環境変数名を含む拡張は読み込まれないことを検証する。
     it('should skip extensions with invalid setting environment variable names', async () => {
       writeManifest(path.join(userExtensionsDir, 'bad-setting'), {
         name: 'bad-setting',
@@ -2988,6 +3243,8 @@ describe('extension tests', () => {
       expect(extensions).toEqual([]);
     });
 
+    // 【補足】拡張機能の MCP サーバー設定から trust（確認なしでツール実行を許可するフラグ）が取り除かれることを検証する。
+    // 拡張機能が自分で自分を信頼済みにできないようにするためのセキュリティ上の制限。
     it('should filter trust out of mcp servers', async () => {
       addExt({
         name: 'test-extension',
@@ -3004,12 +3261,14 @@ describe('extension tests', () => {
 
       expect(extensions).toHaveLength(1);
       // trust is dropped from extension.mcpServers; config.mcpServers keeps it
+      // trust は extension.mcpServers からは削除されるが、config.mcpServers（マニフェストの原本）には残る
       expect(extensions[0].mcpServers?.['test-server']?.trust).toBeUndefined();
       expect(extensions[0].config.mcpServers?.['test-server']?.trust).toBe(
         true,
       );
     });
 
+    // 【補足】refreshCache({ names }) で名前を指定すると、その拡張だけを読み込むことを検証する。
     it('should only load explicitly named extensions when refreshCache is filtered', async () => {
       addExt({ name: 'ext1' });
       addExt({ name: 'ext2' });
@@ -3022,6 +3281,7 @@ describe('extension tests', () => {
       expect(extensions[0].name).toBe('ext2');
     });
 
+    // 【補足】再読み込みがキャッシュの差し替え前に失敗した場合、以前のキャッシュが保持されることを検証する。
     it('keeps the previous cache when refreshCache fails before replacement', async () => {
       addExt({ name: 'stable-ext' });
       const { manager } = await ready();
@@ -3034,6 +3294,9 @@ describe('extension tests', () => {
       expect(loadedNames(manager)).toEqual(['stable-ext']);
     });
 
+    // 【補足】commands/ ディレクトリからのスラッシュコマンド発見のテスト。it.each<[...]> の型引数で
+    // 各行（タイトル, 拡張名, コマンドファイル群 or null, 期待するコマンド名）の型を指定している。
+    // .md / .toml の両形式、サブディレクトリは ':' 区切りの名前、ファイル名中の ':' は '_' に置換されることを確認する。
     describe('command discovery', () => {
       it.each<[string, string, Record<string, string> | null, string[]]>([
         [
@@ -3062,6 +3325,8 @@ describe('extension tests', () => {
         ],
         // No dedup at discovery level — both entries surface so the consent
         // UI shows the true count; downstream CommandService handles conflicts.
+        // 発見段階では重複排除しない — 同意確認 UI が実際の数を表示できるよう両方のエントリーを出し、
+        // 衝突は後段の CommandService が処理する。
         [
           'should list both entries when .md and .toml exist for same command name',
           'dedup-commands-ext',
@@ -3094,6 +3359,7 @@ describe('extension tests', () => {
         ],
       ])('%s', async (_title, name, commands, expected) => {
         // colons are forbidden in filenames on macOS/Windows
+        // macOS/Windows ではファイル名にコロンを使えない
         if (name === 'colon-name-ext' && process.platform !== 'linux') return;
         const extDir = addExt({ name });
         if (commands) writeTree(path.join(extDir, 'commands'), commands);
@@ -3102,6 +3368,7 @@ describe('extension tests', () => {
 
         const ext = extensions.find((e) => e.config.name === name);
         // Several distinct commands are matched in any order.
+        // 異なる複数のコマンドは順不同で照合する。
         if (new Set(expected).size > 1) {
           expect(ext?.commands).toEqual(expect.arrayContaining(expected));
           expect(ext?.commands).toHaveLength(expected.length);
@@ -3112,8 +3379,12 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】有効/無効化（enablement）とワークスペースごとの有効化（activation）のテスト群。
+  // V2 のモデルでは「既定の有効化（defaultActivation）」と「ワークスペースごとの上書き（workspace: enabled/disabled/inherit）」
+  // を組み合わせて実効値（effective）を決める。各変更は ExtensionStore の世代番号（generation）を 1 つ進め、
+  // ランタイム（ツール等）の再読み込みを伴う。
   describe('enableExtension / disableExtension', () => {
-    /** `ready()` with one loaded extension (`my-extension` unless named). */
+    /** `ready()` with one loaded extension (`my-extension` unless named). （拡張を 1 つ読み込んだ状態で `ready()` する（名前を省略すると `my-extension`）） */
     async function readyOne(name?: string) {
       addExt(name ? { name } : {});
       return ready();
@@ -3126,7 +3397,7 @@ describe('extension tests', () => {
     ) => manager.setExtensionWorkspaceActivation(id, workspace, activation);
     const disableInWorkspace = (manager: ExtensionManager, name: string) =>
       manager.disableExtension(name, SettingScope.Workspace, tempWorkspaceDir);
-    /** One of each V2 activation mutation, in a fixed order. */
+    /** One of each V2 activation mutation, in a fixed order. （V2 の有効化変更操作を、決まった順序で 1 種類ずつ実行する） */
     async function mutateActivations(manager: ExtensionManager, id: string) {
       await manager.setExtensionDefaultActivation(id, 'disabled');
       await manager.setExtensionActivationScope(id, {
@@ -3139,6 +3410,7 @@ describe('extension tests', () => {
     const isEnabled = (manager: ExtensionManager, cwd?: string) =>
       manager.isEnabled('my-extension', cwd);
 
+    // 【補足】複数拡張の既定有効化を一括変更すると、世代番号は 1 つだけ進み、再読み込みも 1 回で済むことを検証する。
     it('sets multiple default activations with one generation and refresh', async () => {
       addExt({ name: 'first-default-extension' });
       addExt({ name: 'second-default-extension' });
@@ -3165,6 +3437,7 @@ describe('extension tests', () => {
       expect(extensions.every((extension) => !extension.isActive)).toBe(true);
     });
 
+    // 【補足】複数拡張のワークスペース上書きを 'inherit'（既定に従う）へ一括で戻すと、世代 1 つ・再読み込み 1 回で上書きが消え、再び有効になることを検証する。
     it('clears multiple workspace activations with one generation and refresh', async () => {
       addExt({ name: 'first-workspace-extension' });
       addExt({ name: 'second-workspace-extension' });
@@ -3203,6 +3476,7 @@ describe('extension tests', () => {
       expect(extensions.every((extension) => extension.isActive)).toBe(true);
     });
 
+    // 【補足】未知の拡張に 'inherit' を設定しても何も変わらず（updated: false）、コールバックも再読み込みも起きないことを検証する。
     it('treats inherit for an unknown extension as a no-op', async () => {
       const { manager } = await ready();
       const initial = await manager.getExtensionStoreSnapshot();
@@ -3235,6 +3509,8 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】読み込み済みの拡張と、まだ存在しない拡張（宣言だけの declarationOnly エントリーになる）を一括で更新でき、
+    // 宣言だけのものは ID 指定の操作では「存在しない」扱いになることを検証する。
     it('updates loaded and declared extensions with one generation and refresh', async () => {
       const { manager, extension: loaded } = await readyOne(
         'available-extension',
@@ -3269,6 +3545,7 @@ describe('extension tests', () => {
       ).rejects.toThrow(`Extension with id ${declaredId} does not exist.`);
     });
 
+    // 【補足】既定の無効化 → ワークスペースで有効化 → ワークスペース上書きの解除、の各段階で読み込み済み拡張の isActive が正しく変わることを検証する。
     it('applies V2 default and workspace activation to loaded extensions', async () => {
       const { manager, extension } = await readyOne();
       const isActive = () => manager.getLoadedExtensions()[0]?.isActive;
@@ -3286,6 +3563,7 @@ describe('extension tests', () => {
       expect(isActive()).toBe(false);
     });
 
+    // 【補足】V2 の各有効化変更（4 種類）のたびにランタイムのツール再読み込みが行われることを検証する。
     it('refreshes runtime tools after V2 activation changes', async () => {
       const { manager, extension } = await readyOne();
       const refreshTools = stubRefreshTools(manager);
@@ -3295,6 +3573,7 @@ describe('extension tests', () => {
       expect(refreshTools).toHaveBeenCalledTimes(4);
     });
 
+    // 【補足】有効化変更後の再読み込みが失敗しても、変更は確定し警告として返ることを検証する。
     it('returns a committed warning when activation runtime refresh fails', async () => {
       const { manager, extension } = await readyOne();
       failRefreshTools(manager, 'refresh failed');
@@ -3310,6 +3589,7 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】getExtensionActivationFromSnapshot() は現在の状態ではなく、渡されたスナップショット時点の有効化状態を計算することを検証する。
     it('derives activation from the supplied store snapshot', async () => {
       const { manager, extension } = await readyOne();
 
@@ -3331,6 +3611,7 @@ describe('extension tests', () => {
       ).resolves.toMatchObject({ effective: 'enabled', source: 'default' });
     });
 
+    // 【補足】有効化スコープの変更（workspace → user）は 1 回の変更（世代 +1）で行われ、既定を有効にしてワークスペース上書きを消すことを検証する。
     it('changes activation scope in one policy mutation', async () => {
       const { manager, extension } = await readyOne();
 
@@ -3349,6 +3630,7 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】V2 の各有効化変更で、それぞれの操作名の start/end イベントが順に発行されることを検証する。
     it('emits mutation lifecycle events for V2 activation changes', async () => {
       const { manager, events, extension } = await readyOne();
 
@@ -3364,6 +3646,7 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】旧 API（disableExtension の Workspace スコープ）による変更が、V2 の状態（workspace_override による無効）にも反映されることを検証する。
     it('keeps the V2 state in sync after a legacy scope mutation', async () => {
       const { manager, extension } = await readyOne();
 
@@ -3377,6 +3660,7 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】旧 API でワークスペースを無効化しても、他のワークスペースの上書きは消えないこと（パスは realpath で正規化されて記録される）を検証する。
     it('keeps other workspace overrides during a legacy workspace mutation', async () => {
       const { manager, extension } = await readyOne();
       const otherWorkspace = path.join(os.tmpdir(), 'other-workspace');
@@ -3391,6 +3675,7 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】旧 API の User スコープ変更では、ホーム配下（子孫）のワークスペース上書きだけが消え、外部のワークスペースの上書きは残ることを検証する。
     it('clears only child workspace overrides during a legacy user mutation', async () => {
       const { manager, extension } = await readyOne();
       const outsideWorkspace = path.join(os.tmpdir(), 'outside-workspace');
@@ -3405,6 +3690,7 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】disableExtension() でも start/end の変更イベントが発行されることを検証する。
     it('should emit mutation lifecycle events around extension changes', async () => {
       const { manager, events } = await readyOne();
 
@@ -3413,6 +3699,8 @@ describe('extension tests', () => {
       expect(events).toEqual(lifecycle('disableExtension'));
     });
 
+    // 【補足】存在しない拡張の有効/無効化や不正なマーケットプレイスソースの追加など、検証で失敗する操作では
+    // 変更イベントが一切発行されないこと、またエラーメッセージの内容（ユーザー向けの対処法）が保たれることを検証する。
     it('should not emit mutation lifecycle events when validation fails', async () => {
       const manager = createExtensionManager();
       const events: ExtensionMutationEvent[] = [];
@@ -3436,6 +3724,12 @@ describe('extension tests', () => {
       // module graph. Loopback port 1 fails instantly (ECONNREFUSED) — never
       // touches the network, unlike an example.com fixture which performs a
       // real DNS lookup and HTTP GET from this suite.
+      //
+      // 日本語
+      // （ファイル先頭ではなく）動的に import しているのは、このスイートの './github.js' のモックが、本物の
+      // マーケットプレイスのモジュールグラフに対する登録順を保つため。ループバックのポート 1 は即座に失敗する
+      // （ECONNREFUSED）ので、ネットワークには一切触れない。example.com のテストデータだと、このスイートから
+      // 実際の DNS 解決と HTTP GET が発生してしまう。
       const { InsecureArchiveUrlError } = await import('./marketplace.js');
       await expect(
         manager.addSource('http://127.0.0.1:1/plugin.zip'),
@@ -3445,12 +3739,19 @@ describe('extension tests', () => {
       // local-path remedies — must survive the marketplace.ts → addSource
       // boundary, not just the error type. A later edit that re-wraps the
       // probe failure with a stripped-down message goes red here.
+      //
+      // 日本語
+      // ユーザーに見せる理由（問題の URL と、git@/SSH やローカルパスを使うという対処法）は、エラーの型だけでなく
+      // marketplace.ts → addSource の境界を越えて保たれなければならない。後の修正で調査（probe）の失敗を
+      // 簡略化したメッセージで包み直すと、ここで失敗する。
       await expect(
         manager.addSource('http://127.0.0.1:1/plugin.zip'),
       ).rejects.toThrow(/Archive URLs must use https:\/\/ \(got /);
 
       // Non-archive probe failures must keep the marketplace-specific
       // guidance rather than surfacing the raw install-source error.
+      // アーカイブ以外の調査失敗では、生のインストール元エラーを出すのではなく、
+      // マーケットプレイス固有の案内を保たなければならない。
       await expect(manager.addSource('invalid package name')).rejects.toThrow(
         /No marketplace found at/,
       );
@@ -3458,6 +3759,7 @@ describe('extension tests', () => {
       expect(events).toEqual([]);
     });
 
+    // 【補足】User スコープで無効化（2 回繰り返しても安全）すると、ワークスペースでも無効と判定されることを検証する。
     it.each([
       ['should disable an extension at the user scope', 1],
       ['should handle disabling the same extension twice', 2],
@@ -3470,6 +3772,7 @@ describe('extension tests', () => {
       expect(isEnabled(manager, tempWorkspaceDir)).toBe(false);
     });
 
+    // 【補足】Workspace スコープの無効化はそのワークスペースだけに効き、他のディレクトリでは有効のままであることを検証する。
     it('should disable an extension at the workspace scope', async () => {
       const { manager } = await readyOne();
 
@@ -3479,6 +3782,7 @@ describe('extension tests', () => {
       expect(isEnabled(manager, tempWorkspaceDir)).toBe(false);
     });
 
+    // 【補足】System スコープは未対応でエラーになることを検証する。
     it('should throw an error if you request system scope', async () => {
       const { manager } = await readyOne();
 
@@ -3487,6 +3791,7 @@ describe('extension tests', () => {
       ).rejects.toThrow('System and SystemDefaults scopes are not supported.');
     });
 
+    // 【補足】User / Workspace それぞれのスコープで無効化 → 有効化が正しく反映されることを検証する。
     it.each([
       ['should enable an extension at the user scope', SettingScope.User],
       [
@@ -3505,6 +3810,9 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】拡張機能の操作時に送るテレメトリ用の Config（使い捨てのもの）の設定値を検証するテスト群。
+  // 利用統計の送信可否（usageStatisticsEnabled）とプロキシ設定が正しく渡され、副作用（グローバルな
+  // HTTP ディスパッチャーの変更）や例外を起こさないことを確認する。
   describe('telemetry config for lifecycle events', () => {
     function getLoggedTelemetryConfig(mock: {
       mock: { calls: unknown[][] };
@@ -3513,6 +3821,7 @@ describe('extension tests', () => {
       return mock.mock.calls[0]![0] as Config;
     }
 
+    // 【補足】usageStatisticsEnabled=false がテレメトリ用 Config に引き継がれ、送信が止まることを検証する（RUM = 利用状況の計測ログ）。
     it('honors usageStatisticsEnabled=false so the RUM logger gate stays closed', async () => {
       createExtension({
         extensionsDir: userExtensionsDir,
@@ -3526,10 +3835,13 @@ describe('extension tests', () => {
 
       // QwenLogger.getInstance(config) is the only opt-out gate; it closes
       // only when config.getUsageStatisticsEnabled() is false.
+      // QwenLogger.getInstance(config) が唯一のオプトアウトの関門で、
+      // config.getUsageStatisticsEnabled() が false のときだけ閉じる。
       const config = getLoggedTelemetryConfig(mockLogExtensionDisable);
       expect(config.getUsageStatisticsEnabled()).toBe(false);
     });
 
+    // 【補足】usageStatisticsEnabled=true を明示した場合もそのまま引き継がれることを検証する。
     it('honors usageStatisticsEnabled=true explicitly', async () => {
       createExtension({
         extensionsDir: userExtensionsDir,
@@ -3545,6 +3857,7 @@ describe('extension tests', () => {
       expect(config.getUsageStatisticsEnabled()).toBe(true);
     });
 
+    // 【補足】プロキシ設定がテレメトリ用 Config に渡される一方で、プロセス全体の undici ディスパッチャーは書き換えないことを検証する。
     it('forwards the resolved proxy so RUM uploads use it', async () => {
       createExtension({
         extensionsDir: userExtensionsDir,
@@ -3567,10 +3880,17 @@ describe('extension tests', () => {
       // daemon's own plain `fetch` through a proxy another workspace
       // configured. Give the (unguarded) async installer every chance to
       // run, then assert the dispatcher is untouched.
+      //
+      // 日本語
+      // 使い捨てのテレメトリ用 Config は、プロセス全体の undici ディスパッチャーをインストールしてはならない:
+      // `qwen serve` では 1 プロセスが多数のワークスペースを扱うので、イベントごとにグローバルにインストールすると、
+      // デーモン自身の素の `fetch` が、別のワークスペースが設定したプロキシ経由に切り替わってしまう。
+      // （ガードのない）非同期のインストール処理が動く機会を十分に与えてから、ディスパッチャーが変わっていないことを確認する。
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(getGlobalDispatcher()).toBe(dispatcherBefore);
     });
 
+    // 【補足】オプション省略時は利用統計が既定で有効、プロキシは未設定になることを検証する。
     it('keeps usage statistics enabled by default when the option is omitted', async () => {
       createExtension({
         extensionsDir: userExtensionsDir,
@@ -3587,6 +3907,7 @@ describe('extension tests', () => {
       expect(config.getProxy()).toBeUndefined();
     });
 
+    // 【補足】セッション用 Config なら拒否される SOCKS プロキシが指定されても、拡張機能の操作は失敗せず、テレメトリは直接接続にフォールバックすることを検証する。
     it('does not abort the mutation when the proxy is a value a session Config would reject', async () => {
       createExtension({
         extensionsDir: userExtensionsDir,
@@ -3597,6 +3918,8 @@ describe('extension tests', () => {
       // normalizeProxyUrl throws for SOCKS proxies; that throw must not
       // escape the throwaway telemetry Config and fail the extension
       // command, so the upload falls back to a direct connection.
+      // normalizeProxyUrl は SOCKS プロキシに対して例外を投げる。その例外が使い捨てのテレメトリ用 Config から
+      // 漏れて拡張機能コマンドを失敗させてはならないので、送信は直接接続にフォールバックする。
       const manager = createExtensionManager({
         proxy: 'socks5h://127.0.0.1:1080',
       });
@@ -3610,7 +3933,9 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】お気に入りやマーケットプレイスの更新日時など、拡張の状態を変えない「好み」の操作のテスト。
   describe('preference-only operations', () => {
+    // 【補足】お気に入りの切り替えやソース更新日時の記録では変更イベントが発行されないことを検証する。
     it('should not emit mutation lifecycle events for preference changes', () => {
       const manager = createExtensionManager();
       const events: ExtensionMutationEvent[] = [];
@@ -3635,10 +3960,13 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】updateExtension() と、準備済み変更の commit 時の再検証のテスト群。更新元（git・古い git の
+  // アーカイブ・ローカルアーカイブ・GitHub Release）ごとの挙動、更新状態コールバック（ExtensionUpdateState）、
+  // 失敗時のロールバック、確定後の警告を検証する。
   describe('updateExtension', () => {
     const writeMyExtension = (version: string) => (destination: string) =>
       writeManifest(destination, { name: 'my-extension', version });
-    /** An installed `my-extension` 1.0.0 whose local archive extracts 2.0.0. */
+    /** An installed `my-extension` 1.0.0 whose local archive extracts 2.0.0. （インストール済みの `my-extension` 1.0.0 で、そのローカルアーカイブを展開すると 2.0.0 になるものを用意する） */
     async function readyArchiveUpdate(file: string) {
       const archivePath = archive(file, writeMyExtension('2.0.0'));
       const extensionPath = addExt({
@@ -3656,7 +3984,7 @@ describe('extension tests', () => {
       callback: ReturnType<typeof vi.fn>,
       state: ExtensionUpdateState,
     ) => expect(callback).toHaveBeenLastCalledWith('my-extension', state);
-    /** A prepared 1.0.0 archive install whose staged manifest is then replaced. */
+    /** A prepared 1.0.0 archive install whose staged manifest is then replaced. （1.0.0 のアーカイブインストールを準備した後、ステージング済みのマニフェストを差し替える（commit が拒否されることを確認する）） */
     async function expectStagedCommitRejected(
       file: string,
       name: string,
@@ -3682,6 +4010,7 @@ describe('extension tests', () => {
       expect(fs.existsSync(prepared.destinationDirectory)).toBe(false);
     }
 
+    // 【補足】保存済み認証情報（stored）が見つからない場合、git へアクセスする前に extension_credential_unavailable で失敗することを検証する。
     it('fails before Git access when managed credentials are unavailable', async () => {
       addExt({
         installMetadata: {
@@ -3701,6 +4030,7 @@ describe('extension tests', () => {
       expect(mockGit.listRemote).not.toHaveBeenCalled();
     });
 
+    // 【補足】古い git 環境では、公開 GitHub の拡張をアーカイブフォールバック経由で更新し、新しいコミット SHA が記録されること（clone は使わない）を検証する。
     it('updates an old-Git public GitHub extension through a new archive SHA', async () => {
       const source = 'https://github.com/owner/repo';
       addExt({
@@ -3719,10 +4049,13 @@ describe('extension tests', () => {
       });
       // The manager mutates installMetadata in place (gitCommit gets the new
       // SHA after the call), so pin only the immutable identity fields.
+      // マネージャーは installMetadata をその場で書き換える（呼び出し後に gitCommit が新しい SHA になる）ので、
+      // 変わらない識別用フィールドだけを固定して確認する。
       expectArchiveFallbackFor(source);
       expect(mockGit.clone).not.toHaveBeenCalled();
     });
 
+    // 【補足】更新チェックではマネージャーの networkPolicy を使うが、キャッシュ中のメタデータ自体には書き込まないこと、git ls-remote で HEAD を確認することを検証する。
     it('applies the update network policy without mutating cached metadata', async () => {
       const source = 'https://github.com/owner/repo.git';
       addExt({ installMetadata: { type: 'git', source } });
@@ -3742,6 +4075,8 @@ describe('extension tests', () => {
       expect(mockGit.listRemote).toHaveBeenCalledWith([source, 'HEAD']);
     });
 
+    // 【補足】更新の準備中に別プロセス（concurrentStore）が同じ拡張を書き換えると、世代番号（artifactGeneration）の不一致で
+    // extension_conflict として拒否され、先に確定した内容が上書きされないこと（楽観的排他制御）を検証する。
     it('rejects a stale direct update after the artifact changes', async () => {
       const archivePath = archive('direct-update.zip', 'my-extension');
       const { manager } = await ready();
@@ -3773,13 +4108,14 @@ describe('extension tests', () => {
       });
     });
 
-    /** `extension` as if already reloaded at 2.0.0. */
+    /** `extension` as if already reloaded at 2.0.0. （`extension` を、すでに 2.0.0 で再読み込みされたかのように見せたコピーを返す） */
     const at2 = (extension: Extension) => ({
       ...extension,
       version: '2.0.0',
       config: { ...extension.config, version: '2.0.0' },
     });
 
+    // 【補足】更新確定後の再読み込みが失敗（null）した場合、「確定済みだが警告あり」として reject し、ファイルは 2.0.0 になっていることを検証する。
     it('marks a direct update reload failure as already committed', async () => {
       const { archivePath, extensionPath, manager, extension } =
         await readyArchiveUpdate('direct-reload.zip');
@@ -3796,6 +4132,7 @@ describe('extension tests', () => {
       expect(readManifest(extensionPath)).toMatchObject({ version: '2.0.0' });
     });
 
+    // 【補足】ステージング済みのマニフェストが commit 前に壊された場合、commit が拒否されストアも配置先も変わらないことを検証する。
     it('rejects an invalid staged extension before commit', async () => {
       await expectStagedCommitRejected(
         'install-reload.zip',
@@ -3805,6 +4142,7 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】ステージング済みマニフェストの名前（同一性）が commit 前に変わった場合、commit が拒否されることを検証する。
     it('rejects staged identity changes before commit', async () => {
       await expectStagedCommitRejected(
         'identity-change.zip',
@@ -3814,6 +4152,7 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】更新確定後の再読み込み失敗は警告付きで resolve し、状態コールバックは UPDATED_NEEDS_RESTART（再起動が必要）になることを検証する。
     it('reports a committed update reload failure as needing restart', async () => {
       const { manager, extension } =
         await readyArchiveUpdate('reload-failure.zip');
@@ -3840,6 +4179,7 @@ describe('extension tests', () => {
       expect(manager.getLoadedExtensions()).toEqual([]);
     });
 
+    // 【補足】更新確定後のランタイム再読み込み失敗でも UPDATED_NEEDS_RESTART になることを検証する。
     it('reports a committed update runtime warning as needing restart', async () => {
       const { manager, extension } =
         await readyArchiveUpdate('refresh-update.zip');
@@ -3851,6 +4191,7 @@ describe('extension tests', () => {
       expectLastState(callback, ExtensionUpdateState.UPDATED_NEEDS_RESTART);
     });
 
+    // 【補足】設定値の旧形式同期の失敗は、再起動が必要な警告とは区別され UPDATED_WITH_WARNINGS になることを検証する（private メソッドをキャストして差し替えている）。
     it('surfaces a committed settings compatibility warning distinctly', async () => {
       const { manager, extension } = await readyArchiveUpdate(
         'settings-update.zip',
@@ -3882,6 +4223,7 @@ describe('extension tests', () => {
       expectLastState(callback, ExtensionUpdateState.UPDATED_WITH_WARNINGS);
     });
 
+    // 【補足】一時ディレクトリ作成に失敗しても end イベントが必ず発行され（try/finally）、状態コールバックが ERROR になることを検証する。
     it('should end mutation lifecycle events when temp directory creation fails', async () => {
       const { manager, events, extension } =
         await readyArchiveUpdate('update.zip');
@@ -3902,12 +4244,14 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】performWorkspaceExtensionMigration(): ワークスペース単位の旧拡張をユーザー単位へ移行する処理のテスト。
+  // 戻り値は「移行に失敗した拡張名の一覧」。インストールが確定済みで警告付きの場合の扱いを確認する。
   describe('performWorkspaceExtensionMigration', () => {
     const extension = {
       path: '/tmp/migration-source',
       config: { name: 'migration-extension' },
     } as Extension;
-    /** Migrates `extension` with an install that commits with `warning`. */
+    /** Migrates `extension` with an install that commits with `warning`. （`warning` 付きで確定するインストールを使って `extension` を移行する） */
     function migrateCommittedWith(warning: { code: string; error: string }) {
       const manager = createExtensionManager();
       vi.spyOn(manager, 'installExtension').mockRejectedValueOnce(
@@ -3924,6 +4268,7 @@ describe('extension tests', () => {
       );
     }
 
+    // 【補足】確定はしたが再読み込みできなかった（extension_reload_failed）拡張は、失敗一覧に含めて報告されることを検証する。
     it('reports a committed extension that could not be reloaded', async () => {
       await expect(
         migrateCommittedWith({
@@ -3933,6 +4278,7 @@ describe('extension tests', () => {
       ).resolves.toEqual(['migration-extension']);
     });
 
+    // 【補足】ランタイム再読み込みの失敗のような回復可能な警告だけなら、失敗扱いにしない（再試行しない）ことを検証する。
     it('does not retry a committed extension for recoverable warnings', async () => {
       await expect(
         migrateCommittedWith(refreshFailed('refresh delayed')),
@@ -3940,8 +4286,10 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】CLI オプション（enabledExtensionOverrides。`--extensions` 相当）で有効にする拡張を指定したときの
+  // テスト群。指定が無ければ全有効、'none' 単独なら全無効、名前は大文字小文字を区別しない。
   describe('validateExtensionOverrides', () => {
-    /** Extensions ext1..extN, loaded with the given CLI overrides. */
+    /** Extensions ext1..extN, loaded with the given CLI overrides. （ext1..extN の拡張を作り、指定された CLI 上書き付きで読み込む） */
     async function readyExts(count: number, overrides?: string[]) {
       for (let i = 1; i <= count; i++) addExt({ name: `ext${i}` });
       return ready(overrides ? { enabledExtensionOverrides: overrides } : {});
@@ -3949,6 +4297,7 @@ describe('extension tests', () => {
     const isActive = (extensions: Extension[], name: string) =>
       extensions.find((e) => e.name === name)?.isActive;
 
+    // 【補足】上書き指定が無ければすべての拡張が有効になることを検証する。
     it('should mark all extensions as active if no enabled extensions are provided', async () => {
       const { extensions } = await readyExts(2);
 
@@ -3956,6 +4305,7 @@ describe('extension tests', () => {
       expect(extensions.every((e) => e.isActive)).toBe(true);
     });
 
+    // 【補足】指定された拡張だけが有効になることを検証する。
     it('should mark only the enabled extensions as active', async () => {
       const { extensions } = await readyExts(3, ['ext1', 'ext3']);
 
@@ -3964,6 +4314,7 @@ describe('extension tests', () => {
       expect(isActive(extensions, 'ext3')).toBe(true);
     });
 
+    // 【補足】'none' を指定するとすべて無効になり、有効化の理由（source）が cli_override になることを検証する。
     it('should mark all extensions as inactive when "none" is provided', async () => {
       const { manager, extensions } = await readyExts(2, ['none']);
 
@@ -3976,6 +4327,7 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】'none' が他の名前と一緒に指定された場合は全無効にはならず、名前の指定が優先されることを検証する。
     it('should treat "none" as disabling all only when it is the sole override', async () => {
       const { manager, extensions } = await readyExts(2, ['none', 'ext1']);
 
@@ -3984,12 +4336,14 @@ describe('extension tests', () => {
       expect(isActive(extensions, 'ext2')).toBe(false);
     });
 
+    // 【補足】上書きの名前は大文字小文字を区別しないことを検証する。
     it('should handle case-insensitivity', async () => {
       const { extensions } = await readyExts(1, ['EXT1']);
 
       expect(isActive(extensions, 'ext1')).toBe(true);
     });
 
+    // 【補足】存在しない拡張名を指定しても validateExtensionOverrides() が例外を投げないことを検証する（タイトルはエラーログだが、実際の検証は例外が出ないことだけ）。
     it('should log an error for unknown extensions', async () => {
       const { manager, extensions } = await readyExts(1, ['ext4']);
 
@@ -3999,8 +4353,10 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】マニフェスト（qwen-extension.json）の読み込み時の処理（環境変数展開・BOM 対応）と、
+  // refreshTools() による関連コンポーネントの再初期化を検証するテスト群。
   describe('loadExtensionConfig', () => {
-    /** Loads one `test-extension` whose `test-server` MCP server has `env`. */
+    /** Loads one `test-extension` whose `test-server` MCP server has `env`. （MCP サーバー `test-server` に `env` を持つ `test-extension` を 1 つ作って読み込む） */
     async function loadWithServerEnv(env: Record<string, string>) {
       writeManifest(path.join(userExtensionsDir, 'test-extension'), {
         name: 'test-extension',
@@ -4012,6 +4368,7 @@ describe('extension tests', () => {
       return (await ready()).extensions;
     }
 
+    // 【補足】MCP サーバーの env 内の $VAR / ${VAR} が実際の環境変数の値に展開され、変数参照でない値はそのまま残ることを検証する（vi.stubEnv で環境変数を一時設定）。
     it('should resolve environment variables in extension configuration', async () => {
       vi.stubEnv('TEST_API_KEY', 'test-api-key-123');
       vi.stubEnv('TEST_DB_URL', 'postgresql://localhost:5432/testdb');
@@ -4037,6 +4394,7 @@ describe('extension tests', () => {
       expect(serverConfig?.env?.['STATIC_VALUE']).toBe('no-substitution');
     });
 
+    // 【補足】未定義の環境変数を参照している場合は、エラーにせず元の文字列のまま残すことを検証する。
     it('should handle missing environment variables gracefully', async () => {
       const extensions = await loadWithServerEnv({
         MISSING_VAR: '$UNDEFINED_ENV_VAR',
@@ -4050,6 +4408,7 @@ describe('extension tests', () => {
       expect(serverConfig.env!['MISSING_VAR_BRACES']).toBe('${ALSO_UNDEFINED}');
     });
 
+    // 【補足】先頭に UTF-8 の BOM（\uFEFF。Windows のエディタが付けることがある）が付いたマニフェストも読めることを検証する。
     it('should load a manifest saved with a UTF-8 BOM', async () => {
       writeTree(path.join(userExtensionsDir, 'test-extension'), {
         [EXTENSIONS_CONFIG_FILENAME]:
@@ -4062,12 +4421,16 @@ describe('extension tests', () => {
       expect(extensions).toHaveLength(1);
       expect(extensions[0].config.name).toBe('test-extension');
     });
+    // 【補足】refreshTools(): 拡張機能の変更後に、MCP サーバー・スキル・サブエージェント・フック・
+    // 階層メモリ（QWEN.md 等のコンテキスト）を再初期化する処理のテスト。Config をスタブで差し込んでいる。
     describe('refreshTools', () => {
+      // 【補足】setConfig() 前（Config 未設定）なら何もせず正常終了することを検証する。
       it('refreshTools should return early if config is not set', async () => {
         const manager = createExtensionManager();
         await expect(manager.refreshTools()).resolves.not.toThrow();
       });
 
+      // 【補足】MCP サーバーの再初期化（設定ファイル側の MCP 定義を渡す）、スキル/サブエージェントのキャッシュ更新、フックの再読み込み、階層メモリの更新がそれぞれ呼ばれることを検証する。
       it('refreshTools should call all refresh methods', async () => {
         const mockRefreshCache = vi.fn();
         const mockReinitializeMcpServers = vi.fn();
@@ -4095,14 +4458,16 @@ describe('extension tests', () => {
         expect(mockReinitializeMcpServers).toHaveBeenCalledWith(
           mockSettingsMcpServers,
         );
-        expect(mockRefreshCache).toHaveBeenCalledTimes(2); // skillManager and subagentManager
+        expect(mockRefreshCache).toHaveBeenCalledTimes(2); // skillManager and subagentManager （skillManager と subagentManager の分）
         expect(mockReloadHooks).toHaveBeenCalledOnce();
         expect(mockRefreshHierarchicalMemory).toHaveBeenCalledOnce();
       });
     });
   });
 
+  // 【補足】extensionManager.ts がエクスポートするユーティリティ関数（validateName / hashValue / getExtensionId）の単体テスト。
   describe('extensionManager utility functions', () => {
+    // 【補足】validateName(): 拡張機能名に使える文字（英数字・ハイフン・アンダースコア・ドット）だけかを検証する関数のテスト。
     describe('validateName', () => {
       const accepts = (...names: string[]) =>
         names.forEach((name) => expect(() => validateName(name)).not.toThrow());
@@ -4111,23 +4476,28 @@ describe('extension tests', () => {
           expect(() => validateName(name)).toThrow('Invalid extension name'),
         );
 
+      // 【補足】英数字とハイフンからなる名前を受け付けることを検証する。
       it('should accept valid extension names', () => {
         accepts('my-extension', 'Extension123', 'test-ext-1', 'UPPERCASE');
       });
 
+      // 【補足】アンダースコアとドットを含む名前も受け付けることを検証する。
       it('should accept names with underscores and dots', () => {
         accepts('my_extension', 'my.extension', 'my_ext.v1', 'ext_1.2.3');
       });
 
+      // 【補足】空白や @ などの不正な文字を含む名前を拒否することを検証する。
       it('should reject names with invalid characters', () => {
         rejects('my extension', 'my@ext');
       });
 
+      // 【補足】空文字の名前を拒否することを検証する。
       it('should reject empty names', () => {
         rejects('');
       });
     });
 
+    // 【補足】hashValue(): 拡張機能 ID の生成に使う SHA-256 ハッシュ関数のテスト（決定的であること・16 進 64 文字であること）。
     describe('hashValue', () => {
       it('should generate consistent hash for same input', () => {
         expect(hashValue('test-input')).toBe(hashValue('test-input'));
@@ -4142,12 +4512,16 @@ describe('extension tests', () => {
       });
     });
 
+    // 【補足】getExtensionId(): 拡張機能の一意な ID を決める関数のテスト。優先順位は
+    // 管理された installId（認証情報付きインストール等） > インストール元（source、マーケットプレイスならプラグイン名付き） > 拡張名、
+    // のそれぞれのハッシュ。ID はストアのキーになるため、同名でも別物は別 ID にする必要がある。
     describe('getExtensionId', () => {
       const testExt = (): ExtensionConfig => ({
         name: 'test-ext',
         version: '1.0.0',
       });
 
+      // 【補足】credentialPersistence 付き（管理された）メタデータでは、保存済みの installId がそのまま ID になることを検証する。
       it('uses a persisted install id instead of the source', () => {
         const installId = 'a'.repeat(64);
         expect(
@@ -4160,6 +4534,7 @@ describe('extension tests', () => {
         ).toBe(installId);
       });
 
+      // 【補足】管理されていないメタデータの installId は無視され、source のハッシュが使われることを検証する。
       it('ignores install ids on unmanaged metadata', () => {
         const source = 'https://example.com/repo';
         expect(
@@ -4171,6 +4546,7 @@ describe('extension tests', () => {
         ).toBe(getExtensionId(testExt(), { type: 'git', source }));
       });
 
+      // 【補足】パス文字などを含む不正な installId は例外で拒否されることを検証する（パストラバーサル対策）。
       it('rejects an invalid persisted install id', () => {
         expect(() =>
           getExtensionId(testExt(), {
@@ -4181,16 +4557,19 @@ describe('extension tests', () => {
         ).toThrow('Stored extension install id is invalid');
       });
 
+      // 【補足】インストールメタデータが無ければ拡張名のハッシュを使うことを検証する。
       it('should use hashed name when no install metadata', () => {
         expect(getExtensionId(testExt())).toBe(hashValue('test-ext'));
       });
 
+      // 【補足】ローカルインストールではソースパスのハッシュを使うことを検証する。
       it('should use hashed source for local install', () => {
         expect(
           getExtensionId(testExt(), { type: 'local', source: '/path/to/ext' }),
         ).toBe(hashValue('/path/to/ext'));
       });
 
+      // 【補足】同じファイル名のアップロードでも、アップロードごとに異なる ID になることを検証する。
       it('gives same-named uploads distinct ids', () => {
         const upload = (source: string) =>
           getExtensionId(testExt(), { type: 'local', source });
@@ -4200,6 +4579,7 @@ describe('extension tests', () => {
         );
       });
 
+      // 【補足】git インストールでは（GitHub でも他のサーバーでも）ソース URL のハッシュを使い、プラグイン名が無ければリポジトリ単位の ID になることを検証する。
       it.each([
         [
           'should use GitHub URL for git install',
@@ -4207,6 +4587,7 @@ describe('extension tests', () => {
           'https://github.com/owner/repo',
         ],
         // For non-GitHub git servers, fall back to using the source URL directly
+        // GitHub 以外の git サーバーでは、ソース URL をそのまま使う
         [
           'should use source as-is for non-GitHub git URLs (e.g., GitLab)',
           'test-ext',
@@ -4223,6 +4604,7 @@ describe('extension tests', () => {
         ).toBe(hashValue(source));
       });
 
+      // 【補足】同じリポジトリ（マーケットプレイス）内の別プラグインは「URL:プラグイン名」のハッシュで別 ID になることを検証する（Issue #7568 の回帰テスト。同一 ID だと 2 つ目のインストールが ID 所有権チェックで拒否されていた）。
       it('gives plugins from the same repository distinct ids (#7568)', () => {
         const repo = 'https://github.com/dotnet/skills';
         const idFor = (pluginName: string) =>
@@ -4244,17 +4626,20 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】拡張機能のフック（PreToolUse / PostToolUse などツール実行前後に走るコマンド）の読み込みのテスト群。
+  // 定義場所の優先順位（マニフェストの hooks オブジェクト / hooks で指定したファイル / 既定の hooks/hooks.json）、
+  // BOM 対応、${CLAUDE_PLUGIN_ROOT} の拡張ディレクトリへの置換を検証する。
   describe('hooks loading and processing', () => {
     const hookEntry = (description: string, command: string) => ({
       description,
       hooks: [{ type: 'command', command }],
     });
-    /** A hooks object with one PreToolUse command. */
+    /** A hooks object with one PreToolUse command. （PreToolUse のコマンドを 1 つ持つ hooks オブジェクトを作る） */
     const pre = (description: string, command: string) => ({
       PreToolUse: [hookEntry(description, command)],
     });
     const pluginRootScript = '${CLAUDE_PLUGIN_ROOT}/scripts/setup.sh';
-    /** Writes extension `name` (manifest merged with `config`, plus `files`) and loads it. */
+    /** Writes extension `name` (manifest merged with `config`, plus `files`) and loads it. （拡張 `name` を書き出して（マニフェストに `config` をマージし、`files` も追加）読み込む） */
     async function loadHooks(
       name: string,
       config: object,
@@ -4266,7 +4651,7 @@ describe('extension tests', () => {
       });
       return (await ready()).extensions;
     }
-    /** Checks the single extension's first `event` hook command. */
+    /** Checks the single extension's first `event` hook command. （唯一の拡張の、`event` の最初のフックコマンドを確認する） */
     function expectHook(
       extensions: Extension[],
       event: 'PreToolUse' | 'PostToolUse',
@@ -4285,6 +4670,7 @@ describe('extension tests', () => {
     }
     const dirOf = (name: string) => path.join(userExtensionsDir, name);
 
+    // 【補足】マニフェストに直接書いたフックが読み込まれることを検証する。
     it('should load hooks from qwen-extension.json', async () => {
       const extensions = await loadHooks('hooks-extension', {
         hooks: pre('Run before tool start', 'echo "hello"'),
@@ -4293,6 +4679,7 @@ describe('extension tests', () => {
       expectHook(extensions, 'PreToolUse', 'echo "hello"');
     });
 
+    // 【補足】マニフェストに hooks が無ければ既定の hooks/hooks.json から読み込むことを検証する。
     it('should load hooks from hooks/hooks.json when not in main config', async () => {
       const command = `echo "installed in ${dirOf('hooks-from-file-extension')}"`;
       const extensions = await loadHooks(
@@ -4308,6 +4695,7 @@ describe('extension tests', () => {
       expectHook(extensions, 'PostToolUse', command);
     });
 
+    // 【補足】BOM 付きの hooks/hooks.json も読めることを検証する。
     it('should load hooks/hooks.json saved with a UTF-8 BOM', async () => {
       const extensions = await loadHooks(
         'hooks-bom-extension',
@@ -4324,6 +4712,7 @@ describe('extension tests', () => {
       expectHook(extensions, 'PostToolUse', 'echo "bom"');
     });
 
+    // 【補足】フックコマンド内の ${CLAUDE_PLUGIN_ROOT} が拡張ディレクトリのパスに置換されることを検証する。
     it('should substitute ${CLAUDE_PLUGIN_ROOT} variable in hooks', async () => {
       const extensions = await loadHooks('hooks-var-extension', {
         hooks: pre('Run before start with var', pluginRootScript),
@@ -4336,6 +4725,7 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】マニフェストの hooks に文字列（ファイルパス）を指定すると、そのファイルから読み込むことを検証する。
     it('should load hooks from config.hooks string path', async () => {
       const extensions = await loadHooks(
         'hooks-from-config-path',
@@ -4351,6 +4741,7 @@ describe('extension tests', () => {
       expectHook(extensions, 'PreToolUse', 'echo "custom hooks path"');
     });
 
+    // 【補足】hooks のパス指定と既定の hooks/hooks.json の両方がある場合、パス指定の方が優先されることを検証する。
     it('should prefer config.hooks string path over hooks/hooks.json', async () => {
       const extensions = await loadHooks(
         'hooks-prefer-config-path',
@@ -4364,6 +4755,7 @@ describe('extension tests', () => {
       expectHook(extensions, 'PreToolUse', 'echo "config path"', false);
     });
 
+    // 【補足】パス指定したフックファイル内の ${CLAUDE_PLUGIN_ROOT} も置換されることを検証する。
     it('should substitute ${CLAUDE_PLUGIN_ROOT} in hooks file from config.hooks string path', async () => {
       const extensions = await loadHooks(
         'hooks-var-from-config-path',
@@ -4381,6 +4773,9 @@ describe('extension tests', () => {
     });
   });
 
+  // 【補足】マーケットプレイスの相対パス指定を、プロセスの現在ディレクトリ（ambient cwd）ではなく、
+  // 呼び出し時に明示的に渡された作業ディレクトリ（captured cwd）で解決するテスト群。
+  // `qwen serve` のように 1 プロセスが複数ワークスペースを扱う場合に、別ワークスペースのパスと取り違えないための仕組み。
   describe('captured marketplace cwd', () => {
     const writeMarket = (root: string, name: string) =>
       writeTree(path.join(root, 'nested', 'same-market'), {
@@ -4391,6 +4786,7 @@ describe('extension tests', () => {
         },
       });
 
+    // 【補足】parseInstallSource() に渡したルート（rootB）で相対パスと ':プラグイン名' を解釈し、process.cwd()（rootA）を使わないことを検証する。
     it('parses the explicit root and plugin suffix without borrowing the ambient root', async () => {
       const rootA = path.join(tempWorkspaceDir, 'a');
       const rootB = path.join(tempWorkspaceDir, 'b');
@@ -4420,6 +4816,7 @@ describe('extension tests', () => {
       );
     });
 
+    // 【補足】addSource() は相対パスを絶対パスにして marketplaces.json に保存するので、別のルートから開いても同じマーケットプレイスを読めること、読むだけではファイルが書き換わらないことを検証する。
     it('persists a captured local source absolutely and reopens it from a different root', async () => {
       const rootB = path.join(tempWorkspaceDir, 'b');
       const rootC = path.join(tempWorkspaceDir, 'c');
@@ -4446,6 +4843,7 @@ describe('extension tests', () => {
       expect(readText(userExtensionsDir, 'marketplaces.json')).toBe(persisted);
     });
 
+    // 【補足】旧形式で相対パスのまま保存されたソースは、呼び出しごとの作業ディレクトリで解決され、ルートが変わるとプラグイン発見のキャッシュも切り替わることを検証する。
     it('loads legacy relative sources per captured root and invalidates the discovery root key', async () => {
       const rootA = path.join(tempWorkspaceDir, 'a');
       const rootB = path.join(tempWorkspaceDir, 'b');
@@ -4474,6 +4872,7 @@ describe('extension tests', () => {
       expect(readText(userExtensionsDir, 'marketplaces.json')).toBe(raw);
     });
 
+    // 【補足】git@ 形式のリモート指定は cwd の有無に関係なく同じに解釈され（':chosen' はプラグイン名）、マネージャーの networkPolicy が付与されることを検証する。
     it('keeps the manager policy on parsed metadata and leaves no-cwd remote syntax intact', async () => {
       const source = 'git@owned.invalid:owner/repo.git:chosen';
       const manager = createExtensionManager({ networkPolicy: 'public' });

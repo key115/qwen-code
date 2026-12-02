@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: Managed エージェントのツール実行結果（tool result）と、その出力
+// アーティファクト（artifact: stdout/stderr 等のストリームを保存したもの）を閲覧するダイアログ。
+// - ManagedToolResultPanel: 特定ツール呼び出し（itemId）の結果、または Session 全体のアーティファクト一覧を表示。
+//   呼び出し元: ManagedSessionsPage.tsx（「出力を見る」操作で outputTarget を設定したとき）。
+// - ManagedArtifactContent: 1 つのアーティファクトを 64KiB 単位でページ読み込みし、テキストとして表示・ダウンロード。
+//   ManagedTaskPanel.tsx / ManagedArtifactLibraryPage.tsx からも再利用される。
+// データ取得はすべて ManagedToolResultReader（managed-tool-result-types.ts）経由で、AbortController で中断可能。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../i18n';
 import { sanitizeControlChars } from '../messages/toolFormatting';
@@ -18,9 +25,14 @@ import type {
   ManagedToolResultReader,
 } from './managed-tool-result-types';
 
+// 【補足】1 ページで読み込むバイト数（64KiB）。MAX_CACHE_BYTES はページキャッシュの上限で、
+// 「本体 64KiB + UTF-8 境界補正用の先頭 3 バイト」×4 ページ分。超えると古いページから捨てる。
 export const MANAGED_OUTPUT_PAGE_BYTES = 64 * 1024;
 const MAX_CACHE_BYTES = 4 * (MANAGED_OUTPUT_PAGE_BYTES + 3);
 
+// 【補足】出力ダイアログ本体。itemId があればそのツール結果（getResult）を、無ければ Session 全体の
+// アーティファクト一覧（listArtifacts、カーソル方式のページング）を読み込む。
+// props の型はインライン（無名のオブジェクト型）で宣言されている。
 export function ManagedToolResultPanel({
   reader,
   sessionId,
@@ -43,12 +55,17 @@ export function ManagedToolResultPanel({
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>();
+  // 【補足】owner は「現在の state がどの (reader, sessionId, itemId) 向けに読み込まれたか」の記録。
+  // props が切り替わった直後の 1 回の描画では、state にまだ前の対象のデータが残っているため、
+  // ownsContent が false の間は内容を表示せず「読み込み中」を出す（別 Session の出力が一瞬見える事故を防ぐ）。
   const [owner, setOwner] = useState({ reader, sessionId, itemId });
   const ownsContent =
     owner.reader === reader &&
     owner.sessionId === sessionId &&
     owner.itemId === itemId;
 
+  // 【補足】初回読み込み。revision は「更新」ボタンで増え、依存配列に含めることで再読み込みを起こす。
+  // 非同期処理は即時実行 async 関数 `(async () => {...})()` で書き、abort 後の state 更新を全て防いでいる。
   useEffect(() => {
     const abort = new AbortController();
     const options = { clientId, signal: abort.signal };
@@ -91,6 +108,8 @@ export function ManagedToolResultPanel({
     };
   }, [reader, sessionId, clientId, itemId, revision]);
 
+  // 【補足】一覧の次ページを読み込む。既存の一覧と結合し、Map を使って artifact.id で重複除去する
+  // （ページ間で同じアーティファクトが重複して返っても 1 つにまとまる。Map は挿入順を保つ）。
   const loadMore = async () => {
     if (!nextCursor || loading) return;
     const abort = new AbortController();
@@ -120,6 +139,8 @@ export function ManagedToolResultPanel({
     }
   };
 
+  // 【補足】選択中のアーティファクト。下の ManagedArtifactContent には key に revision 等を含めて渡すので、
+  // 対象や「更新」回数が変わるとコンポーネントが作り直され、内部キャッシュも捨てられる。
   const selected = ownsContent
     ? artifacts.find((artifact) => artifact.id === selectedId)
     : undefined;
@@ -214,11 +235,17 @@ export function ManagedToolResultPanel({
   );
 }
 
+// 【補足】キャッシュする 1 ページ分のデータ。bytes はそのページ本体、prefix は直前ページ末尾の
+// 最大 3 バイト（UTF-8 の多バイト文字がページ境界で分断された場合に正しくデコードするため）。
 interface CachedPage {
   bytes: Uint8Array;
   prefix: Uint8Array;
 }
 
+// 【補足】1 つのアーティファクトの内容表示。処理の流れ:
+// 1. getArtifact でメタデータ（権限・可用性・revision・sha256）を取得し、一覧時点と変わっていれば 412 扱い。
+// 2. offset（バイト位置）ごとに readRange で 64KiB を取得し、キャッシュ（Map）に保存。
+// 3. TextDecoder でテキスト化し、制御文字を除去して <pre> に表示。前後ページ・ダウンロードボタンを提供。
 export function ManagedArtifactContent({
   artifact,
   reader,
@@ -236,9 +263,13 @@ export function ManagedArtifactContent({
   const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState<unknown>();
   const [downloadError, setDownloadError] = useState<unknown>();
+  // 【補足】cache は offset → ページのマップ（再描画を起こさないよう ref に保持）。
+  // lifetime はメタデータ取得 effect の AbortController で、ダウンロードもこのコンポーネントの寿命に連動させる。
   const cache = useRef(new Map<number, CachedPage>());
   const lifetime = useRef<AbortController | undefined>(undefined);
 
+  // 【補足】メタデータ取得。一覧で得た revision / sha256 と一致しなければ内容が差し替わっているので、
+  // 412（artifact_revision_changed）のエラーを自前で投げ、ResultError で「変更された」と表示させる。
   useEffect(() => {
     const abort = new AbortController();
     lifetime.current = abort;
@@ -274,6 +305,8 @@ export function ManagedArtifactContent({
     };
   }, [reader, artifact, clientId]);
 
+  // 【補足】ページ読み込み。読み取り権限が無い／利用不可なら何も読まない。キャッシュに無ければ取得し、
+  // 合計サイズが MAX_CACHE_BYTES を超えたら Map の挿入順で最も古いページから削除する（簡易 FIFO キャッシュ）。
   useEffect(() => {
     if (!metadata) return undefined;
     const abort = new AbortController();
@@ -306,6 +339,12 @@ export function ManagedArtifactContent({
         // TextDecoder (whose output for them is discarded — those bytes were
         // already rendered with the previous page) so a character split across
         // the page boundary stays whole.
+        //
+        // 日本語
+        // UTF-8 の 1 文字は最大 4 バイトなので、前ページ末尾の 3 バイトは不完全な文字の可能性がある。
+        // それをこのページ用 TextDecoder の「呼び水」として先に流す（その出力は捨てる。前ページで既に
+        // 表示済みのバイトだから）。こうすればページ境界をまたいで分断された文字も正しく 1 文字になる。
+        // 前ページがキャッシュに無ければ、直前 3 バイトだけを追加で readRange して取得する。
         const prefix =
           offset === 0
             ? new Uint8Array()
@@ -341,6 +380,7 @@ export function ManagedArtifactContent({
   const canRead =
     metadata?.access.can_read_content &&
     metadata.artifact.availability === 'available';
+  // 【補足】ダウンロード。ユーザー操作による中断（AbortError）はエラー表示しない。
   const download = async () => {
     const abort = lifetime.current;
     if (!abort || abort.signal.aborted || !canRead || downloading) return;
@@ -362,6 +402,9 @@ export function ManagedArtifactContent({
     }
   };
 
+  // 【補足】ページのバイト列をテキストに変換する（useMemo で page/offset が変わったときだけ再計算）。
+  // prefix を stream: true で先に流して捨て、本体をデコードする。最終ページ以外は stream: true にして、
+  // 末尾の不完全な文字を置換文字（U+FFFD）にせず保留させる（次ページの prefix で補われる）。
   const text = useMemo(() => {
     if (!page) return '';
     const decoder = new TextDecoder();
@@ -442,6 +485,9 @@ export function ManagedArtifactContent({
   );
 }
 
+// 【補足】エラー表示。HTTP ステータスに応じて翻訳済みメッセージに変換する
+// （410=期限切れ、412=内容が変更された、403=権限なし、それ以外は Error.message をそのまま）。
+// ネストした三項演算子は if-else if の連鎖と同じ意味。
 function ResultError({ error }: { error: unknown }) {
   const { t } = useI18n();
   const message =

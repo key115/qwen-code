@@ -30,7 +30,8 @@ import { computeManagedContextDigest } from './managed-workspace-binding.js';
 import type { ManagedToolExecutor } from './managed-runtime-tool-executor.js';
 
 // 【補足】以下の sha256 定数は、正規化されたケイパビリティ文字列などから計算された固定値。
-// 起動時に渡される boot.capabilityDigest と照合し、このワーカーがどの機能群で動くかを判別する。
+// *_CAPABILITY_DIGEST は起動時に渡される boot.capabilityDigest と照合し、このワーカーがどの機能群で動くかを判別する。
+// WORKSPACE_CONTEXT_CONFIG_REF はアクティベーション時にバインディングの contextConfigRef と照合される。
 export const WORKSPACE_EXECUTION_PROFILE = 'managed-workspace-execution/1';
 export const WORKSPACE_CONTEXT_CONFIG_REF =
   'sha256:5fa15183dcfe582ce54c28bf25aff62801d19038a9ec649e9bfc67b06f2a389f';
@@ -151,7 +152,7 @@ const KEYS = [
 ].join(',');
 
 // 【補足】セッションごとのアクティブ状態を保持し、activate/release 要求を処理する。
-// sessions の値: true=アクティブ、false=一度アクティブ化後に解放済み（再アクティブ化は拒否）、未登録=未使用。
+// sessions の値: true=アクティブ、false=release 済み（以後の activate は拒否）、未登録=未使用。
 // 生成元: managed-context-worker.ts（`new WorkspaceActivations()`）。isActive() は managed-context-worker.ts でツール実行・パブリッシャー登録などの可否判定に使われる。
 export class WorkspaceActivations {
   private readonly sessions = new Map<string, boolean>();

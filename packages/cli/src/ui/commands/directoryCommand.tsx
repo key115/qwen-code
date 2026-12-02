@@ -20,6 +20,18 @@ import {
 import { t } from '../../i18n/index.js';
 import { SettingScope } from '../../config/settings.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/directory`（別名 `/dir`）の定義。
+// ワークスペース（エージェントがファイルを読み書きできるディレクトリ群）を管理する。
+//   /directory add <path>[,<path>,...] : ディレクトリを追加し、ワークスペース設定に保存し、
+//                                        QWEN.md などのメモリーを再読み込みし、モデルにも通知する
+//   /directory show                    : 現在のワークスペースディレクトリを一覧表示
+// パス補完関数 getSingleDirPathCompletions() は packages/cli/src/ui/commands/cdCommand.ts からも使われる。
+// ワークスペースの実体は packages/core/src/utils/workspaceContext.ts の WorkspaceContext。
+// 拡張子が .tsx だが JSX は使っていない（【推測】歴史的経緯）。
+
+// 【補足】追加しようとしたディレクトリが既にワークスペースにあるかを調べ、あればその登録済みパスを返す。
+// WorkspaceContext は realpath（シンボリックリンク解決後の絶対パス）で登録するので、
+// 入力そのままで見つからなければ realpath に変換して再確認する。
 function findExistingWorkspaceDirectory(
   directory: string,
   existingDirectories: Set<string>,
@@ -39,6 +51,10 @@ function findExistingWorkspaceDirectory(
   } catch {
     // WorkspaceContext also skips unreadable paths; only report paths that
     // resolve to an existing workspace directory as already present.
+    //
+    // 日本語
+    // WorkspaceContext も読めないパスはスキップする。既存のワークスペースディレクトリに解決される
+    // パスだけを「すでに存在する」と報告する。
   }
 
   return undefined;
@@ -47,6 +63,11 @@ function findExistingWorkspaceDirectory(
 /**
  * Returns directory path completions for the given partial argument.
  * Supports comma-separated paths by completing only the last segment.
+ *
+ * 日本語
+ * 入力途中の引数に対するディレクトリパスの補完候補を返す。
+ * カンマ区切りの複数パスにも対応し、最後の要素だけを補完する。
+ * 【補足】例: "a/,src/co" → prefix="a/,"、補完対象 "src/co" → 候補 "a/,src/commands/" など。
  */
 export function getDirPathCompletions(
   partialArg: string,
@@ -61,12 +82,20 @@ export function getDirPathCompletions(
   return getPathCompletions(prefix, partial);
 }
 
+// 【補足】カンマ区切りを考慮しない 1 パス用の補完（`/cd` コマンド用）。
 export function getSingleDirPathCompletions(
   partialArg: string,
 ): CommandCompletionItem[] {
   return getPathCompletions('', partialArg);
 }
 
+// 【補足】補完の本体。
+// 1. `~` をホームディレクトリに展開（expandHomeDir）。
+// 2. 入力が区切り文字で終わっていればそのディレクトリ内を、そうでなければ親ディレクトリ内を、
+//    basename を接頭辞として検索する（例: "src/co" → src/ 内の "co" で始まるもの）。
+// 3. ディレクトリのみ、隠しディレクトリ（`.` 始まり）は除外し、最大 8 件まで返す。
+// readdirSync が失敗（存在しないパスなど）したら空配列を返す。
+// 補完はキー入力のたびに呼ばれ得るが、同期 I/O（readdirSync）で単純さを優先している。
 function getPathCompletions(
   prefix: string,
   partial: string,
@@ -98,6 +127,10 @@ function getPathCompletions(
     // When the input ends with a separator (e.g. "learn/"), also include
     // the typed directory itself so the user can select it to cd into it
     // rather than being forced to pick a child (#7318).
+    //
+    // 日本語
+    // 入力が区切り文字で終わる場合（例: "learn/"）、入力したディレクトリ自身も候補に含める。
+    // 子ディレクトリを選ばされるのではなく、そのディレクトリ自体を選んで cd できるようにするため（#7318）。
     if (endsWithSep) {
       const selfPath = prefix + searchDir;
       const normalizedSelf = selfPath.endsWith(path.sep)
@@ -114,6 +147,8 @@ function getPathCompletions(
   }
 }
 
+// 【補足】親コマンド。サブコマンド無しの場合は使い方を表示するだけ。
+// 対話 UI と ACP で使える（非対話モードは対象外）。
 export const directoryCommand: SlashCommand = {
   name: 'directory',
   altNames: ['dir'],
@@ -153,6 +188,16 @@ export const directoryCommand: SlashCommand = {
 
         const workspaceContext = config.getWorkspaceContext();
 
+        // 【補足】`/directory add` の処理の流れ:
+        // 1. 引数をカンマで分割し、空要素を除く。
+        // 2. 制限付きサンドボックスではワークスペースを後から広げられないので拒否する
+        //    （起動時の --include-directories で指定してもらう）。
+        // 3. 各パスを WorkspaceContext.addDirectory() で追加し、added / alreadyAdded / errors に振り分ける。
+        // 4. 追加できたものをワークスペース設定 context.includeDirectories に保存（次回起動時も有効にする）。
+        // 5. 設定で有効なら、追加ディレクトリの QWEN.md 等を含めて階層メモリーを再読み込みする。
+        // 6. LLM クライアントにディレクトリ構成の文脈を追加で送る（addDirectoryContext）。
+        // 7. 部分的な失敗があれば warning、全滅なら error として、メッセージとエラーをまとめて返す。
+
         const pathsToAdd = args.split(',').filter((p) => p.trim());
         if (pathsToAdd.length === 0) {
           return {
@@ -180,6 +225,10 @@ export const directoryCommand: SlashCommand = {
 
           for (const pathToAdd of pathsToAdd) {
             const directory = expandHomeDir(pathToAdd.trim());
+            // 【補足】addDirectory() は検証に失敗しても例外を投げず警告ログを出すだけ
+            // （packages/core/src/utils/workspaceContext.ts）。そのため追加の前後でディレクトリ一覧を比較し、
+            // 実際に増えたものを「追加成功」と判定する。増えなかった場合は既存かどうかを調べる。
+            // 存在しないパスなどはどちらにも入らず、結果として黙って無視される点に注意。
             const directoriesBeforeAdd = new Set(
               workspaceContext.getDirectories(),
             );
@@ -211,6 +260,8 @@ export const directoryCommand: SlashCommand = {
           }
 
           if (added.length > 0) {
+            // 【補足】既存の設定値（originalSettings = ファイルに書かれた生の値）と結合し、
+            // Set で重複を除いてからワークスペーススコープ（.qwen/settings.json）に保存する。
             try {
               const existingIncludeDirectories =
                 settings.workspace.originalSettings.context
@@ -234,6 +285,11 @@ export const directoryCommand: SlashCommand = {
 
           if (added.length > 0) {
             try {
+              // 【補足】安全モードでは、追加ディレクトリ内のメモリーファイル（QWEN.md 等）を読み込まない
+              // （信頼していない内容をプロンプトに注入しないため）。それ以外で設定
+              // （shouldLoadMemoryFromIncludeDirectories）が有効なら、全ワークスペースディレクトリを対象に
+              // 階層メモリーを読み直し、Config と UI（メモリーファイル数の表示）を更新する。
+              // 条件付きルール（conditionalRules: 特定のパスに対してだけ適用されるルール）のレジストリも作り直す。
               if (config.isSafeMode()) {
                 messages.push(
                   t(
@@ -282,6 +338,9 @@ export const directoryCommand: SlashCommand = {
           }
 
           if (added.length > 0) {
+            // 【補足】変数名 gemini は上流（Gemini CLI）からの名残で、実体は LLM クライアント
+            // （packages/core/src/core/client.ts）。addDirectoryContext() は現在のディレクトリ構成を
+            // 説明するテキストを会話履歴に user メッセージとして追加し、モデルが新しいディレクトリを認識できるようにする。
             const gemini = config.getLlmClient();
             if (gemini) {
               try {

@@ -11,7 +11,7 @@
 // - policy.ts: サイズ上限、バイナリ判定、無視リスト、信頼判定などのポリシー
 // - audit.ts: 監査イベント（fs.access / fs.denied）の発行
 // - workspace-file-system.ts: 上記を組み合わせた読み書き本体（オーケストレーター）とファクトリー
-// - text-cursor.ts: テキストカーソル（位置指定読み取り）の上限値
+// - text-cursor.ts: readText のページング用カーソル文字列の長さ上限（MAX_TEXT_CURSOR_CHARS）
 // 主な利用元: serve/server/fs-factory.ts、serve/server.ts、serve/acp-http/dispatch.ts、
 // serve/routes/workspace-file-read.ts・workspace-file-write.ts など。
 // `type X` 付きの再エクスポートは型のみ（実行時には消える）で、Java の import と違い ESM では

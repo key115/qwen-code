@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: refusal.ts（autofix-pr ヘルパー共通の「拒否」の仕組み）のテスト。
+// ヘルパーは続行できないとき、標準エラーの最終行に {"refused":コード,"next":次の手順,"message":…} の JSON 1 行を出し、
+// 終了コード 1 で終わる。/autofix-pr スキル（LLM）は文面ではなく next を見て動くため、その対応表の正しさが重要。
+// - nextStep: (ヘルパー名, コード) → スキルが取る次の手順 の全組み合わせ
+// - refusalOf: 例外 → 拒否 JSON への変換（長さ制限、制御文字・双方向制御文字の除去）
+// - withRefusals: yargs コマンドの handler を包み、例外を JSON 行 + exitCode 1 に変える
+// - state.ts の監視チェック（requireState / assertWatching / assertOwnedBySession / withWatchLock）が返すコード
+// - 実際の `autofix-pr` コマンド経由で、監視のないクローンでは各ヘルパーが gh を呼ぶ前に拒否すること
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   chmodSync,
@@ -19,6 +27,8 @@ import { execFileSync } from 'node:child_process';
 import yargs, { type CommandModule } from 'yargs';
 import { autofixPrCommand } from '../autofix-pr.js';
 
+// 【補足】標準出力／標準エラーへの 1 行書き込み関数をモックし、出力された拒否 JSON を mock.calls から検査する。
+// vi.hoisted() により vi.mock() のファクトリから参照できるよう先に生成している。
 const mocks = vi.hoisted(() => ({
   stderr: vi.fn((_line: string) => {}),
   stdout: vi.fn((_line: string) => {}),
@@ -48,6 +58,7 @@ import {
   type AutofixPrState,
 } from './state.js';
 
+// 【補足】autofix-pr のサブコマンド（ヘルパー）全一覧。nextStep の全組み合わせ検査に使う。
 const COMMANDS = [
   'prepare',
   'snapshot',
@@ -66,6 +77,9 @@ const COMMANDS = [
 describe('nextStep', () => {
   // Every code of every helper: its step, then the helpers that differ.
   // すべてのヘルパーの全コードについて、まず共通の次の手順を確認し、その後に異なるヘルパーを調べる。
+  // 【補足】ROUND: 定期タスクの 1 周期（ラウンド）の中で呼ばれるヘルパー。
+  // SPEC: コードごとに [既定の次の手順, [[例外となるヘルパー群, その手順], ...]] を持つ仕様表。
+  // Record<RefusalCode, …> 型なので、REFUSAL_CODES に新しいコードを足すと仕様表の書き漏れが型エラーになる。
   const ROUND = ['snapshot', 'ci-log', 'push', 'sync', 'reply', 'rerun'];
   const SPEC: Record<
     RefusalCode,
@@ -106,6 +120,9 @@ describe('nextStep', () => {
     ],
   };
 
+  // 【補足】SPEC のコード集合が REFUSAL_CODES と一致することを確かめた上で、全ヘルパー × 全コードについて
+  // nextStep の結果が仕様表どおりかを網羅的に検査する。期待値を「コマンド コード → 手順」の文字列で比べるのは、
+  // 失敗時にどの組み合わせが違うかをメッセージで分かりやすくするため。
   it('gives every code of every helper the step the skill takes', () => {
     expect(Object.keys(SPEC).sort()).toEqual([...REFUSAL_CODES].sort());
     for (const code of REFUSAL_CODES) {
@@ -120,6 +137,9 @@ describe('nextStep', () => {
     }
   });
 
+  // 【補足】it.each は表の各行ごとに同じテストを実行する（JUnit の @ParameterizedTest に相当）。
+  // 上の網羅テストとは別に、代表的な組み合わせを理由付きで個別に固定し、仕様の意図を読み取れるようにしている。
+  // テスト名の %s には各行の値が順に入る。
   it.each<[string, RefusalCode, RefusalNext]>([
     // Another helper holds the lock: it did nothing, so the call is run again.
     // 他のヘルパーがロックを持つ場合、こちらは何もしていないため同じ呼び出しをやり直す。
@@ -178,6 +198,9 @@ describe('nextStep', () => {
 });
 
 describe('refusalOf', () => {
+  // 【補足】どんな文字（JSON でエスケープが必要な `"` `\`、改行、多バイト文字）を 10 万個並べても、
+  // 拒否 JSON 行が MAX_REFUSAL_MESSAGE + 100 文字以内に収まり、さらにツールが保持する標準エラー 16 KiB の
+  // 半分未満であることを確認する。超えるとツール側がコード付きの行を読み取れなくなる。
   it('keeps the longest line well inside the 16 KiB of stderr the tool keeps', () => {
     // packages/core/src/tools/autofix-pr.ts: STDERR_CAP_CHARS = 16 * 1024,
     // the tail of a helper's stderr the tool reads the coded line from.
@@ -193,6 +216,7 @@ describe('refusalOf', () => {
     expect(MAX_REFUSAL_MESSAGE + 100).toBeLessThan(STDERR_CAP_CHARS / 2);
   });
 
+  // 【補足】長すぎるメッセージは中央を省き、先頭（何が失敗したか）と末尾（git の最終エラーなど）を残すことを確認する。
   it('keeps the head and the tail of a message too long for one line', () => {
     const long = `push failed:${'x'.repeat(20_000)}remote: denied`;
     const { message } = refusalOf('push', new Error(long));
@@ -201,6 +225,9 @@ describe('refusalOf', () => {
     expect(message.endsWith('remote: denied')).toBe(true);
   });
 
+  // 【補足】セキュリティ: ANSI エスケープシーケンス（色指定）は丸ごと、C1 制御文字（\u009b, \u0085）、
+  // 双方向上書き（U+202E 等）、幅ゼロ文字、\r を取り除き、タブと改行だけは残すことを確認する。
+  // これらが残ると、LLM やユーザーが見る文面と実際の内容が食い違うおそれがある。
   it('drops escape sequences whole, C1 controls and bidi overrides, and keeps tabs and newlines', () => {
     const { message } = refusalOf(
       'push',
@@ -211,6 +238,8 @@ describe('refusalOf', () => {
     expect(message).toBe('hook:\n\tfatal red evil zero\n');
   });
 
+  // 【補足】長さ制限は「元の文字列の長さ」ではなく「JSON 化した後の長さ」で判定することを確認する。
+  // 制御文字が除かれていること、先頭と末尾が残っていることもあわせて見る。
   it('drops terminal controls, and fits the message as JSON, not as text', () => {
     // A pre-push hook's output: colours and `\r` progress, six characters
     // each in JSON, and quotes, two.
@@ -236,12 +265,15 @@ describe('refusalOf', () => {
     );
   });
 
+  // 【補足】AutofixPrRefusal ならそのコードを使い、next はヘルパー名とコードから決まる（sync + worktree_dirty → discard）。
   it('reads the code of a refusal', () => {
     expect(
       refusalOf('sync', new AutofixPrRefusal('worktree_dirty', 'dirty')),
     ).toEqual({ refused: 'worktree_dirty', next: 'discard', message: 'dirty' });
   });
 
+  // 【補足】通常の Error や Error 以外の値（文字列）が投げられた場合はコード failed として扱い、
+  // next はヘルパーごとの既定（push なら needs_human、status なら report）になることを確認する。
   it('takes any other error for a failure', () => {
     expect(refusalOf('push', new Error('git push to feat failed'))).toEqual({
       refused: 'failed',
@@ -262,6 +294,8 @@ describe('withRefusals', () => {
     mocks.stderr.mockClear();
   });
 
+  // 【補足】command(): 任意の handler を持つ最小の yargs コマンド定義（ヘルパー名は rerun）。
+  // run(): withRefusals で包んだ handler を直接呼ぶ。process.exitCode は afterEach で戻す。
   const command = (handler: () => unknown): CommandModule => ({
     command: 'rerun <pr> <run-id>',
     describe: 'x',
@@ -270,6 +304,7 @@ describe('withRefusals', () => {
   const run = (module: CommandModule) =>
     withRefusals(module).handler({ _: [], $0: 'qwen' });
 
+  // 【補足】拒否は標準エラーに JSON 1 行だけ（スタックトレースなし）を出し、process.exitCode を 1 にする。
   it('prints a refusal as one JSON line, without a stack, and exits 1', async () => {
     await run(
       command(() => {
@@ -288,6 +323,8 @@ describe('withRefusals', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  // 【補足】TypeError のような想定外の不具合（defect）は調査できるよう、JSON 行の前にスタックフレームを出す。
+  // JSON 行は必ず最終行にする（ツールは最終行を読む）。意図した拒否ではスタックを出さず 1 行だけ。
   it('prints the frames of a defect before its line, and none for a refusal', async () => {
     await run(
       command(() => {
@@ -309,6 +346,7 @@ describe('withRefusals', () => {
     expect(mocks.stderr).toHaveBeenCalledOnce();
   });
 
+  // 【補足】async な handler が reject した Promise も、同期 throw と同じく JSON 行 + exitCode 1 に変換される。
   it('answers a rejected promise the same way', async () => {
     await run(command(() => Promise.reject(new Error('gh: HTTP 502'))));
     expect(JSON.parse(String(mocks.stderr.mock.calls.at(-1)?.[0]))).toEqual({
@@ -319,6 +357,7 @@ describe('withRefusals', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  // 【補足】正常終了した handler には何も足さない（標準エラー出力なし、exitCode 未設定）。
   it('leaves a helper that answered alone', async () => {
     const handler = vi.fn();
     await run(command(handler));
@@ -329,6 +368,7 @@ describe('withRefusals', () => {
 });
 
 describe('the refusals of the watch checks', () => {
+  // 【補足】監視チェックに必要な最小限の状態だけを作り、`as AutofixPrState` で型を合わせる（他の必須項目は省略）。
   const state = (patch: Partial<AutofixPrState> = {}) =>
     ({
       prNumber: 7,
@@ -354,6 +394,9 @@ describe('the refusals of the watch checks', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】各チェックが正しいコードで拒否することを確認する: 状態ファイルなし → not_prepared、
+  // 終了済み → watch_stopped、別タスク ID → task_replaced、別セッション → watched_elsewhere。
+  // 正しいタスク ID なら例外を投げない。vi.stubEnv は環境変数を一時的に差し替え、afterEach で戻す。
   it('names each', () => {
     vi.stubEnv('QWEN_CODE_SESSION_ID', 'session-a');
     const dir = mkdtempSync(join(tmpdir(), 'autofix-refusal-'));
@@ -378,6 +421,8 @@ describe('the refusals of the watch checks', () => {
     expect(() => assertWatching(state(), 'aaaaaaaaaaaa')).not.toThrow();
   });
 
+  // 【補足】複数の条件に当てはまるときの優先順位（停止 → セッション → タスク）を確認する。
+  // 順番を誤ると、停止済みの監視を「引き継げる」と案内するなど、スキルが誤った次の手順を取ってしまう。
   it('checks a stopped watch first, then its session, then the task', () => {
     vi.stubEnv('QWEN_CODE_SESSION_ID', 'session-b');
     // Stopped by session A, asked about by B: stopped, not someone else's
@@ -402,6 +447,8 @@ describe('the refusals of the watch checks', () => {
     );
   });
 
+  // 【補足】ロックファイルを置くディレクトリ自体がないクローンでは、withWatchLock が汎用エラーではなく
+  // not_prepared（この PR はここで準備されていない）として拒否することを確認する。
   it('takes a clone with no directory for the lock for one with no watch', () => {
     const dir = mkdtempSync(join(tmpdir(), 'autofix-refusal-'));
     try {
@@ -423,6 +470,8 @@ describe('the autofix-pr command', () => {
   let dir: string;
   let cwd: string;
 
+  // 【補足】一時ディレクトリの bin/ に偽の gh シェルスクリプト（引数を gh.calls に追記して失敗する）を置き、
+  // PATH の先頭に入れる。テスト後に gh.calls が存在しなければ、どのヘルパーも gh を呼ばなかったと分かる。
   beforeEach(() => {
     cwd = process.cwd();
     dir = mkdtempSync(join(tmpdir(), 'autofix-refusal-cli-'));
@@ -476,6 +525,10 @@ describe('the autofix-pr command', () => {
     writeFileSync(join(root, '.qwen', 'tmp'), '');
   };
 
+  // 【補足】各行は [コマンド引数, 期待コード, 期待する次の手順, 任意の前準備関数]。
+  // yargs に本物の autofixPrCommand を登録して `autofix-pr <サブコマンド> …` を解析・実行し、
+  // exitCode 1、標準エラー最終行の拒否 JSON、gh 未呼び出しの 3 点を確認する（withRefusals の包み忘れも検出できる）。
+  // prepare は `--repo o`（owner/repo 形式でない）で入力エラー failed になる。
   it.each<[string[], RefusalCode, RefusalNext, ((root: string) => void)?]>([
     [['prepare', '7', '--repo', 'o'], 'failed', 'report'],
     [['cleanup', '7'], 'fix_in_flight', 'report', fixInFlight],

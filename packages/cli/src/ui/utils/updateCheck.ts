@@ -18,12 +18,23 @@ import { t } from '../../i18n/index.js';
 import { getGlobalNpmRegistryConfig } from '../../utils/npm-registry-config.js';
 import { getNpmNodePath } from '../../utils/npm-runtime.js';
 
+// 【補足】このファイルの役割: npm レジストリに問い合わせて Qwen Code の新しいバージョンがあるかを確認する。
+// 呼び出し元: startup/startup-prefetch.ts（起動時の先読み）、ui/commands/update-command.ts（/update コマンド）、
+// ui/update-relaunch.ts（更新後の再起動）。いずれも checkForUpdatesDetailed() を使い、失敗時は
+// describeUpdateCheckFailure() で理由をユーザー向けの短い文に変える。
+// 問い合わせ方法は 2 通り: 通常は `npm view <pkg> dist-tags.<tag>` を子プロセスで実行し、
+// Bun 製スタンドアロン版（npm が無い）ではレジストリの dist-tags API を fetch で直接呼ぶ。
 const debugLogger = createDebugLogger('UPDATE_CHECK');
 
 /**
  * Result of an update lookup. Mirrors the subset of update-notifier's
  * UpdateInfo that the CLI consumes — kept local so version checking no longer
  * depends on update-notifier at all (#7515).
+ *
+ * 日本語
+ * 更新確認の結果。update-notifier の UpdateInfo のうち CLI が使う部分だけを写したもの —
+ * バージョン確認が update-notifier に一切依存しないよう、ここで独自に定義している（#7515）。
+ * 【補足】latest = レジストリ上の最新版、current = 現在のバージョン、type = 種別（常に 'latest'）、name = パッケージ名。
  */
 export interface UpdateInfo {
   latest: string;
@@ -35,6 +46,10 @@ export interface UpdateInfo {
 // 5s matches comparable CLIs (e.g. Claude Code's autoUpdater uses
 // AbortSignal.timeout(5000)) and gives slow mirrors and corporate proxies a
 // realistic budget. Related: #7049.
+//
+// 日本語
+// 5 秒は同種の CLI に合わせた値（例: Claude Code の autoUpdater は AbortSignal.timeout(5000) を使う）で、
+// 遅いミラーや企業プロキシにも現実的な猶予を与える。関連: #7049。
 export const FETCH_TIMEOUT_MS = 5000;
 
 /**
@@ -49,6 +64,16 @@ export const FETCH_TIMEOUT_MS = 5000;
  * which registry endpoint stalled — the nightly path fires two concurrent
  * fetches, and only one of them may be blocked (e.g. a corporate proxy that
  * lets `nightly` through but not `latest`). Related: #6857.
+ *
+ * 日本語
+ * `fetchInfo()` が `FETCH_TIMEOUT_MS` 以内に解決しなかったときに投げる目印（sentinel）のエラー。
+ * `npm view` は `execFile` に渡す `timeout` オプション（`runGlobalNpm` を参照）で既に制限されているが、
+ * 遅い/到達できないレジストリ（企業プロキシ、オフライン、DNS 障害）で確認が無期限に止まることが決して無いよう、
+ * ここでも独立した 2 つ目の上限として競争（race）させる。呼び出しを上限付きタイマーと競争させて本物のエラーを
+ * 出すことで、`/update` が黙って「最新です」と返すのではなく「確認に失敗した」と報告できる。
+ * ログを読む当番（oncall）がどのレジストリエンドポイントで止まったか分かるよう、`distTag` をメッセージに含める —
+ * nightly 経路では 2 つの取得を同時に行い、片方だけが止められていることがある（例: `nightly` は通すが `latest` は通さない企業プロキシ）。
+ * 関連: #6857。
  */
 export class UpdateCheckTimeoutError extends Error {
   readonly distTag?: string;
@@ -60,6 +85,7 @@ export class UpdateCheckTimeoutError extends Error {
   }
 }
 
+// 【補足】失敗理由の分類: timeout = 時間切れ、offline = ネットワーク不通、registry = それ以外（レジストリ側のエラーなど）。
 export type UpdateCheckFailureReason = 'timeout' | 'offline' | 'registry';
 
 const NETWORK_ERROR_CODES = [
@@ -76,6 +102,16 @@ const NETWORK_ERROR_CODES = [
  * codes both on the `code` property and inside the message text, because the
  * global-npm path surfaces network failures only through `npm` child-process
  * stderr embedded in the error message. Related: #7049.
+ *
+ * 日本語
+ * 更新確認の失敗を分類し、呼び出し側が一般的な「ネットワークを確認してください」ではなく、実際に何が起きたかを
+ * ユーザーに伝えられるようにする。エラーコードは `code` プロパティとメッセージ本文の両方で照合する。
+ * グローバル npm 経路では、ネットワーク障害が `npm` 子プロセスの stderr としてエラーメッセージに埋め込まれる形でしか現れないため。
+ * 関連: #7049。
+ *
+ * 【補足】timeout と判定する条件: 独自の UpdateCheckTimeoutError、AbortSignal.timeout() による TimeoutError、
+ * execFile の timeout で子プロセスが SIGTERM で kill された場合。`'killed' in error` は in 演算子による型の絞り込み。
+ * error.cause（原因として包まれたエラー）も 1 段だけ調べる。
  */
 export function classifyUpdateCheckError(
   error: unknown,
@@ -108,6 +144,10 @@ export function classifyUpdateCheckError(
 /**
  * Short human-readable reason for an update-check failure, for embedding in
  * status messages, e.g. "registry did not respond within 5s".
+ *
+ * 日本語
+ * 更新確認が失敗した理由の、人が読める短い説明。状態メッセージに埋め込む用途（例: "registry did not respond within 5s"）。
+ * 文言は t() で翻訳される。
  */
 export function describeUpdateCheckFailure(
   error: unknown,
@@ -125,6 +165,8 @@ export function describeUpdateCheckFailure(
   }
 }
 
+// 【補足】fetchInfo() とタイマーを Promise.race で競争させ、先に終わった方の結果を採用する。
+// `Promise.resolve(...)` で同期の戻り値も Promise に揃える。finally でタイマーを必ず解除する（プロセス終了を妨げないため）。
 async function fetchInfoWithTimeout(
   notifier: { fetchInfo(): UpdateInfo | Promise<UpdateInfo> },
   timeoutMs: number,
@@ -146,8 +188,11 @@ async function fetchInfoWithTimeout(
   }
 }
 
+// 【補足】promisify はコールバック形式の execFile を Promise を返す関数に変換する（async/await で使えるようにする）。
 const execFileAsync = promisify(execFile);
 
+// 【補足】グローバル npm を「node <npm-cli.js> <args>」の形で直接実行し、標準出力を返す。シェルを経由しない
+// execFile なので引数がシェル解釈されない。run / platform / nodePath / resolveNpmCliPath はテストで差し替えるための既定値付き引数。
 export async function runGlobalNpm(
   args: string[],
   run: typeof execFileAsync = execFileAsync,
@@ -166,6 +211,13 @@ export async function runGlobalNpm(
   return String(stdout).trim();
 }
 
+// 【補足】指定 dist-tag（'latest' = 安定版 / 'nightly' = 毎晩ビルド）の最新バージョンを取得する。
+// Bun スタンドアロン版の場合の手順:
+//   1. npm 設定からレジストリ URL と認証ヘッダーを得て `-/package/<pkg>/dist-tags` を fetch（5 秒で AbortSignal.timeout）
+//   2. リダイレクトは手動（redirect: 'manual'）で最大 5 回まで追う。http/https 以外や URL 内の認証情報を含む行き先は拒否し、
+//      別オリジンへ移るときは Authorization ヘッダーを外す（認証情報を第三者に送らないためのセキュリティ対策）
+//   3. 応答 JSON から該当タグのバージョンを取り出す（無ければ現在のバージョン＝更新なし扱い）
+// それ以外は `npm view` の出力を解析する。
 export async function fetchGlobalNpmUpdateInfo(
   packageName: string,
   currentVersion: string,
@@ -237,6 +289,12 @@ export async function fetchGlobalNpmUpdateInfo(
     // version for this tag" instead of throwing — otherwise the empty result
     // reaches JSON.parse and, via the Promise.all in checkForUpdatesDetailed,
     // fails the whole check and discards the other tag's result.
+    //
+    // 日本語
+    // 設定されたレジストリ/ミラーがこの dist-tag のバージョンを公開していない場合（例: `nightly` を持たない
+    // プライベートミラー）、`npm view <pkg> dist-tags.<tag> --json` は終了コード 0 で空の標準出力を返す。
+    // これを例外にせず「このタグに新しいバージョンは無い」として扱う — そうしないと空の結果が JSON.parse に渡って失敗し、
+    // checkForUpdatesDetailed の Promise.all 経由で確認全体が失敗して、もう一方のタグの結果まで捨てられてしまう。
     return {
       latest: currentVersion,
       current: currentVersion,
@@ -246,6 +304,10 @@ export async function fetchGlobalNpmUpdateInfo(
   }
   // npm ≤11 prints the field as a bare JSON string ("0.20.1"); npm 12+ wraps
   // single `view` field results in an array (["0.20.1"]). Accept both.
+  //
+  // 日本語
+  // npm 11 以下はフィールドを裸の JSON 文字列（"0.20.1"）で出力し、npm 12 以降は `view` の単一フィールドの結果を
+  // 配列（["0.20.1"]）で包む。両方を受け付ける。
   const parsed: unknown = JSON.parse(output);
   const latest =
     typeof parsed === 'string'
@@ -271,6 +333,9 @@ export interface UpdateObject {
   update: UpdateInfo;
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。status の値で他のプロパティの有無が決まり、
+// `if (result.status === 'update')` と書くとその分岐内で result.info が使えるよう型が絞り込まれる
+// （Java の sealed interface + パターンマッチに近い）。
 export type UpdateCheckResult =
   | { status: 'update'; info: UpdateObject }
   | { status: 'up-to-date'; currentVersion: string }
@@ -280,6 +345,12 @@ export type UpdateCheckResult =
 /**
  * From a nightly and stable update, determines which is the "best" one to offer.
  * The rule is to always prefer nightly if the base versions are the same.
+ *
+ * 日本語
+ * nightly と安定版の更新情報から、提示すべき「最良」の方を決める。
+ * 規則: 基本バージョンが同じなら常に nightly を優先する。
+ * 【補足】semver.coerce() は "0.20.1-nightly.xxx" のような文字列から "0.20.1" 部分を取り出す。
+ * 基本バージョンが異なれば、semver で大きい方を選ぶ。
  */
 function getBestAvailableUpdate(
   nightly?: UpdateInfo,
@@ -300,12 +371,18 @@ function getBestAvailableUpdate(
   return semver.gt(stableVer, nightlyVer) ? stable : nightly;
 }
 
+// 【補足】更新確認の本体。結果は UpdateCheckResult で返し、例外は投げない（失敗も status: 'error' として返す）。
+// 1. 開発モード（DEV=true）やパッケージ情報が読めない場合は 'skipped'
+// 2. 現在が nightly 版なら nightly と latest を並行取得（Promise.all）して良い方を選び、安定版なら latest だけを取得
+// 3. 取得したバージョンが現在より新しければ 'update'（表示用メッセージ付き）、そうでなければ 'up-to-date'
+// fetchGlobalNpm はテストで差し替えるための引数。
 export async function checkForUpdatesDetailed(
   fetchGlobalNpm = fetchGlobalNpmUpdateInfo,
 ): Promise<UpdateCheckResult> {
   let currentVersion: string | undefined;
   try {
     // Skip update check when running from source (development mode)
+    // ソースから実行している場合（開発モード）は更新確認をしない
     if (process.env['DEV'] === 'true') {
       return { status: 'skipped', reason: 'development mode' };
     }
@@ -319,6 +396,10 @@ export async function checkForUpdatesDetailed(
     const isNightly = version.includes('nightly');
     // npm view and Bun standalone's dist-tags endpoint avoid the abbreviated
     // metadata Accept header that caused update-notifier's HTTP 406 (#7515).
+    //
+    // 日本語
+    // npm view と Bun スタンドアロン版の dist-tags エンドポイントは、update-notifier で HTTP 406 の原因となった
+    // 簡略メタデータ用の Accept ヘッダーを使わない（#7515）。
     const createNotifier = (distTag: 'latest' | 'nightly') => ({
       fetchInfo: () => fetchGlobalNpm(name, version, distTag),
     });
@@ -391,6 +472,7 @@ export async function checkForUpdatesDetailed(
   }
 }
 
+// 【補足】簡易版: 更新があるときだけ UpdateObject を返し、それ以外（最新・スキップ・エラー）は null。
 export async function checkForUpdates(
   fetchGlobalNpm = fetchGlobalNpmUpdateInfo,
 ): Promise<UpdateObject | null> {

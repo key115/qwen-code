@@ -9,9 +9,10 @@
 // - 端末の実体（PTY プロセスとスクロールバック）は packages/core/src/services/web-terminal-registry.ts の
 //   WebTerminalRegistry が terminalId ごとに保持し、WebSocket が切れても端末は生き続ける
 //   （再接続時はスナップショットで画面を復元＝replay）。
-// - 通信プロトコル: 通常のフレームは端末への入力／端末からの出力（バイナリ）。先頭が NUL 文字（\x00）の
-//   テキストフレームは JSON の制御メッセージ（resize / release / snapshot / exit / error）。
-// - WebSocket のクローズコード: 4000=端末終了、4001=端末利用不可/失敗、4002=ワークスペース/セッション利用不可、
+// - 通信プロトコル: 端末からの出力はバイナリフレーム、端末への入力はテキストまたはバイナリフレーム。先頭が
+//   NUL 文字（\x00）のテキストフレームは JSON の制御メッセージ（resize / release / snapshot / exit / error）。
+// - WebSocket のクローズコード: 4000=端末終了、4001=端末利用不可/失敗、
+//   4002=ワークスペース/セッション利用不可・ワークスペース不一致・プロトコル不一致、
 //   4004=解放済み、1013=一時的に処理不可（背圧・入力過大・作成中。再試行可能）。
 // 利用元: packages/cli/src/serve/server.ts（デーモンの WebSocket 追加ルート）と
 // packages/cli/src/serve/managed-runtime-terminal.ts。
@@ -22,7 +23,7 @@ import type { WebSocket } from 'ws';
 import type { ExtraWsRoute } from '../acp-http/index.js';
 
 // 【補足】定数の意味:
-// - CONTROL_FRAME_PREFIX: 制御メッセージを示す先頭文字（NUL）。端末入力に NUL が単独で来ることはまず無いため区別に使える。
+// - CONTROL_FRAME_PREFIX: 制御メッセージを示す先頭文字（NUL）。通常のテキスト入力の先頭に NUL が来ることは稀なため区別に使える【推測】。
 // - MAX_PENDING_INPUT_BYTES: 端末の準備完了前に受け取って溜めておける入力の上限（64 KiB）。
 // - MAX_TERMINAL_DIMENSION: resize で受け付ける行数・列数の上限。
 // - MAX_SOCKET_BUFFERED_BYTES: WebSocket の未送信バッファがこれを超えたら出力の背圧とみなす（8 MiB）。

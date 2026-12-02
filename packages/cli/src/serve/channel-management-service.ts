@@ -866,7 +866,8 @@ export function createChannelManagementService(
   };
   // 【補足】QR ログインのレジストリ。renderQrCode は qrcode パッケージを動的 import（必要時だけ読み込む）して
   // data URL 画像を生成する。persist はスキャン成功時にアダプターが渡した値を設定に書き込む。
-  // 【推測】レジストリの dispose() はこのサービスからは呼ばれていない（スイーパーのタイマーは unref 済み）。
+  // 【補足】レジストリの dispose() は（テスト以外の）どこからも呼ばれていない。サービスは WorkspaceRuntime を
+  // キーとする WeakMap でキャッシュされるだけで明示的な破棄処理は無く、スイーパーのタイマーは unref 済み。
   const qrLogins = new ChannelQrLoginRegistry({
     renderQrCode: async (url) => {
       const { default: QRCode } = await import('qrcode');

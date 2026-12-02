@@ -58,7 +58,7 @@ export function parseMcpAppCsp(value: unknown): McpAppResourceCsp | undefined {
   }
 }
 
-// 【補足】App 用の CSP ヘッダー値を組み立てる。既定は自オリジン + インラインのみで、
+// 【補足】App 用の CSP ヘッダー値を組み立てる。既定は自オリジン + インライン（script は eval・blob:・data: も可）で、
 // App が宣言したドメインだけを各ディレクティブに追加する。frame-src は data モードなら data: を許可、
 // それ以外は宣言が無ければ 'none'。form 送信・object・base-uri は原則禁止。
 export function buildMcpAppCsp(

@@ -22,7 +22,7 @@ import { t } from '../../i18n/index.js';
 // 過去セッションの集計データ（StatsData: packages/cli/src/ui/utils/statsDataService.ts で生成）から、
 // 1. KPI 行（セッション数・総時間・総トークン数と前期間比の増減 %）
 // 2. 日別アクティビティのヒートマップ（StatsHeatmapView.tsx）と連続利用日数（streak）
-// 3. 日別トークン数の折れ線グラフ（点字 Braille 文字で描く ASCII チャート）
+// 3. 日別トークン数の折れ線グラフ（点字 Braille 文字で描くテキストチャート。buildBrailleLineChart）
 // 4. トークン上位プロジェクトの表（最大 5 件）
 // を縦に並べて描画する。表示状態（月オフセットや期間）は親の StatsDialog が保持して props で渡す。
 
@@ -94,9 +94,13 @@ export const ActivityTab: React.FC<{
 
   const lineChart = buildBrailleLineChart(lineData, bodyWidth - 8, 8);
 
+  // 【補足】JSX 内の英語コメントの訳:
+  // KPI Row = KPI 行（セッション数・時間・トークン数）、Heatmap with streak = ヒートマップと
+  // 連続利用日数、Token Trend Chart = トークン推移グラフ、Project Ranking = プロジェクト別
+  // ランキング（上位 5 件）
   return (
     <Box flexDirection="column">
-      {/* KPI Row （KPI 行: セッション数・時間・トークン数） */}
+      {/* KPI Row */}
       <Box flexDirection="row" marginBottom={1}>
         <Box width={col1Width}>
           <Text color={theme.text.secondary}>{t('Sessions')} </Text>
@@ -157,7 +161,7 @@ export const ActivityTab: React.FC<{
         </Box>
       </Box>
 
-      {/* Heatmap with streak （ヒートマップと連続利用日数） */}
+      {/* Heatmap with streak */}
       <Box flexDirection="row">
         <Box flexDirection="column" flexGrow={1}>
           <HeatmapView
@@ -184,7 +188,7 @@ export const ActivityTab: React.FC<{
         </Box>
       </Box>
 
-      {/* Token Trend Chart （トークン推移グラフ） */}
+      {/* Token Trend Chart */}
       <Box flexDirection="column" marginTop={1}>
         <Box>
           <Text bold color={theme.text.primary}>
@@ -239,7 +243,7 @@ export const ActivityTab: React.FC<{
         )}
       </Box>
 
-      {/* Project Ranking （プロジェクト別ランキング: 上位 5 件） */}
+      {/* Project Ranking */}
       {data.report.projects.length > 0 && (
         <Box flexDirection="column" marginTop={1}>
           <Text bold color={theme.text.primary}>

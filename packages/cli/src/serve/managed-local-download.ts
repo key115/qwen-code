@@ -25,6 +25,17 @@ import lockfile from 'proper-lockfile';
 import { valid } from 'semver';
 import { writeStderrLine } from '../utils/stdioHelpers.js';
 
+// 【補足】このファイルの役割: マネージドローカルサーブ（`qwen serve` のマネージドローカルモード）で使う
+// Java 製のマネージドエージェントサーバー（qwen-managed-agent-server-<version>.jar）を、リリース配布元から
+// ダウンロードしてローカルキャッシュ（~/.qwen/managed-runtime/<version>/<target>）にインストールする。
+// 呼び出し元: packages/cli/src/serve/managed-local-runtime.ts の resolveManagedLocalRuntime()
+// （同梱版もキャッシュも無い場合のみ）。
+
+// 【補足】url の内容を destination へ保存し、SHA-256（16 進）を返す。
+// - Content-Length ヘッダーと実際の受信量の両方で上限（limit バイト）を検査する（ヘッダーは偽れるため）。
+// - Web の ReadableStream を Node の Readable に変換し、Transform で数えながらハッシュを更新して書き込む。
+// - 書き込みは flags 'wx'（既存ファイルがあれば失敗）・mode 0600。
+// - pipeline() はどこかでエラーが出たら全ストリームを破棄して reject してくれる。
 async function download(
   url: string,
   destination: string,
@@ -64,6 +75,17 @@ async function download(
   return digest.digest('hex');
 }
 
+// 【補足】処理の流れ:
+// 1. version が正規の semver、target が darwin/linux × arm64/x64 であることを確認。
+// 2. proper-lockfile で directory をロック（複数プロセスの同時インストール対策。最大約 10 分待つ。
+//    120 秒更新の無いロックは放棄されたものとみなす）。ロック取得後、既に directory があれば何もしない。
+// 3. 前回の中断で残った一時ディレクトリ（.<target>-download-*）を掃除。
+// 4. 配布元を順に試す（Alibaba Cloud OSS → GitHub Releases）。各配布元で:
+//    a. .sha256 ファイル（1 KiB 以下、「<64 桁の hex>  <ファイル名>」形式）を取得して期待値を得る。
+//    b. JAR 本体（256 MiB 以下）を取得し、ハッシュ一致と先頭 4 バイトが ZIP の署名（PK\x03\x04）であることを確認。
+//    c. manifest.json（javaSource: 'system' = システムの Java 21 を使う）を書き、一時ディレクトリを rename で
+//       一気に directory へ移す（原子的な配置。途中状態の directory が見えることはない）。
+// 5. 全配布元が失敗したら、各配布元のエラーをまとめて例外にする。finally でロックを必ず解放。
 export async function installManagedLocalRuntime(
   version: string,
   target: string,

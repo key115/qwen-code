@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: workspace-channel-management.ts の registerWorkspaceChannelManagementRoutes() が登録する
+// チャネル（DingTalk・WeCom・Feishu・GitHub 等の外部メッセージング連携）管理 API のテスト。
+// - 前半 describe: チャネル種別カタログ・インスタンス一覧・CRUD とライフサイクル操作（start/stop/restart/startup）・
+//   ペアリング要求/承認の各ルートが、正しいワークスペース（primary は /workspace、他は /workspaces/:id）の
+//   ChannelManagementService に委譲され、認可・信頼・入力検証で正しく拒否されることを検証する（サービスはモック）。
+// - 後半 describe: チャネルイベントジャーナル（GET .../channels/events）を、一時ディレクトリの QWEN_HOME に実ファイルで
+//   書き込んで検証する。リンク用メタデータ（channelLinkMeta）の解決とその安全性（秘密を出さない・.env を読み込まない）も含む。
+// 本番の登録元は packages/cli/src/serve/server.ts。
 import express, { type RequestHandler } from 'express';
 import {
   chmodSync,
@@ -38,6 +46,10 @@ import { registerWorkspaceChannelManagementRoutes } from './workspace-channel-ma
 // Wrap the real helper so one test can force a settings-loading failure and
 // witness the journal route's degrade-to-plain-text path; every other test
 // keeps the real implementation.
+// 日本語
+// 本物のヘルパーをラップしておき、1 つのテストだけが設定読み込みの失敗を強制して、ジャーナルルートの
+// 「プレーンテキストへの縮退」経路を確認できるようにする。それ以外のテストは本物の実装のまま。
+// 【補足】vi.fn(actual.channelLinkMetaForEvents) は本物を呼びつつ呼び出しを記録するモック関数。
 vi.mock('../channel-link-meta.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../channel-link-meta.js')>();
@@ -47,6 +59,8 @@ vi.mock('../channel-link-meta.js', async (importOriginal) => {
   };
 });
 
+// 【補足】偽のワークスペースランタイムを作る。workspaceId が 'primary' のものをプライマリとし、
+// provenance（由来。例: 'live-conversation' は Conversations 用ランタイム）や env（環境変数の扱い）を指定できる。
 function runtime(
   workspaceId: string,
   workspaceCwd: string,
@@ -65,6 +79,8 @@ function runtime(
   } as WorkspaceRuntime;
 }
 
+// 【補足】ChannelManagementService のモックを作る。変更系メソッドは revision 'r2' のスナップショットと停止状態のインスタンスを返し、
+// list は revision 'r1' の空一覧、ペアリング関連は固定の承認結果などを返す。
 function service(): ChannelManagementService {
   const result = (name: string): ChannelMutationResult => ({
     snapshot: { revision: 'r2', instances: {} },
@@ -123,6 +139,11 @@ function service(): ChannelManagementService {
   };
 }
 
+// 【補足】primary（/work/primary）と secondary（/work/secondary）の 2 ワークスペース構成でルートを登録したアプリを作る。
+// - secondaryTrusted: secondary を信頼済みにするか（false で未信頼のケースを検証）。
+// - primaryOverrides: primary の cwd・環境変数の扱い・デーモン起動時の環境（daemonEnv）を上書きする。
+// mutate は Bearer secret 以外を 401 にし、クライアント ID 'invalid' は 400 invalid_client_id で拒否する。
+// resolveService は対象ランタイムの cwd に応じて primary/secondary のサービスモックを返す。
 function mount(
   secondaryTrusted = true,
   primaryOverrides?: {
@@ -175,12 +196,15 @@ function mount(
   return { app, primaryService, secondaryService };
 }
 
+// 【補足】認証ヘッダーと有効なクライアント ID を付けるヘルパー。
 const auth = (test: request.Test) =>
   test
     .set('Authorization', 'Bearer secret')
     .set('X-Qwen-Client-Id', 'client-1');
 
 describe('workspace Channel management routes', () => {
+  // 【補足】ワークスペースあたりのチャネル制御数の上限に達した（ChannelControlWorkspaceLimitError）場合、
+  // primary・secondary どちらのルートでも 409 channel_control_workspace_limit_reached を返すことを検証。
   it.each([
     '/workspace/channels/bot/start',
     '/workspaces/secondary/channels/bot/start',
@@ -200,6 +224,8 @@ describe('workspace Channel management routes', () => {
     expect(response.body.code).toBe('channel_control_workspace_limit_reached');
   });
 
+  // 【補足】チャネル種別カタログとインスタンス一覧は読み取り専用なので変更系の認証なしで取得でき、キャッシュ禁止であることを検証。
+  // カタログは静的情報なので、secondary 指定でもサービス（list）を呼ばずに返す。
   it('lists catalog and sanitized instances without mutation auth', async () => {
     const { app, primaryService, secondaryService } = mount();
 
@@ -232,6 +258,7 @@ describe('workspace Channel management routes', () => {
     expect(secondaryService.list).not.toHaveBeenCalled();
   });
 
+  // 【補足】管理サービスが無い（resolveService が undefined を返す）場合でも、静的なカタログは提供できることを検証。
   it('serves the channel-type catalog without the management service', async () => {
     const primary = runtime('primary', '/work/primary');
     const app = express();
@@ -256,6 +283,8 @@ describe('workspace Channel management routes', () => {
     );
   });
 
+  // 【補足】カタログで、DingTalk のネストしたオブジェクト型設定項目（interactiveCards）の記述子が、
+  // 期待どおりの形でそのまま通信に乗ることを検証（クライアントのフォーム生成がこの形に依存するため）。
   it('advertises the exact nested object descriptor shape on the wire', async () => {
     const { app } = mount();
 
@@ -309,6 +338,8 @@ describe('workspace Channel management routes', () => {
     });
   });
 
+  // 【補足】作成/更新（PUT）・削除・起動時設定・start/stop/restart がすべて認証（strict）を要求し、primary のサービスに
+  // 正しい引数で委譲されることを検証。最初の未認証 start は 401。
   it('routes strict CRUD and lifecycle mutations to the primary service', async () => {
     const { app, primaryService } = mount();
 
@@ -350,6 +381,7 @@ describe('workspace Channel management routes', () => {
     expect(primaryService.restart).toHaveBeenCalledOnce();
   });
 
+  // 【補足】/workspaces/secondary/... は secondary のサービスだけを使い、primary のサービスには触れないことを検証。
   it('uses only the exact trusted secondary service', async () => {
     const { app, primaryService, secondaryService } = mount();
 
@@ -363,6 +395,8 @@ describe('workspace Channel management routes', () => {
     expect(primaryService.setStartup).not.toHaveBeenCalled();
   });
 
+  // 【補足】Conversations 用ランタイム（provenance: 'live-conversation'）に対する、ワークスペース指定のチャネル変更は
+  // 400 live_channel_management_reserved で拒否し、サービスを解決すらしないことを検証（予約済みの領域）。
   it('rejects qualified channel mutations for the Conversations runtime', async () => {
     const primary = runtime('primary', '/work/primary');
     const live = runtime(
@@ -397,6 +431,8 @@ describe('workspace Channel management routes', () => {
     expect(liveService.upsert).not.toHaveBeenCalled();
   });
 
+  // 【補足】Conversations ランタイムのチャネル読み取りで、稼働状態を確認するゲート（activity gate）が渡されていない場合は、
+  // 安全側に倒して（fail closed）503 conversation_runtime_unavailable を返し、内部のチャネル情報を読まないことを検証。
   it('fails closed before internal channel reads when the activity gate is absent', async () => {
     const primary = runtime('primary', '/work/primary');
     const live = runtime(
@@ -429,6 +465,8 @@ describe('workspace Channel management routes', () => {
     expect(liveService.list).not.toHaveBeenCalled();
   });
 
+  // 【補足】信頼されていない secondary ワークスペースへのアクセスは、一覧もペアリング承認も 403 untrusted_workspace で拒否し、
+  // どのサービスも呼ばないことを検証（primary にフォールバックしない）。
   it('fails closed for an untrusted secondary workspace', async () => {
     const { app, primaryService, secondaryService } = mount(false);
 
@@ -446,6 +484,7 @@ describe('workspace Channel management routes', () => {
     expect(secondaryService.pairingApprovals).not.toHaveBeenCalled();
   });
 
+  // 【補足】チャネル管理サービスが利用できない場合、一覧は 503 channel_management_unavailable を返すことを検証。
   it('returns 503 when the channel management service is unavailable', async () => {
     const primary = runtime('primary', '/work/primary');
     const app = express();
@@ -466,6 +505,9 @@ describe('workspace Channel management routes', () => {
     expect(response.body.code).toBe('channel_management_unavailable');
   });
 
+  // 【補足】ペアリング要求の一覧・承認・承認済み一覧・承認取り消しが、いずれも認証必須（未認証は 401）でキャッシュ禁止、
+  // 選択したワークスペース（secondary）のサービスに委譲されることを検証。承認コードは大文字に正規化される（abcdefgh → ABCDEFGH）。
+  // senderId 指定の取り消しは subject { type: 'user' } に変換される。最後に primary 側のルートも動くことを確認する。
   it('manages pairing requests and approvals in the selected workspace', async () => {
     const { app, primaryService, secondaryService } = mount();
 
@@ -544,6 +586,7 @@ describe('workspace Channel management routes', () => {
     expect(primaryService.pairingRequests).toHaveBeenCalledWith('bot');
   });
 
+  // 【補足】groupId 指定の承認取り消しは subject { type: 'group', id } としてサービスに渡されることを検証。
   it('revokes a group pairing approval by stable group ID', async () => {
     const { app, secondaryService } = mount();
 
@@ -565,6 +608,7 @@ describe('workspace Channel management routes', () => {
     });
   });
 
+  // 【補足】取り消そうとした承認が既に無い場合、サービスのエラーコード channel_pairing_approval_not_found を 404 に対応付けることを検証。
   it('returns 404 when a pairing approval no longer exists', async () => {
     const { app, primaryService } = mount();
     vi.mocked(primaryService.revokePairingApproval).mockRejectedValueOnce(
@@ -583,6 +627,8 @@ describe('workspace Channel management routes', () => {
     expect(response.body.code).toBe('channel_pairing_approval_not_found');
   });
 
+  // 【補足】クライアント ID が不正な場合、読み取り・変更を問わずすべてのルートが 400 invalid_client_id を返し、
+  // サービスを一切呼ばないことを検証。
   it('rejects requests with an invalid client ID', async () => {
     const { app, primaryService } = mount();
     const invalidClient = (test: request.Test) =>
@@ -658,6 +704,9 @@ describe('workspace Channel management routes', () => {
     expect(primaryService.revokePairingApproval).not.toHaveBeenCalled();
   });
 
+  // 【補足】入力検証: 不正なチャネル名（a/b のエンコード）、サービスが拒否する危険な名前（prototype。プロトタイプ汚染対策と思われる【推測】）、
+  // 空の revision、空の秘密値、短すぎるペアリングコード、空の senderId/groupId、両方指定（曖昧）や未指定の subject を
+  // それぞれ専用のエラーコード（400）で拒否し、検証を通らないものはサービスを呼ばないことを検証。
   it('rejects malformed names, revisions, secrets, and pairing codes', async () => {
     const { app, primaryService } = mount();
     vi.mocked(primaryService.upsert).mockRejectedValueOnce(
@@ -733,6 +782,7 @@ describe('workspace Channel management routes', () => {
     expect(primaryService.revokePairingApproval).not.toHaveBeenCalled();
   });
 
+  // 【補足】チャネル名と本文の両方が不正な場合、名前のエラー（invalid_channel_instance_name）だけを返す（検証の優先順位）ことを検証。
   it('sends only the name error when both name and body are invalid', async () => {
     const { app, primaryService } = mount();
 
@@ -780,6 +830,8 @@ describe('workspace Channel management routes', () => {
   });
 });
 
+// 【補足】チャネルイベントジャーナル（受信・送信・タスク・ポーリングなどの記録）を返すルートのテスト群。
+// QWEN_HOME を一時ディレクトリに向け、appendChannelEvent() で実際のジャーナルファイルに書き込んでから取得する。
 describe('workspace Channel event journal', () => {
   let qwenHome: string;
   let savedQwenHome: string | undefined;
@@ -796,6 +848,8 @@ describe('workspace Channel event journal', () => {
     else process.env['QWEN_HOME'] = savedQwenHome;
   });
 
+  // 【補足】ジャーナルに 1 件追記するヘルパー。index が偶数なら inbound（skipped・理由付き）、奇数なら poll（ok）のイベントになり、
+  // 時刻は index 秒ずつずらす。
   function append(cwd: string, index: number, channel = 'bot') {
     const inbound = index % 2 === 0;
     appendChannelEvent(channel, cwd, {
@@ -808,6 +862,8 @@ describe('workspace Channel event journal', () => {
     });
   }
 
+  // 【補足】ジャーナルは運用者認証なしで読め、新しいものが末尾（newest-last）に並び、limit を超える分は切り捨てて
+  // truncated: true を返すことを検証。異なるチャネルのイベントも同じワークスペースのジャーナルに含まれる。
   it('serves a workspace journal newest-last without operator auth', async () => {
     const { app } = mount();
     append('/work/primary', 1);
@@ -829,6 +885,7 @@ describe('workspace Channel event journal', () => {
     });
   });
 
+  // 【補足】type と channel のクエリで絞り込めることを検証。
   it('filters by type and channel', async () => {
     const { app } = mount();
     append('/work/primary', 1);
@@ -846,6 +903,8 @@ describe('workspace Channel event journal', () => {
     expect(byChannel.body.events).toEqual([]);
   });
 
+  // 【補足】channel パラメーターは繰り返し指定（?channel=a&channel=b）で複数指定し、カンマを含む名前（a,b）も
+  // 1 つの名前として扱う（カンマ区切りとは解釈しない）ことを検証。
   it('takes one repeatable parameter per channel name, commas included', async () => {
     const { app } = mount();
     append('/work/primary', 1, 'bot');
@@ -866,6 +925,7 @@ describe('workspace Channel event journal', () => {
     expect(commaNamed.body.events[0].channel).toBe('a,b');
   });
 
+  // 【補足】各ルートは解決したワークスペースのジャーナルだけを読み、他のワークスペースのイベントを混ぜないことを検証。
   it('reads only the resolved workspace scope', async () => {
     const { app } = mount();
     append('/work/primary', 1);
@@ -881,6 +941,7 @@ describe('workspace Channel event journal', () => {
     expect(primary.body.events[0].at).not.toBe(secondary.body.events[0].at);
   });
 
+  // 【補足】未信頼のワークスペースのジャーナルは 403 で提供しないことを検証。
   it('does not serve an untrusted workspace journal', async () => {
     const { app } = mount(false);
     const response = await request(app).get(
@@ -889,6 +950,7 @@ describe('workspace Channel event journal', () => {
     expect(response.status).toBe(403);
   });
 
+  // 【補足】不正なクエリ（limit=0、未知の type、ISO 8601 でない since）を 400 と説明付きメッセージで拒否することを検証。
   it.each([
     ['limit=0', '`limit` must be a positive integer.'],
     ['type=bogus', '`type` accepts only: inbound, outbound, task, poll.'],
@@ -903,6 +965,7 @@ describe('workspace Channel event journal', () => {
     expect(response.body.error).toBe(message);
   });
 
+  // 【補足】過大な limit は最大ページサイズ（500 件）に丸められ、501 件あれば truncated: true になることを検証。
   it('clamps an oversized limit to the maximum page', async () => {
     const { app } = mount();
     const path = channelEventFilePath('bot', '/work/primary');
@@ -924,6 +987,8 @@ describe('workspace Channel event journal', () => {
     expect(response.body.truncated).toBe(true);
   });
 
+  // 【補足】ジャーナルのディレクトリが読めない（パーミッション 000）場合、空のジャーナルとして返すのではなく
+  // 500 channel_management_failed で失敗を報告することを検証。finally でパーミッションを戻して後始末できるようにする。
   it('reports a failure instead of an empty journal when the scope is unreadable', async () => {
     const { app } = mount();
     append('/work/primary', 1);
@@ -938,10 +1003,15 @@ describe('workspace Channel event journal', () => {
     }
   });
 
+  // 【補足】ユーザー設定（~/.qwen/settings.json）にあり cwd でこのワークスペースを指すチャネルについて、
+  // ジャーナルにリンク用メタデータ（種別・baseUrl・Web 上のオリジン）を付けること、トークンなどの秘密値は含めないことを検証。
   it('attaches link metadata for a user-scope channel owned by the workspace', async () => {
     // The documented GitHub setup: the channel lives in user settings with
     // cwd pointing at the project, so the scope-local management listing
     // has no entry for it even though its journal rows appear here.
+    // 日本語
+    // 文書化された GitHub の設定方法: チャネルはユーザー設定にあり cwd がプロジェクトを指すので、
+    // そのジャーナル行はここに出てくるのに、スコープ内の管理一覧にはそのエントリーが無い。
     writeFileSync(
       join(qwenHome, 'settings.json'),
       JSON.stringify({
@@ -971,6 +1041,8 @@ describe('workspace Channel event journal', () => {
     expect(JSON.stringify(response.body)).not.toContain('super-secret');
   });
 
+  // 【補足】リンク用メタデータはチャネルの cwd に基づいてワークスペースごとに分離され、他のワークスペースのチャネルの
+  // メタデータは付かないことを検証（primary のジャーナルに secondary-gh の行があっても、primary には付けない）。
   it('keeps link metadata workspace-isolated by channel cwd', async () => {
     writeFileSync(
       join(qwenHome, 'settings.json'),
@@ -999,6 +1071,7 @@ describe('workspace Channel event journal', () => {
     });
   });
 
+  // 【補足】ジャーナル上のチャネルが統合後の設定で見つからない（削除済み等）場合は、channelLinkMeta 自体を省くことを検証。
   it('omits link metadata when no journal channel resolves in the merged settings', async () => {
     const { app } = mount();
     append('/work/primary', 1, 'deleted-channel');
@@ -1010,6 +1083,7 @@ describe('workspace Channel event journal', () => {
     expect(response.body).not.toHaveProperty('channelLinkMeta');
   });
 
+  // 【補足】リンク用メタデータの解決が失敗しても、ジャーナル自体は提供する（メタデータ無しに縮退する）ことを検証。
   it('still serves the journal when link metadata resolution fails', async () => {
     vi.mocked(channelLinkMetaForEvents).mockImplementationOnce(() => {
       throw new Error('settings unavailable');
@@ -1024,6 +1098,8 @@ describe('workspace Channel event journal', () => {
     expect(response.body).not.toHaveProperty('channelLinkMeta');
   });
 
+  // 【補足】メタデータ解決のためにワークスペースの設定を読み込んでも、ワークスペースの .env を
+  // デーモンのプロセス環境変数（process.env）へ読み込まないことを検証（信頼境界を越えた環境汚染の防止）。
   it('never loads the workspace .env into the daemon process environment', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'channel-link-meta-ws-'));
     const sentinel = 'QWEN_LINK_META_SENTINEL';
@@ -1057,6 +1133,8 @@ describe('workspace Channel event journal', () => {
     }
   });
 
+  // 【補足】ワークスペースの設定ファイルが壊れている場合、ファイルに手を加えず（.corrupted へのリネーム等をしない）、
+  // メタデータ無しに縮退してジャーナルを返すことを検証。
   it('leaves a corrupt workspace settings file untouched and degrades', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'channel-link-meta-corrupt-'));
     try {
@@ -1079,11 +1157,15 @@ describe('workspace Channel event journal', () => {
     }
   });
 
+  // 【補足】ランタイムが環境変数のオーバーレイ（runtime-overlay）を持つ場合、メタデータはプロセスの環境ではなく
+  // ランタイムの実効環境（effectiveEnv の QWEN_HOME）で解決されることを検証。
   it('resolves metadata against the runtime effective environment', async () => {
     const overlayHome = mkdtempSync(join(tmpdir(), 'channel-link-meta-env-'));
     try {
       // The process QWEN_HOME (qwenHome) configures no channels; only the
       // runtime overlay's home does, so a process-env read would find nothing.
+      // プロセスの QWEN_HOME（qwenHome）にはチャネルが設定されておらず、ランタイムのオーバーレイ側のホームにだけあるので、
+      // プロセス環境を読む実装では何も見つからない。
       writeFileSync(
         join(overlayHome, 'settings.json'),
         JSON.stringify({
@@ -1119,9 +1201,13 @@ describe('workspace Channel event journal', () => {
     }
   });
 
+  // 【補足】primary ランタイムの環境が親プロセス由来の場合、メタデータはその時点の process.env ではなく
+  // デーモン起動時の環境スナップショット（daemonEnv）で解決されることを検証。
   it('resolves metadata from the boot snapshot when it disagrees with the process environment', async () => {
     // R2-2: the daemonEnv branch must be behaviorally pinned — a live
     // process.env read would resolve nothing here and stay green otherwise.
+    // R2-2: daemonEnv の分岐は振る舞いとして固定しておく必要がある。現在の process.env を読む実装だと
+    // ここでは何も解決されず、それでも（このテストが無ければ）テストは通り続けてしまう。
     const bootHome = mkdtempSync(join(tmpdir(), 'channel-link-meta-boot-'));
     try {
       writeFileSync(
@@ -1129,6 +1215,7 @@ describe('workspace Channel event journal', () => {
         JSON.stringify({ channels: { 'boot-gh': { type: 'github' } } }),
       );
       // The process QWEN_HOME (qwenHome) configures no channels.
+      // プロセスの QWEN_HOME（qwenHome）にはチャネルが設定されていない。
       const { app } = mount(true, {
         daemonEnv: { ...process.env, QWEN_HOME: bootHome },
       });
@@ -1145,6 +1232,8 @@ describe('workspace Channel event journal', () => {
     }
   });
 
+  // 【補足】前後に空白を含む baseUrl でも、Web オリジンは正しく解決される（api.github.com → github.com）ことを検証。
+  // baseUrl 自体は設定値のまま返す。
   it('emits the resolved web origin for a whitespace-padded baseUrl', async () => {
     writeFileSync(
       join(qwenHome, 'settings.json'),

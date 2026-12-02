@@ -24,6 +24,14 @@ import { timeAgo } from '../../utils/timeAgo';
 import { AutofixPrActionButton } from '../autofixPr/AutofixPrActionButton';
 import styles from './GitHubPrsDialog.module.css';
 
+// 【補足】このファイルの役割: Git ダイアログ（GitDialog.tsx）の「GitHub PR」タブの中身。
+// デーモン経由でワークスペースの GitHub プルリクエスト一覧（サーバー側で gh CLI を使う）を取得し、
+// 状態アイコン・レビュー状態バッジ・CI チェック結果・更新からの経過時間を 1 行ずつ表示する。
+// 各行には autofixPr/AutofixPrActionButton.tsx の「自動修正」ボタンを付け、CI 失敗や変更要求のある
+// PR ではボタンを目立たせる（prominent）。単独ダイアログはなく、GitHubPrsContent だけを export する。
+
+// 【補足】デーモン API のエラーオブジェクトから body.code（例: 'github_cli_unavailable'）を安全に取り出す。
+// unknown 型は Java の Object に近く、プロパティを読む前に typeof で絞り込む（型の絞り込み）必要がある。
 function errorCode(error: unknown): string | null {
   const body =
     error && typeof error === 'object'
@@ -36,6 +44,7 @@ function errorCode(error: unknown): string | null {
   return typeof code === 'string' ? code : null;
 }
 
+// 【補足】CI チェック状態（passing/failing/pending）に対応するアイコン。それ以外（チェックなし等）は何も描かない。
 function ChecksIcon({ checks }: { checks: DaemonGitHubPullRequestChecks }) {
   const { t } = useI18n();
   switch (checks) {
@@ -71,6 +80,7 @@ function ChecksIcon({ checks }: { checks: DaemonGitHubPullRequestChecks }) {
   }
 }
 
+// 【補足】PR 1 件分の行。本体はリンク（外部ブラウザで開く）で、右側に自動修正ボタンを置く。
 function PullRequestRow({
   pr,
   now,
@@ -100,6 +110,7 @@ function PullRequestRow({
         {t('githubPrs.reviewRequired')}
       </span>
     ) : null;
+  // 【補足】CI 失敗または変更要求ありの PR は自動修正の候補なので、ボタンを強調表示する。
   const needsAutofixAttention =
     pr.checks === 'failing' || pr.reviewDecision === 'changes_requested';
 
@@ -156,6 +167,7 @@ export function GitHubPrsContent({
   const [list, setList] = useState<DaemonGitHubPullRequestList | null>(null);
   const [loading, setLoading] = useState(true);
   const [failure, setFailure] = useState<string | null>(null);
+  // 【補足】経過時間表示（timeAgo）用の現在時刻（秒）。1 分ごとに更新して「n 分前」を進める。
   const [now, setNow] = useState(Date.now() / 1000);
 
   useEffect(() => {
@@ -163,6 +175,8 @@ export function GitHubPrsContent({
     return () => clearInterval(id);
   }, []);
 
+  // 【補足】PR 一覧の取得。ワークスペースが変わったら再取得する。cancelled フラグで、
+  // アンマウントや再実行後に古いリクエストの結果が state を上書きしないようにする（React の定番パターン）。
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -192,6 +206,8 @@ export function GitHubPrsContent({
     onSubtitleChange?.(subtitle);
   }, [onSubtitleChange, subtitle]);
 
+  // 【補足】状態に応じて本文を切り替える: 読み込み中 → gh CLI なし → その他のエラー →
+  // GitHub リポジトリでない（available=false）→ PR 0 件 → 一覧。
   let body: ReactNode;
   if (loading) {
     body = <div className={styles.placeholder}>{t('githubPrs.loading')}</div>;

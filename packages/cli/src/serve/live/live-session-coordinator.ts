@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Live Voice の 1 回の「通話（call）」を管理する LiveSessionCoordinator を定義する。
+// 構成要素の関係:
+// - Host（ブラウザの Web Shell ページ、またはネイティブ macOS Host）: マイク音声を送り、合成音声・字幕・状態を表示する。
+//   このクラスからは LiveSessionHostControl（実体は ./live-host-coordinator.ts の LiveHostCoordinator）として操作する。
+// - Realtime セッション（./qwen-realtime-session.ts）: DashScope Realtime API との WebSocket 接続。音声認識・
+//   音声応答・「委任（delegate）」ツール呼び出しを行う音声モデル。
+// - コーディネーターセッション: ACP ブリッジ上の通常の Qwen Code セッション。音声モデルが実作業を委任すると
+//   ここにプロンプトを送り（runCoordinatorTurn）、結果を音声モデルへ返す。会話記録もここに保存される。
+// - ワーカー: コーディネーターが create_sub_session で作ったサブセッション（Host に一覧表示する）。
+// 主な呼び出し元: packages/cli/src/serve/server.ts（liveCoordinator.setHandlers の onStart/onStop/onInputAudio/
+// onScreenFeed、speakToUser ハンドラー、終了時の dispose）。
+// 【補足】非同期イベントが多いため、「この通話がまだ有効か（isActive）」「このソケット世代が現役か
+// （isCurrentSocket）」を各コールバックの冒頭で確認し、古い通話・古い接続からのイベントを無視する設計。
+
 import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -54,6 +68,13 @@ import { getErrorMessage } from '../../utils/errors.js';
 
 export { LIVE_SESSION_SOURCE_PREFIX } from '../../runtime/live-session-source.js';
 
+// 【補足】各種上限・タイムアウト:
+// - MAX_COORDINATOR_REQUEST_CHARS / RESULT_CHARS: 委任プロンプト・結果テキストの最大長
+// - COORDINATOR_TURN_TIMEOUT_MS: コーディネーター 1 ターンの最大時間（10 分）
+// - BACKEND_CONTEXT_FLUSH_MS: エージェントの途中メッセージを音声モデルへまとめて送る間隔
+// - DEFAULT_GRACEFUL_STOP_DRAIN_MS: 通話停止時に最後の発話の確定を待つ最大時間
+// - SESSION_SCAN_SIZE: 再開候補セッションを探す際の 1 ページの件数
+// - MAX_LIVE_CAPTION_CHARS: 字幕の最大長
 const MAX_COORDINATOR_REQUEST_CHARS = 32_000;
 const MAX_COORDINATOR_RESULT_CHARS = 48_000;
 const COORDINATOR_TURN_TIMEOUT_MS = 10 * 60_000;
@@ -62,6 +83,7 @@ const DEFAULT_GRACEFUL_STOP_DRAIN_MS = 5_000;
 const SESSION_SCAN_SIZE = 100;
 const MAX_LIVE_CAPTION_CHARS = 8_192;
 
+// 【補足】診断ログ。環境変数 QWEN_LIVE_DIAGNOSTICS=1 のときだけ、1 行 1 JSON で stderr に出力する。
 function writeLiveDiagnostic(
   event: string,
   details: Readonly<Record<string, string | number | boolean | undefined>>,
@@ -77,6 +99,8 @@ function writeLiveDiagnostic(
   );
 }
 
+// 【補足】診断用の音声キャプチャ（生 PCM をファイルへ保存し、バイト数と SHA-256 を記録する）。
+// provider-output はモデルの出力音声、daemon-input はデーモンが受け取ったマイク音声。
 interface LiveAudioCapture {
   source: 'provider-output' | 'daemon-input';
   path: string;
@@ -85,6 +109,9 @@ interface LiveAudioCapture {
   bytes: number;
 }
 
+// 【補足】QWEN_LIVE_DIAGNOSTICS=1 かつ QWEN_LIVE_DIAGNOSTICS_DIR 指定時だけキャプチャファイルを開く。
+// ディレクトリは 0o700、ファイルは 0o600（所有者のみ）で作成し、'wx' フラグで既存ファイルの上書きを防ぐ。
+// 識別子は英数字等以外を '_' に置換してパストラバーサルを防ぐ。失敗しても通話を妨げないよう undefined を返す。
 function openLiveAudioCapture(
   source: LiveAudioCapture['source'],
   identifier: string,
@@ -108,6 +135,7 @@ function openLiveAudioCapture(
   }
 }
 
+// 【補足】キャプチャを閉じ、保存したバイト数とハッシュを診断ログに書く。
 function closeLiveAudioCapture(
   capture: LiveAudioCapture | undefined,
   reason: string,
@@ -123,6 +151,8 @@ function closeLiveAudioCapture(
   });
 }
 
+// 【補足】このクラスから Host 側（UI）を操作するためのインターフェース。実装は LiveHostCoordinator。
+// 多くのメソッドは epoch（通話の世代番号）を受け取り、現在の通話と一致しなければ無視して false を返す。メソッド名に `?` が付いたもの（setScreenFeedState? など）は実装が任意のオプショナルメソッド。
 export interface LiveSessionHostControl {
   setScreenFeedState?(
     epoch: number,
@@ -152,6 +182,12 @@ export interface LiveSessionHostControl {
   setStatusText(epoch: number, statusText?: string): boolean;
 }
 
+// 【補足】コンストラクタに注入する依存（server.ts で生成）。
+// - getProviderCredential: Realtime API の資格情報（provider-credentials.ts で解決）
+// - materializeConversationDirectory / discardEmptyConversationDirectory: Live 会話ごとの隔離ディレクトリの作成・破棄
+// - openRealtimeSession / listRecentSessions: テストで差し替え可能にするためのフック
+// - interruptTaskWaits: 委任の実行中にユーザーの追加指示（steering）が来たとき、LiveTaskService の
+//   wait_threads 待機を打ち切る（handleSteering から呼ばれる）
 export interface LiveSessionCoordinatorOptions {
   host: LiveSessionHostControl;
   ensureConversationRuntime: () => Promise<WorkspaceRuntime>;
@@ -168,6 +204,17 @@ export interface LiveSessionCoordinatorOptions {
   gracefulStopDrainMs?: number;
 }
 
+// 【補足】1 回の通話の全状態。start() で作られ、終了時に破棄される。主なフィールド:
+// - epoch / callId: Host 側と共有する通話の識別子。mode は前回の Live 会話を再開するか新規か
+// - callAbort: 通話全体の中断。turnAborts: 実行中のコーディネーターターンの中断
+// - realtime / realtimeGeneration / connectedGeneration: 現在の Realtime 接続とその世代番号
+// - coordinator* : コーディネーターセッションの位置・作成中 Promise・リース・状態フラグ
+// - workers / workerIds / pendingWorkerIds: コーディネーターが作ったサブセッション
+// - delegateAdmissions / activeHandoff: 音声モデルからの委任呼び出しの受理状態と実行中の委任
+// - *InputTranscripts / speechInProgress / inputCommitPending 等: ユーザー発話の認識状況
+// - outputCaption*: 字幕表示の状態
+// - stopping / stopCompletion / finishStop / stopDrainTimer / stopFinalizing: 段階的（graceful）停止の状態
+// - transcriptPersistence: 会話記録の保存処理を直列化する Promise チェーン
 interface LiveCallContext {
   screenFeed?: {
     id: string;
@@ -225,12 +272,16 @@ interface LiveCallContext {
   stopFinalizing?: boolean;
 }
 
+// 【補足】委任 1 件の受理状態。scheduled → dispatching → admitted / cancelled と遷移する。
+// promise はコーディネーターにプロンプトが受理されたか（true）否か（false）で一度だけ解決する。
 interface DelegateAdmission {
   state: 'scheduled' | 'dispatching' | 'admitted' | 'cancelled';
   promise: Promise<boolean>;
   settle: (admitted: boolean) => void;
 }
 
+// 【補足】実行中の委任（ハンドオフ）。その間に来た追加の委任は「割り込み指示（steering）」として扱われ、
+// turnComplete でこのターンの終了を待てる。
 interface ActiveHandoff {
   callId: string;
   generation: number;
@@ -240,6 +291,8 @@ interface ActiveHandoff {
   finishTurn: () => void;
 }
 
+// 【補足】外から一度だけ解決できる Promise（Deferred パターン）を作る。`let resolve!:` の `!` は
+// 「後で必ず代入される」と TypeScript に伝える明確な代入アサーション（definite assignment assertion）。
 function createTurnCompletion(): Pick<
   ActiveHandoff,
   'turnComplete' | 'finishTurn'
@@ -258,6 +311,7 @@ function createTurnCompletion(): Pick<
   };
 }
 
+// 【補足】DelegateAdmission の生成（同じく Deferred パターン。settle は 2 回目以降無視）。
 function createDelegateAdmission(): DelegateAdmission {
   let resolve!: (admitted: boolean) => void;
   let settled = false;
@@ -275,6 +329,7 @@ function createDelegateAdmission(): DelegateAdmission {
   return admission;
 }
 
+// 【補足】runCoordinatorTurn() の結果: エージェントの応答テキストと停止理由。
 interface CollectedTurn {
   text: string;
   stopReason: string;
@@ -285,9 +340,18 @@ function errorMessage(error: unknown): string {
   // Error, and `String()` renders that as "[object Object]", hiding the cause
   // from everything downstream: the call banner, the provider blocker and the
   // daemon log. `getErrorMessage` reads `message` off such an object.
+  //
+  // 日本語
+  // ACP ブリッジは Error ではなく JSON-RPC のエラーオブジェクトそのもので reject する。
+  // `String()` はそれを "[object Object]" と表示してしまい、通話バナー・プロバイダーのブロッカー表示・
+  // デーモンログなど下流のすべてから原因が見えなくなる。`getErrorMessage` はそのようなオブジェクトから
+  // `message` を読み取る。
+  // 【補足】さらに端末制御シーケンスを除去し、500 文字に切り詰める。
   return stripTerminalControlSequences(getErrorMessage(error)).slice(0, 500);
 }
 
+// 【補足】Realtime 接続失敗の分類。provider_config（設定不備）は Host の準備状況に「利用不可」として表示し、
+// provider_unreachable（一時的な到達不能）はブロッカーとして残さない（failContext 参照）。
 type ProviderFailureBlocker =
   | 'provider_config'
   | 'provider_unreachable'
@@ -300,6 +364,9 @@ function providerFailureBlocker(error: unknown): ProviderFailureBlocker {
   return undefined;
 }
 
+// 【補足】ここから下はブリッジイベント（ACP の session_update 通知など）から必要な値を安全に取り出す
+// ヘルパー群。データは unknown 型なので、オブジェクトか・配列でないかを都度確認してから読む。
+// sessionUpdate: session_update イベントの update 部分を返す。
 function sessionUpdate(
   event: BridgeEvent,
 ): Record<string, unknown> | undefined {
@@ -313,6 +380,7 @@ function sessionUpdate(
     : undefined;
 }
 
+// 【補足】update._meta.source（例: 'background_notification'）を返す。
 function updateSource(update: Record<string, unknown>): string | undefined {
   const meta = update['_meta'];
   if (!meta || typeof meta !== 'object' || Array.isArray(meta))
@@ -321,12 +389,14 @@ function updateSource(update: Record<string, unknown>): string | undefined {
   return typeof source === 'string' ? source : undefined;
 }
 
+// 【補足】update._meta.qwenDiscreteMessage === true か（ターンの回答ではない独立メッセージ）。
 function isDiscreteMessageUpdate(update: Record<string, unknown>): boolean {
   const meta = update['_meta'];
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
   return (meta as Record<string, unknown>)['qwenDiscreteMessage'] === true;
 }
 
+// 【補足】update._meta.backgroundTask.taskId を返す（バックグラウンド通知の発生元タスク）。
 function updateBackgroundTaskId(
   update: Record<string, unknown>,
 ): string | undefined {
@@ -346,6 +416,7 @@ function updateBackgroundTaskId(
   return typeof taskId === 'string' ? taskId : undefined;
 }
 
+// 【補足】update.content.text を返す（無ければ空文字）。
 function updateText(update: Record<string, unknown>): string {
   const content = update['content'];
   if (!content || typeof content !== 'object' || Array.isArray(content)) {
@@ -355,11 +426,13 @@ function updateText(update: Record<string, unknown>): string {
   return typeof text === 'string' ? text : '';
 }
 
+// 【補足】上限（MAX_COORDINATOR_RESULT_CHARS）を超えないように文字列を連結する。
 function appendBounded(current: string, chunk: string): string {
   if (current.length >= MAX_COORDINATOR_RESULT_CHARS) return current;
   return `${current}${chunk.slice(0, MAX_COORDINATOR_RESULT_CHARS - current.length)}`;
 }
 
+// 【補足】トップレベル（親なし）で、Live 用のソース情報を持つセッションか（再開候補の判定）。
 function isCompatibleLiveSession(item: SessionListItem): boolean {
   return (
     item.parentSessionId === undefined &&
@@ -370,6 +443,9 @@ function isCompatibleLiveSession(item: SessionListItem): boolean {
   );
 }
 
+// 【補足】コーディネーターへ送るモデル向けプロンプトを XML 風のタグで組み立てる。
+// 音声モデルからの依頼文と、直近の音声会話の書き起こし（transcript_delta）を含める。
+// escapeXml でタグの偽装（プロンプトインジェクション）を防ぎ、長さも上限で切る。
 function buildDelegationPrompt(
   request: string,
   activeTranscript: readonly RealtimeTranscriptEntry[],
@@ -389,6 +465,9 @@ function buildDelegationPrompt(
   ].join('\n');
 }
 
+// 【補足】create_sub_session ツール（組み込み）の完了イベントから、作成されたサブセッション id を取り出す。
+// rawOutput は `[先頭8文字](qwen-session://<id>) started|completed...` 形式で、正規表現で厳密に検証し、
+// 表示用の短縮 id が実 id の先頭 8 文字と一致する場合のみ受け付ける（偽装出力の誤認防止）。
 function workerIdFromEvent(event: BridgeEvent): string | undefined {
   const update = sessionUpdate(event);
   if (
@@ -420,6 +499,8 @@ function workerIdFromEvent(event: BridgeEvent): string | undefined {
   return match[2];
 }
 
+// 【補足】ツール実行の権限確認の発生/解決イベントを { requestId, pending } に変換する。
+// ユーザーへの質問（qwenInteractionKind='user_question'）は権限確認ではないので除外する。
 function toolPermissionEvent(
   event: BridgeEvent,
 ): { requestId: string; pending: boolean } | undefined {
@@ -461,6 +542,10 @@ function toolPermissionEvent(
   return { requestId, pending: event.type === 'permission_request' };
 }
 
+// 【補足】Live 通話のコーディネーター本体。同時に有効な通話は active の 1 つだけ。
+// inFlightTurnAborts: 全通話のターン中断（dispose 時に一括中断）。
+// closedCoordinatorSessionIds: 終了した通話のコーディネーターセッション id。終了後に届いた
+// speakToUser を例外ではなく false で静かに拒否するために覚えておく。
 export class LiveSessionCoordinator {
   private readonly openRealtime: typeof openQwenRealtimeSession;
   private readonly turnTimeoutMs: number;
@@ -479,6 +564,12 @@ export class LiveSessionCoordinator {
     );
   }
 
+  // 【補足】Host からの画面共有メッセージを処理する（start / frame / stop）。
+  // - start: 既存の共有を止め、音声モデルに「画面共有開始。画像は受動的な文脈であり、それだけで発話しない」
+  //   と伝えてから starting 状態にする
+  // - frame: 最新画像を pendingImage に保持するだけ（実際の送信はマイク音声と一緒に forwardScreenFrame で行う）
+  // - stop: 共有を終了
+  // 15 秒間フレームが来なければエラーとして共有を止める（armScreenFeedTimeout）。
   handleScreenFeed(message: LiveScreenFeedMessage): void {
     const context = this.active;
     if (
@@ -558,6 +649,8 @@ export class LiveSessionCoordinator {
     const feed = context.screenFeed;
     if (!feed || context.stopping || !this.isActive(context)) return;
     // Bound provider traffic even if a browser sends a burst of frames.
+    // ブラウザが大量のフレームを一気に送ってきても、プロバイダーへの通信量を抑える。
+    // 【補足】送信間隔は最低 900ms。pushImage が受理されたら streaming 状態にする。
     const now = Date.now();
     if (feed.lastSentAt !== undefined && now - feed.lastSentAt < 900) return;
     feed.lastSentAt = now;
@@ -594,6 +687,7 @@ export class LiveSessionCoordinator {
         );
       } catch {
         // Local capture must stop even when the provider socket is gone.
+        // プロバイダーのソケットが既に無くても、ローカルの画面キャプチャは止めなければならない。
       }
     }
     this.options.host.setScreenFeedState?.(
@@ -604,6 +698,9 @@ export class LiveSessionCoordinator {
     );
   }
 
+  // 【補足】コーディネーター（エージェント）が「ユーザーに話しかける」ツールを使ったときに呼ばれる
+  // （server.ts の setLiveSpeakToUserHandler 経由）。呼び出し元が現在の通話のコーディネーターでなければ拒否する。
+  // 送る前に溜まっている途中メッセージを flush し、発話の順序を保つ。
   async speakToUser(
     callerSessionId: string,
     message: string,
@@ -619,6 +716,13 @@ export class LiveSessionCoordinator {
     return context.realtime.speakToUser(message);
   }
 
+  // 【補足】通話開始。処理の流れ:
+  // 1. 既存の通話を即座に閉じ、新しい LiveCallContext を作る
+  // 2. 資格情報を取得し、会話ランタイムの準備（再開モードなら直近の Live セッションを探す）を開始
+  // 3. コーディネーターセッションを再開または新規作成（新規なら表示名を 'Voice chat' に設定）
+  // 4. ワークスペース等の起動時コンテキストから音声モデル用の指示文（instructions）を組み立てる
+  // 5. Realtime に接続し、成功したら listening 状態へ
+  // 失敗時は failContext で Host にエラーを通知する（設定不備ならプロバイダー利用不可として表示）。
   async start(call: {
     epoch: number;
     callId: string;
@@ -665,6 +769,7 @@ export class LiveSessionCoordinator {
           });
         } catch {
           /* the session remains usable when a title write fails */
+          // タイトルの書き込みに失敗してもセッションは使えるので無視する。
         }
       }
       const runtime = context.runtime;
@@ -697,6 +802,8 @@ export class LiveSessionCoordinator {
     }
   }
 
+  // 【補足】会話ランタイムを確保し、resume モードなら再開候補のセッションを探す。
+  // 途中で通話が終わっていたら AbortError（DOMException）で中断する。
   private async prepareConversationRuntime(
     context: LiveCallContext,
   ): Promise<WorkspaceRuntime> {
@@ -718,6 +825,8 @@ export class LiveSessionCoordinator {
     return runtime;
   }
 
+  // 【補足】Host からの停止要求。epoch / callId が現在の通話と一致する場合だけ段階的停止を開始する。
+  // 戻り値の Promise は停止完了で解決し、失敗時は { error } を返す。
   stop(call: {
     epoch: number;
     callId: string;
@@ -732,6 +841,9 @@ export class LiveSessionCoordinator {
     return this.beginGracefulStop(this.active);
   }
 
+  // 【補足】Host から届いたマイク音声（16bit PCM）を Realtime セッションへ転送する。停止中・別通話なら false。
+  // `??=` は左辺が null/undefined のときだけ代入する演算子（診断キャプチャを初回だけ開く）。
+  // 音声が受理されたら、保留中の画面フレームがあれば一緒に送る（音声入力に合わせて画像を送る設計）。
   pushAudio(call: { epoch: number; callId: string; pcm16: Buffer }): boolean {
     if (
       !this.active ||
@@ -761,11 +873,14 @@ export class LiveSessionCoordinator {
     return accepted;
   }
 
+  // 【補足】デーモン終了時に server.ts から呼ばれる。現在の通話を閉じ、全ターンを中断する。
   dispose(): void {
     void this.closeActiveNow();
     for (const abort of this.inFlightTurnAborts) abort.abort();
   }
 
+  // 【補足】アクティブなセッションをページングしながら探し、最初に見つかった Live 互換セッションを返す
+  // （一覧は新しい順と思われる【推測】）。同じカーソルが再び返ってきたら無限ループを避けて打ち切る。
   private async findRecentCompatibleSession(
     runtime: WorkspaceRuntime,
   ): Promise<SessionListItem | undefined> {
@@ -787,6 +902,15 @@ export class LiveSessionCoordinator {
     }
   }
 
+  // 【補足】Realtime セッションのイベントコールバックを、接続世代（generation）ごとに作る。
+  // 各コールバックは冒頭で isCurrentSocket / isInteractiveSocket を確認し、再接続前の古いソケットや
+  // 停止中の通話からのイベントを無視する。主なイベント:
+  // - onSpeechStarted / onSpeechStopped / onInputCommitted: ユーザー発話の開始・終了・確定（Host の状態表示を更新）
+  // - onInputTranscript*: ユーザー発話の書き起こし（途中 / 確定）
+  // - onDelegateCall: 音声モデルが作業をコーディネーターへ委任（handleDelegate / handleSteering）
+  // - onResponseCreated / onOutputText* / onOutputAudio* / onResponseDone: モデル応答（字幕・音声）
+  // - onBargeIn: ユーザーが応答中に話し始めた（出力を打ち切る）
+  // - onError / onClose: 致命的エラーや切断時は通話を失敗させる
   private callbacksFor(
     context: LiveCallContext,
     generation: number,
@@ -883,6 +1007,12 @@ export class LiveSessionCoordinator {
           }
         }
       },
+      // 【補足】委任呼び出しの処理:
+      // 1. どのユーザー入力に対する委任かを特定する（inputItemId が無ければ書き起こし本文の一致で推定）
+      // 2. DelegateAdmission を作って受理待ちとして登録（段階的停止はこれが片付くまで待つ）
+      // 3. 既に実行中の委任（activeHandoff）があれば、追加指示（steering）として handleSteering へ
+      // 4. 無ければ新しいハンドオフとして handleDelegate へ
+      // いずれも完了時（finally）に件数・登録を片付け、停止処理が完了できるか確認する。
       onDelegateCall: (event) => {
         if (!this.isCurrentSocket(context, generation)) return;
         const source = context.realtime;
@@ -1089,6 +1219,8 @@ export class LiveSessionCoordinator {
           undefined,
         );
       },
+      // 【補足】応答完了。古い応答（diagnosticResponseId 不一致）の完了なら入力の確定待ちだけ解消する。
+      // 委任中でなければ listening に戻る。
       onResponseDone: ({ responseId, inputItemId, status }) => {
         if (!this.isCurrentSocket(context, generation)) return;
         if (diagnosticResponseId !== responseId) {
@@ -1152,6 +1284,8 @@ export class LiveSessionCoordinator {
     };
   }
 
+  // 【補足】Realtime（DashScope）に接続する。世代番号を 1 増やしてから接続し、接続完了までに通話が
+  // 終わった・別の接続が始まった場合はこの接続を閉じて破棄する。成功したら入力・字幕関連の状態を初期化する。
   private async connectRealtime(context: LiveCallContext): Promise<void> {
     const credential = context.credential;
     if (!credential)
@@ -1197,6 +1331,8 @@ export class LiveSessionCoordinator {
     context.unattributedCommittedInputCount = 0;
   }
 
+  // 【補足】Realtime ソケットの切断。こちらから閉じた（client）場合や古い世代、停止中は無視し、
+  // それ以外（予期しない切断）は通話を失敗させる。
   private handleRealtimeClose(
     context: LiveCallContext,
     generation: number,
@@ -1216,6 +1352,13 @@ export class LiveSessionCoordinator {
     );
   }
 
+  // 【補足】段階的（graceful）停止の開始。ユーザーの最後の発話を取りこぼさないための仕組み:
+  // 1. stopping=true にし、実行中ターンの中断・画面共有停止・出力音声のクリアを行う
+  // 2. 期限タイマー（gracefulStopDrainMs）を張り、期限切れなら forceFinishGracefulStop で強制終了
+  // 3. 未処理の発話（stop tail）が無ければすぐ finishGracefulStop
+  // 4. 発話中または確定待ちなら commitInputAudio で入力を確定させ、その応答・委任の受理を待つ
+  //    （以後 maybeFinishGracefulStop が各イベントで完了判定する。確定に失敗したらエラー付きで即終了）
+  // 同じ通話への 2 回目以降の呼び出しは、最初の stopCompletion を共有する。
   private beginGracefulStop(
     context: LiveCallContext,
   ): Promise<void | { error: string }> {
@@ -1268,6 +1411,7 @@ export class LiveSessionCoordinator {
     return context.stopCompletion;
   }
 
+  // 【補足】停止時にまだ待つべきもの（発話中・確定待ち・確定済みで応答待ち・委任の送信中）があるか。
   private hasPendingStopTail(context: LiveCallContext): boolean {
     return (
       context.speechInProgress ||
@@ -1280,6 +1424,7 @@ export class LiveSessionCoordinator {
     );
   }
 
+  // 【補足】確定済み入力 1 件を「処理済み」にする。itemId が無い入力は件数カウンタで管理する。
   private resolveCommittedInput(
     context: LiveCallContext,
     itemId: string | undefined,
@@ -1290,6 +1435,7 @@ export class LiveSessionCoordinator {
     }
   }
 
+  // 【補足】停止中で、待つものが無くなっていれば停止を完了させる。各種イベントの後に呼ばれる。
   private maybeFinishGracefulStop(context: LiveCallContext): void {
     if (
       !this.isActive(context) ||
@@ -1302,6 +1448,8 @@ export class LiveSessionCoordinator {
     void this.finishGracefulStop(context);
   }
 
+  // 【補足】音声モデル側で直接完結した会話（委任されなかったやり取り）の書き起こしを、
+  // 前の保存完了後に順番に保存する（Promise チェーンで直列化）。保存失敗は通話の失敗として扱う。
   private queueRealtimeTranscript(
     context: LiveCallContext,
     transcript: readonly RealtimeTranscriptEntry[],
@@ -1321,6 +1469,8 @@ export class LiveSessionCoordinator {
     });
   }
 
+  // 【補足】書き起こしをコーディネーターセッションの会話記録に追記する（ブリッジの appendSessionLiveTranscript）。
+  // 記録が書かれたので coordinatorPromptAdmitted=true とし、このセッションを「仮」として破棄しないようにする。
   private async persistRealtimeTranscript(
     context: LiveCallContext,
     transcript: readonly RealtimeTranscriptEntry[],
@@ -1339,6 +1489,8 @@ export class LiveSessionCoordinator {
     context.coordinatorPromptAdmitted = true;
   }
 
+  // 【補足】段階的停止の最終処理（1 回だけ実行）。未保存の書き起こしの残り（transcript tail）を保存し、
+  // 必要なら未処理入力を破棄して Realtime を閉じ、コンテキストを閉じてから stopCompletion を解決する。
   private async finishGracefulStop(
     context: LiveCallContext,
     outcome?: { error: string },
@@ -1378,6 +1530,8 @@ export class LiveSessionCoordinator {
     finish?.(outcome);
   }
 
+  // 【補足】停止期限切れ時の強制終了。待たずに即座に閉じ、Live 会話のアクティブ状態解除は投げっぱなしで行い、
+  // stopCompletion をエラー付きで解決する。
   private forceFinishGracefulStop(
     context: LiveCallContext,
     error: string,
@@ -1406,6 +1560,9 @@ export class LiveSessionCoordinator {
     finish({ error });
   }
 
+  // 【補足】通話を失敗として終わらせる。停止中なら段階的停止をエラー付きで完了させ、そうでなければ
+  // Host に failCall で通知して閉じる。設定不備（provider_config）の場合はプロバイダーを「利用不可」として
+  // Host に表示し続け、それ以外は準備状況表示をクリアする。
   private failContext(
     context: LiveCallContext,
     message: string,
@@ -1431,6 +1588,11 @@ export class LiveSessionCoordinator {
     );
   }
 
+  // 【補足】委任の実行中に来た追加の委任（ユーザーの割り込み指示＝steering）の処理。
+  // 1. 先行する委任のプロンプトが受理されるのを待つ（受理されなかったら諦める）
+  // 2. LiveTaskService の wait_threads 待機を打ち切り、エージェントが新しい指示に反応できるようにする
+  // 3. enqueueMidTurnMessage で実行中ターンへの割り込みメッセージとしてキューに入れる。受理されれば完了
+  // 4. 受理されなければ（ターンが既に終わっていた等）先行ターンの完了を待ち、次のターンとして実行する
   private async handleSteering(
     context: LiveCallContext,
     event: RealtimeDelegateCall,
@@ -1492,6 +1654,14 @@ export class LiveSessionCoordinator {
     // response would never reach the Realtime source, and no turn deadline
     // would apply. Rejecting the idle case keeps the `runCoordinatorTurn`
     // fallback in charge of the next turn.
+    //
+    // 日本語
+    // `queueOnly`: ターンが既に終わっていた場合、（キューからの）昇格によってこの steering は
+    // どのコーディネーター収集処理も購読していない素のプロンプトとして実行されてしまう — その応答は
+    // Realtime 側に届かず、ターンの期限も適用されない。アイドル時を拒否することで、次のターンは
+    // `runCoordinatorTurn` によるフォールバックが担当し続ける。
+    // 【補足】onSettledWithoutDrain は、キューに入ったがターンが（このメッセージを処理せずに）終わった
+    // 場合のコールバック。そのときは次のターンとして実行し直す。
     const routed = runtime.bridge.enqueueMidTurnMessage(
       locator.sessionId,
       modelPrompt,
@@ -1522,6 +1692,12 @@ export class LiveSessionCoordinator {
     return runAsNextTurn(true);
   }
 
+  // 【補足】新規の委任を処理する。書き起こしの保存完了を待ってからコーディネーターを確保し、
+  // runCoordinatorTurn でプロンプトを送る。エージェントの途中メッセージは sendHandoffUpdate で
+  // 音声モデルに逐次伝え、最後に completeHandoff で委任の完了を通知する。
+  // 失敗時はエラー文を sendHandoffUpdate で音声モデルへ伝える。
+  // 戻り値は runCoordinatorTurn が例外なく完了したか（変数名は persisted）。
+  // 【補足】末尾の if は completeHandoff の呼び出し（副作用）のためで、条件の真偽に関わらず同じ値を返す。
   private async handleDelegate(
     context: LiveCallContext,
     event: RealtimeDelegateCall,
@@ -1585,6 +1761,8 @@ export class LiveSessionCoordinator {
     return persisted;
   }
 
+  // 【補足】コーディネーターセッションを（1 回だけ）用意する。同時呼び出しは同じ coordinatorPromise を共有し、
+  // 失敗したら Promise をクリアして次回再試行できるようにする。
   private async ensureCoordinator(
     context: LiveCallContext,
   ): Promise<LiveSessionLocator> {
@@ -1602,6 +1780,13 @@ export class LiveSessionCoordinator {
     return context.coordinatorPromise;
   }
 
+  // 【補足】コーディネーターセッションの再開または新規作成:
+  // 1. 再開候補があれば resumeSession で再開を試みる。見つからない/アーカイブ済みなら新規作成にフォールバック、
+  //    それ以外のエラーは通話を失敗させる
+  // 2. 新規作成時は sourceId に `LIVE_SESSION_SOURCE_PREFIX + callId` を付け、Live 用セッションと識別できるようにする
+  // 3. prepareCoordinatorSession で隔離ディレクトリへ移動・Live 会話アクティブ化
+  // 4. 通話が終わっていた、または Host への通知が失敗したらロールバックして中断
+  // 5. 成功したらバックグラウンド通知の監視（startBackgroundObserver）を開始
   private async createOrResumeCoordinator(
     context: LiveCallContext,
   ): Promise<LiveSessionLocator> {
@@ -1687,6 +1872,12 @@ export class LiveSessionCoordinator {
     return locator;
   }
 
+  // 【補足】コーディネーターセッションを Live 会話用に準備する。
+  // - 新規作成時は sourcePersisted（ソース情報が安全に保存済み）を必須とする（再開候補の判定に使うため【推測】）
+  // - 会話ごとの隔離ディレクトリを実体化し、セッションの cwd をそこへ移す（allowedRoots で範囲を制限）
+  // - 再開したセッションが既にプロンプト実行中なら cwd は動かせないので、既に隔離ディレクトリにいるかだけ確認
+  // - 最後に Live 会話アクティブ状態にする
+  // 失敗時はロールバックしてから例外を再送出する。
   private async prepareCoordinatorSession(
     context: LiveCallContext,
     runtime: WorkspaceRuntime,
@@ -1742,6 +1933,9 @@ export class LiveSessionCoordinator {
     }
   }
 
+  // 【補足】準備途中のコーディネーターセッションを片付ける。実行中・既存接続ならクライアントを外すだけ、
+  // それ以外はセッションを終了し、新規作成分なら記録ファイルも削除、空の会話ディレクトリも破棄する。
+  // ここでのエラーはすべて無視し、呼び出し元の元のエラーを優先する。
   private async rollbackPreparedCoordinator(
     runtime: WorkspaceRuntime,
     session: BridgeSession,
@@ -1765,6 +1959,7 @@ export class LiveSessionCoordinator {
       }
     } catch {
       /* preserve the original setup failure */
+      // 元のセットアップ失敗（の例外）を優先して伝えるため、ここでの失敗は無視する。
     }
     if (!sessionClosed) return;
     if (removeFreshTranscript) {
@@ -1775,15 +1970,28 @@ export class LiveSessionCoordinator {
         if (transcriptRemoved) bridge.markSessionCatalogChanged();
       } catch {
         /* preserve the original setup failure */
+        // 元のセットアップ失敗（の例外）を優先して伝えるため、ここでの失敗は無視する。
       }
     }
     try {
       await this.options.discardEmptyConversationDirectory(session.sessionId);
     } catch {
       /* preserve the original setup failure */
+      // 元のセットアップ失敗（の例外）を優先して伝えるため、ここでの失敗は無視する。
     }
   }
 
+  // 【補足】コーディネーターセッションで 1 ターン実行し、応答テキストを集める。処理の流れ:
+  // 1. 現在の最終イベント id を記録し、ターン用の AbortController とタイムアウトタイマーを用意
+  // 2. イベント購読（collect）を先に開始する。ワーカー（サブセッション）の検出は全イベントで行い、
+  //    それ以外は promptId が一致するイベントだけを処理する（Host の状態テキスト更新もここ）:
+  //    - agent_message_chunk: 応答テキストを蓄積し、未送信分を BACKEND_CONTEXT_FLUSH_MS 後にまとめて
+  //      onAgentMessage で音声モデルへ送る
+  //    - tool_call: 溜まったメッセージを即送信（ツール実行前の発言を先に伝える）
+  //    - turn_complete / turn_error: 停止理由を記録してループ終了
+  // 3. sendPrompt でプロンプトを送り（prompt は表示・記録用、modelPrompt はモデルへ渡す委任用 XML）、
+  //    ターン完了と収集完了を待つ
+  // 4. finally で必ずタイマー解除・購読の中断・登録解除を行う
   private async runCoordinatorTurn(
     context: LiveCallContext,
     locator: LiveSessionLocator,
@@ -1845,6 +2053,9 @@ export class LiveSessionCoordinator {
           // Discrete frames (background status, realtime transcript echoes)
           // carry the live RPC's promptId when a same-turn background result
           // is consumed inline; they are never the turn's answer.
+          // 独立フレーム（バックグラウンド状態通知、realtime 書き起こしのエコー）は、同じターン内で
+          // バックグラウンド結果がインラインで消費されると live RPC の promptId を持つことがあるが、
+          // ターンの回答になることは決してない。
           if (isDiscreteMessageUpdate(update)) continue;
           const chunk = updateText(update);
           text = appendBounded(text, chunk);
@@ -1924,6 +2135,12 @@ export class LiveSessionCoordinator {
     }
   }
 
+  // 【補足】コーディネーターセッションのイベントを通話中ずっと監視する（ターン外のイベントも含む）。
+  // - 権限確認要求の発生/解決を追跡し、保留中があれば Host に表示する
+  // - ワーカー（サブセッション）の作成を検出する
+  // - バックグラウンドタスク完了通知（background_notification）とそれへの応答を集め、通知サイクルの完了時に
+  //   その発生元がこの通話のワーカーであれば、内容を音声モデルへ文脈として送る（ユーザーへ音声で伝わる）
+  // `AbortSignal.any([...])` はいずれかが中断されたら中断される合成シグナル（通話終了 or 監視の張り替え）。
   private startBackgroundObserver(
     context: LiveCallContext,
     bridge: AcpSessionBridge,
@@ -1983,6 +2200,9 @@ export class LiveSessionCoordinator {
               // accumulated response and the worker-gate key so the
               // executing turn's reply stays speakable. Cycle state resets
               // on `background_notification_turn_complete`.
+              // 応答チャンクの後に届いたフレームは同じ実行内でのインライン消費であり、新しい通知ではない:
+              // 蓄積済みの応答とワーカー判定用のキーを保持し、実行中ターンの応答を読み上げ可能なままにする。
+              // サイクルの状態は `background_notification_turn_complete` でリセットされる。
               if (response === '') {
                 const taskId = updateBackgroundTaskId(update);
                 if (taskId !== undefined) backgroundTaskId = taskId;
@@ -2010,6 +2230,7 @@ export class LiveSessionCoordinator {
         }
       } catch {
         /* call shutdown and session teardown both end this observer */
+        // 通話の終了とセッションの破棄のどちらでもこの監視は（例外で）終わるので、無視してよい。
       } finally {
         if (context.observerAbort === observerAbort && this.isActive(context)) {
           context.pendingPermissionRequestIds.clear();
@@ -2019,6 +2240,8 @@ export class LiveSessionCoordinator {
     })();
   }
 
+  // 【補足】イベントがサブセッション作成を示していれば、そのセッションの親が本当に現在のコーディネーターか
+  // を保存情報で確認してから、ワーカー一覧に追加して Host に通知する。重複・並行処理は pendingWorkerIds で防ぐ。
   private async captureWorker(
     context: LiveCallContext,
     event: BridgeEvent,
@@ -2061,10 +2284,14 @@ export class LiveSessionCoordinator {
     }
   }
 
+  // 【補足】この context が現在の通話で、かつ中断されていないか。
   private isActive(context: LiveCallContext): boolean {
     return this.active === context && !context.callAbort.signal.aborted;
   }
 
+  // 【補足】モデル応答の字幕を更新する。応答 id が変わったらリセット。字幕のソースは音声の書き起こし
+  // （audio_transcript）を優先し、それが来た後のテキスト出力は無視、テキストから書き起こしに切り替わったら作り直す。
+  // done=true なら確定テキストで置き換え、途中なら追記する。
   private updateOutputCaption(
     context: LiveCallContext,
     generation: number,
@@ -2096,6 +2323,8 @@ export class LiveSessionCoordinator {
     this.options.host.setCaption(context.epoch, context.outputCaption);
   }
 
+  // 【補足】コーディネーターのイベントから Host の状態テキストを更新する。ツール実行開始時はツールの
+  // タイトル（1 行目のみ、制御文字除去）を表示し、完了・失敗や応答テキストの到着でクリアする。
   private updateCoordinatorStatus(
     context: LiveCallContext,
     update: Record<string, unknown> | undefined,
@@ -2124,6 +2353,7 @@ export class LiveSessionCoordinator {
     }
   }
 
+  // 【補足】generation が現在接続中の Realtime ソケットの世代か。isInteractiveSocket はさらに停止中でないこと。
   private isCurrentSocket(
     context: LiveCallContext,
     generation: number,
@@ -2143,6 +2373,7 @@ export class LiveSessionCoordinator {
     return !context.stopping && this.isCurrentSocket(context, generation);
   }
 
+  // 【補足】現在の Realtime 接続を無効化する。世代番号を進めるので、以後その接続のコールバックは無視される。
   private invalidateRealtime(context: LiveCallContext): void {
     context.realtime = undefined;
     context.connectedGeneration = undefined;
@@ -2156,6 +2387,8 @@ export class LiveSessionCoordinator {
     context.realtimeGeneration += 1;
   }
 
+  // 【補足】新規作成したが一度も使われなかった（確立前・プロンプト未受理）コーディネーターセッションを破棄する。
+  // 開始直後に切った通話で空のセッションが一覧に残らないようにするため。
   private discardProvisionalCoordinator(context: LiveCallContext): void {
     const runtime = context.runtime;
     const session = context.coordinatorLease;
@@ -2174,6 +2407,9 @@ export class LiveSessionCoordinator {
     void this.rollbackPreparedCoordinator(runtime, session, true);
   }
 
+  // 【補足】通話コンテキストを同期的に閉じる: ターン中断、確立済みコーディネーター id の
+  // closedCoordinatorSessionIds への記録、画面共有停止、仮セッション破棄、active の解除、
+  // 監視と通話全体の中断、Realtime 接続の無効化とクローズ。
   private closeContextNow(context: LiveCallContext): void {
     for (const abort of context.turnAborts) abort.abort();
     if (context.coordinatorEstablished && context.coordinator) {
@@ -2191,6 +2427,7 @@ export class LiveSessionCoordinator {
     realtime?.close();
   }
 
+  // 【補足】Live 会話のアクティブ状態をブリッジ側で解除してから（失敗は無視）、同期的に閉じる。
   private async closeContext(context: LiveCallContext): Promise<void> {
     this.stopScreenFeed(context);
     const runtime = context.runtime;
@@ -2203,6 +2440,7 @@ export class LiveSessionCoordinator {
     this.closeContextNow(context);
   }
 
+  // 【補足】現在の通話を段階的停止なしで即座に閉じる（新しい通話の開始時・dispose 時）。
   private async closeActiveNow(): Promise<void> {
     const context = this.active;
     if (!context) return;

@@ -20,6 +20,14 @@ import {
 import { useKeypress } from '../hooks/useKeypress.js';
 import type { HelpTab } from '../contexts/UIActionsContext.js';
 
+// 【補足】このファイルの役割: /help で表示されるヘルプ画面（タブ付き）を描画するコンポーネント。
+// タブは 3 種類: general（概要とショートカット）、commands（組み込みスラッシュコマンド一覧）、
+// custom-commands（カスタム / スキル / プラグイン / MCP 由来のコマンド一覧）。
+// 呼び出し元:
+// - packages/cli/src/ui/components/DialogManager.tsx（対話的なダイアログとして表示。Tab/Esc/↑↓ が効く）
+// - packages/cli/src/ui/components/HistoryItemDisplay.tsx（履歴項目 type 'help' として静的に表示）
+// コマンドのグループ分け・表示名・バッジは services/commandMetadata.ts の関数に委ねている。
+
 export type { HelpTab };
 
 interface HelpProps {
@@ -58,6 +66,8 @@ export const Help: React.FC<HelpProps> = ({
 }) => {
   const safeWidth = Math.max(72, width);
   const bodyWidth = safeWidth - 6;
+  // 【補足】direction は 1（次のタブ）か -1（前のタブ）。`+ TAB_DEFS.length` してから剰余を取るのは、
+  // JavaScript の % が負の数に対して負の結果を返すため（Java の % と同じ挙動）。先頭↔末尾で循環する。
   const handleTabChange = useCallback(
     (direction: 1 | -1) => {
       const currentIndex = TAB_DEFS.findIndex((tab) => tab.tab === activeTab);
@@ -68,6 +78,8 @@ export const Help: React.FC<HelpProps> = ({
     [activeTab, onTabChange],
   );
 
+  // 【補足】isInteractive が true（DialogManager から開いた場合）のときだけキー入力を購読する。
+  // 履歴に静的表示された Help（HistoryItemDisplay 経由）はキー操作を受け付けない。
   useKeypress(
     (key) => {
       if (key.name === 'escape') {
@@ -243,6 +255,9 @@ const CommandsHelp: React.FC<{
     () => renderCommandLines(groups, width),
     [groups, width],
   );
+  // 【補足】コマンド一覧は表示行（CommandLine）の配列に平坦化し、COMMAND_LIST_VISIBLE_LINES 行分だけを
+  // scrollOffset から切り出して表示する仮想スクロール。タブやコマンド一覧が変わったら先頭に戻し、
+  // 行数が減ったときは offset を maxScroll 以下に切り詰める（下の 2 つの useEffect）。
   const maxScroll = Math.max(0, lines.length - COMMAND_LIST_VISIBLE_LINES);
   const [scrollOffset, setScrollOffset] = useState(0);
 
@@ -337,6 +352,10 @@ const CommandsHelp: React.FC<{
   );
 };
 
+// 【補足】一覧の 1 行を表す判別可能ユニオン型（discriminated union）。type フィールドの値で
+// どの形かを判別でき、switch (line.type) の各 case 内では TypeScript が型を自動的に絞り込む
+// （Java の sealed interface + パターンマッチに近い）。同名の CommandLine コンポーネントと
+// 型・値で名前空間が別なので共存できる。
 type CommandLine =
   | { type: 'group'; text: string; count: number }
   | { type: 'signature'; text: string; meta: string; commandIndex: number }
@@ -436,7 +455,7 @@ function getCommandSignatureLine(
     type: 'signature',
     text: truncateText(signature, Math.floor(width * 0.42)),
     meta,
-    commandIndex: -1, // assigned by renderCommandLines
+    commandIndex: -1, // assigned by renderCommandLines （renderCommandLines 側で通し番号を振り直す）
   };
 }
 
@@ -468,6 +487,9 @@ function getCommandSubcommandsLine(
   };
 }
 
+// 【補足】説明文があり hidden でないコマンドをソース別グループ（getCommandSourceGroup）にまとめる。
+// customOnly=true なら組み込み（'built-in'）以外だけ、false なら組み込みだけを残す。
+// グループは order 順、グループ内はコマンド名のアルファベット順に並べる。
 function groupCommands(
   commands: readonly SlashCommand[],
   customOnly: boolean,

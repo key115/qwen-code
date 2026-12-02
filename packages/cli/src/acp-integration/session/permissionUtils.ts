@@ -39,7 +39,8 @@ const basicPermissionOptions = [
 
 // 【補足】「常に許可」をどこに永続化してよいかのポリシー。
 // allowProjectPersistence: プロジェクト設定への保存可否、allowUserPersistence: ユーザー設定への保存可否。
-// 例えば信頼されていないワークスペースや SSH ワークスペースでは保存先を制限するために使う【推測】。
+// 実際に渡されるのは Session.ts の STANDALONE_PERMISSION_PERSISTENCE_POLICY（requiresManagedConversationBinding な
+// セッション向け: プロジェクトへの保存は不可、ユーザーへの保存は可）で、それ以外のセッションでは未指定（制限なし）。
 export interface PermissionPersistencePolicy {
   readonly allowProjectPersistence: boolean;
   readonly allowUserPersistence: boolean;
@@ -87,7 +88,7 @@ function supportsHideAlwaysAllow(
 //    または確認内容自体が hideAlwaysAllow を要求した場合に allow_always を除外する。
 // 2. フォールバック理由が分類器の利用不可（classifier_unavailable / consecutive_unavailable）のときは、
 //    「Default モードに切り替えて今回だけ許可」選択肢を拒否（reject_once）の直前に挿入する。
-//    分類器が使えない状態で auto モードを続けると毎回確認が出るため、通常モードへ戻す導線を用意している。
+//    【推測】分類器が使えない状態で auto モードを続けると毎回確認が出るため、通常モードへ戻す導線を用意している。
 function filterAlwaysAllowOptions(
   confirmation: ToolCallConfirmationDetails,
   options: PermissionOption[],
@@ -310,7 +311,9 @@ export function resolvePermissionOutcome(
 // - exec / mcp / info: 「常に許可（プロジェクト／ユーザー）」＋基本選択肢（永続化ポリシーで絞り込む）
 // - plan: プランモード終了時の選択肢（元のモードに戻す／編集を自動承認／手動承認／プラン継続）
 // - ask_user_question: 送信／キャンセル
-// forceHideAlwaysAllow: 呼び出し側が「常に許可」を出したくない場合に true（例: サブエージェントなど【推測】）。
+// forceHideAlwaysAllow: 呼び出し側が「常に許可」を出したくない場合に true。Session.ts では、ワークフローの承認要求
+// （#requestWorkflowApproval）と、権限ルールで確認（ask）が強制された場合（pmForcedAsk）やツール自身がユーザー操作を
+// 必須とする場合（requiresUserInteraction）に true を渡す。
 export function toPermissionOptions(
   confirmation: ToolCallConfirmationDetails,
   forceHideAlwaysAllow = false,

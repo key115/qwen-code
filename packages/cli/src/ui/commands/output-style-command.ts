@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド `/output-style` の定義。
+// 「出力スタイル」（Concise / Proactive / Explanatory / Learning などの組み込み、またはユーザー・プロジェクトの
+// カスタムスタイル）を選び、モデルの応答の書き方をシステム指示で変える。
+// - 引数なし（対話モード）: 選択ダイアログを開く（packages/cli/src/ui/hooks/use-output-style-command.ts 等が処理）
+// - 引数なし（非対話/ACP）: 現在のスタイルと選択肢を表示
+// - `<name>` / `default`: スタイルを適用・保存（実処理は ./output-style-utils.ts の applyOutputStyleSelection()）
+// --bare / --safe-mode ではシステム指示を最小化するため使えない。
 import type {
   SlashCommand,
   CommandContext,
@@ -32,6 +39,10 @@ export const outputStyleCommand: SlashCommand = {
   // Styles show up as a placeholder rather than as autocompletion suggestions
   // for the same reason as /effort: bare `/output-style` should open the
   // picker with nothing auto-selected.
+  //
+  // 日本語
+  // /effort と同じ理由で、スタイル名は入力補完の候補ではなくプレースホルダー（argumentHint）として表示する。
+  // 引数なしの `/output-style` を実行したときに、何も自動選択されていない状態でピッカーを開くためである。
   argumentHint: '[Concise|Proactive|Explanatory|Learning|<custom>|default]',
   kind: CommandKind.BUILT_IN,
   supportedModes: ['interactive', 'non_interactive', 'acp'] as const,
@@ -62,6 +73,7 @@ export const outputStyleCommand: SlashCommand = {
 
     // No argument: open the interactive picker, or (non-interactive/ACP)
     // report the current style and the available options.
+    // 引数なし: 対話モードなら選択ピッカーを開き、（非対話/ACP なら）現在のスタイルと選択肢を表示する。
     if (!args && context.executionMode === 'interactive') {
       return { type: 'dialog', dialog: 'output-style' };
     }
@@ -86,6 +98,8 @@ export const outputStyleCommand: SlashCommand = {
       };
     }
 
+    // 【補足】戻り値は 3 通り: スタイル定義（見つかった）/ undefined（"default" = スタイルなし）/ null（不明な名前）。
+    // undefined と null を意味で使い分けているため、`=== null` で厳密に比較している。
     const style = resolveOutputStyleChoice(args, available);
     if (style === null) {
       return {

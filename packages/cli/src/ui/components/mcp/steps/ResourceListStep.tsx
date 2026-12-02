@@ -57,7 +57,7 @@ export const ResourceListStep: React.FC<ResourceListStepProps> = ({
 
   // 计算可视区域的起始索引（滚动窗口）
   // 表示領域の開始インデックス（スクロール窓）を計算する。
-  // 【補足】例: 30 件・表示 10 件で selectedIndex=15 なら offset=6（6〜15 行目を表示し、選択行が最下段）。
+  // 【補足】例: 30 件・表示 10 件で selectedIndex=15 なら offset=6（0 始まりで 6〜15 番目を表示し、選択行が最下段）。
   const scrollOffset = useMemo(() => {
     if (resources.length <= VISIBLE_RESOURCES_COUNT) {
       return 0;
@@ -109,9 +109,12 @@ export const ResourceListStep: React.FC<ResourceListStepProps> = ({
     );
   }
 
+  // 【補足】JSX 内コメントの訳:
+  // - 资源列表: リソース一覧
+  // - 滚动提示: スクロール位置の表示。上下に続きがあれば ↑/↓ を出す
   return (
     <Box flexDirection="column">
-      {/* 资源列表 （リソース一覧） */}
+      {/* 资源列表 */}
       <Box flexDirection="column">
         {displayResources.map((resource, index) => {
           // 【補足】index は表示窓内の位置なので、全体の位置に直してから選択判定する。
@@ -119,9 +122,13 @@ export const ResourceListStep: React.FC<ResourceListStepProps> = ({
           const isSelected = actualIndex === selectedIndex;
           const label = getResourceLabel(resource);
 
+          // 【補足】JSX 内コメントの訳:
+          // - 选择器: 選択カーソル
+          // - 资源 URI - 固定宽度: リソース URI。固定幅
+          // - 友好名称（若与 URI 不同）: 分かりやすい名前。URI と異なる場合のみ
           return (
             <Box key={resource.uri}>
-              {/* 选择器 （選択カーソル） */}
+              {/* 选择器 */}
               <Box minWidth={2}>
                 <Text
                   color={isSelected ? theme.text.accent : theme.text.primary}
@@ -129,7 +136,7 @@ export const ResourceListStep: React.FC<ResourceListStepProps> = ({
                   {isSelected ? '❯' : ' '}
                 </Text>
               </Box>
-              {/* 资源 URI - 固定宽度 （リソース URI。固定幅） */}
+              {/* 资源 URI - 固定宽度 */}
               <Box width={uriWidth}>
                 <Text
                   color={isSelected ? theme.text.accent : theme.text.primary}
@@ -138,7 +145,7 @@ export const ResourceListStep: React.FC<ResourceListStepProps> = ({
                   {resource.uri}
                 </Text>
               </Box>
-              {/* 友好名称（若与 URI 不同） （分かりやすい名前。URI と異なる場合のみ） */}
+              {/* 友好名称（若与 URI 不同） */}
               {label && (
                 <Text color={theme.text.secondary} wrap="truncate">
                   {label}
@@ -149,7 +156,7 @@ export const ResourceListStep: React.FC<ResourceListStepProps> = ({
         })}
       </Box>
 
-      {/* 滚动提示 （スクロール位置の表示。上下に続きがあれば ↑/↓ を出す） */}
+      {/* 滚动提示 */}
       {resources.length > VISIBLE_RESOURCES_COUNT && (
         <Box marginTop={1}>
           <Text color={theme.text.secondary}>

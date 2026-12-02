@@ -14,7 +14,8 @@
 const workspacesByToken = new Map<string, string>();
 
 // 【補足】ワーカーがプロンプト要求の `_meta` に認可トークンを載せる際のキー名。
-// 受け側（session-prompt-admission.ts）は判定後、このキーをエージェントへ転送する前に `_meta` から削除する。
+// 受け側（session-prompt-admission.ts）はトークンを取り出した後、エージェントへ転送する `_meta` から
+// このキーを削除する（判定は取り出した値で行う）。
 export const CHANNEL_WORKER_PROMPT_AUTHORIZATION_META_KEY =
   'qwen.daemon.channelPromptAuthorization';
 

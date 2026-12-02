@@ -104,7 +104,6 @@ export class SdkMcpController extends BaseController {
   /**
    * Send MCP message to SDK server via control plane
    *
-   *
    * 日本語
    * 制御プレーン経由で SDK サーバーへ MCP メッセージを送る。
    * 【補足】応答の response.mcp_response を MCP の JSON-RPC 応答として取り出し、無ければ例外にする。
@@ -165,7 +164,6 @@ export class SdkMcpController extends BaseController {
    *
    * This callback is used by McpClientManager/SdkControlClientTransport to send
    * MCP messages from CLI MCP clients to SDK MCP servers via the control plane.
-   *
    *
    * 日本語
    * SDK サーバーへ MCP メッセージを送るためのコールバック関数を作る。

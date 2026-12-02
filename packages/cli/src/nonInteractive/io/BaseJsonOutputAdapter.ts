@@ -810,7 +810,8 @@ export abstract class BaseJsonOutputAdapter {
 
   // 【補足】破棄された試行で要求されていたツール呼び出しに対し、「実行前に再試行されたためスキップ」という
   // エラーの tool_result を出力する。すでに tool_use を送ってしまった SDK 側が、対応する結果を待ち続けないようにするため
-  // （tool_use と tool_result は必ず対にするというプロトコル上の約束）。主にストリーミング側の restartAttempt から使われる【推測】。
+  // （tool_use と tool_result は必ず対にするというプロトコル上の約束）。
+  // 呼び出し元: packages/cli/src/nonInteractive/io/StreamJsonOutputAdapter.ts の restartAttempt()（現状ここだけ）。
   protected emitDiscardedAttemptToolResults(
     discardedToolCalls: ToolCallRequestInfo[],
   ): void {
@@ -1405,8 +1406,8 @@ export abstract class BaseJsonOutputAdapter {
    * `can_use_tool` 権限の control_request を出力し、外部の利用者がツール呼び出しを承認・拒否できるようにする。
    * {@link emitControlResponse} と対で使う。
    * 【補足】出力は emitControlMessageImpl() 経由なので、バッチ型の JsonOutputAdapter では何も出ない。
-   * 利用元: packages/cli/src/dualOutput/DualOutputBridge.ts（TUI と JSON の二重出力）、
-   * packages/cli/src/ui/opentui/live-session.ts。
+   * 利用元: packages/cli/src/dualOutput/DualOutputBridge.ts の emitPermissionRequest()（TUI と JSON の二重出力）。
+   * そのブリッジは packages/cli/src/ui/AppContainer.tsx と packages/cli/src/ui/opentui/live-session.ts から呼ばれる。
    */
   emitPermissionRequest(
     requestId: string,
@@ -1807,7 +1808,8 @@ function mcpAppFallbackText(display: unknown): string | undefined {
 // 2. 表示データが vision bridge 通知なら、通知 + （エラー or responseParts の内容）。
 // 3. responseParts 内のエラー → response.error.message → MCP アプリの代替テキスト →
 //    シェル結果の表示テキスト → responseParts の文字列化、の順に最初に得られたもの。
-// 呼び出し元: emitToolResult()（このファイル）。export されており他ファイルからも使われうる。
+// 呼び出し元: emitToolResult()（このファイル）。export されているが、本番コードの呼び出し元はこのファイル内だけ
+// （BaseJsonOutputAdapter.test.ts から直接テストされている）。
 export function toolResultContent(
   response: ToolCallResponseInfo,
 ): string | undefined {

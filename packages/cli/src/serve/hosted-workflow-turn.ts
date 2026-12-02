@@ -6,7 +6,7 @@
 
 // 【補足】このファイルの役割: Hosted（qwen serve のマネージド実行）で、ワークフロー用の子セッションの
 // 最初のターンを「プロンプトではなくワークフロースクリプトの実行」として処理する実行器。
-// 1. プロンプトの先頭ブロックが `workflow_launch` かを parseHostedWorkflowLaunchBlock() で判定する
+// 1. ブロック 1 つだけのプロンプトが `workflow_launch` かを parseHostedWorkflowLaunchBlock() で判定する
 // 2. runHostedWorkflowTurn() がスクリプトの SHA-256 をピン（definitionDigest）と照合してから、
 //    core の WorkflowRunner をプロセス内で起動する
 // 3. 完了結果を 32 KiB 以内のテキストに整形し、通常のモデル応答と同じ形で返す
@@ -83,8 +83,8 @@ export interface HostedWorkflowLaunch {
  * ピンの形はレコード契約そのもの（`definitionId` は ID 文字列、`definitionRevision` は 1 から数える
  * 版数、`definitionDigest` は小文字の SHA-256 16 進数）で、ルート境界でエンベロープデコーダーを
  * 鏡写しにしたものである。
- * 【補足】呼び出し元: hosted-harness-session/turn.ts で、プロンプトの先頭ブロック（prompt[0]）に
- * 対して呼ばれる。例外を投げずに undefined を返すので、通常のテキストプロンプトとして扱う分岐に進める。
+ * 【補足】呼び出し元: hosted-harness-session/turn.ts で、プロンプトがブロック 1 つだけのときに
+ * その prompt[0] に対して呼ばれる。例外を投げずに undefined を返すので、通常のテキストプロンプトとして扱う分岐に進める。
  */
 export function parseHostedWorkflowLaunchBlock(
   value: unknown,
@@ -253,8 +253,8 @@ function renderOutcome(outcome: WorkflowRunOutcome): string {
 /** The shape the caller commits and classifies like any model answer. （呼び出し元が通常のモデル応答と同様にコミット・分類する形を返す） */
 // 【補足】ワークフローターン本体。手順:
 // 1. スクリプトの SHA-256 を計算し、ピンの digest と一致しなければ HostedWorkflowTurnError
-// 2. 信頼しないワークスペースとしてユーザー設定のみ読み込み、safeMode の CliArgs で Config を作る
-// 3. モデルピンを適用し、config.initialize() → refreshAuth() でツールレジストリと
+// 2. ワークスペース設定を除外し信頼しないワークスペースとして設定を読み込み、safeMode の CliArgs で Config を作る
+// 3. （セッションのモデル設定が無ければ）モデルピンを適用し、config.initialize() → refreshAuth() でツールレジストリと
 //    コンテンツ生成器（LLM クライアント）を用意する
 // 4. WorkflowRunner.start() でスクリプトを実行し、AbortSignal を handle.abort() に中継する
 // 5. completion を待ち、失敗なら例外、成功なら renderOutcome() の結果を返す

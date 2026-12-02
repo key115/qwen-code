@@ -52,7 +52,8 @@ import { bindSessionPrsFromPromptCommand } from './session-pr-backfill.js';
 //   キュー投入（enqueue）→ キーの記憶 → /review・/verify-pr の PR バインドを行う。
 // 主な呼び出し元: ./session.ts の `POST /session/:id/prompt` ルート、
 // ../server/pr-watch-deps.ts（PR 監視からのプロセス内プロンプト投入）。
-// 関連: ../acp-session-bridge.ts の sendPrompt()、./session-pr-backfill.ts。
+// 関連: AcpSessionBridge.sendPrompt()（インターフェースは packages/acp-bridge/src/bridgeTypes.ts、
+// ../acp-session-bridge.ts はその再エクスポート）、./session-pr-backfill.ts。
 
 // Must exceed CHANNEL_DELIVERY_IPC_TIMEOUT_MS (30 s, channel-delivery-ipc.ts) plus scheduling slack.
 // CHANNEL_DELIVERY_IPC_TIMEOUT_MS（30 秒、channel-delivery-ipc.ts）にスケジューリングの余裕を
@@ -198,7 +199,8 @@ export interface SessionPromptClassification {
    * ブリッジはこれをセッションのチャネル分類に変換する。
    */
   channelPrompt: boolean;
-  // 【補足】チャネルのワークフロー（例: PR 監視などの自動フロー）の発生元情報。認可済みの場合のみ。
+  // 【補足】ワークフローを起動したチャット上の宛先情報（ChannelWorkflowOrigin。channelName/chatId 等、
+  // packages/channels/base/src/ChannelAgentBridge.ts で定義）。認可済みのチャネルターンの場合のみ設定される。
   channelWorkflowOrigin?: ChannelWorkflowOrigin;
   /** The display projection, accepted only from an authorized channel worker. （表示用の投影テキスト。認可されたチャネルワーカーからのものだけ受け付ける） */
   promptDisplayText?: string;

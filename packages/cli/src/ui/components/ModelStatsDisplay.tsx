@@ -23,17 +23,37 @@ import {
   calculateCost,
 } from '../../utils/costCalculator.js';
 
+// 【補足】このファイルの役割: `/stats model` で表示される「モデル別統計（Model Stats For Nerds）」パネル。
+// セッション中の API 呼び出しをモデル（およびサブエージェント等の呼び出し元 source）ごとの列に分け、
+// リクエスト数・エラー率・平均レイテンシ・トークン内訳・推定コストを表形式で表示する。
+// 呼び出し元: packages/cli/src/ui/components/HistoryItemDisplay.tsx（履歴項目としてパネルを描画）。
+// 列の組み立ては ../utils/modelsBySource.js の flattenModelsBySource()、
+// コスト計算は packages/cli/src/utils/costCalculator.ts の calculateCost() が担う。
+
+// 【補足】左端の指標名列の幅（文字数）。
 const METRIC_COL_WIDTH = 28;
 // 28 + 2*24 = 76, fitting the 76-column panel at 80-column terminal width
 // when the session has a single (model, source) pair split into two columns.
 // Sessions with three or more sources will exceed the panel — acceptable per
 // the design doc, which accepts the crowded layout for many-subagent cases.
+//
+// 日本語
+// 28 + 2*24 = 76。セッションに (モデル, source) の組が 1 つあり、それが 2 列に分割される場合に、
+// 80 桁の端末幅で 76 桁のパネルに収まる。
+// source が 3 つ以上あるセッションではパネル幅を超えるが、設計ドキュメント上それは許容されている
+// （多数のサブエージェントがある場合の窮屈なレイアウトを受け入れている）。
 const MODEL_COL_WIDTH = 24;
 // Keep this in sync with the surrounding Box borderStyle and paddingX:
 // Ink's round border consumes 2 border columns plus 2 columns of horizontal
 // padding on each side.
+//
+// 日本語
+// 周囲の Box の borderStyle と paddingX と同期させること:
+// Ink の round 枠線は、左右それぞれで枠線 1 桁 + 横パディング 2 桁を消費する（合計 6 桁）。
 const PANEL_HORIZONTAL_CHROME_WIDTH = 6;
 
+// 【補足】表の 1 行分の props。values は列（モデル）ごとの表示値で、文字列か色付き要素。
+// isSubtle は「↳」付きの字下げ表示（内訳行）、isSection は太字の見出し行。
 interface StatRowProps {
   title: string;
   values: Array<string | React.ReactElement>;
@@ -98,10 +118,13 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
     );
   }
 
+  // 【補足】指標を取り出す関数（getter）を受け取り、全列分の表示値の配列を作るヘルパー。
   const getModelValues = (
     getter: (metrics: ModelMetricsCore) => string | React.ReactElement,
   ) => entries.map(({ metrics }) => getter(metrics));
 
+  // 【補足】思考（thoughts）トークンやキャッシュ済みトークンが 1 列でもあれば、その行を表示する。
+  // 列が 1 つだけで幅が分かる場合は、列幅をパネルいっぱいまで広げる。
   const hasThoughts = entries.some(
     ({ metrics }) => metrics.tokens.thoughts > 0,
   );
@@ -114,7 +137,13 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
         )
       : MODEL_COL_WIDTH;
 
+  // 【補足】列の key は source 分割時に "モデル名::source" 形式になる（modelsBySource.ts 参照）ため、
+  // 料金表（settings の modelPricing）を引くときはモデル名部分だけを取り出す。
   const getModelName = (key: string): string => key.split('::')[0];
+
+  // 【補足】料金設定のあるモデルが 1 つでもあれば Cost セクションを表示する。
+  // calculateCost() は料金設定が無いと null を返す。出力トークン数は課金対象の集計値があれば
+  // それを、無ければ billableOutputTokens() でトークン内訳から算出する。
 
   const hasPricing = entries.some(
     ({ key, metrics, billableOutputTokens: outputTokens }) =>
@@ -125,6 +154,9 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
       }) != null,
   );
 
+  // 【補足】下の JSX 内コメントの訳: Header = 見出し行、Divider = 区切り線、
+  // API Section = API セクション、Tokens Section = トークンセクション。
+  // `{条件 && (<…/>)}` は条件が真のときだけ要素を描画する JSX の慣用句。
   return (
     <Box
       borderStyle="round"

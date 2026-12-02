@@ -11,6 +11,14 @@ import type { Argv, CommandModule } from 'yargs';
 import type { ServeChannelSelection } from '../serve/types.js';
 import type { RunHandle } from '../serve/run-qwen-serve.js';
 import { normalizeServeChannelSelection } from '../serve/channel-selection.js';
+// 【補足】このファイルの役割: `qwen serve`（HTTP デーモン）の yargs コマンド定義。
+// packages/cli/src/commands/register-top-level-commands.ts から遅延 import で登録される。
+// ただし通常の起動は packages/cli/src/serve/fast-path.ts の高速経路が先に処理し、
+// そこで扱えないフラグや --help のときだけこのファイル（yargs 経路）にフォールバックする。
+// fast-path.ts も maybeOpenWebShellBrowser() をこのファイルから動的 import して使う。
+// ハンドラーの流れ: (1) --managed-web-config / --managed の特別モード → (2) 各種フラグと環境変数の
+// 検証・警告 → (3) run-qwen-serve.ts の runQwenServe() でデーモン起動 → (4) Agent Host 参加、
+// Local Control、ブラウザー起動 → (5) blockForever() でシグナルを受けるまで待機。
 // Type-only imports — no runtime cost. The serve module pulls in express +
 // body-parser + qs + the daemon transport stack; static-importing it from
 // here would tax every `qwen` invocation (interactive, mcp, channel, etc.)
@@ -68,6 +76,9 @@ function blockForever(): Promise<never> {
 
 const DEFAULT_SERVE_HOSTNAME = '127.0.0.1';
 
+// 【補足】--managed モードで許可するフラグの許可リスト（allowlist）。process.argv の `serve` 以降を
+// 受け取り、`--flag=value` 形式も `=` の前で判定する。許可外のフラグがあれば例外。
+// yargs の解析結果ではなく生の argv を見るのは、既定値と明示指定を区別するため【推測】。
 export function validateManagedLocalFlags(args: readonly string[]): void {
   const supported = new Set([
     '--managed',
@@ -92,6 +103,7 @@ export function validateManagedLocalFlags(args: readonly string[]): void {
   }
 }
 
+// 【補足】--managed-web-config モード用の同様の許可リスト検査。
 export function validateManagedWebFlags(args: readonly string[]): void {
   const supported = new Set([
     '--managed-web-config',
@@ -126,6 +138,8 @@ async function startLocalControl(
   handle: RunHandle,
   address: string | undefined,
 ): Promise<void> {
+  // 【補足】ランタイムの準備完了（Promise）を待ってから Local Control サービスを取得する。
+  // 成功後は qrcode-terminal を動的 import し、ペアリング URL を QR コードで端末に表示する。
   await handle.runtimeReady;
   if (!handle.webShellMounted) {
     throw new Error('Local Control requires the Web Shell.');
@@ -245,6 +259,8 @@ export async function maybeOpenWebShellBrowser(
   open: boolean,
   manualFallbackWhenIneligible = false,
 ): Promise<void> {
+  // 【補足】manualFallbackWhenIneligible は --open-with-auth のとき true。ブラウザーを起動できない
+  // 環境（SSH 先など）でも、トークン付き URL を表示して手動で開けるようにする。
   if (!open || !handle.webShellMounted) return;
   const shouldLaunch = shouldLaunchBrowser();
   if (!shouldLaunch && !manualFallbackWhenIneligible) return;
@@ -294,6 +310,8 @@ export async function maybeOpenWebShellBrowser(
   }
 }
 
+// 【補足】yargs が解析した `qwen serve` の引数の型。キーはオプション名（ケバブケース）そのまま。
+// `?:` の付いたものは既定値がなく、未指定なら undefined になる。
 interface ServeArgs {
   port: number;
   hostname: string;
@@ -376,12 +394,16 @@ interface ServeArgs {
   channel?: string[];
 }
 
+// 【補足】--workspace は複数指定できるため、先頭（主ワークスペース）だけを取り出す。
 function primaryWorkspaceArg(
   workspace: string | string[] | undefined,
 ): string | undefined {
   return Array.isArray(workspace) ? workspace[0] : workspace;
 }
 
+// 【補足】CommandModule<unknown, ServeArgs> はジェネリクスで「入力引数型 → 解析後の引数型」を表す。
+// builder でオプションを宣言し（末尾で `as unknown as Argv<ServeArgs>` と型を付け替える）、
+// .check() でオプション間の整合性を検証し、handler で実際の起動処理を行う。
 export const serveCommand: CommandModule<unknown, ServeArgs> = {
   ...commandMetadata.serve,
   builder: (yargs: Argv) =>
@@ -615,6 +637,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
         description:
           'Allow unencrypted Agent Host HTTP connections outside loopback (trusted demo networks only).',
       })
+      // 【補足】yargs の .check() はオプション解析後に呼ばれ、例外を投げるとエラーメッセージと
+      // ヘルプを表示して終了する。ここでは Local Control と Agent Host 関連フラグの組み合わせを検証する。
       .check((argv) => {
         if (Array.isArray(argv['conversations-dir'])) {
           throw new Error('pass --conversations-dir once.');
@@ -979,6 +1003,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
           'Requires --rate-limit.',
       }) as unknown as Argv<ServeArgs>,
   handler: async (argv) => {
+    // 【補足】特別モード 1: --managed-web-config。設定ファイルに基づく Managed WebShell だけを起動し、
+    // 終了を待って process.exit() する（通常のデーモン経路には進まない）。
     if (argv['managed-web-config'] !== undefined) {
       try {
         const serveIndex = process.argv.indexOf('serve');
@@ -1014,6 +1040,9 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
         process.exit(1);
       }
     }
+    // 【補足】特別モード 2: --managed。ループバック上でデーモンと Managed Agent（Java 製サーバー）を
+    // 組み込みストレージ付きで起動する。デプロイ関連の他フラグとは併用できないので、既定値から
+    // 変わっているものが 1 つでもあれば例外にする。
     if (argv.managed) {
       try {
         const serveIndex = process.argv.indexOf('serve');
@@ -1071,6 +1100,9 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
       writeStderrLine('qwen serve: --managed-data-dir requires --managed.');
       process.exit(1);
     }
+    // 【補足】ここから通常のデーモン経路。認証情報系の環境変数は値を取り出した直後に
+    // process.env から削除する。後でデーモンが起動する子プロセス（セッション等）に
+    // 秘密情報が環境変数として引き継がれないようにするため。
     const managedRuntimeBrokerUrl =
       argv['managed-runtime-broker-url'] ??
       process.env['QWEN_MANAGED_RUNTIME_BROKER_URL'];
@@ -1145,6 +1177,7 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
       );
       process.exit(1);
     }
+    // 【補足】モード未指定時の既定: 予算（MCP クライアント数の上限）があれば warn、無ければ off。
     const resolvedMcpMode: 'enforce' | 'warn' | 'off' =
       mcpBudgetMode ?? (mcpClientBudget !== undefined ? 'warn' : 'off');
     const memoryBudgetMb = argv['memory-budget-mb'];
@@ -1234,6 +1267,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
     let rateLimitMutation: number | undefined;
     let rateLimitRead: number | undefined;
     let rateLimitWindowMs: number | undefined;
+    // 【補足】各上限値も「フラグ > 環境変数」の優先順で決める。環境変数が不正な数値なら NaN を
+    // 返させ、直後の検証で「正の整数でない」として起動を中止する。
     if (rateLimit) {
       const envInt = (key: string): number | undefined => {
         const raw = process.env[key];
@@ -1287,6 +1322,11 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
     // 軽量な serve の実行部分を遅延読み込みし、yargs の代替経路から REST や ACP ランタイムも公開する serve の一括エクスポートまで読み込むのを防ぐ。
     const { runQwenServe } = await import('../serve/run-qwen-serve.js');
     try {
+      // 【補足】runQwenServe() に渡すオプションを組み立てる。`...(cond ? { key } : {})` は
+      // スプレッド構文で「条件を満たすときだけプロパティを足す」TypeScript/JavaScript の定石。
+      // 未指定のキーを含めないことで、デーモン側の既定値が使われる。
+      // 末尾の `satisfies Parameters<typeof runQwenServe>[0]` は、推論された型を保ったまま
+      // runQwenServe の第 1 引数の型に適合するかをコンパイル時に検査する（Java には無い構文）。
       const serveOptions = {
         port: argv.port,
         hostname: argv.hostname,
@@ -1442,6 +1482,9 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
           : {}),
         ...(channelSelection !== undefined ? { channelSelection } : {}),
       } satisfies Parameters<typeof runQwenServe>[0];
+      // 【補足】--open-with-auth ではオプションに認証関連の設定を追加してから起動する
+      // （packages/cli/src/serve/open-with-auth.ts）。updateRestartArgv は自己更新後に同じ引数で
+      // 再起動するための元の起動引数（packages/cli/src/serve/daemon-update-restart.ts で使用）。
       if (openWithAuth) {
         const { applyOpenWithAuth } = await import(
           '../serve/open-with-auth.js'
@@ -1451,6 +1494,9 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
       const handle = await runQwenServe(serveOptions, {
         updateRestartArgv: process.argv.slice(2),
       });
+      // 【補足】Agent Host としての参加先は --join のリンク、または --agent-host-server と
+      // --agent-host-workspace-id の組から決める。参加には信頼済みで稼働中の主ワークスペースが必要。
+      // 失敗時はデーモンを閉じてから例外を再送出する（中途半端に起動したままにしない）。
       const joined = argv['join'] ? parseJoinLink(argv['join']) : undefined;
       const hostTarget = joined
         ? { ...joined, token: agentHostEnrollmentToken }
@@ -1520,6 +1566,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
       );
       process.exit(1);
     }
+    // 【補足】起動が完了したらハンドラーを返さず待ち続ける。終了は runQwenServe 内の
+    // シグナルハンドラー（SIGINT / SIGTERM / SIGHUP）による。
     await blockForever();
   },
 };

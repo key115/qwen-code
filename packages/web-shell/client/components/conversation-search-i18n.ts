@@ -4,12 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話内検索 UI（components/ConversationSearch.tsx）専用の翻訳文言と、
+// それを引くための React フック useConversationSearchI18n() を提供する。
+// en / zh-TW / zh-CN / ru の文言をここに持ち、該当キーが無い言語では共通の i18n（../i18n の t()）にフォールバックする。
+// 共通翻訳パッケージに入れない理由は下のコメント（読み取り専用 HTML エクスポートのサイズ削減）を参照。
+
 import { useCallback } from 'react';
 import { useI18n, type WebShellLanguage } from '../i18n';
 
+// 【補足】文言は固定文字列か、差し込み変数（vars）を受け取って文字列を返す関数のどちらか（ユニオン型）。
 type Message = string | ((vars?: Record<string, string | number>) => string);
 
 // 搜索文案只随交互组件加载，避免进入只读 HTML 导出的共享翻译包。
+// 検索用の文言は対話的なコンポーネントと一緒にだけ読み込み、読み取り専用 HTML エクスポートの共有翻訳バンドルに入らないようにする。
 const EN_MESSAGES: Record<string, Message> = {
   'chat.searchConversation': 'Search this conversation',
   'chat.searchConversationPlaceholder': 'Search messages and code…',
@@ -33,6 +40,8 @@ const EN_MESSAGES: Record<string, Message> = {
   'chat.searchAssistant': 'Assistant',
 };
 
+// 【補足】言語コード → (キー → 文言) の 2 段マップ。`Record<WebShellLanguage, ...>` なので、
+// WebShellLanguage に言語が追加されるとここにも追加しないと型エラーになる。
 const messages: Record<WebShellLanguage, Record<string, Message>> = {
   en: EN_MESSAGES,
   'zh-TW': {
@@ -100,6 +109,9 @@ const messages: Record<WebShellLanguage, Record<string, Message>> = {
   },
 };
 
+// 【補足】翻訳関数を返すフック。返り値は useCallback でメモ化され、言語か t が変わったときだけ作り直される。
+// 解決順: 1) この専用テーブルの現在言語にキーがあればそれを使う（関数なら vars を渡して評価）、
+// 2) 無ければ共通 i18n の t(key, vars) にフォールバックする。
 export function useConversationSearchI18n() {
   const { language, t } = useI18n();
   return useCallback(

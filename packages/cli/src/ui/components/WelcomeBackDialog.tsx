@@ -70,6 +70,8 @@ export function WelcomeBackDialog({
     pendingTasks = [],
   } = welcomeBackInfo;
 
+  // 【補足】JSX 内の既存コメントの訳: Overall Goal Section = 全体目標のセクション、
+  // Current Plan Section = 現在の計画と進捗のセクション、Action Selection = 次の行動の選択。
   return (
     <Box
       flexDirection="column"
@@ -87,7 +89,7 @@ export function WelcomeBackDialog({
         </Text>
       </Box>
 
-      {/* Overall Goal Section （全体目標のセクション） */}
+      {/* Overall Goal Section */}
       {goalContent && (
         <Box flexDirection="column" marginBottom={1}>
           <Text color={Colors.Foreground} bold>
@@ -99,7 +101,7 @@ export function WelcomeBackDialog({
         </Box>
       )}
 
-      {/* Current Plan Section （現在の計画と進捗のセクション） */}
+      {/* Current Plan Section */}
       {totalTasks > 0 && (
         <Box flexDirection="column" marginBottom={1}>
           <Text color={Colors.Foreground} bold>
@@ -133,7 +135,7 @@ export function WelcomeBackDialog({
         </Box>
       )}
 
-      {/* Action Selection （次の行動の選択） */}
+      {/* Action Selection */}
       <Box flexDirection="column" marginTop={1}>
         <Text bold>{t('What would you like to do?')}</Text>
         <Text>{t('Choose how to proceed with your session:')}</Text>

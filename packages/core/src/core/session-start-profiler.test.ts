@@ -24,6 +24,16 @@ import {
   type SessionStartProfileRecord,
 } from './session-start-profiler.js';
 
+// 【補足】このファイルの役割: session-start-profiler.ts（セッション開始処理の段階ごとの所要時間を計測し、
+// 環境変数で有効化したときだけ JSONL ファイルへ追記する診断用プロファイラー）のユニットテスト。
+// 本体は packages/core/src/core/client.ts の startChat() から使われる。検証の観点は次の 3 つ:
+// 1. 計測の正しさ（同期/非同期段階、丸め、累積、失敗段階の記録、finish の二重呼び出し）
+// 2. 失敗に強いこと（書き込み・ログ・時刻取得が失敗してもセッション開始を妨げない＝例外を外へ出さない）
+// 3. ファイル出力の安全性（権限 0700/0600、機密情報を含めない、シンボリックリンク経由の書き込み拒否）
+// 時刻は注入した偽の時計（clockFrom）で決定的にし、実ファイル書き込みは一時ディレクトリで行う。
+
+// 【補足】デバッグロガーのモック。vi.mock() のファクトリは import より前に巻き上げられるため、
+// そこで参照するオブジェクトは vi.hoisted() で先に作る必要がある。
 const debugLoggerMock = vi.hoisted(() => ({
   debug: vi.fn(),
   error: vi.fn(),
@@ -36,6 +46,9 @@ vi.mock('../utils/debugLogger.js', () => ({
   createDebugLogger: vi.fn(() => debugLoggerMock),
 }));
 
+// 【補足】台本どおりの時刻を返す偽の時計。呼ばれるたびに values の先頭から 1 つずつ返し、
+// 尽きた後は最後の値を返し続ける。例: [10, 12, 15] → 10, 12, 15, 15, …
+// プロファイラーは生成時・各段階の開始/終了時・finish 時に now() を呼ぶので、差分が期待する所要時間になる。
 function clockFrom(values: number[]) {
   let last = values[values.length - 1] ?? 0;
   return vi.fn(() => {
@@ -47,13 +60,15 @@ function clockFrom(values: number[]) {
   });
 }
 
+// 【補足】createSessionStartProfiler の第 2 引数（オプション）の型を取り出す。
+// `Parameters<typeof f>[1]` は f の第 2 引数の型、`NonNullable<T>` は T から undefined/null を除いた型。
 type ProfilerOptions = NonNullable<
   Parameters<typeof createSessionStartProfiler>[1]
 >;
 const T0 = () => new Date('2026-07-06T00:00:00.000Z');
 const T1 = () => new Date('2026-07-06T12:34:56.789Z');
 
-/** Enabled profiler on a scripted clock that collects its records in memory. */
+/** Enabled profiler on a scripted clock that collects its records in memory. （台本どおりの時計で動き、記録をメモリ上に集める有効状態のプロファイラーを作る。） */
 function profile(
   source: SessionStartSource,
   now: number[],
@@ -70,6 +85,8 @@ function profile(
   return { profiler, records };
 }
 
+// 【補足】「書き込み失敗」がデバッグログに出たことを検証するヘルパー。
+// 既定では、Error 由来のオブジェクト（name: 'Error'）がペイロードとして渡されたことを部分一致で確認する。
 const expectWriteFailed = (
   payload: unknown = expect.objectContaining({ name: 'Error' }),
 ) =>
@@ -82,7 +99,7 @@ interface RuntimeDirCtx {
   runtimeDir: string;
   perfDir: string;
   profilePath: string;
-  /** Env-enabled Clear profiler with the real JSONL writer. */
+  /** Env-enabled Clear profiler with the real JSONL writer. （環境変数で有効化され、本物の JSONL 書き込み処理を使う Clear 用プロファイラー。） */
   start: (now: number[]) => ReturnType<typeof createSessionStartProfiler>;
 }
 
@@ -90,6 +107,15 @@ interface RuntimeDirCtx {
  * Runs `body` against a temp QWEN_RUNTIME_DIR with profiling enabled by env.
  * `noFollowless` reloads the module with O_NOFOLLOW stubbed away (the Windows
  * flag set).
+ *
+ * 日本語
+ * 一時的な QWEN_RUNTIME_DIR を用意し、環境変数でプロファイリングを有効にした状態で `body` を実行する。
+ * `noFollowless` が true なら、O_NOFOLLOW を無効化した状態（Windows のフラグ構成）でモジュールを読み込み直す。
+ *
+ * 【補足】手順: 1. mkdtemp で一時ディレクトリ作成 → 2. vi.stubEnv で環境変数を差し替え →
+ * 3.（noFollowless 時）vi.resetModules() でモジュールキャッシュを捨て、vi.doMock で node:fs の constants を
+ * 書き換えてから動的 import で読み込み直す → 4. body 実行 → 5. finally でモックを戻し一時ディレクトリを削除。
+ * vi.doMock は vi.mock と違い巻き上げられないので、テスト途中で条件付きにモックできる。
  */
 async function withRuntimeDir(
   body: (ctx: RuntimeDirCtx) => Promise<void>,
@@ -133,7 +159,9 @@ async function withRuntimeDir(
   }
 }
 
-/** Plants a symlink at the profile path; finish() must not write through it. */
+/** Plants a symlink at the profile path; finish() must not write through it. （プロファイルのパスにシンボリックリンクを仕込む。finish() はそのリンクを通して書き込んではならない。） */
+// 【補足】リンク先の 'sentinel' ファイルの内容が変わらず、書き込み失敗がログされることを確認する。
+// 攻撃者がリンクを仕込んで任意ファイルへ追記させる（シンボリックリンク攻撃）のを防ぐための検証。
 const expectSymlinkedFileRefused = (noFollowless: boolean) =>
   withRuntimeDir(async ({ runtimeDir, perfDir, profilePath, start }) => {
     const targetPath = join(runtimeDir, 'target.jsonl');
@@ -148,6 +176,7 @@ const expectSymlinkedFileRefused = (noFollowless: boolean) =>
   }, noFollowless);
 
 describe('session-start-profiler', () => {
+  // 【補足】Windows ではシンボリックリンク作成に権限が要るため、リンクを使うテストはスキップする。
   const itNoSymlink = process.platform === 'win32' ? it.skip : it;
 
   beforeEach(() => {
@@ -158,6 +187,8 @@ describe('session-start-profiler', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】無効時は Null Object として振る舞うこと: 渡した関数をそのまま実行して結果・例外・Promise を
+  // そのまま返し（同じ Promise オブジェクトを返す点まで確認）、時刻も読まず記録も書かない。
   it('is a no-op when disabled', async () => {
     const now = vi.fn(() => {
       throw new Error('disabled profiler should not read time');
@@ -191,6 +222,8 @@ describe('session-start-profiler', () => {
     expect(writeRecord).not.toHaveBeenCalled();
   });
 
+  // 【補足】環境変数は値がちょうど '1' のときだけ有効。'true' や '0'、空文字列では無効のままで、
+  // 有効化ログ（debug）も出さないこと。
   it.each(['true', '0', ''])(
     'stays disabled when env var is set to %j',
     (envValue) => {
@@ -213,6 +246,9 @@ describe('session-start-profiler', () => {
     },
   );
 
+  // 【補足】有効時、非同期段階（time）と同期段階（timeSync）の所要時間と、finish に渡した付帯情報が
+  // 1 件の記録にまとまること。時計 [10,12,15,16,21,30] → 開始 10、initial_chat_history = 15-12 = 3、
+  // system_instruction = 21-16 = 5、合計 totalMs = 30-10 = 20。
   it('records sync and async stages when enabled', async () => {
     const { profiler, records } = profile(
       SessionStartSource.Resume,
@@ -254,6 +290,7 @@ describe('session-start-profiler', () => {
     );
   });
 
+  // 【補足】所要時間は小数第 2 位に丸めること（例: 100.678 - 100.222 = 0.456 → 0.46）。
   it('rounds elapsed durations to two decimal places', async () => {
     const { profiler, records } = profile(
       SessionStartSource.Resume,
@@ -271,6 +308,7 @@ describe('session-start-profiler', () => {
     });
   });
 
+  // 【補足】同じ段階名を複数回計測すると合計されること（(15-12) + (23-18) = 8）。
   it('accumulates repeated stage durations', () => {
     const { profiler, records } = profile(
       SessionStartSource.Clear,
@@ -292,6 +330,8 @@ describe('session-start-profiler', () => {
     });
   });
 
+  // 【補足】非同期段階で例外が起きても、同じ例外をそのまま呼び出し元へ再送出し、
+  // 失敗までの所要時間と失敗段階名（failedStage）を記録すること。
   it('rethrows stage errors and preserves the failed stage', async () => {
     const { profiler, records } = profile(
       SessionStartSource.Startup,
@@ -314,6 +354,7 @@ describe('session-start-profiler', () => {
     });
   });
 
+  // 【補足】複数の段階が失敗した場合、failedStage には最初に失敗した段階を残すこと（根本原因を指すため）。
   it('preserves the first failed stage', async () => {
     const { profiler, records } = profile(
       SessionStartSource.Startup,
@@ -340,6 +381,7 @@ describe('session-start-profiler', () => {
     });
   });
 
+  // 【補足】同期段階（timeSync）の例外でも同様に再送出と失敗段階の記録が行われること。
   it('rethrows sync stage errors and preserves the failed stage', () => {
     const { profiler, records } = profile(
       SessionStartSource.Startup,
@@ -362,6 +404,7 @@ describe('session-start-profiler', () => {
     });
   });
 
+  // 【補足】finish() を 2 回呼んでも記録は最初の 1 件だけで、渡していない付帯情報のキーは記録に現れないこと。
   it('writes at most one record when finish is called multiple times', () => {
     const { profiler, records } = profile(SessionStartSource.Clear, [1, 2, 3]);
 
@@ -381,6 +424,9 @@ describe('session-start-profiler', () => {
     }
   });
 
+  // 【補足】書き込み処理が失敗（ディスクフル ENOSPC）しても finish() は例外を投げず、
+  // エラーの name・message・code をデバッグログに残すこと。
+  // `Object.assign(new Error(...), { code })` は Node.js のシステムエラーのように code を持つ Error を作る書き方。
   it('does not throw when the output writer fails', () => {
     const { profiler } = profile(SessionStartSource.Clear, [1, 2], {
       writeRecord: () => {
@@ -392,6 +438,7 @@ describe('session-start-profiler', () => {
     expectWriteFailed({ name: 'Error', message: 'disk full', code: 'ENOSPC' });
   });
 
+  // 【補足】書き込み失敗を報告するデバッグログ自体も失敗した場合でも、例外を外に出さないこと。
   it('does not throw when recovery debug logging fails', () => {
     const { profiler } = profile(SessionStartSource.Clear, [1, 2], {
       writeRecord: () => {
@@ -405,6 +452,7 @@ describe('session-start-profiler', () => {
     expect(() => profiler.finish({ ok: true })).not.toThrow();
   });
 
+  // 【補足】生成時の「有効化しました」ログが失敗しても、プロファイラーの生成は成功し有効のままであること。
   it('does not throw when enabled debug logging fails', () => {
     debugLoggerMock.debug.mockImplementation(() => {
       throw new Error('debug log failed');
@@ -419,6 +467,7 @@ describe('session-start-profiler', () => {
     expect(profiler?.enabled).toBe(true);
   });
 
+  // 【補足】finish() で記録を組み立てる途中（タイムスタンプ取得）が失敗しても例外を出さず、何も書き込まないこと。
   it('does not throw when finish metadata collection fails', () => {
     const writeRecord = vi.fn();
     const { profiler } = profile(SessionStartSource.Clear, [1, 2], {
@@ -432,6 +481,11 @@ describe('session-start-profiler', () => {
     expect(writeRecord).not.toHaveBeenCalled();
   });
 
+  // 【補足】本物の書き込み処理で、
+  // - 日付入りのファイル名（session-start-YYYY-MM-DD.jsonl）で 1 ファイルだけ作られる
+  // - （Windows 以外で）ディレクトリは 0700、ファイルは 0600 の権限（所有者のみ読み書き可）
+  // - 記録にセッション ID・プロンプト・パス・フック出力・ツール名などの機密になり得る情報を含めない
+  // ことを確認する。`mode & 0o777` は stat のモード値から権限ビットだけを取り出す計算。
   it('writes bounded JSONL without sensitive fields', () =>
     withRuntimeDir(async ({ perfDir, profilePath, start }) => {
       const profiler = start([10, 15, 20, 30]);
@@ -474,6 +528,7 @@ describe('session-start-profiler', () => {
       }
     }));
 
+  // 【補足】O_NOFOLLOW フラグが無い環境（Windows 相当）でも書き込みが成功し、エラーログが出ないこと。
   it('writes profile records when O_NOFOLLOW is unavailable', () =>
     withRuntimeDir(async ({ profilePath, start }) => {
       start([10, 20]).finish({ ok: true });
@@ -483,6 +538,7 @@ describe('session-start-profiler', () => {
       expect(debugLoggerMock.error).not.toHaveBeenCalled();
     }, true));
 
+  // 【補足】既存の JSONL ファイルがあれば上書きせず末尾に 1 行追記すること。
   it('appends to an existing JSONL file', () =>
     withRuntimeDir(async ({ perfDir, profilePath, start }) => {
       await mkdir(perfDir);
@@ -503,6 +559,7 @@ describe('session-start-profiler', () => {
       });
     }));
 
+  // 【補足】出力ファイルの位置にシンボリックリンクがある場合、リンク先へ書き込まないこと（通常環境）。
   itNoSymlink('does not write through a symlinked JSONL file', () =>
     expectSymlinkedFileRefused(false),
   );
@@ -512,11 +569,19 @@ describe('session-start-profiler', () => {
   // lstat pre-check is the ONLY guard, so this pins that
   // assertSafeExistingProfileFile still refuses the link before the open — and
   // it runs on Linux CI, where the kernel would otherwise mask it.
+  //
+  // 日本語
+  // 2 つの兄弟テストが見逃す組み合わせ: O_NOFOLLOW を無効化した状態（Windows のフラグ構成）かつ、
+  // プロファイルのパスにシンボリックリンクを仕込んだ状態。Windows では lstat による事前チェックが「唯一の」防御なので、
+  // assertSafeExistingProfileFile が open の前にリンクを拒否し続けることをこのテストで固定する。
+  // また、本来ならカーネル（O_NOFOLLOW）がこの問題を隠してしまう Linux の CI 上でも、このテストは実行される。
   itNoSymlink(
     'rejects a symlinked JSONL file even when O_NOFOLLOW is unavailable',
     () => expectSymlinkedFileRefused(true),
   );
 
+  // 【補足】出力ディレクトリ（session-start-perf）自体がシンボリックリンクの場合も、リンク先ディレクトリに
+  // ファイルを作らないこと（assertSafeProfileDirectory による防御）。
   itNoSymlink('does not write through a symlinked profile directory', () =>
     withRuntimeDir(async ({ runtimeDir, perfDir, start }) => {
       const targetDir = join(runtimeDir, 'target-perf');

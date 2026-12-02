@@ -15,6 +15,12 @@ import { getExtendedSystemInfo } from '../systemInfo.js';
 import { getSystemInfoFields } from '../systemInfoFields.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/bug <description>` の定義。
+// システム情報（バージョン・OS・モデル等）を埋め込んだ GitHub Issue 作成 URL を組み立て、
+// 履歴にリンクとして表示したうえでブラウザで開く。
+// システム情報は ui/systemInfo.ts の getExtendedSystemInfo() と ui/systemInfoFields.ts で収集・整形する。
+// services/BuiltinCommandLoader.ts で登録される。
+
 export const bugCommand: SlashCommand = {
   name: 'bug',
   get description() {
@@ -34,6 +40,9 @@ export const bugCommand: SlashCommand = {
       .map((field) => `${field.label}: ${field.value}`)
       .join('\n');
 
+    // 【補足】既定は QwenLM/qwen-code の bug_report テンプレート。設定 `bugCommand.urlTemplate`
+    // （Config.getBugCommand()）があればそちらを使い、社内トラッカーなどへ向け先を変えられる。
+    // `{title}` と `{info}` のプレースホルダーを URL エンコードした値で置換する。
     let bugReportUrl =
       'https://github.com/QwenLM/qwen-code/issues/new?template=bug_report.yml&title={title}&info={info}';
 
@@ -46,6 +55,9 @@ export const bugCommand: SlashCommand = {
       .replace('{title}', encodeURIComponent(bugDescription))
       .replace('{info}', encodeURIComponent(`\n${info}\n`));
 
+    // 【補足】`Extract<HistoryItem, { type: 'info' }>` はユニオン型 HistoryItem から type が 'info' の
+    // メンバーだけを取り出すユーティリティ型。さらに Omit で id を除いている。
+    // ブラウザを開けない環境（SSH 等）でもユーザーが URL をコピーできるよう、先に履歴へ表示しておく。
     const bugReportItem: Omit<Extract<HistoryItem, { type: 'info' }>, 'id'> = {
       type: MessageType.INFO,
       text: 'To submit your bug report, please open the following URL in your browser:',
@@ -55,6 +67,8 @@ export const bugCommand: SlashCommand = {
 
     context.ui.addItem(bugReportItem, Date.now());
 
+    // 【補足】openBrowserSecurely()（packages/core）は URL を検証したうえで OS 標準の方法で開く。
+    // 失敗してもコマンド自体は失敗させず、エラー項目を履歴に追加するだけにする。
     try {
       await openBrowserSecurely(bugReportUrl);
     } catch (error) {

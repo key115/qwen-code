@@ -566,8 +566,8 @@ async function removeRevokedCredential(
   }
 }
 
-// 【補足】コーディネーターへの JSON リクエストの共通処理。10 秒タイムアウト、リダイレクト禁止（認証ヘッダーを
-// 別ホストへ送らないため）。失敗時は Error に status や enrollmentRefused / cancelled フラグを
+// 【補足】コーディネーターへの JSON リクエストの共通処理。10 秒タイムアウト、リダイレクト禁止（`redirect: 'error'`。
+// 【推測】認証ヘッダーをリダイレクト先の別ホストへ送らないため）。失敗時は Error に status や enrollmentRefused / cancelled フラグを
 // Object.assign で付け足して投げ、呼び出し側が isRevocation / isCancellation 等で判定できるようにする。
 // `...init` が後ろにあるので、呼び出し側が signal を渡せばデフォルトのタイムアウトは上書きされる。
 async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
@@ -1233,8 +1233,8 @@ async function connectAgentHost(
         // replacement under it takes a new one through its capability), and
         // kept it would carry a failed join's identity into the next. A
         // coordinator that could not complete says nothing of that.
-        // 即座に拒否された場合、このシークレットでは何も登録されていない（その下で段階的に行われる置き換えは
-        // 自身の権限で新しいシークレットを取る）。残しておくと、失敗した参加の身元を次の参加に持ち込んでしまう。
+        // 即座に拒否された場合、このシークレットでは何も登録されていない（その下で段階的に用意された置き換え（staged
+        // replacement）は、自身のケイパビリティ（capability）を通じて新しいシークレットを取る）。残しておくと、失敗した参加の身元を次の参加に持ち込んでしまう。
         // 処理を完了できなかったコーディネーターの応答は、そのことについて何も示さない（なので消さない）。
         if (isEnrollmentRefusal(error) && !keepOnRefusal) {
           await clearEnrollmentSecret(files.enrollment, secret);

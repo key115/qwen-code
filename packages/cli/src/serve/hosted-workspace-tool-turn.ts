@@ -9,6 +9,17 @@ import {
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マネージド（hosted）実行モードで、モデルが 1 ターン内に発行した
+// ツール呼び出し（Tool Calling）のバッチを受け取り、検証・承認・フック実行・永続化（コミット）・
+// リモートのワークスペース ランタイム（Runtime）へのディスパッチ・結果の回収までを一貫して行う中核クラス
+// HostedWorkspaceToolTurn と、そこで使うツール宣言（FunctionDeclaration）群・補助関数をまとめている。
+// 主な呼び出し元: packages/cli/src/serve/hosted-harness-session/turn.ts（モデルターンごとに new して
+// finish()/cleanup() を呼ぶ。declarations()/execute() は toolTurn を受け取った hosted-harness-model.ts が
+// ラウンドごとに呼ぶ）、hosted-harness-session/takeover-routes.ts（別プロセスからの
+// 引き継ぎ時の再開）、hosted-runtime-recovery.ts（クラッシュ後の回復処理。ここの回答文や ID 導出関数を共有する）。
+// キーワード: Session=会話単位の永続記録、Turn=1 回のモデル応答とそのツール実行、Broker=ランタイムへの
+// ディスパッチ窓口、journal=セッションストアに永続化されたイベント列、checkpoint=再開用の待機状態記録。
+// 設計の中心は「再起動・再実行（re-drive / replay）しても同じ副作用を二重に起こさない（exactly-once）」こと。
 import {
   oweHostedTurnCleanup,
   reconcileHostedTurnCleanup,
@@ -336,6 +347,7 @@ export {
   type HostedWorkspaceToolProfile,
 };
 
+// 【補足】ワークスペース取得（acquire）が busy で拒否されたときに再試行するポーリング間隔（ミリ秒）。
 const ACQUIRE_BUSY_POLL_MS = 250;
 export function isRetryableWorkspaceAcquisition(
   cause: unknown,
@@ -348,6 +360,8 @@ export function isRetryableWorkspaceAcquisition(
     (cause.code === 'workspace_busy' || cause.code === 'workspace_unavailable')
   );
 }
+// 【補足】MCP 呼び出しの入力から一時的な認可情報 grant を取り除いたコピーを返す
+// （Object.fromEntries/entries は Java の Map のストリーム変換に相当）。
 function withoutMcpGrant(input: object): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(input).filter(([key]) => key !== 'grant'),
@@ -368,19 +382,38 @@ export interface HostedShellTurnOptions {
   // capture of the Session across turns, so background traffic keeps its
   // endpoint after the registering turn ends (H3 fifth slice drains it at
   // the Session's ordered close).
+  //
+  // 日本語
+  // セッション単位のパブリッシャー（publisher）インスタンス。1 つのサーバーがセッションの全ターンにわたって
+  // すべてのシェル（Shell）出力キャプチャを所有するため、登録したターンが終わってもバックグラウンド通信は
+  // エンドポイントを保持し続ける（H3 の第 5 スライスで、セッションの順序付きクローズ時にドレインされる）。
   publisher?: HostedShellPublisher;
   // The Session-scoped observation loops of running Monitor watches,
   // keyed by their execution identity; they outlive their starting turns
   // exactly like the publisher.
+  //
+  // 日本語
+  // 実行中の Monitor ウォッチのセッション単位の観測ループ群。実行 ID（execution identity）をキーとし、
+  // パブリッシャーと全く同様に、開始したターンより長く生き続ける。
   monitorLoops?: Map<string, HostedMonitorLoop>;
   // The embedded wake scheduler's tip: a notification input committed
   // under its observation revision asks the pump to deliver it.
+  //
+  // 日本語
+  // 組み込みウェイクスケジューラーへの合図（tip）。観測リビジョンのもとでコミットされた通知入力を
+  // 配信するよう、ポンプ（pump）に依頼する。
   monitorWakeKick?: () => void;
   /**
    * Bindings whose worker took over the background capture, keyed
    * `bindingId@generation`. A suspension may only exempt a run whose
    * binding is here: an older worker cannot answer the pull, so its Session
    * stays resident rather than fail a detach at teardown.
+   *
+   * 日本語
+   * バックグラウンドキャプチャをワーカーが引き継いだバインディングの集合。キーは `bindingId@generation`。
+   * サスペンド（suspension）でランの除外が認められるのは、そのバインディングがここにある場合だけ。
+   * 古いワーカーはプル要求に応答できないため、そのセッションはティアダウン時のデタッチに失敗するよりは
+   * 常駐（resident）のまま残る。
    */
   observationBindings?: Set<string>;
 }
@@ -390,6 +423,13 @@ export interface HostedShellTurnOptions {
  * returns undefined until the first fetch attempt completes; '' means the
  * Workspace has none. Written once per fetch; `invalidate` returns the slot
  * to undefined so the next native tool turn fetches again.
+ *
+ * 日本語
+ * アタッチ済みセッションが取得したワークスペースのプロジェクト指示（project instructions、QWEN.md 等）。
+ * `read` は最初の取得試行が完了するまで undefined を返し、'' はワークスペースに指示がないことを示す。
+ * 取得ごとに 1 回書き込まれ、`invalidate` でスロットを undefined に戻すと、次のネイティブツールターンで再取得される。
+ * 【補足】undefined（未取得）と ''（取得済みだが空）を区別する 3 状態のキャッシュ。Java の
+ * Optional<String> を null 許容にしたようなイメージ。
  */
 export interface HostedWorkspaceContextSlot {
   read(): string | undefined;
@@ -400,6 +440,10 @@ export interface HostedWorkspaceContextSlot {
 /**
  * Whether any Session-relative path names a file the Workspace context read
  * returns, so a change to it must invalidate the cached text (#13564).
+ *
+ * 日本語
+ * セッション相対パスのいずれかが、ワークスペースのコンテキスト読み取りで返されるファイルを指しているか。
+ * 指していればその変更でキャッシュ済みテキストを無効化する必要がある（#13564）。
  */
 export function touchesWorkspaceContext(paths: readonly string[]): boolean {
   return paths.some((file) =>
@@ -407,6 +451,8 @@ export function touchesWorkspaceContext(paths: readonly string[]): boolean {
   );
 }
 
+// 【補足】実行呼び出し ID から決定的な UUID（バージョン 5 形式に見えるよう bit を調整）を作る。
+// 同じ呼び出しは何度実行しても同じ履歴 ID になり、リプレイ時の重複記録を防ぐ。
 function shellHistoryId(executionCallId: string): string {
   const bytes = createHash('sha1')
     .update('qwen-hosted-shell-history/1:')
@@ -423,6 +469,14 @@ function shellHistoryId(executionCallId: string): string {
 // a failed turn. A conflict and the store's own transient faults fail the
 // call like any other store fault: a refusal answer would tell the model a
 // command that may yet commit was never sent.
+//
+// 日本語
+// H4d-b: ストアがコミット時に行う拒否（クローズ中のセッション、権限側が保持するルール）は send_message や
+// メンバーコマンド呼び出しの「回答」であり、ターンの失敗ではない。競合（conflict）やストア自身の一時的な
+// 障害は、他のストア障害と同様に呼び出しを失敗させる。拒否として回答すると、まだコミットされうる
+// コマンドを「送信されなかった」とモデルに伝えてしまうためである。
+// 【補足】戻り値の `cause is ManagedSessionRecordError` は TypeScript の型ガード（type guard）。
+// true を返した分岐内では cause がその型として扱われる（Java の instanceof パターンマッチに近い）。
 function isMessageRefusal(cause: unknown): cause is ManagedSessionRecordError {
   return (
     cause instanceof ManagedSessionRecordError &&
@@ -440,6 +494,12 @@ function isMessageRefusal(cause: unknown): cause is ManagedSessionRecordError {
 // and a 409 when used bytes alone fill the limit, which does not free while
 // their Session lives. Only a reserve answers either, so it refuses the
 // batch rather than faulting it.
+//
+// 日本語
+// #14434: ストアはテナントまたはセッションの上限を超える予約（reservation）を独自のコードで拒否する。
+// 開いているキャプチャが終われば空きができる場合は 429、使用済みバイトだけで上限が埋まっており
+// セッションが生きている間は解放されない場合は 409。どちらも予約（reserve）だけが返すので、
+// バッチを失敗扱いにせず拒否として扱う。
 function isPublicationLimitRefusal(
   cause: unknown,
 ): cause is ManagedSessionStoreHttpError {
@@ -458,6 +518,13 @@ function isPublicationLimitRefusal(
 // make such a batch fit, only a smaller one does.
 // Returns that count, or undefined when the batch could fit or the refusal
 // does not say. A 409 is never retried, and its answer comes first.
+//
+// 日本語
+// #14518: そのセッションが同時に保持できる以上の予約を必要とするバッチに対する上限拒否。ストアは
+// すべての上限についてそれらを数えるが、セッションが削除されるまで保持する出力分は差し引く。
+// 待ってもそのようなバッチは収まらず、より小さいバッチにするしかない。
+// その必要数を返す。バッチが収まりうる場合や拒否が数を示さない場合は undefined。
+// 409 は再試行されず、その回答が先に来る。
 function unreservableBatchFit(
   cause: unknown,
   reservations: number,
@@ -476,6 +543,12 @@ function unreservableBatchFit(
 // kind is enabled for commits; otherwise the turn keeps its foreground
 // refusals. The domain itself never joins the plain enabled list — its
 // admission is per kind — so this reads the kind gate (#13856).
+//
+// 日本語
+// H3: バックグラウンド実行の受け入れ（admission）は、child_run ドメインの shell 種別がコミット可能として
+// 有効なときだけ存在する。そうでなければターンはフォアグラウンドの拒否を維持する。このドメイン自体は
+// 通常の有効化リストには載らない（受け入れは種別ごと）ので、ここでは種別ゲートを読む（#13856）。
+// 【補足】以下の *AdmissionsEnabled 系関数は、段階的に機能を解放するためのフィーチャーゲート（feature gate）。
 function childRunAdmissionsEnabled(): boolean {
   try {
     assertManagedSessionChildRunKindEnabled('shell');
@@ -487,6 +560,10 @@ function childRunAdmissionsEnabled(): boolean {
 
 // H3: Monitor admissions exist only while the monitor_run domain is
 // enabled for commits; otherwise the turn keeps its monitor refusals.
+//
+// 日本語
+// H3: Monitor の受け入れは monitor_run ドメインがコミット可能として有効なときだけ存在する。
+// そうでなければターンは monitor の拒否を維持する。
 function monitorRunAdmissionsEnabled(): boolean {
   try {
     assertManagedSessionDomainEnabled('monitor_run');
@@ -499,6 +576,10 @@ function monitorRunAdmissionsEnabled(): boolean {
 // H4b: child-agent admissions exist only while the child_run domain's
 // child_agent kind is enabled for commits; H3's shell keeps its own gate,
 // so this never reads the plain domain list.
+//
+// 日本語
+// H4b: 子エージェントの受け入れは、child_run ドメインの child_agent 種別がコミット可能として有効なときだけ存在する。
+// H3 のシェルは独自のゲートを持つので、ここでは通常のドメインリストを決して読まない。
 function childAgentAdmissionsEnabled(): boolean {
   try {
     assertManagedSessionChildRunKindEnabled('child_agent');
@@ -510,6 +591,9 @@ function childAgentAdmissionsEnabled(): boolean {
 
 // H4d-b: session message admissions exist only while the session_message
 // domain is enabled for commits.
+//
+// 日本語
+// H4d-b: セッションメッセージの受け入れは session_message ドメインがコミット可能として有効なときだけ存在する。
 function sessionMessageAdmissionsEnabled(): boolean {
   try {
     assertManagedSessionDomainEnabled('session_message');
@@ -523,6 +607,11 @@ function sessionMessageAdmissionsEnabled(): boolean {
 // child_run domain's workflow kind is enabled for commits — its own
 // reader beside the child agent's, so the two kinds' enablement stays
 // decoupled in code even while the gate lists both.
+//
+// 日本語
+// #13803 (K1/K4): ワークフロー子ランの受け入れは、child_run ドメインの workflow 種別がコミット可能として
+// 有効なときだけ存在する。子エージェント用とは別の読み取り関数にすることで、ゲートが両方を列挙している間も
+// 2 つの種別の有効化がコード上は独立したままになる。
 function childWorkflowAdmissionsEnabled(): boolean {
   try {
     assertManagedSessionChildRunKindEnabled('workflow');
@@ -534,6 +623,9 @@ function childWorkflowAdmissionsEnabled(): boolean {
 
 // H4e-b3: the member board tools exist only while the session_command
 // domain is enabled for commits.
+//
+// 日本語
+// H4e-b3: メンバーのボードツールは session_command ドメインがコミット可能として有効なときだけ存在する。
 function sessionCommandAdmissionsEnabled(): boolean {
   try {
     assertManagedSessionDomainEnabled('session_command');
@@ -547,6 +639,11 @@ function sessionCommandAdmissionsEnabled(): boolean {
  * H4e-b3 decision 4: a command's wait bound, measured from the outbound
  * entry's own commit — well inside the Turn deadline and the relay's
  * inactivity bound.
+ *
+ * 日本語
+ * H4e-b3 の決定 4: コマンドの待機上限。送信エントリ自身のコミット時刻から計測し、ターンの期限や
+ * リレーの無活動上限よりも十分内側に収まる値。
+ * 【補足】120_000 ミリ秒 = 2 分（数値リテラルの _ は桁区切り。Java と同じ）。
  */
 export const COMMAND_WAIT_MS = 120_000;
 
@@ -561,6 +658,10 @@ function teamPlanAdmissionsEnabled(): boolean {
 
 // H4e-b1: the team tools, and the agent tool's `name`, exist only while
 // both lead-side team domains are enabled for commits.
+//
+// 日本語
+// H4e-b1: チームツールと、agent ツールの `name` 引数は、リーダー側の 2 つのチームドメインが
+// 両方ともコミット可能として有効なときだけ存在する。
 function teamAdmissionsEnabled(): boolean {
   try {
     assertManagedSessionDomainEnabled('team_state');
@@ -579,6 +680,13 @@ function teamAdmissionsEnabled(): boolean {
  * same bound, counted from `args`, so it is never the tighter one). The
  * model fixes the value and retries; nothing commits and no slot or quota
  * is spent.
+ *
+ * 日本語
+ * 1 つの `args` 値を走査し、起動（launch）がコミットできない入れ子の深さを検出する。この値はプロトコル
+ * ダイジェストが走査するツール入力の 1 階層下にあるので、走査はそこから始め、そのダイジェストが例外を
+ * 投げるのとちょうど同じ位置で拒否する（入力から 64 階層。サンドボックス自身の ARGS_MAX_DEPTH も
+ * `args` から数えた同じ上限なので、こちらより厳しくなることはない）。モデルが値を直して再試行する。
+ * 何もコミットされず、スロットもクォータも消費されない。
  */
 function workflowArgsRefusal(value: unknown): string | undefined {
   const stack: Array<{ node: unknown; depth: number }> = [
@@ -604,6 +712,11 @@ function workflowArgsRefusal(value: unknown): string | undefined {
  * 2): id+revision classify, the digest binds the exact bytes the child
  * executes. Inline sources need no revision counter, so revision 1 is the
  * convention, as in the child agent's own pin.
+ *
+ * 日本語
+ * インラインワークフローの起動時の定義ピン（#13803 決定 2）。id+revision で分類し、ダイジェストで
+ * 子が実行する正確なバイト列を拘束する。インラインのソースにはリビジョンカウンタが不要なので、
+ * 子エージェント自身のピンと同様に revision は 1 を慣例とする。
  */
 export function workflowDefinitionPin(script: string): DefinitionPin {
   const meta = extractAndStripMeta(script).meta;
@@ -635,6 +748,10 @@ const APPROVAL_REFUSALS = {
 // H4b: the two mount refusals a child agent answers with. Exported so
 // admission binds its assertions to the marker, not to prose a reword may
 // change without changing behaviour.
+//
+// 日本語
+// H4b: 子エージェントが返す 2 つのマウント拒否。受け入れ処理のアサーションが、振る舞いを変えずに
+// 言い回しだけ変わりうる文章ではなく、マーカーに結び付くようエクスポートしている。
 export const HOSTED_CHILD_MOUNT_REFUSALS = {
   sessionOwner:
     "the Session's Hook catalog or MCP owner holds or will acquire the Workspace mount",
@@ -675,6 +792,7 @@ const HOSTED_PAGED_READ_FILE_TOOL: FunctionDeclaration = {
   },
 };
 // Resident/CSI keeps this restricted schema; ordinary reads use the paged one.
+// Resident/CSI ではこの制限付きスキーマを維持し、通常の読み取りはページング版を使う。
 export const HOSTED_WORKSPACE_FILE_TOOLS: FunctionDeclaration[] = [
   HOSTED_READ_FILE_TOOL,
   {
@@ -769,6 +887,10 @@ const HOSTED_FOREGROUND_SHELL_DESCRIPTION =
  * The one foreground Shell declaration: the shared declaration without
  * `is_background`, so both lanes tell the model the same thing about the same
  * schema.
+ *
+ * 日本語
+ * フォアグラウンド用の唯一のシェル宣言。共有宣言から `is_background` を除いたもので、
+ * 両方のレーンが同じスキーマについてモデルに同じ説明をするようにする。
  */
 function hostedForegroundShellTool(): FunctionDeclaration {
   const shell = HOSTED_WORKSPACE_SHELL_TOOLS.find(
@@ -790,6 +912,11 @@ function hostedForegroundShellTool(): FunctionDeclaration {
  * only — no `is_background`, no `monitor` and no `web_fetch`, because this
  * placement's drain can only prove one worker's foreground captures, and
  * `web_fetch` would need an egress lane it does not have.
+ *
+ * 日本語
+ * 外部配置（external placement）のツール一式（#15512 スライス C）。フォアグラウンドのシェルのみで、
+ * `is_background`・`monitor`・`web_fetch` は無い。この配置のドレインは 1 ワーカーのフォアグラウンド
+ * キャプチャしか証明できず、`web_fetch` には持っていない外向き通信（egress）レーンが必要になるため。
  */
 export const HOSTED_WORKSPACE_EXTERNAL_SHELL_TOOLS: FunctionDeclaration[] = [
   ...HOSTED_WORKSPACE_FILE_TOOLS,
@@ -818,6 +945,11 @@ const HOSTED_GLOB_TOOL: FunctionDeclaration = {
 // the Session list without writing a Workspace file. `web_fetch` is not part
 // of this declaration: `main` adds it to the same files lane under its own argument
 // and destination checks, so this array appends only the todo tool.
+//
+// 日本語
+// `todo_write` は `files/3` と `shell/1` で宣言される。ハーネス（Harness）はワークスペースのファイルを
+// 書かずにセッションのリストを永続化する。`web_fetch` はこの宣言に含まれない。`main` が独自の引数・
+// 宛先チェックのもとで同じ files レーンに追加するため、この配列は todo ツールだけを追加する。
 export const HOSTED_TODO_WRITE_TOOL: FunctionDeclaration = {
   name: 'todo_write',
   description:
@@ -864,6 +996,11 @@ export const HOSTED_TODO_WRITE_TOOL: FunctionDeclaration = {
 // Self-paced /loop: schedule the next wakeup of a self-paced loop. The
 // continuation is future model input, so the arm is vetted by the turn's
 // permission classifier and gated by qwen.managed-agent.loop.enabled.
+//
+// 日本語
+// 自己ペースの /loop: 自己ペースループの次回ウェイクアップを予約する。継続はモデルへの将来の入力に
+// なるので、その設定（arm）はターンの権限分類器（permission classifier）で審査され、
+// qwen.managed-agent.loop.enabled でゲートされる。
 export const HOSTED_LOOP_WAKEUP_TOOL: FunctionDeclaration = {
   name: 'loop_wakeup',
   description:
@@ -896,15 +1033,29 @@ export const HOSTED_LOOP_WAKEUP_TOOL: FunctionDeclaration = {
 // (64 KiB) at full capacity: 32 live definitions plus the pending wakeup,
 // each label carried in both the text and the payload. A 256-byte slice per
 // label keeps the union bounded while same-cron schedules stay tellable apart.
+//
+// 日本語
+// インラインの cron_list の tool_result は、最大容量時でも maxInlineResourceBytes（64 KiB）未満に
+// 収める必要がある。32 個の有効な定義と保留中のウェイクアップがあり、各ラベルはテキストとペイロードの
+// 両方に含まれる。ラベルごとに 256 バイトで切り詰めれば、合計を抑えつつ同じ cron 式のスケジュール同士も区別できる。
 const CRON_LIST_LABEL_MAX_BYTES = 256;
 // Fixed-interval /loop: create a recurring Managed schedule (an H6
 // automation definition) bound to this Session. The schedule runs until
 // cancelled; there is no auto-expiry. One-shot and session-only schedules
 // are refused — use loop_wakeup for a single future wakeup.
+//
+// 日本語
+// 固定間隔の /loop: このセッションに紐づく定期実行のマネージドスケジュール（H6 のオートメーション定義）を
+// 作成する。スケジュールはキャンセルされるまで動き、自動失効はない。単発やセッション限定のスケジュールは
+// 拒否される。将来 1 回だけ起こすなら loop_wakeup を使う。
 const CRON_CREATE_DESCRIPTION =
   'Create a recurring schedule that runs a prompt in this Session on a fixed interval (a five-field cron expression). The schedule is durable and runs until cancelled with cron_delete; it does not expire. Always pass recurring:true.';
 // Only profiles that declare loop_wakeup may be pointed at it; the files-only
 // and team-lead revisions carry the cron trio without the wakeup tool.
+//
+// 日本語
+// loop_wakeup を宣言するプロファイルだけがそれを案内してよい。files-only と team-lead のリビジョンは
+// ウェイクアップツールなしで cron の 3 ツールを持つ。
 const CRON_CREATE_LOOP_FALLBACK =
   ' For a single future wakeup use loop_wakeup instead.';
 export const HOSTED_CRON_CREATE_TOOL: FunctionDeclaration = {
@@ -949,6 +1100,10 @@ export const HOSTED_CRON_CREATE_TOOL: FunctionDeclaration = {
 // The union cron list/cancel surface (decision 6): the bound Session's
 // recurring schedules plus the pending unfired loop wakeup. Each id is
 // rendered exactly as cron_delete accepts it.
+//
+// 日本語
+// cron の一覧／取り消しの統合インターフェース（決定 6）: 紐づくセッションの定期スケジュールに、未発火の
+// 保留中ループウェイクアップを加えたもの。各 id は cron_delete が受け付ける形式そのままで表示される。
 export const HOSTED_CRON_LIST_TOOL: FunctionDeclaration = {
   name: 'cron_list',
   description: cronListDescription(true, true),
@@ -989,6 +1144,20 @@ export const HOSTED_CRON_DELETE_TOOL: FunctionDeclaration = {
 // the exported HOSTED_CRON_* constants above are the (true, true) composition,
 // so the served wording has a single producer. The (false, false) corner names
 // neither tool.
+//
+// 日本語
+// cron の統合インターフェースは、2 つの作成ツールのどちらかを欠くプロファイルにも載る。files/4 と
+// team-lead/2 は loop_wakeup なしで 3 ツールを持ち、shell/3 は cron_create なしでウェイクアップ用の
+// list/delete を維持する。宣言には、そのセッションが宣言していないツール名を決して含めてはならない。
+// 名前を出すとモデルがそれを呼び出し、受け入れチェーンが拒否してターン全体が失敗するからである。
+//
+// ハンドラーはプロファイルで絞り込まれない。cron_list は常にセッションの定義とウェイクアップを展開し、
+// cron_delete はループ以外の任意の id を廃止する。定期スケジュールは、公開のアクター単位オートメーション
+// ルートが CLI のツールプロファイルを参照せずに作成するので、どのプロファイルにも存在しうる。よって
+// スケジュール側の説明は常に入れる。ウェイクアップは loop_wakeup が宣言されている所にしか存在しない。
+// 各作成ツールは、プロファイルが宣言しているときだけ名前を出す。文はそれらの節から組み立てられ
+// （状態ごとのリテラルの複製はない）、上のエクスポート定数 HOSTED_CRON_* は (true, true) の組み合わせ
+// なので、提供される文言の生成元は 1 つだけになる。(false, false) の場合はどちらのツールも名前を出さない。
 export function cronListDescription(
   hasCronCreate: boolean,
   hasLoopWakeup: boolean,
@@ -1029,6 +1198,10 @@ export function cronDeleteIdDescription(
 // #13753 I3: the read profile of a snapshot child, which reads a frozen copy
 // of its parent's Workspace. Nothing here writes, and the turn refuses any
 // call it does not declare.
+//
+// 日本語
+// #13753 I3: スナップショット子の読み取りプロファイル。親のワークスペースの凍結コピーを読む。
+// ここには書き込むツールは無く、ターンは宣言していない呼び出しをすべて拒否する。
 export const HOSTED_WORKSPACE_READ_TOOLS: FunctionDeclaration[] = [
   {
     ...HOSTED_PAGED_READ_FILE_TOOL,
@@ -1045,6 +1218,15 @@ export const HOSTED_WORKSPACE_READ_TOOLS: FunctionDeclaration[] = [
 // Action with no input reference; a name missing there makes the reader return
 // no preview. Both degrade silently into the card's "Tool arguments are
 // unavailable for this approval." fallback, so a test enumerates the set.
+//
+// 日本語
+// アクション（Action）がキャプチャした入力を持つネイティブツール。これにより承認カードに、回答対象の
+// 呼び出しの引数が表示される。これはサービス間の契約であり、Java 側リーダーのクローズドな
+// `ManagedActionService.PREVIEW_TOOLS` とバイト単位で同一でなければならない。ここに名前が無いと
+// 入力参照なしのバージョン 1 アクションが書かれ、向こうに無いとリーダーはプレビューを返さない。
+// どちらも黙ってカードの "Tool arguments are unavailable for this approval." 表示に劣化するため、
+// テストでこの集合を列挙している。
+// 【補足】Java 側は packages/managed-agent-server（ManagedActionService）。片方だけ変更しないこと。
 export const HOSTED_INPUT_PREVIEW_TOOLS: readonly string[] = [
   'web_fetch',
   'read_file',
@@ -1073,6 +1255,11 @@ export const HOSTED_INPUT_PREVIEW_TOOLS: readonly string[] = [
  * build declares neither `task_list` for a member (b3b) nor
  * `exit_plan_mode` (b3d), so the list holds only the reads a member
  * already has, plus its message to the leader.
+ *
+ * 日本語
+ * H4e-b3 決定 9 (b3a): プランモードのランでもなお受け入れるもの。このビルドはメンバー用の `task_list`（b3b）も
+ * `exit_plan_mode`（b3d）も宣言しないので、このリストはメンバーが既に持つ読み取り系ツールと、
+ * リーダーへのメッセージだけを含む。
  */
 const HOSTED_PLAN_MODE_READS: ReadonlySet<string> = new Set([
   'read_file',
@@ -1085,6 +1272,10 @@ const HOSTED_PLAN_MODE_READS: ReadonlySet<string> = new Set([
 /**
  * The b3a plan-mode refusal, worded for a build without `exit_plan_mode`
  * (decision 5): it says the run may only read and never names it.
+ *
+ * 日本語
+ * b3a のプランモード拒否文。`exit_plan_mode` の無いビルド向けの文言（決定 5）で、ランは読み取りしか
+ * できないと伝え、そのツール名は決して出さない。
  */
 function hostedPlanModeRefusal(): string {
   return `This run is in plan mode until the leader approves its plan: only read_file, glob, static skill loading, task_list${teamPlanAdmissionsEnabled() ? ', exit_plan_mode' : ''} and send_message to the leader are admitted. The decision arrives as your next instruction.`;
@@ -1107,6 +1298,10 @@ export const HOSTED_MEMBER_PLAN_TOOL: FunctionDeclaration = {
  * result crosses exactly once: a background child completes through a
  * later durable notification input, a foreground child through its own
  * tool result — never both paths.
+ *
+ * 日本語
+ * H4b: セッション自身の定義から子セッションを 1 つ起動する。結果は必ず 1 回だけ届く。バックグラウンドの子は
+ * 後から来る永続的な通知入力で、フォアグラウンドの子は自身のツール結果で完了し、両方の経路を使うことはない。
  */
 export const HOSTED_AGENT_TOOL: FunctionDeclaration = {
   name: 'agent',
@@ -1144,6 +1339,14 @@ export const HOSTED_AGENT_TOOL: FunctionDeclaration = {
  */
 /** The posture of a managed workflow's agents, stated once for the
  * declaration and the admission refusal. */
+// 日本語
+// #13803 (K1): プロンプトの代わりにワークフローを 1 つ実行する子セッションを起動する。スクリプトが完全な
+// 定義であり、子はまさにこのバイト列を実行する。起動時からダイジェストでピン留めされ、実行前に再検証される。
+// 結果は子エージェントと同じ経路で届く。既定はバックグラウンドで永続的な通知を通じて、run_in_background が
+// false ならこのツール結果に折り込まれる。
+// （2 つ目の JSDoc）マネージドワークフローのエージェントの姿勢（posture）。宣言と受け入れ拒否のために 1 か所で定義する。
+// 【補足】1 つ目の JSDoc は内容的には下の HOSTED_WORKFLOW_TOOL の説明だが、定数
+// HOSTED_WORKFLOW_TEXT_ONLY_AGENTS の前に置かれている（配置上のずれで、実装上の影響はない）。
 const HOSTED_WORKFLOW_TEXT_ONLY_AGENTS =
   'In this profile agent() runs text-only agents: they carry no tools and use nothing on the host, so tools, agentType, isolation and workingDir are unavailable; model, effort and schema still apply.';
 
@@ -1182,6 +1385,10 @@ const SEND_MESSAGE_TEXT_SCHEMA = {
  * H4d-b: a parent's durable message to one of its child agent tasks. A
  * running child takes it as its next input; a completed child is
  * continued as a new background run with the message as its instruction.
+ *
+ * 日本語
+ * H4d-b: 親から、自分が起動した子エージェントタスクの 1 つへの永続的なメッセージ。実行中の子はそれを
+ * 次の入力として受け取り、完了済みの子はそのメッセージを指示とする新しいバックグラウンドランとして継続される。
  */
 export const HOSTED_SEND_MESSAGE_TO_CHILD_TOOL: FunctionDeclaration = {
   name: 'send_message',
@@ -1203,6 +1410,9 @@ export const HOSTED_SEND_MESSAGE_TO_CHILD_TOOL: FunctionDeclaration = {
 
 /** H4d-b: the answers of a committed send_message, which recovery repeats
  * for a call an interrupted turn committed but never answered. */
+// 日本語
+// H4d-b: コミット済み send_message の回答文。中断されたターンがコミットしたが回答しなかった呼び出しに対して、
+// 回復処理（recovery）が同じ文を繰り返す。
 export const HOSTED_MESSAGE_TO_PARENT_TEXT =
   "Message queued for delivery to the parent agent. It arrives as the parent's next input once its current turn ends.";
 
@@ -1226,6 +1436,10 @@ type HostedSentRoute = Exclude<HostedChildMessageRoute, { kind: 'refused' }>;
  * H4e-b2: the continuation taken before this one never started, so its
  * work is asked for again unless this send carries it. A lost message is
  * asked for only when its own answer has not already done so.
+ *
+ * 日本語
+ * H4e-b2: この継続の前に行われた継続が開始されなかったため、この送信がその作業を含まない限り、
+ * その作業を再度依頼する。失われたメッセージは、それ自身の回答がまだそうしていない場合にのみ再依頼される。
  */
 function previousNote(route: HostedSentRoute): string {
   const previous = route.previousNeverStarted;
@@ -1250,6 +1464,11 @@ function previousNote(route: HostedSentRoute): string {
  * that never started is told, since a failed child sends no notification.
  * A replay or a recovered answer may find the run it reached proved since
  * that it never started.
+ *
+ * 日本語
+ * 1 回の送信の回答。メンバー名宛てかタスク id 宛て。メンバーは名前で示され結果にラベルが付く
+ * （H4e-b2 決定 3 と 6）。開始されなかったランはその旨を伝える（失敗した子は通知を送らないため）。
+ * リプレイや回復された回答では、届いた先のランがその後「開始されなかった」と証明されていることがある。
  */
 export function hostedRouteAnswer(
   children: HostedChildAgentSession,
@@ -1266,6 +1485,10 @@ export function hostedRouteAnswer(
     // Each answer asks again only for its own message: what else that run
     // carried or lost belongs to its own calls' answers and to the next
     // send's note. A launch that never started ended its member or child.
+    //
+    // 日本語
+    // 各回答は自分のメッセージだけを再依頼する。そのランが他に運んだもの・失ったものは、それぞれの呼び出しの
+    // 回答と、次の送信の注記に属する。開始されなかった起動は、そのメンバーまたは子を終了させている。
     const resend =
       own.predecessorChildRunId !== null
         ? ` ${own.cancelled ? 'If it is still wanted, send it' : 'Send it'} again with send_message to ${member === undefined ? `task_id "${children.taskIdOf(own.predecessorChildRunId)}"` : `"${member.name}"`}.`
@@ -1285,6 +1508,9 @@ export function hostedRouteAnswer(
   }
   // A message whose delivery ended with no receipt did not arrive; what a
   // resend meets depends on the chain now.
+  //
+  // 日本語
+  // 受領なしで配信が終わったメッセージは届いていない。再送が何に出会うかは、現時点のチェーン次第。
   if (route.deliveryFailed !== undefined) {
     const { state, chain } = route.deliveryFailed;
     const told = `Message was queued for ${member === undefined ? `child agent ${task}` : `member "${member.name}" (task ${task})`}, but its delivery was ${state}, so it did not arrive.`;
@@ -1318,6 +1544,7 @@ export function hostedRouteAnswer(
 }
 
 /** Whether a committed send reached its recipient as far as is known. */
+// コミット済みの送信が、知りうる限り受信者に届いたか。
 function hostedRouteArrived(route: HostedSentRoute): boolean {
   return (
     route.ownNeverStarted === undefined &&
@@ -1331,6 +1558,7 @@ function hostedRouteUnconfirmed(route: HostedSentRoute): boolean {
 }
 
 /** H4e-b2: one broadcast recipient's line in the call's answer. */
+// H4e-b2: ブロードキャストの受信者 1 人分の、呼び出しの回答内の行。
 function hostedRouteLine(
   children: HostedChildAgentSession,
   route: HostedChildMessageRoute,
@@ -1355,16 +1583,22 @@ function hostedRouteLine(
 }
 
 /** One recipient a broadcast call committed a send to. */
+// ブロードキャスト呼び出しが送信をコミットした受信者 1 人。
 export interface HostedBroadcastRecipient {
   readonly position: number;
   /** The member name, while a team still lists the chain. */
+  // メンバー名。チームがまだそのチェーンを名簿に載せている間だけ値がある。
   readonly name: string | undefined;
   /** The roster entry's run the recipient's chain started from. */
+  // 受信者のチェーンの起点となった、名簿（roster）エントリのラン。
   readonly rootChildRunId: string;
   /** False when the run never started, delivery failed, or delivery is
    * unconfirmed. Mutually exclusive with `unconfirmed`. */
+  // 日本語
+  // ランが開始されなかった、配信が失敗した、または配信が未確認の場合は false。`unconfirmed` とは排他的。
   readonly arrived: boolean;
   /** The message may have arrived, so it is neither arrived nor failed. */
+  // メッセージが届いた可能性があり、到達とも失敗ともいえない状態。
   readonly unconfirmed: boolean;
   readonly text: string;
 }
@@ -1374,6 +1608,11 @@ export interface HostedBroadcastRecipient {
  * recipient, found under each position's ids. Recovery and the PostToolUse
  * dispatch evidence probe all positions whatever the journaled arguments
  * say, since a hook may have rewritten the input the call executed.
+ *
+ * 日本語
+ * H4e-b2 決定 9: 1 回のブロードキャスト呼び出しが受信者ごとに何をコミットしたかを、各位置の id で調べた結果。
+ * 回復処理と PostToolUse のディスパッチ証拠は、ジャーナルに記録された引数が何であれ全位置を調べる。
+ * フックが、呼び出しが実行した入力を書き換えている可能性があるため。
  */
 export function hostedBroadcastCommitted(input: {
   readonly authority: {
@@ -1450,6 +1689,10 @@ export function hostedBroadcastCommitted(input: {
  * Whether one call committed any broadcast recipient: the same ids as
  * `hostedBroadcastCommitted`, probed without indexing the lead's runs, so
  * the PostToolUse dispatch evidence stays cheap for every send.
+ *
+ * 日本語
+ * 1 つの呼び出しがいずれかのブロードキャスト受信者をコミットしたか。`hostedBroadcastCommitted` と同じ id を、
+ * リーダーのランを索引せずに調べるので、すべての送信について PostToolUse のディスパッチ証拠を安価に保てる。
  */
 export function hostedBroadcastAnyCommitted(input: {
   readonly children: HostedChildAgentSession;
@@ -1480,6 +1723,9 @@ export function hostedBroadcastAnyCommitted(input: {
 /**
  * H4e-b2: the same tool beside the team tools, which also addresses a
  * member by name and every member at once (decisions 3 and 4).
+ *
+ * 日本語
+ * H4e-b2: チームツールと並ぶ同じツール。メンバーを名前で、または全メンバーを一度に宛先にできる（決定 3 と 4）。
  */
 export const HOSTED_TEAM_SEND_MESSAGE_TO_CHILD_TOOL: FunctionDeclaration = {
   name: 'send_message',
@@ -1505,6 +1751,7 @@ export const HOSTED_TEAM_SEND_MESSAGE_TO_CHILD_TOOL: FunctionDeclaration = {
 };
 
 /** H4e-b2 decision 4: `to` names every member at once. */
+// H4e-b2 決定 4: `to` が全メンバーを一度に指定しているか。
 function isBroadcast(to: unknown): boolean {
   return typeof to === 'string' && to.trim() === '*';
 }
@@ -1513,6 +1760,10 @@ function isBroadcast(to: unknown): boolean {
  * H4e-b2 decision 4: the team form's input with its recipients first. The
  * approval card previews only the input's first 8 KiB, so a long message
  * must never push `to` or `task_id` out of it.
+ *
+ * 日本語
+ * H4e-b2 決定 4: 受信者を先頭に置いたチーム形式の入力。承認カードは入力の先頭 8 KiB しか表示しないので、
+ * 長いメッセージが `to` や `task_id` をその範囲外に押し出してはならない。
  */
 export function hostedTeamMessageInput(
   args: Record<string, unknown>,
@@ -1525,6 +1776,7 @@ export function hostedTeamMessageInput(
 }
 
 /** H4d-b: a child Session's durable message to the parent that launched it. */
+// H4d-b: 子セッションから、自分を起動した親への永続的なメッセージ。
 export const HOSTED_SEND_MESSAGE_TO_PARENT_TOOL: FunctionDeclaration = {
   name: 'send_message',
   description:
@@ -1550,6 +1802,12 @@ export const HOSTED_SEND_MESSAGE_TO_PARENT_TOOL: FunctionDeclaration = {
  * leader, and only the leader takes the plain message. Declared beside
  * the board commands, on the same gate (a lineage Session whose run's
  * first input carries the member preamble).
+ *
+ * 日本語
+ * H4e-b3 決定 8 (b3c): メンバーの send_message は `"parent"`、別のメンバー、または `"*"` を宛先にする。
+ * メンバー宛ての送信はリーダーへのコマンドであり、通常のメッセージを受け取るのはリーダーだけ。
+ * ボードコマンドと並んで、同じゲート（ランの最初の入力にメンバー前文（preamble）を含む系譜（lineage）
+ * セッション）で宣言される。
  */
 export const HOSTED_MEMBER_SEND_MESSAGE_TOOL: FunctionDeclaration = {
   name: 'send_message',
@@ -1573,6 +1831,10 @@ export const HOSTED_MEMBER_SEND_MESSAGE_TOOL: FunctionDeclaration = {
 /**
  * H4e-b3 decision 6: a member's board read, as a `board_read` command to
  * its leader. The schema mirrors the lead's `task_list` exactly.
+ *
+ * 日本語
+ * H4e-b3 決定 6: メンバーのボード読み取り。リーダーへの `board_read` コマンドとして送られる。
+ * スキーマはリーダーの `task_list` を正確に写したもの。
  */
 export const HOSTED_MEMBER_TASK_LIST_TOOL: FunctionDeclaration = {
   name: 'task_list',
@@ -1600,6 +1862,7 @@ export const HOSTED_MEMBER_TASK_LIST_TOOL: FunctionDeclaration = {
 };
 
 /** H4e-b3 decision 6: a member's task creation, as a `board_write` command. */
+// H4e-b3 決定 6: メンバーのタスク作成。`board_write` コマンドとして送られる。
 export const HOSTED_MEMBER_TASK_CREATE_TOOL: FunctionDeclaration = {
   name: 'task_create',
   description:
@@ -1633,6 +1896,7 @@ export const HOSTED_MEMBER_TASK_CREATE_TOOL: FunctionDeclaration = {
 };
 
 /** H4e-b3 decision 6: a member's task revision, as a `board_write` command. */
+// H4e-b3 決定 6: メンバーのタスク更新。`board_write` コマンドとして送られる。
 export const HOSTED_MEMBER_TASK_UPDATE_TOOL: FunctionDeclaration = {
   name: 'task_update',
   description:
@@ -1701,6 +1965,10 @@ export const HOSTED_MEMBER_COMMAND_TOOL_NAMES: readonly string[] =
 /**
  * H4e-b1: the agent tool of a Session whose team tools are declared. With
  * `name`, the child is a member of the Session's active team.
+ *
+ * 日本語
+ * H4e-b1: チームツールが宣言されたセッションの agent ツール。`name` を指定すると、子はセッションの
+ * アクティブなチームのメンバーになる。
  */
 export const HOSTED_TEAM_AGENT_TOOL: FunctionDeclaration = {
   ...HOSTED_AGENT_TOOL,
@@ -1729,6 +1997,11 @@ export const HOSTED_TEAM_AGENT_TOOL: FunctionDeclaration = {
  * tool's name and value, for a host that serves child Workspaces. Only
  * there does the model see it; elsewhere each declaration stays exactly
  * as it was. I3 adds `snapshot` where the host also serves snapshots.
+ *
+ * 日本語
+ * #13753 I2: `isolation` 付きの Agent ツール宣言（従来の Agent ツールと同じ名前と値）。子ワークスペースを
+ * 提供するホスト向け。そこでだけモデルに見え、それ以外では各宣言はそのまま変わらない。I3 では、
+ * ホストがスナップショットも提供する場合に `snapshot` を追加する。
  */
 function withIsolation(
   tool: FunctionDeclaration,
@@ -1799,6 +2072,10 @@ function physicalToolStatus(
 /**
  * Why a PreToolUse output refuses its call, if it does: a stop, block or
  * deny, or an ask about a Skill, which has no approval to answer it.
+ *
+ * 日本語
+ * PreToolUse フックの出力がその呼び出しを拒否するなら、その理由。stop・block・deny、または
+ * Skill に対する ask（それに答える承認が無い）が該当する。
  */
 function preToolUseRefusal(
   output: HookOutput | undefined,
@@ -1825,6 +2102,10 @@ function preToolUseRefusal(
  * The replacement a saved PreToolUse output made to its call's input, by the
  * rules execution applied: an output that refuses the call replaces nothing,
  * and only an object can replace the input.
+ *
+ * 日本語
+ * 保存済み PreToolUse 出力が、実行時に適用されたルールに従って呼び出し入力に加えた置換。呼び出しを
+ * 拒否する出力は何も置換せず、入力を置換できるのはオブジェクトだけ。
  */
 function preToolUseReplacement(
   output: HookOutput | undefined,
@@ -1843,6 +2124,10 @@ function preToolUseReplacement(
  * What a PermissionRequest output decides about the input PreToolUse left:
  * a stop, block or deny refuses the call, and only an allow may replace the
  * whole input — with a JSON object, or the call is refused.
+ *
+ * 日本語
+ * PermissionRequest フックの出力が、PreToolUse が残した入力について何を決めるか。stop・block・deny は
+ * 呼び出しを拒否し、入力全体を置換できるのは allow だけ（JSON オブジェクトでなければ呼び出しは拒否される）。
  */
 function permissionRequestDecision(output: HookOutput | undefined): {
   refusal?: string;
@@ -1875,6 +2160,7 @@ interface RecordedToolHook {
 }
 
 /** Whether a saved Hook plan was made for these event fields. */
+// 保存済みのフック計画が、これらのイベントフィールドに対して作られたものか。
 function recordedFor(
   recorded: RecordedToolHook,
   fields: Record<string, unknown>,
@@ -1891,10 +2177,18 @@ export { hostedRuntimeSessionId } from './hosted-workspace-broker.js';
 // asks (the pending sibling after an earlier decided one) so the runner can
 // crash inside the mixed-sibling approval gap. Test-gated, never set in
 // production; read once, fires once per process.
+//
+// 日本語
+// A3 のパッケージ化された障害注入（fault arm）: 置き換え先は、自分が最初に問い合わせる兄弟承認
+// （先に決定済みの兄弟の後の保留中の兄弟）を保持し、ランナーが兄弟混在の承認ギャップの中で
+// クラッシュできるようにする。テスト専用のゲートで本番では設定されない。1 回読み込まれ、プロセスごとに 1 回だけ発火する。
 const holdPendingSiblingSession =
   process.env['QWEN_E2E_HOLD_PENDING_SIBLING_APPROVAL'];
 let holdPendingSiblingFired = false;
 
+// 【補足】ツール結果が確定できない（実行されたか不明）ときに投げる例外。turn.ts / takeover-routes.ts は
+// これを通常の失敗と区別し、hosted-harness-session/runtime-ownership.ts の blockOnTurnRecovery() などで
+// セッションを回復待ち（blocked）にする。
 export class HostedToolRecoveryRequiredError extends Error {
   constructor(cause: unknown) {
     super(
@@ -1908,6 +2202,10 @@ export class HostedToolRecoveryRequiredError extends Error {
  * The abandoned-wait answer's exact text, shared by every arm that can
  * write it: the live wait's abort branch, the continue route's resume arm
  * and the cancel route's settlement. One durable story of one situation.
+ *
+ * 日本語
+ * 放棄された待機（abandoned wait）の回答の正確な文。それを書きうるすべての経路で共有する:
+ * ライブ待機の中断分岐、continue ルートの再開経路、cancel ルートの決着処理。1 つの状況には 1 つの永続的な説明。
  */
 export const HOSTED_AGENT_WAIT_ABANDONED_TEXT =
   'The turn was cancelled before the child agent finished; the child keeps running and its committed result is retained.';
@@ -1918,6 +2216,11 @@ export const HOSTED_AGENT_WAIT_ABANDONED_TEXT =
  * for every arm that either reads that ledger or must decline without
  * it. A future child-run-backed tool joins HERE, never as another
  * inline two-name literal.
+ *
+ * 日本語
+ * 「開始されなかった」証明が子ラン台帳（child-run ledger）であるツール名（admitLaunch はディスパッチ前に
+ * レコードをコミットする）。その台帳を読む経路、または台帳なしで辞退しなければならない経路のすべてに対する、
+ * 唯一の所属判定。将来の子ラン系ツールは、新たにインラインの 2 名リテラルを書くのではなく、必ずここに追加する。
  */
 export const CHILD_LEDGER_TOOL_NAMES: ReadonlySet<string> = new Set([
   'agent',
@@ -1928,6 +2231,10 @@ export const CHILD_LEDGER_TOOL_NAMES: ReadonlySet<string> = new Set([
  * The answer a settlement writes for a child-ledger call it cannot
  * prove anything about: the ledger is unavailable in this generation,
  * so the fold names the unknown instead of claiming the call never ran.
+ *
+ * 日本語
+ * 決着処理が、何も証明できない子台帳系の呼び出しに対して書く回答。この世代（generation）では台帳が
+ * 利用できないので、呼び出しが実行されなかったと主張する代わりに「不明」と明示する。
  */
 export const HOSTED_CHILD_LEDGER_UNKNOWN_TEXT =
   'The child run for this call kept its own ledger, which this recovery does not hold; its outcome is unknown and its record is retained.';
@@ -1937,6 +2244,10 @@ export const HOSTED_CHILD_LEDGER_UNKNOWN_TEXT =
  * reached: the live admission's own wording, also what the cancel
  * route's settlement writes for the parked round's remaining agent
  * calls.
+ *
+ * 日本語
+ * 死んだバッチが到達しなかった兄弟呼び出しに対する「受け入れられなかった」回答。ライブの受け入れ処理と
+ * 同じ文言であり、cancel ルートの決着処理が、待機状態のラウンドに残ったエージェント呼び出しに書く文でもある。
  */
 export const HOSTED_AGENT_CALL_NOT_ADMITTED_TEXT =
   'The turn was cancelled before this child agent was admitted.';
@@ -1946,6 +2257,11 @@ export const HOSTED_AGENT_CALL_NOT_ADMITTED_TEXT =
  * continue route's gap fill and the interrupted-turn funnel, where
  * nothing was cancelled: the answer must be honest about there being no
  * ledger record without asserting a cause that never happened.
+ *
+ * 日本語
+ * 同じ「受け入れられなかった」回答を、回復系（continue ルートの欠落補填と中断ターンの集約処理。どちらも
+ * 何もキャンセルされていない）向けに言い換えたもの。台帳レコードが無いことには正直でありつつ、
+ * 起きていない原因を主張してはならない。
  */
 export const HOSTED_AGENT_CALL_NOT_REACHED_TEXT =
   'The owning turn was interrupted before this child agent was admitted; the call never ran.';
@@ -1957,6 +2273,13 @@ export const HOSTED_AGENT_CALL_NOT_REACHED_TEXT =
  * while the replays-safe marks still run. Pass `projected` when the
  * caller already holds the same journal projection: one authority for
  * the predicate, no second walk of every committed event.
+ *
+ * 日本語
+ * このターンの tool_result パートのうち、既に永続化済みのもの。リプレイされるすべての折り込み処理（fold）が
+ * 依拠する exactly-once 判定（プロセスのメモリには依拠しない）。functionResponse の id をキーとするので、
+ * リプレイはコミットだけを飛ばし、リプレイ安全なマーク処理は引き続き実行される。呼び出し元が同じ
+ * ジャーナル射影（projection）を既に持っているなら `projected` を渡すこと。判定の根拠は 1 つで、
+ * コミット済みイベントを二度走査しない。
  */
 export async function journaledToolResultIds(
   session: ManagedSession,
@@ -1988,12 +2311,22 @@ export async function journaledToolResultIds(
  * always 17 chars plus the call id. Calls keyed verbatim for every other
  * turn — re-driven batches and resumed Hook results both name the same
  * run again and again.
+ *
+ * 日本語
+ * ランチャー・回復プローブ・欠落補填で共有する、子ラン id の唯一の導出。ウェイクターンのターン id には
+ * 既にそれを依頼した子ランが埋め込まれている（`<childRunId>:accept:notify` または
+ * `<childRunId>:blocked:notify`）ため、それをそのまま起動の基底に使うと、次のラン id がホップごとに
+ * 接尾辞 1 つずつ伸び、連鎖したヘルパーは 3 ホップ目で 128 文字の系譜上限に達してしまう。リプレイで
+ * 安定するキーに必要なのは決定性であって可読性ではないので、ウェイクターンの識別子を、それ自身の安定した
+ * 名前の有界ダイジェストに縮める（ホップをまたいで伸びず、常に 17 文字＋呼び出し id）。それ以外の
+ * ターンでは呼び出しをそのままキーにする。再実行されたバッチも再開されたフック結果も、同じランを何度も指すことになる。
  */
 export function hostedChildRunIdFor(promptId: string, callId: string): string {
   return hostedCallKey(promptId, callId);
 }
 
 /** H4e-b1: what a member's started answer adds once its join committed. */
+// H4e-b1: メンバーの「開始済み」回答に、参加（join）がコミットされた後で付け加える文。
 export function hostedTeamJoinedText(member: {
   readonly teamName: string;
   readonly name: string;
@@ -2006,6 +2339,10 @@ export function hostedTeamJoinedText(member: {
  * gap fill's background-orphan branch: one sentence naming the child's
  * kind, the task the model should track and exactly how results land on
  * it.
+ *
+ * 日本語
+ * ライブのバックグラウンド経路の開始受領文。回復処理の欠落補填における「バックグラウンドの孤児」分岐と共有する。
+ * 子の種類、モデルが追跡すべきタスク、結果がそこへどう届くかを 1 文で正確に伝える。
  */
 export function hostedChildBackgroundStartedText(
   kind: 'child_agent' | 'workflow',
@@ -2020,6 +2357,12 @@ export function hostedChildBackgroundStartedText(
  * actually writes fits, else halve the text until the marker lands
  * whole. One marker, one halving rule, one error — `fits` must measure
  * exactly the record the caller will write, never an estimate.
+ *
+ * 日本語
+ * ライブ待機経路と回復の欠落補填（R3-2）で共有する、インラインに収めるための切り詰め処理。折り込み（fold）が
+ * 実際に書くレコードが収まるなら全体をそのまま入れ、収まらなければマーカーが丸ごと入るまでテキストを半分にしていく。
+ * マーカー 1 つ、半分にする規則 1 つ、エラー 1 つ。`fits` は呼び出し元が書くレコードそのものを測らなければならず、
+ * 決して推定値であってはならない。
  */
 export function fitChildResultInline(
   name: string,
@@ -2027,6 +2370,7 @@ export function fitChildResultInline(
   text: string,
   fits: (parts: Part[]) => boolean,
   /** Kept whole after the result, folded or not (#13753 I2). */
+  // 結果の後ろに、折り込まれたかどうかに関係なく丸ごと残す文字列（#13753 I2）。
   suffix = '',
 ): Part[] {
   const whole = convertToFunctionResponse(name, callId, [
@@ -2050,6 +2394,8 @@ export function fitChildResultInline(
   throw new Error('Child agent result cannot be recorded inline.');
 }
 
+// 【補足】ツール入力をセッションストアに書ける形に符号化した結果。インライン上限を超える入力は
+// HostedToolInputInlineLimitError となり、呼び出し単位の拒否として扱われる。
 interface HostedEncodedToolInput {
   payloadJson: string;
   inputBytes: Buffer;
@@ -2057,6 +2403,7 @@ interface HostedEncodedToolInput {
 }
 
 /** The encoding of a refused call, which nothing downstream reads. */
+// 拒否された呼び出しの符号化結果。下流では誰も読まない（Object.freeze で不変にした番兵値）。
 const UNENCODED_TOOL_INPUT: HostedEncodedToolInput = Object.freeze({
   payloadJson: '',
   inputBytes: Buffer.alloc(0),
@@ -2070,6 +2417,10 @@ class HostedToolInputInlineLimitError extends Error {
   }
 }
 
+// 【補足】1 つのツール呼び出しを検証・正規化した結果（prepareRequests が作る）。validationError があれば
+// その呼び出しは実行されず拒否として回答される。agent/message/team などのフラグはどの処理経路
+// （Runtime へのディスパッチか、ジャーナルだけで完結するか）に乗るかを示す。
+// `?:` はオプショナルプロパティ（undefined を許す）で、Java の null 許容フィールドに近い。
 interface HostedPreparedRequest {
   call: ToolCallRequestInfo;
   validationError?: string;
@@ -2084,6 +2435,9 @@ interface HostedPreparedRequest {
   digest: string;
   /** Absent when the input exceeds the canonical-digest ceiling; the
    * call then carries its own validationError (#13803 D1). */
+  // 日本語
+  // 入力が正規ダイジェスト（canonical digest）の上限を超えると存在しない。その場合、呼び出しは
+  // 自身の validationError を持つ（#13803 D1）。
   argsDigest?: string;
   publicationId: string | null;
   runtimeCallId: string;
@@ -2106,6 +2460,8 @@ interface HostedPreparedRequest {
   memory?: boolean;
 }
 
+// 【補足】ランタイム（Broker 経由のリモート実行）を使わず、ハーネス内またはジャーナルのコミットだけで
+// 完結する呼び出しかどうか。true なら予約（reservation）や Broker パイプラインを丸ごと飛ばす。
 function skipsRuntimeBroker(request: HostedPreparedRequest): boolean {
   return Boolean(
     request.agent ||
@@ -2133,6 +2489,13 @@ function skipsRuntimeBroker(request: HostedPreparedRequest): boolean {
 // every 5xx, and transport/abort faults may have reached the store, so treating
 // them as terminal would settle a lost create answer and let a retry mint a
 // second durable schedule.
+//
+// 日本語
+// 決定 9: 確定的な拒否（型付きのツールエラー、または確定的なストアの 4xx）は終端。結果不明の失敗では
+// 実行を保留のままにし、再実行（re-drive）が同じ Idempotency-Key を導出して、既存の claim かリプレイに
+// 出会うようにする。不確定集合はストアチャネルの isUncertainStoreFailure と同じで、429、すべての 5xx、
+// 通信／中断の障害はストアに届いている可能性がある。これらを終端扱いにすると、失われた作成応答を決着済みとし、
+// 再試行で 2 つ目の永続スケジュールを作ってしまう。
 function isTerminalCronError(cause: unknown): boolean {
   if (cause instanceof HostedCronError) return true;
   if (cause instanceof ManagedSessionStoreHttpError)
@@ -2145,6 +2508,12 @@ function isTerminalCronError(cause: unknown): boolean {
 // tenant + key. Derive the cron key from the Session, turn and call identity
 // so two Sessions in a tenant cannot collide on the same key, and a re-drive
 // of the same call reuses it. The sha256 hex keeps the derived key bounded.
+//
+// 日本語
+// モデルの呼び出し id は 1 つのセッション履歴内でしか重複排除されない（call_qwen_1 からやり直すこともある）一方、
+// コントロールプレーンの冪等性（idempotency）スコープは テナント＋キー である。そこで cron のキーをセッション・
+// ターン・呼び出しの識別子から導出し、同じテナントの 2 つのセッションが同じキーで衝突せず、同じ呼び出しの
+// 再実行では同じキーが再利用されるようにする。sha256 の 16 進表記で導出キーの長さを有界にする。
 export function cronExecutionId(
   sessionId: string,
   promptId: string,
@@ -2155,6 +2524,8 @@ export function cronExecutionId(
     .digest('hex');
 }
 
+// 【補足】成功応答として作られた Part を記録する WeakMap（キーのオブジェクトが GC されれば自動で消える）。
+// 診断（diagnostics）集計で、そのパートが成功応答かどうかを後から判定するために使う。
 const diagnosticResults = new WeakMap<object, 'success'>();
 function convertToFunctionResponse(
   ...args: Parameters<typeof baseFunctionResponse>
@@ -2165,6 +2536,7 @@ function convertToFunctionResponse(
 }
 
 /** Converts an MCP tool result's content array into model response parts. */
+// MCP ツール結果の content 配列を、モデルへの応答パート（Part）に変換する。
 function clientFilesResultParts(result: { content?: unknown[] }): Part[] {
   const parts: Part[] = [];
   for (const item of result.content ?? []) {
@@ -2193,6 +2565,15 @@ function clientFilesResultParts(result: { content?: unknown[] }): Part[] {
   return parts;
 }
 
+// 【補足】HostedWorkspaceToolTurn: 1 回のモデルターンで発生したツール呼び出しを処理する中核クラス。
+// ライフサイクル（構築・finish/cleanup は hosted-harness-session/turn.ts、declarations/execute は hosted-harness-model.ts）:
+// 1. constructor — ブローカー設定・セッション・ハーネス・コミット関数や各種レーン（shell, mcp, hooks,
+//    子エージェント, チーム, メッセージ等）を受け取る。
+// 2. declarations() — このセッションのプロファイルに応じてモデルへ渡すツール宣言を組み立てる。
+// 3. execute() — モデルが返したツール呼び出しを検証→承認→（必要なら）ワークスペース取得→予約→
+//    ディスパッチ→結果コミットし、モデルへ返す functionResponse パートを返す。
+// 4. finish() / cleanup() — 継続を決着させ、ランタイムのマウントを解放する。
+// 途中でクラッシュしても resume* 系メソッドでジャーナル／チェックポイントから再開できるよう設計されている。
 export class HostedWorkspaceToolTurn {
   setPermissionClassifier(
     classify: (
@@ -2259,11 +2640,19 @@ export class HostedWorkspaceToolTurn {
   // bypass owns that marker), so completeHookResults needs the admitted
   // launches this turn recorded directly — it is how PostToolUse learns
   // an agent call actually ran (R1-62).
+  //
+  // 日本語
+  // Agent 呼び出しは `tool.intent` を書かない（そのマーカーを所有する Broker パイプラインを迂回するため）。
+  // そこで completeHookResults は、このターンが記録した受け入れ済みの起動を直接参照する必要がある。
+  // それが、エージェント呼び出しが実際に実行されたことを PostToolUse が知る方法である（R1-62）。
   private readonly agentDispatched = new Set<string>();
   private publisher?: HostedShellPublisher;
   private bindingGeneration?: string;
   /** Phase 3b: the worker owns the background capture and Monitor policy, so
    * this turn must not start its own observation loop. */
+  // 日本語
+  // フェーズ 3b: バックグラウンドキャプチャと Monitor のポリシーはワーカーが所有するので、このターンは
+  // 自前の観測ループを開始してはならない。
   private workerOwnsObservation = false;
   private advertised?: FunctionDeclaration[];
   private readonly publication?: {
@@ -2272,6 +2661,7 @@ export class HostedWorkspaceToolTurn {
   };
   private readonly shell?: HostedShellTurnOptions;
   // Once an approval expires nobody is answering, so the Turn asks no more.
+  // 承認が期限切れになったら誰も回答していないので、このターンはそれ以上問い合わせない。
   private unanswered = false;
   private promptHookRunner?: HostedPromptHookRunner;
   private permissionClassifier?: (
@@ -2279,12 +2669,17 @@ export class HostedWorkspaceToolTurn {
     signal: AbortSignal,
   ) => Promise<ClassifierResult>;
   // Calls a PermissionRequest Hook allowed, which the mode then never asks.
+  // PermissionRequest フックが許可した呼び出し。承認モードはそれらを以後問い合わせない。
   private readonly hookAllowed = new Set<string>();
   private readonly mcp?: HostedMcpSession;
   private readonly clientFiles?: HostedClientFilesSession;
   // Client-files tool names captured when declarations were built, so a call
   // to a since-revoked registration is refused even though resolve() now
   // returns nothing (the declarations snapshot still advertises the name).
+  //
+  // 日本語
+  // 宣言を構築した時点で取得したクライアントファイル系ツール名。登録がその後取り消された呼び出しは、
+  // resolve() が何も返さなくても拒否される（宣言のスナップショットはまだその名前を公開しているため）。
   private clientFilesDeclaredNames: ReadonlySet<string> = new Set();
   private readonly hooks?: HostedHookSession;
   private readonly profile?: string;
@@ -2324,21 +2719,30 @@ export class HostedWorkspaceToolTurn {
   private readonly messages?: HostedSessionMessageSession;
   private readonly teams?: HostedTeamSession;
   /** H4e-b3: the member's command funnel to its parent, beside its messages. */
+  // H4e-b3: メンバーから親へのコマンド経路（funnel）。メッセージ経路と並ぶ。
   private readonly commands?: HostedSessionCommandSession;
   private readonly skills?: HostedSkillCatalog;
   private readonly extensionConfig?: HostedExtensionToolConfig;
   private toolOutputBudget = DEFAULT_TOOL_OUTPUT_BATCH_BUDGET;
   /** b3b: whether this Session's run carries a member preamble (once read). */
+  // b3b: このセッションのランがメンバー前文を含むか（一度読んだらキャッシュ）。
   private memberPreamble?: boolean;
   /** b3b: the member board vocabulary declared, refreshed per declarations. */
+  // b3b: 宣言済みのメンバーボード用ツール名。宣言を作るたびに更新される。
   private readonly commandToolNames = new Set<string>();
   /** b3b decision 4: batches of this Turn whose command park committed. */
+  // b3b 決定 4: このターンのバッチのうち、コマンド待機（park）がコミットされたもの。
   private readonly commandParks = new Set<string>();
   /** b3b decision 4: a command call of this Turn timed out (decision 4's lock). */
+  // b3b 決定 4: このターンのコマンド呼び出しがタイムアウトした（決定 4 のロック）。
   private commandTimedOut = false;
   /**
    * H4e-b3 decisions 5/9: this run's first input carried an unescaped
    * `plan-mode="required"` preamble (assembly read it off the journal).
+   *
+   * 日本語
+   * H4e-b3 決定 5/9: このランの最初の入力に、エスケープされていない `plan-mode="required"` 前文が
+   * 含まれていた（アセンブリがジャーナルから読み取った）。
    */
   private readonly memberPlanMode: boolean;
 
@@ -2371,6 +2775,13 @@ export class HostedWorkspaceToolTurn {
     // positional slots a dropped or mis-ordered argument still typechecks
     // (R1-2/R1-3 were exactly that), while a missing object field is named
     // at every call site.
+    //
+    // 日本語
+    // 末尾の省略可能な依存はまとめて 1 つの名前付きオブジェクトで渡す。位置引数が 5 つもあると、
+    // 抜けや順序違いがあっても型チェックを通ってしまう（R1-2/R1-3 はまさにそれだった）が、
+    // オブジェクトのフィールドが欠けていれば呼び出し箇所ごとに名前で分かる。
+    // 【補足】Java のビルダー／パラメータオブジェクトに近い考え方。`private readonly x` のようにコンストラクタ引数に
+    // 修飾子を付けると、TypeScript ではそのままフィールド宣言と代入を兼ねる（parameter property）。
     extras?: {
       memory?: HostedMemorySession;
       memoryOnly?: boolean;
@@ -2399,8 +2810,10 @@ export class HostedWorkspaceToolTurn {
         ) => Promise<PublicChildLaunchSnapshot>;
         readonly depth: number;
         /** #13753 I2: the host serves child Workspaces. */
+        // #13753 I2: ホストが子ワークスペースを提供する。
         readonly childWorkspaces?: boolean;
         /** #13753 I3: the host serves read-only snapshots too. */
+        // #13753 I3: ホストが読み取り専用スナップショットも提供する。
         readonly childSnapshots?: boolean;
         readonly queueConsumption: (childRunId: string) => void;
       };
@@ -2420,6 +2833,10 @@ export class HostedWorkspaceToolTurn {
       /**
        * H4e-b3 decisions 5/9: this run's first input carried an unescaped
        * `plan-mode="required"` preamble; its calls admit reads only.
+       *
+       * 日本語
+       * H4e-b3 決定 5/9: このランの最初の入力にエスケープされていない `plan-mode="required"` 前文があった。
+       * その呼び出しは読み取りだけを受け入れる。
        */
       memberPlanMode?: boolean;
       publicPlanMode?: boolean;
@@ -2436,6 +2853,13 @@ export class HostedWorkspaceToolTurn {
     // required there and forbidden on files; every other lane is closed on
     // both. The skill catalog is the one exception: it is turn content served
     // from the Session's pinned definition, so both external lanes declare it.
+    //
+    // 日本語
+    // シェルレーンのパブリケーションはそのドレインが証明するキャプチャなので、シェルでは必須、files では
+    // 禁止。それ以外のレーンはどちらでも閉じている。スキルカタログだけは例外で、セッションのピン留めされた
+    // 定義から提供されるターンのコンテンツなので、両方の外部レーンが宣言する。
+    // 【補足】closedLane が true（外部プロファイルなのに許されないレーンが渡された）なら、直後で例外を投げて
+    // 構築自体を失敗させる。設定ミスを早期に検出するためのガード。
     const closedLane =
       externalLane &&
       ((externalShellLane
@@ -2560,10 +2984,13 @@ export class HostedWorkspaceToolTurn {
           ? this.mcp.ensureReady()
           : this.broker.warm();
     // Warmup runs alongside inference; a text-only answer need not wait for it.
+    // ウォームアップは推論と並行して走る。テキストだけの回答はそれを待つ必要がない。
+    // 【補足】`void promise.catch(...)` は「待たない（fire-and-forget）が未処理拒否の警告は出さない」ための書き方。
     void this.warmed.catch(() => undefined);
   }
 
   /** Whether this Session's profile declares `glob`, which then asks no approval. */
+  // このセッションのプロファイルが `glob` を宣言しているか。宣言していれば glob は承認を求めない。
   private get globProfile(): boolean {
     return isHostedWorkspaceGlobProfile(this.profile);
   }
@@ -2605,6 +3032,10 @@ export class HostedWorkspaceToolTurn {
 
   // Fixed-interval /loop: cron_create ships on the schedule revisions only.
   // shell/3 keeps the wakeup slice's list/delete surface without create.
+  //
+  // 日本語
+  // 固定間隔の /loop: cron_create はスケジュール用のリビジョンにだけ載る。shell/3 は作成なしで、
+  // ウェイクアップ用の list/delete を維持する。
   private declaresCronCreate(): boolean {
     return (
       this.profile === HOSTED_WORKSPACE_FILE_PROFILE_V4 ||
@@ -2653,6 +3084,10 @@ export class HostedWorkspaceToolTurn {
    * H4b: an Agent call is admitted exactly when this Shell-laned Session
    * owns its child orchestrator (a child Session's own turn does not),
    * behind the kind gate.
+   *
+   * 日本語
+   * H4b: Agent 呼び出しが受け入れられるのは、このシェルレーンのセッションが自身の子オーケストレーターを
+   * 所有している（子セッション自身のターンは所有しない）ときに限られ、さらに種別ゲートの背後にある。
    */
   capturesChildModelRoute(): boolean {
     return this.publicChildren;
@@ -2688,6 +3123,7 @@ export class HostedWorkspaceToolTurn {
   }
 
   /** H4e-b1: the lead's team tools ride exactly where the Agent tool does. */
+  // H4e-b1: リーダーのチームツールは、Agent ツールが載るのと全く同じ場所に載る。
   private teamsAdmitted(): boolean {
     return (
       !this.publicChildren &&
@@ -2716,6 +3152,10 @@ export class HostedWorkspaceToolTurn {
   // The client-files declarations plus the revoked-name bookkeeping, decided in
   // one place so every profile branch that advertises tools stays consistent
   // with a registration the harness already admitted.
+  //
+  // 日本語
+  // クライアントファイル系の宣言と、取り消された名前の管理を 1 か所で決める。これにより、ツールを公開する
+  // すべてのプロファイル分岐が、ハーネスが既に受け入れた登録と一貫した状態を保つ。
   private clientFilesDeclarations(): FunctionDeclaration[] {
     const tools = this.clientFiles?.tools() ?? [];
     this.clientFilesDeclaredNames = new Set(
@@ -2726,6 +3166,10 @@ export class HostedWorkspaceToolTurn {
     return tools;
   }
 
+  // 【補足】モデルに渡すツール宣言（FunctionDeclaration[]）を組み立てる。プロファイル（files/shell/read 等）、
+  // 各ドメインのフィーチャーゲート、チーム／メンバー／子セッションかどうか、MCP・クライアントファイル・
+  // スキル・拡張などを総合して決め、結果を this.advertised にキャッシュする。
+  // 宣言に無いツールをモデルが呼ぶと、後段の受け入れ（prepareRequests）で拒否される。
   async declarations(signal: AbortSignal): Promise<FunctionDeclaration[]> {
     signal.throwIfAborted();
     await this.memory?.ready();
@@ -2799,6 +3243,10 @@ export class HostedWorkspaceToolTurn {
       if (this.publicPlanMode) this.advertised.push(HOSTED_PUBLIC_PLAN_TOOL);
       // A registration the harness admitted must reach the model on this
       // profile too, or the panel reports connected for tools never handed out.
+      //
+      // 日本語
+      // ハーネスが受け入れた登録はこのプロファイルでもモデルに届けなければならない。さもないと、パネルは
+      // 「接続済み」と表示するのに、ツールは一度も渡されないことになる。
       this.advertised.push(...this.clientFilesDeclarations());
       return this.planning
         ? this.advertised.filter(
@@ -2812,6 +3260,10 @@ export class HostedWorkspaceToolTurn {
     // #13753 I3: a snapshot child's read profile declares its two read
     // tools and nothing else, whatever lanes, orchestration or MCP the
     // Session has; the refusal of every other call rests on this alone.
+    //
+    // 日本語
+    // #13753 I3: スナップショット子の読み取りプロファイルは 2 つの読み取りツールだけを宣言し、セッションに
+    // どんなレーン・オーケストレーション・MCP があっても他は宣言しない。他のすべての呼び出しの拒否はこれだけに依拠する。
     if (isHostedWorkspaceReadProfile(this.profile)) {
       this.advertised = [...HOSTED_WORKSPACE_READ_TOOLS];
       this.advertised.push(...this.clientFilesDeclarations());
@@ -2821,6 +3273,9 @@ export class HostedWorkspaceToolTurn {
     const search = isHostedWorkspaceSearchProfile(this.profile);
     // b3c: a member's widened send_message rides the same gate as its
     // board commands — resolved once, both declarations follow it.
+    //
+    // 日本語
+    // b3c: メンバー用に拡張された send_message は、ボードコマンドと同じゲートに乗る。一度だけ判定し、両方の宣言がそれに従う。
     const memberCommands = await this.memberCommandsDeclared();
     const skill = this.skills?.declaration();
     const todoTool = this.declaresTodoTool();
@@ -2853,6 +3308,7 @@ export class HostedWorkspaceToolTurn {
           }
           if (tool.name === 'cron_create' && !loopTool) {
             // The profile has no loop_wakeup to fall back to; do not name it.
+            // このプロファイルにはフォールバック先の loop_wakeup が無いので、その名前を出さない。
             tool = { ...tool, description: CRON_CREATE_DESCRIPTION };
           }
           if (tool.name === 'cron_list') {
@@ -2893,6 +3349,14 @@ export class HostedWorkspaceToolTurn {
       // admission check in prepareRequests. H4e-b1's team tools follow it.
       // #13753 I2: only a host that serves child Workspaces sees isolation,
       // and only one that serves snapshots too sees `snapshot` (I3).
+      //
+      // 日本語
+      // H4b: Agent ツールが宣言集合に加わるのは、自身の子オーケストレーターが存在するシェルレーンのセッション
+      // （子セッションでは決して加わらない）に限られ、種別ゲートの背後にある。files プロファイルと公開の files/1
+      // フローは現在の語彙をそのまま維持し、prepareRequests の受け入れチェックがそれを鏡写しにする。H4e-b1 の
+      // チームツールもこれに続く。#13753 I2: isolation が見えるのは子ワークスペースを提供するホストだけで、
+      // `snapshot` が見えるのはスナップショットも提供するホストだけ（I3）。
+      // 【補足】`...(cond ? [a] : [])` は条件付きで配列に要素を展開（spread）する TypeScript/JavaScript の定番パターン。
       ...(this.teamsAdmitted()
         ? [
             this.childSnapshots
@@ -2914,6 +3378,9 @@ export class HostedWorkspaceToolTurn {
           : []),
       // H4d-b: the same Sessions message along their lineage — a parent
       // to the child tasks it launched, a child to its own parent.
+      //
+      // 日本語
+      // H4d-b: 同じセッション同士が系譜に沿ってメッセージをやり取りする。親は自分が起動した子タスクへ、子は自分の親へ。
       ...(this.sendMessageRole() === 'parent'
         ? [
             this.teamsAdmitted()
@@ -2930,6 +3397,10 @@ export class HostedWorkspaceToolTurn {
       // #13803: the Workflow tool joins under the exact gate shape of the
       // Agent tool, behind its own kind reader — a child Session neither
       // advertises it nor may admit it (#13803 decision 5).
+      //
+      // 日本語
+      // #13803: Workflow ツールは Agent ツールと全く同じ形のゲートで、独自の種別読み取り関数の背後に加わる。
+      // 子セッションはそれを公開もしないし、受け入れることもできない（#13803 決定 5）。
       ...(!this.publicChildren &&
       this.childAgents !== undefined &&
       (this.shell !== undefined || this.backgroundLane !== undefined) &&
@@ -2942,6 +3413,10 @@ export class HostedWorkspaceToolTurn {
     // declared only on a lineage Session whose run's first input carries
     // its member preamble (decision 5) — a convenience beside the lead's
     // own admission of every command.
+    //
+    // 日本語
+    // H4e-b3: メンバーのボードツールはリーダーへのコマンドであり、ランの最初の入力がメンバー前文を含む
+    // 系譜セッションでのみ宣言される（決定 5）。リーダー側が全コマンドを受け入れることに加えた利便機能である。
     this.commandToolNames.clear();
     if (memberCommands) {
       this.advertised.push(...HOSTED_MEMBER_BOARD_TOOLS);
@@ -3016,6 +3491,9 @@ export class HostedWorkspaceToolTurn {
   async todoInstructions(): Promise<string> {
     // A planning round withholds `todo_write` from `declarations()`, so it must
     // not inject an instruction to keep the list current with it.
+    //
+    // 日本語
+    // 計画ラウンドは `declarations()` から `todo_write` を外すので、それでリストを最新に保てという指示を注入してはならない。
     return this.declaresTodoTool() && !this.planning
       ? hostedTodoInstructions(this.session)
       : '';
@@ -3026,6 +3504,8 @@ export class HostedWorkspaceToolTurn {
   }
 
   /** Which side of its lineage this Session's send_message addresses. */
+  // このセッションの send_message が、系譜のどちら側（親か子か）を宛先にするか。
+  // 【補足】戻り値型 `'parent' | 'child' | undefined` は文字列リテラルのユニオン型。Java の enum に近いが、値は単なる文字列。
   private sendMessageRole(): 'parent' | 'child' | undefined {
     if (
       this.publicChildren ||
@@ -3044,6 +3524,10 @@ export class HostedWorkspaceToolTurn {
    * b3b decision 5: the member board tools ride the command channel, and
    * only a lineage Session whose run's first input opens with a
    * well-formed member preamble declares them.
+   *
+   * 日本語
+   * b3b 決定 5: メンバーのボードツールはコマンドチャネルに乗り、ランの最初の入力が正しい形式の
+   * メンバー前文で始まる系譜セッションだけがそれらを宣言する。
    */
   private async memberCommandsDeclared(): Promise<boolean> {
     if (this.publicChildren || this.commands?.lineage === undefined)
@@ -3052,11 +3536,16 @@ export class HostedWorkspaceToolTurn {
     this.memberPreamble ??= await this.firstInputHasMemberPreamble();
     // b3c: the widened send_message needs the member's own name for its
     // local refusals, read off the same preamble.
+    //
+    // 日本語
+    // b3c: 拡張された send_message は、ローカルでの拒否にメンバー自身の名前を必要とし、同じ前文から読み取る。
     if (this.memberPreamble) await this.resolveMemberIdentity();
     return this.memberPreamble;
   }
 
   /** b3c/R1-10: the one read of the first input per Turn, cached. */
+  // b3c/R1-10: 最初の入力の読み取りはターンごとに 1 回だけで、キャッシュする。
+  // 【補足】undefined=未読、null=読めなかった、string=本文 の 3 状態。
   private firstInputTextCache?: string | null;
 
   /**
@@ -3065,6 +3554,11 @@ export class HostedWorkspaceToolTurn {
    * message-content array; a plain {text} envelope rides the same gate
    * for the test-path fixtures. One read per Turn via the shared reader
    * (decision 8); anything unreadable hides the tools — it never grants.
+   *
+   * 日本語
+   * このセッションで最初に受け入れられた入力のテキスト（読めれば）。受け入れ処理のコミッターは起動エンベロープを
+   * OpenAI のメッセージ content 配列として書く。素の {text} エンベロープも、テスト用フィクスチャのために同じゲートを通る。
+   * 共有リーダーを通じてターンごとに 1 回だけ読む（決定 8）。読めないものはツールを隠すだけで、決して許可を与えない。
    */
   private async firstInputText(): Promise<string | undefined> {
     if (this.firstInputTextCache !== undefined)
@@ -3088,6 +3582,10 @@ export class HostedWorkspaceToolTurn {
    * The member marker (decision 5): this Session's own first accepted
    * input's text, checked for the run's preamble block. Anything
    * unreadable hides the tools — it never grants them.
+   *
+   * 日本語
+   * メンバーマーカー（決定 5）: このセッション自身の最初に受け入れた入力のテキストに、ランの前文ブロックが
+   * あるかを確認する。読めないものはツールを隠すだけで、決して許可しない。
    */
   private async firstInputHasMemberPreamble(): Promise<boolean> {
     const text = await this.firstInputText();
@@ -3095,6 +3593,7 @@ export class HostedWorkspaceToolTurn {
   }
 
   /** b3c: who this run's preamble says the Session's member is, cached. */
+  // b3c: このランの前文が示す、このセッションのメンバーが誰か（キャッシュ）。
   private memberIdentity?: { name: string; team: string } | null;
   private async resolveMemberIdentity(): Promise<{
     readonly name: string;
@@ -3113,6 +3612,10 @@ export class HostedWorkspaceToolTurn {
    * other launch in the batch takes the same name, and the batch neither
    * creates nor deletes the team the member joins nor waits on a
    * foreground child.
+   *
+   * 日本語
+   * H4e-b1 のメンバー起動に関するバッチ規則: 名前は文字列であること、同じバッチの他の起動が同じ名前を
+   * 使わないこと、そしてそのバッチがメンバーの参加するチームを作成も削除もせず、フォアグラウンドの子を待たないこと。
    */
   private memberBatchError(
     call: ToolCallRequestInfo,
@@ -3136,6 +3639,9 @@ export class HostedWorkspaceToolTurn {
       return 'Hosted team member cannot launch in the same batch as send_message to "*"; let the join land first.';
     // A recovered foreground wait (#13708) answers the batch's other
     // launches as plain background starts, which would hide the join.
+    //
+    // 日本語
+    // 回復されたフォアグラウンド待機（#13708）は、バッチの他の起動を通常のバックグラウンド開始として回答するため、参加が見えなくなってしまう。
     if (
       batch.some(
         (other) =>
@@ -3161,6 +3667,9 @@ export class HostedWorkspaceToolTurn {
 
   // Result command Hooks can acquire after child admission and retain
   // the mount until Session close, so count their future hold as well.
+  //
+  // 日本語
+  // 結果コマンドのフックは子の受け入れ後にマウントを取得し、セッションのクローズまで保持しうるので、将来のその保持も数に入れる。
   private sessionOwnerMayHoldMount(): boolean {
     return (
       (this.mcp?.mountHeld ?? false) ||
@@ -3188,6 +3697,8 @@ export class HostedWorkspaceToolTurn {
     );
   }
 
+  // 【補足】クラッシュや引き継ぎの後、ツール結果が既にコミット済みのターンを再開するときに呼ばれる（turn.ts / takeover-routes.ts）。
+  // 元のターンの識別子でワークスペースを取得し直し（ファイル履歴の整合も確認）、後続の finish() で正しく決着・解放できる状態に戻す【推測】。
   async resumeCommittedResults(signal?: AbortSignal): Promise<void> {
     if (this.acquired) return;
     if ((this.skills || this.memory) && !this.hooks && !this.mcp) {
@@ -3297,6 +3808,11 @@ export class HostedWorkspaceToolTurn {
         // the broker that actually acquires before the attempt, so the
         // recovery-block handback can target it — this.broker's identity
         // never held that mount.
+        //
+        // 日本語
+        // claim は「元の」ターンの識別子でコミットされる。試行の前に実際に取得するブローカーを覚えておき、
+        // 回復ブロック時のマウント返却（handback）がそれを対象にできるようにする。this.broker の識別子は
+        // そのマウントを一度も保持していない。
         this.mountOwner = original;
         await original.acquire();
         const state = await original.fileHistory({
@@ -3317,6 +3833,10 @@ export class HostedWorkspaceToolTurn {
           // The acquire() path this bypasses is the context slot's writer: a
           // takeover-built Session holds no text yet, so read once here under
           // the same latch. A read failure never blocks the turn.
+          //
+          // 日本語
+          // これが迂回する acquire() 経路はコンテキストスロットの書き手である。引き継ぎで構築されたセッションは
+          // まだテキストを持たないので、同じラッチのもとでここで 1 回読む。読み取り失敗がターンを止めることはない。
           if (this.context?.read() === undefined && signal)
             await this.fetchWorkspaceContext(signal);
           return;
@@ -3327,6 +3847,10 @@ export class HostedWorkspaceToolTurn {
     }
     // #13753 I3: a snapshot child's read profile declares only `read_file`
     // and `glob`, the batch this path resumes without file history.
+    //
+    // 日本語
+    // #13753 I3: スナップショット子の読み取りプロファイルは `read_file` と `glob` だけを宣言する。
+    // この経路がファイル履歴なしで再開するのはそのバッチである。
     if (
       !saved?.pendingTurn &&
       !saved?.pendingUndo &&
@@ -3404,6 +3928,9 @@ export class HostedWorkspaceToolTurn {
     this.uncertain = false;
   }
 
+  // 【補足】ワークスペース（リモートランタイムのマウント）を取得する。busy（他セッションが保持中）なら
+  // ACQUIRE_BUSY_POLL_MS 間隔で待つ。取得の応答が失われても実際には取得済みの可能性があるため、
+  // 曖昧な失敗は uncertain として回復へ回す。成功時にはプロジェクト指示（コンテキスト）も 1 回読み込む。
   private async acquire(
     recovering = false,
     signal?: AbortSignal,
@@ -3454,6 +3981,13 @@ export class HostedWorkspaceToolTurn {
           // fast, classified refusal. Recovery carries a signal too — it
           // bounds the Workspace context read — so `recovering`, not the
           // signal's presence, is what selects the queue.
+          //
+          // 日本語
+          // ストレージを claim する前の確定的な busy 拒否は、別のセッションのツールターンがマウントを保持していることを意味する。
+          // ターンは終端的に失敗する代わりに、その保持者が解放するのを待つ。キューで待つのはターン実行経路だけ
+          // （ターンの AbortSignal を渡すので、キャンセルやプロンプトの期限は引き続き効く）。回復時の取得と
+          // workspace_unavailable 拒否は、速く分類済みの拒否のままにする。回復もシグナルを持つ（ワークスペースの
+          // コンテキスト読み取りを制限するため）ので、キューを選ぶのはシグナルの有無ではなく `recovering` である。
           if (
             recovering ||
             signal === undefined ||
@@ -3478,6 +4012,10 @@ export class HostedWorkspaceToolTurn {
             // queue wait provably leaves nothing held or unknown — unlike an
             // ambiguous acquire failure, which keeps recovery blocking even
             // when the turn itself is being cancelled.
+            //
+            // 日本語
+            // これまでの応答はすべて確定的な拒否だったので、キャンセルされたキュー待機は何も保持せず不明なものも
+            // 残さないことが証明できる。曖昧な取得失敗とは違う（そちらはターン自体がキャンセルされていても回復をブロックし続ける）。
             waitAborted = true;
             throw waitCause;
           }
@@ -3498,6 +4036,7 @@ export class HostedWorkspaceToolTurn {
           });
         } catch (cause) {
           // A saved continuation still needs this original runtime ID.
+          // 保存済みの継続（continuation）には、この元のランタイム ID がまだ必要である。
           if (recovering || !isHostedFileHistoryRefusal(cause)) throw cause;
           if (!this.hooks && !this.mcp) await this.broker.release();
           this.acquired = false;
@@ -3512,6 +4051,12 @@ export class HostedWorkspaceToolTurn {
         // recovered attachment whose slot is still undefined (a takeover
         // builds a fresh one) reads here too, while an attachment already
         // holding text never re-reads.
+        //
+        // 日本語
+        // ワークスペースに到達できるのはちょうどここ、最初のディスパッチの前である。プロジェクト指示を 1 回読み、
+        // このターンの以降のリクエストと以降のすべてのターンがそれを持って始まるようにする。読み取り失敗が、
+        // それを運んできたツールターンを止めることはない。読み取りを制御するのはラッチだけ。スロットがまだ
+        // undefined の回復されたアタッチ（引き継ぎは新しいスロットを作る）もここで読み、既にテキストを持つアタッチは再読み込みしない。
         if (this.context?.read() === undefined && signal)
           await this.fetchWorkspaceContext(signal);
       }
@@ -3535,6 +4080,11 @@ export class HostedWorkspaceToolTurn {
    * execution ledger, so a failure leaves nothing to cancel or recover.
    * Best-effort: any failure leaves the slot untouched and is logged, never
    * thrown into the turn.
+   *
+   * 日本語
+   * 取得済みランタイムを通じてワークスペースのプロジェクト指示ファイルを読み、セッションのコンテキストスロットに渡す。
+   * この読み取りはツール実行ではなくランタイム制御であり、実行台帳に何も予約しないので、失敗しても
+   * キャンセルや回復すべきものは何も残らない。ベストエフォート: 失敗してもスロットは変更せずログに残すだけで、ターンには例外を投げない。
    */
   private async fetchWorkspaceContext(signal: AbortSignal): Promise<void> {
     const slot = this.context;
@@ -3543,6 +4093,10 @@ export class HostedWorkspaceToolTurn {
       const files = await waitForTurn(this.broker.workspaceContext(), signal);
       // `''` means "the Workspace has none", so an aborted turn must not
       // latch it: the slot stays undefined and a later turn retries.
+      //
+      // 日本語
+      // `''` は「ワークスペースに指示が無い」を意味するので、中断されたターンがそれをラッチしてはならない。
+      // スロットは undefined のまま残り、後のターンが再試行する。
       if (signal.aborted) return;
       slot.write(
         files
@@ -3561,6 +4115,9 @@ export class HostedWorkspaceToolTurn {
     }
   }
 
+  // 【補足】ターンのツール呼び出しを実行する公開エントリポイント（hosted-harness-model.ts から呼ばれる）。
+  // フックが無ければ executeNative() の結果をそのまま返し、フックがあれば実行後に
+  // completeHookResults() で PostToolUse 系フックを走らせてから返す。戻り値はモデルに返す functionResponse パート列。
   async execute(
     calls: ToolCallRequestInfo[],
     parts: Part[],
@@ -3572,6 +4129,9 @@ export class HostedWorkspaceToolTurn {
     return this.completeHookResults(calls, responses, model, signal);
   }
 
+  // 【補足】ツール実行後のフック処理（PostToolUse / PostToolUseFailure 等）を走らせ、その出力（追加コンテキスト等）を
+  // 反映した応答パートを返す。各呼び出しが実際にディスパッチされたかは、ジャーナル上の intent や child_run レコード等の
+  // 永続的な証拠で判定する。execute() と resumeHookResults() から呼ばれる。
   private async completeHookResults(
     calls: ToolCallRequestInfo[],
     responses: Part[],
@@ -3735,6 +4295,11 @@ export class HostedWorkspaceToolTurn {
     // PermissionRequest left: there `earlier` is how an earlier release
     // read them, taking any saved replacement even when it was refused; it
     // may only match an after event that release already saved.
+    //
+    // 日本語
+    // 各呼び出しを、フックの決定が残した入力とともに扱う。順序情報の無いレコードは古い形式のもので、
+    // PreToolUse が PermissionRequest の残した入力に対して実行されていた。そこでは `earlier` は、以前の
+    // リリースがそれらを読んだ方法（拒否されていても保存済みの置換を採用する）であり、そのリリースが既に保存した after イベントとしか一致しえない。
     const effective = await Promise.all(
       calls.map(async (call) => {
         const occurrence = `${this.promptId}:${call.callId}`;
@@ -3799,10 +4364,17 @@ export class HostedWorkspaceToolTurn {
         // committed (R1-62's recovery arm). The run id derives from the
         // same collapsed key the launcher wrote — a wake turn's id would
         // otherwise read as a hybrid between the two before the third hop.
+        //
+        // 日本語
+        // 再開されたコミット済み結果は起動を再実行しないので、永続的な child_run レコードが、再起動を越えて残る
+        // ディスパッチの証拠になる。レコードは受け入れがコミットされたからこそ存在する（R1-62 の回復経路）。
+        // ラン id はランチャーが書いたのと同じ縮約キーから導出する。そうしないと、ウェイクターンの id は
+        // 3 ホップ目より前に 2 つの形式の混在として読まれてしまう。
         this.childAgents?.record(this.childRunIdFor(call.callId)) !==
           undefined ||
         this.messages?.message(this.messageIdFor(call.callId)) !== undefined ||
         // H4e-b2: a broadcast's recipients commit under their own ids.
+        // H4e-b2: ブロードキャストの受信者はそれぞれ自分の id でコミットされる。
         (call.name === 'send_message' &&
           this.childAgents !== undefined &&
           hostedBroadcastAnyCommitted({
@@ -3821,10 +4393,20 @@ export class HostedWorkspaceToolTurn {
         // approval never reaches the accept path and carries no
         // executionStatus, so it must not fire an outcome hook. Not gated on
         // success, so an executed-but-failed call fires PostToolUseFailure.
+        //
+        // 日本語
+        // クライアントファイル系の呼び出しは、ハーネスローカルの受け入れ経路（ブローカー経由のディスパッチなし）で
+        // 自身の永続的な tool_result をコミットする。受け入れ経路はその結果に executionStatus を刻むので、宣言された
+        // 名前だけではなく、その存在がディスパッチの証拠となる。承認で拒否された呼び出しは受け入れ経路に到達せず
+        // executionStatus を持たないので、結果フックを発火させてはならない。成功でゲートしないので、実行されたが
+        // 失敗した呼び出しは PostToolUseFailure を発火する。
         (this.clientFilesDeclaredNames.has(call.name) &&
           response?.['executionStatus'] !== undefined) ||
         // A team tool commits only to the journal and answers a refusal as
         // its error, so its committed answer is its own dispatch evidence.
+        //
+        // 日本語
+        // チームツールはジャーナルにだけコミットし、拒否をエラーとして回答するので、そのコミット済みの回答自体がディスパッチの証拠になる。
         (((call.name === 'skill' && this.skills !== undefined) ||
           (call.name === 'todo_write' && this.declaresTodoTool()) ||
           (call.name === 'loop_wakeup' && this.declaresLoopTool()) ||
@@ -3989,6 +4571,11 @@ export class HostedWorkspaceToolTurn {
    * PreToolUse ran on the model's input and PermissionRequest, if it ran, on
    * the input PreToolUse left. Each saved record must prove the input it ran
    * on; nothing is guessed from equal inputs or the current Hooks.
+   *
+   * 日本語
+   * 呼び出しの保存済みフック決定が残した入力。順序は、PreToolUse がモデルの入力に対して実行され、
+   * PermissionRequest（実行されたなら）が PreToolUse の残した入力に対して実行されたもの。保存された各レコードは
+   * 自分が実行された入力を証明しなければならず、等しい入力や現在のフックから推測することは一切しない。
    */
   private orderedHookInput(
     call: ToolCallRequestInfo,
@@ -4022,6 +4609,10 @@ export class HostedWorkspaceToolTurn {
    * A call's saved occurrence of a tool Hook event: the input it was planned
    * for (an oversized plan keeps only the digest of the input it refused)
    * and, once it has a result, its output. Reading runs and settles nothing.
+   *
+   * 日本語
+   * 呼び出しに保存されたツールフックイベントの 1 回分の発生。それが計画された入力（大きすぎる計画は拒否した
+   * 入力のダイジェストだけを持つ）と、結果があればその出力。読み取りは何も実行も決着もしない。
    */
   private async recordedHook(
     event: HookEventName,
@@ -4057,6 +4648,10 @@ export class HostedWorkspaceToolTurn {
    * The PreToolUse and PermissionRequest occurrences a call has recorded, each
    * with its result's digest. Undefined when one has no settled result: its
    * outcome is uncertain, so nothing may resume past it.
+   *
+   * 日本語
+   * 呼び出しが記録した PreToolUse と PermissionRequest の発生と、それぞれの結果のダイジェスト。どちらかに
+   * 決着済みの結果が無ければ undefined。その結果は不確定なので、それを越えて再開してはならない。
    */
   private savedToolHookResults(
     callId: string,
@@ -4083,6 +4678,10 @@ export class HostedWorkspaceToolTurn {
    * What a restored batch's saved Hook results decided beyond the refusals its
    * plan already holds: each PreToolUse ask still owed to the owner, and each
    * PermissionRequest allow. Read back, never rerun.
+   *
+   * 日本語
+   * 復元されたバッチの保存済みフック結果が、計画に既にある拒否以外に何を決めたか。所有者にまだ問い合わせるべき
+   * 各 PreToolUse の ask と、各 PermissionRequest の allow。読み戻すだけで、再実行は決してしない。
    */
   private async restoreHookDecisions(
     requests: readonly HostedPreparedRequest[],
@@ -4129,6 +4728,10 @@ export class HostedWorkspaceToolTurn {
    * The input an oversized PreToolUse plan kept only as a digest. PreToolUse
    * ran on the input the PermissionRequest Hook left, so that record (or the
    * model's input where none ran) must reproduce the digest.
+   *
+   * 日本語
+   * 大きすぎる PreToolUse 計画がダイジェストとしてだけ残した入力。PreToolUse は PermissionRequest フックが
+   * 残した入力に対して実行されたので、そのレコード（実行されていなければモデルの入力）がダイジェストを再現しなければならない。
    */
   private async preToolUseInput(
     call: ToolCallRequestInfo,
@@ -4149,6 +4752,9 @@ export class HostedWorkspaceToolTurn {
     return args;
   }
 
+  // 【補足】再開時に、ジャーナルから元のアシスタントメッセージ（ツール呼び出し）を探し出し、保存済みのフックコンテキスト
+  // 部分を除いた元の応答に対して completeHookResults() をやり直す。hosted-harness-model.ts の再開経路から呼ばれる。
+  // 元のバッチが見つからなければ HostedToolRecoveryRequiredError を投げる。
   async resumeHookResults(
     responses: readonly Part[],
     model: string,
@@ -4330,6 +4936,9 @@ export class HostedWorkspaceToolTurn {
     return this.commitRecord(type, parts, model, identity, facts);
   }
 
+  // 【補足】バッチ全体を実行せずに拒否として回答する。アシスタントレコード（parts があれば）と、各呼び出しの
+  // エラー応答（理由が無い呼び出しには「他の呼び出しの引数が不正なため未実行」）をコミットする。コミット中は
+  // uncertain=true にしておき、途中で失敗したら HostedToolRecoveryRequiredError で回復に回す。
   private async refuseBatch(
     calls: ToolCallRequestInfo[],
     errors: Array<string | undefined>,
@@ -4385,6 +4994,8 @@ export class HostedWorkspaceToolTurn {
     this.logicalRound = round;
   }
 
+  // 【補足】承認待ちなどで中断・保存されたネイティブバッチ（nativeBatch）を、保存内容から復元して実行を続ける。
+  // 保存時と同じ宣言・入力・フック決定であることを検証し、一致しなければ再開しない（不整合な二重実行を防ぐ）。
   async resumeSavedNativeBatch(
     saved: RestoredHostedApprovalContinuation,
     nextApprovalOrdinal: number,
@@ -4399,6 +5010,9 @@ export class HostedWorkspaceToolTurn {
     );
     // A Hooks Session's native plan carries the results its Hooks left, and
     // only such a plan may resume on one.
+    //
+    // 日本語
+    // フック付きセッションのネイティブ計画は、フックが残した結果を持つ。フック付きのセッションで再開できるのはそのような計画だけ。
     const hooksPlan = plan.calls.some((item) => item.hookResults !== undefined);
     if (
       (!plan.commandStep &&
@@ -4422,6 +5036,9 @@ export class HostedWorkspaceToolTurn {
     try {
       // An occurrence with a record but no result, or one that ran after the
       // capture, makes the saved decisions uncertain.
+      //
+      // 日本語
+      // レコードはあるが結果が無い発生、またはキャプチャの後に実行された発生があると、保存済みの決定は不確定になる。
       if (
         hooksPlan &&
         plan.calls.some(
@@ -4528,6 +5145,10 @@ export class HostedWorkspaceToolTurn {
         // An MCP call derived again from the reloaded catalog must name the
         // saved server, revisions and connection. Only its grant differs, and
         // the execution loop renews that before the prepare.
+        //
+        // 日本語
+        // 再読み込みしたカタログから再導出した MCP 呼び出しは、保存されたサーバー・リビジョン・接続を指していなければ
+        // ならない。異なるのは認可（grant）だけで、実行ループが prepare の前にそれを更新する。
         const mcp =
           (JSON.parse(input.payloadJson) as { toolName?: unknown }).toolName ===
           MANAGED_MCP_TOOL;
@@ -4611,6 +5232,8 @@ export class HostedWorkspaceToolTurn {
     }
   }
 
+  // 【補足】承認待ち等でターンを中断（park）する前に、現在のネイティブバッチを永続化可能な形にキャプチャする。
+  // キャプチャできない（復元時に再検証できない）バッチなら、その理由（拒否コード）を返す。
   private async captureNativeBatch(
     stage: 'approval' | 'final',
     actionId: string | null,
@@ -4652,6 +5275,9 @@ export class HostedWorkspaceToolTurn {
     }
     // A memory plan names no Runtime session, so it cannot name the Hook
     // owner its calls ran on.
+    //
+    // 日本語
+    // メモリー計画はランタイムセッションを指さないので、その呼び出しが実行されたフック所有者を指すことができない。
     if (!commandStep && this.hooks && memoryBatch) return 'hooks_memory_batch';
     if (
       batch.requests.some(
@@ -4683,6 +5309,10 @@ export class HostedWorkspaceToolTurn {
           // A call refused at the canonical-digest ceiling (#13803 D1) has
           // no argument digest a restore could re-verify, and one refused
           // past the inline limit has no encoding to publish.
+          //
+          // 日本語
+          // 正規ダイジェストの上限で拒否された呼び出し（#13803 D1）には、復元時に再検証できる引数ダイジェストが無く、
+          // インライン上限を超えて拒否された呼び出しには公開すべき符号化が無い。
           request.argsDigest === undefined || request.inputBytes.length === 0,
       )
     )
@@ -4733,6 +5363,8 @@ export class HostedWorkspaceToolTurn {
         definitionRef,
         requestDigest: request.digest,
         // Present: a batch with an undigested call is never captured.
+        // ここでは必ず存在する。未ダイジェストの呼び出しを含むバッチは決してキャプチャされない。
+        // 【補足】`as string` は型アサーション（キャスト）。実行時チェックはしないので、上記の前提が根拠。
         argsDigest: request.argsDigest as string,
         prepareKey: `${this.runtimeSessionId}:${request.runtimeCallId}`,
         prepareReference: {
@@ -4830,6 +5462,13 @@ export class HostedWorkspaceToolTurn {
     return planRef;
   }
 
+  // 【補足】execute() の本体。大まかな流れ:
+  // 1. prepareRequests() で各呼び出しを検証し、プロファイル・ゲート・引数の誤りを validationError にする。
+  // 2. アシスタントメッセージ（ツール呼び出しを含む）をコミットし、フック・承認（approve）を経て実行対象を確定。
+  // 3. Runtime が必要な呼び出しがあればワークスペースを acquire し、Broker に予約（reserve）→ディスパッチ。
+  // 4. 子エージェント・メッセージ・チーム・コマンド・cron・メモリー等はそれぞれの accept* 経路で処理。
+  // 5. 各結果を tool_result としてコミットし、モデルへ返すパートを組み立てる。
+  // 失敗の結果が不明なときは HostedToolRecoveryRequiredError で回復へ回す。
   private async executeNative(
     calls: ToolCallRequestInfo[],
     parts: Part[],
@@ -4856,6 +5495,9 @@ export class HostedWorkspaceToolTurn {
       source: ToolCallRequestInfo[],
       // Hook decisions are admitted after the assistant record commits, so
       // an input past the inline limit refuses its call, not the Turn.
+      //
+      // 日本語
+      // フックの決定はアシスタントレコードのコミット後に受け入れられるので、インライン上限を超える入力はターンではなくその呼び出しを拒否する。
       hookInputs = false,
     ): HostedPreparedRequest[] => {
       const ids = new Set<string>();
@@ -4885,6 +5527,11 @@ export class HostedWorkspaceToolTurn {
           // output token limit was not what cut them: this profile commits to a
           // remote Workspace with no undo backup, so a repaired partial
           // `content` or half-streamed command line is unrecoverable.
+          //
+          // 日本語
+          // 出力トークン上限が原因でなくても、引数が終端されずに届いた呼び出しは拒否する。このプロファイルは
+          // 取り消し用のバックアップが無いリモートワークスペースにコミットするので、修復された部分的な `content` や
+          // 途中まで流れてきたコマンドラインは取り返しがつかない。
           call.wasOutputTruncated === true ||
           call.hadIncompleteArguments === true
         )
@@ -4909,6 +5556,11 @@ export class HostedWorkspaceToolTurn {
         // profile, but a name collision must route to the command arm.
         // b3c decision 8: a member's send_message naming a member or
         // "*" is the same kind of command; only "parent" stays H4d-b's.
+        //
+        // 日本語
+        // b3b: メンバーセッションでは、ボード用の語彙はリーダーの経路ではなく自分のコマンドチャネルのもの。両者が
+        // 1 つのプロファイルで出会うことはないが、名前が衝突した場合はコマンド経路に回さなければならない。
+        // b3c 決定 8: メンバーの send_message がメンバーや "*" を宛先にする場合も同じくコマンドであり、"parent" 宛てだけが H4d-b のもの。
         const memberMessageCommand =
           mcpInput === undefined &&
           call.name === 'send_message' &&
@@ -4929,6 +5581,10 @@ export class HostedWorkspaceToolTurn {
         // H4e-b3 decision 9: a run whose first input carried an unescaped
         // plan-mode preamble admits reads only; every other call is
         // refused before it runs, ahead of any per-tool arm below.
+        //
+        // 日本語
+        // H4e-b3 決定 9: 最初の入力にエスケープされていないプランモード前文を含むランは読み取りだけを受け入れる。
+        // それ以外の呼び出しは、下のツールごとの分岐より前に、実行前に拒否される。
         if (
           this.planning &&
           !planExit &&
@@ -4984,6 +5640,11 @@ export class HostedWorkspaceToolTurn {
           // here instead of letting it fall through to the Workspace file-tool
           // arm (which would tell the model to retry with file_path and then
           // dispatch it through the broker).
+          //
+          // 日本語
+          // 宣言のスナップショットはまだこのクライアントファイル系ツールを公開しているが、呼び出しの実行前に登録が
+          // 取り消された。ワークスペースのファイルツール分岐（モデルに file_path で再試行するよう伝え、ブローカー経由で
+          // ディスパッチしてしまう）に落ちる代わりに、ここで拒否する。
           validationError = denied(
             'The client filesystem registration is no longer active.',
           );
@@ -5011,6 +5672,10 @@ export class HostedWorkspaceToolTurn {
           // H3: a background request is admitted exactly when this Session
           // owns its child_run orchestrator and the domain is enabled — the
           // deliberate refusals below keep their texts otherwise.
+          //
+          // 日本語
+          // H3: バックグラウンド要求が受け入れられるのは、このセッションが自身の child_run オーケストレーターを所有し、
+          // ドメインが有効なときに限る。そうでなければ下の意図的な拒否がその文言のまま残る。
           const backgroundRequested =
             args['is_background'] === true ||
             (typeof args['is_background'] === 'string' &&
@@ -5028,6 +5693,10 @@ export class HostedWorkspaceToolTurn {
             // The admitted family runs v3 only: a shell-mode turn has no
             // publication to drive it, so admitting there would only re-
             // send the request into the background-refusing v2 path.
+            //
+            // 日本語
+            // 受け入れられる系統は v3 でのみ動く。shell モードのターンにはそれを駆動するパブリケーションが無いので、
+            // そこで受け入れても、バックグラウンドを拒否する v2 経路に要求を送り直すだけになる。
             this.backgroundShellAdmitted();
           if (typeof args['command'] !== 'string' || !args['command'].trim()) {
             validationError = 'Hosted Shell requires a nonempty command.';
@@ -5061,6 +5730,10 @@ export class HostedWorkspaceToolTurn {
             // The marker is judged by its VALUE, not by its presence: the
             // admission below admits a foreground command that spells the
             // default out, and only a genuine background request is refused.
+            //
+            // 日本語
+            // マーカーは「存在」ではなく「値」で判断する。下の受け入れ処理は既定値を明示的に書いたフォアグラウンドの
+            // コマンドを受け入れ、本当にバックグラウンドを要求したものだけを拒否する。
             backgroundRequested
           ) {
             validationError = 'Hosted Shell requires one foreground command.';
@@ -5116,6 +5789,12 @@ export class HostedWorkspaceToolTurn {
           // (#13030). Validate the value that gets dispatched, never the raw
           // one: glob treats an untrimmed pattern as a literal, so it matches
           // nothing and the false negative is persisted.
+          //
+          // 日本語
+          // パターンは 2 つ目の検索ルートになる。絶対パス／`..` や大きすぎる形は、ディスパッチ後にワーカーが適用するのと
+          // 同一のチェックで、取得前のここで拒否する。取得前の拒否はモデルが修正可能なままで、永続的なランタイム作業も
+          // 発生しない（#13030）。検証するのは生の値ではなく、実際にディスパッチされる値。glob はトリムされていない
+          // パターンをリテラルとして扱うので何にも一致せず、その偽陰性が永続化されてしまう。
           const pattern =
             typeof requestedPattern === 'string' ? requestedPattern.trim() : '';
           const check = pattern ? checkHostedGlobPattern(pattern) : 'escapes';
@@ -5135,6 +5814,10 @@ export class HostedWorkspaceToolTurn {
               // marks it optional, and the executor maps a missing key to the
               // Session root — refusing it as traversal would also poison every
               // valid sibling call in the batch.
+              //
+              // 日本語
+              // 空文字や `null` の path は「省略」と同じ扱い。宣言はそれを任意としており、実行側はキーが無ければ
+              // セッションのルートに対応付ける。これをパストラバーサルとして拒否すると、バッチ内の正当な兄弟呼び出しまですべて巻き添えにしてしまう。
               delete input['path'];
             } else if (typeof directory !== 'string') {
               validationError = globError;
@@ -5173,6 +5856,9 @@ export class HostedWorkspaceToolTurn {
           }
           // canonicalJson refuses undefined values, so an absent reason must
           // be omitted, not carried as `reason: undefined`.
+          //
+          // 日本語
+          // canonicalJson は undefined の値を拒否するので、reason が無い場合は `reason: undefined` として持たせず、キーごと省かなければならない。
           input = {
             delaySeconds,
             prompt,
@@ -5220,6 +5906,10 @@ export class HostedWorkspaceToolTurn {
           }
           // The funnel cancels by exact id, so dispatch the trimmed id the
           // nonempty check validated — a padded id must not silently no-op.
+          //
+          // 日本語
+          // 取り消し経路は id の完全一致で取り消すので、空でないことを検証した「トリム済み」の id をディスパッチする。
+          // 前後に空白のある id が黙って何もしない（no-op）ことがあってはならない。
           input = { id: typeof id === 'string' ? id.trim() : id };
         } else if (call.name === 'monitor') {
           const args = call.args;
@@ -5236,6 +5926,11 @@ export class HostedWorkspaceToolTurn {
           // owns its monitor_run orchestrator and the detached family has
           // its v3 flow — publication — without it the request refuses at
           // admission rather than travelling v2 and never landing.
+          //
+          // 日本語
+          // H3: Monitor 要求が受け入れられるのは、このセッションが自身の monitor_run オーケストレーターを所有し、
+          // デタッチ系統が v3 フロー（パブリケーション）を持つときに限る。それが無ければ、v2 を経由していつまでも
+          // 着地しないのではなく、受け入れ時点で拒否する。
           monitorAdmitted = this.monitorsAdmitted();
           if (typeof args['command'] !== 'string' || !args['command'].trim()) {
             validationError = 'Hosted Monitor requires a nonempty command.';
@@ -5274,6 +5969,9 @@ export class HostedWorkspaceToolTurn {
             this.extensionChildCanShareWorkspace(call);
           // The deliberate refusals below keep their texts whenever the
           // Agent call is not admitted.
+          //
+          // 日本語
+          // Agent 呼び出しが受け入れられないときは、下の意図的な拒否がその文言のまま残る。
           agentAdmitted = this.agentsAdmitted();
           const teamsOn = this.teamsAdmitted();
           const named = teamsOn && args['name'] !== undefined;
@@ -5332,6 +6030,10 @@ export class HostedWorkspaceToolTurn {
             // `snapshot` passes here on every host, as `worktree` does, so a
             // launch committed while the host served it still replays; a
             // host that does not serve it refuses a new one at admission.
+            //
+            // 日本語
+            // `snapshot` は `worktree` と同様、どのホストでもここを通過する。これにより、ホストがそれを提供していた間に
+            // コミットされた起動はリプレイでき、提供しないホストは新規の起動を受け入れ時に拒否する。
             validationError = this.childSnapshots
               ? 'Hosted child agent isolation must be "worktree", "snapshot" or omitted.'
               : 'Hosted child agent isolation must be "worktree" or omitted.';
@@ -5339,6 +6041,10 @@ export class HostedWorkspaceToolTurn {
             // #13753 I3: a member trades messages with its leader, which a
             // snapshot, with no message lane, can neither send nor take.
             // The remedies name only the isolation this host serves.
+            //
+            // 日本語
+            // #13753 I3: メンバーはリーダーとメッセージをやり取りするが、メッセージレーンを持たないスナップショットは
+            // 送ることも受け取ることもできない。対処法の案内には、このホストが提供する isolation だけを挙げる。
             validationError = `Hosted team member cannot run as a snapshot: a member exchanges messages with the team leader, which a read-only snapshot cannot. Launch the member ${this.childWorkspaces ? 'with isolation "worktree" or ' : ''}without isolation${this.childSnapshots ? ', or launch the snapshot without name' : ''}.`;
           } else if (
             args['plan_mode_required'] !== undefined &&
@@ -5369,6 +6075,11 @@ export class HostedWorkspaceToolTurn {
             // outlives this Turn, so the background and fresh-turn advice
             // here would not release it. Swapping the two arms hands a
             // Session-owned hold advice that cannot act on it.
+            //
+            // 日本語
+            // フォアグラウンドの子は、待機中の親のマウントを借りられない。セッション所有者の分岐より後に置いている。
+            // セッション単位のマウントはこのターンより長く生きるので、ここでの「バックグラウンドにせよ／新しいターンで」という
+            // 助言では解放されない。2 つの分岐を入れ替えると、セッション所有の保持に対して効果の無い助言を渡すことになる。
             validationError = denied(
               `Hosted child agent run_in_background=false is unavailable while ${HOSTED_CHILD_MOUNT_REFUSALS.turn}; run it in the background or let the current tool work finish first in a fresh turn.`,
             );
@@ -5380,6 +6091,10 @@ export class HostedWorkspaceToolTurn {
             // The same one-batch candidacy: a sibling outside a child
             // launch holds the mount for exactly the wait the foreground
             // answer needs.
+            //
+            // 日本語
+            // 同じ「1 バッチ内」の候補判定: 子の起動以外の兄弟呼び出しは、フォアグラウンドの回答が必要とするちょうど
+            // その待機の間、マウントを保持してしまう。
             validationError =
               'Hosted child agent run_in_background=false cannot share a batch with a tool other than agent or workflow; the sibling would hold the Workspace mount the child needs.';
           } else if (
@@ -5402,6 +6117,9 @@ export class HostedWorkspaceToolTurn {
           const args = call.args;
           // #13803: the Workflow call answers the same admission shape as
           // the Agent call, behind its own kind reader.
+          //
+          // 日本語
+          // #13803: Workflow 呼び出しは Agent 呼び出しと同じ形の受け入れ判定を、独自の種別読み取り関数の背後で行う。
           workflowAdmitted =
             !this.publicChildren &&
             this.childAgents !== undefined &&
@@ -5459,6 +6177,9 @@ export class HostedWorkspaceToolTurn {
           ) {
             // The byte bound consulted before any V8 work: the compile
             // and the shape scan below would throw their results away.
+            //
+            // 日本語
+            // V8 で何か処理する前に確認するバイト上限。下のコンパイルと形状スキャンは、超過していれば結果を捨てることになるため。
             validationError = `Hosted workflow script exceeds ${MANAGED_CHILD_LIMITS.maxEnvelopeBytes} bytes (byte_limit).`;
           } else {
             // An unstartable script is a model-correctable argument
@@ -5468,6 +6189,12 @@ export class HostedWorkspaceToolTurn {
             // never for one that could never start. The args value walks
             // first: nesting the launch cannot commit refuses here — the
             // model fixes the value and retries at no quota or slot spent.
+            //
+            // 日本語
+            // 起動不能なスクリプトはモデルが修正可能な引数エラーなので、子の最初のターンをコンパイルで行き詰まらせる
+            // のではなく、ランナー自身の文言でここで拒否する。失敗した子セッションは「実行して失敗した」ランへの回答であって、
+            // 「そもそも開始できなかった」ランへの回答ではない。args の値を先に走査する。起動がコミットできない入れ子は
+            // ここで拒否され、モデルはクォータやスロットを消費せずに値を直して再試行する。
             const argsRefusal = workflowArgsRefusal(args['args']);
             if (argsRefusal !== undefined) {
               validationError = argsRefusal;
@@ -5482,12 +6209,20 @@ export class HostedWorkspaceToolTurn {
                 // the same model-correctable text the reference arguments
                 // carry, so the launched bytes stay exactly the pinned
                 // ones.
+                //
+                // 日本語
+                // 入れ子の起動は、ピンが検査していないスクリプトのバイト列（任意の階層の保存済みワークフロー）を解決してしまう。
+                // 参照引数と同じ、モデルが修正可能な文言で拒否し、起動されるバイト列がピン留めされたものそのままになるようにする。
                 const extra = gate.shape.nestedWorkflowCalls.length - 1;
                 validationError = `Hosted workflow script is invalid: workflow() on line ${gate.shape.nestedWorkflowCalls[0]}${extra > 0 ? ` and ${extra} more` : ''} launches a nested run whose script this launch never pinned. This profile runs a complete inline script only: name, scriptPath, resumeFromRunId and sourceRef belong to the legacy Workflow tool and its reference follow-up.`;
               } else if (gate.shape.hostBoundAgentOptions.length > 0) {
                 // The child refuses these at dispatch and fails the whole
                 // run; refusing here keeps the model's correction free of
                 // a spent launch slot (#13858 R4-4).
+                //
+                // 日本語
+                // 子はこれらをディスパッチ時に拒否してラン全体を失敗させる。ここで拒否すれば、モデルの修正が起動スロットを
+                // 無駄にせずに済む（#13858 R4-4）。
                 const [first] = gate.shape.hostBoundAgentOptions;
                 validationError = `Hosted workflow script is invalid: agent() on line ${first.line} passes ${first.option}. ${HOSTED_WORKFLOW_TEXT_ONLY_AGENTS}`;
               }
@@ -5499,9 +6234,15 @@ export class HostedWorkspaceToolTurn {
           const role = this.sendMessageRole();
           // b3c: a member message is a command to the leader, never
           // H4d-b's plain message.
+          //
+          // 日本語
+          // b3c: メンバーのメッセージはリーダーへのコマンドであり、H4d-b の通常メッセージではない。
           messageAdmitted = role !== undefined && !memberMessageCommand;
           // H4e-b2: beside the team tools, the lead also addresses a member
           // by name, or every member with "*".
+          //
+          // 日本語
+          // H4e-b2: チームツールと並んで、リーダーはメンバーを名前で、または "*" で全メンバーを宛先にすることもできる。
           const teamForm = role === 'parent' && this.teamsAdmitted();
           const keys =
             role === 'child'
@@ -5537,6 +6278,10 @@ export class HostedWorkspaceToolTurn {
             // b3c decision 8: a member names "parent", another member, or
             // "*". Member-addressed sends are commands to the leader; the
             // local refusals answer before anything is sent.
+            //
+            // 日本語
+            // b3c 決定 8: メンバーは "parent"、別のメンバー、または "*" を宛先にする。メンバー宛ての送信はリーダーへの
+            // コマンドであり、ローカルでの拒否は何かが送信される前に回答する。
             const addressed =
               typeof args['to'] === 'string' ? args['to'].trim() : '';
             if (addressed === '') {
@@ -5613,6 +6358,7 @@ export class HostedWorkspaceToolTurn {
             )
           ) {
             // A re-driven batch then reads the roster the broadcast read.
+            // 再実行されたバッチは、そのブロードキャストが読んだ名簿を読む。
             validationError =
               'Hosted send_message to "*" cannot share a batch with team_create, team_delete or a member launch; let the roster change land first.';
           } else if (
@@ -5680,6 +6426,11 @@ export class HostedWorkspaceToolTurn {
         // refusal never reads its encoding. Workflow launches and messages
         // are this profile's own surfaces: the limit becomes the call's
         // refusal, never a failure of the whole Turn (review D1/R2-12).
+        //
+        // 日本語
+        // インラインのセッションストア上限は、通常のツールについて main と全く同じように拒否し続ける。既に自身の
+        // 拒否を持つ呼び出しは、その符号化を決して読まない。ワークフローの起動とメッセージはこのプロファイル独自の
+        // 機能なので、上限超過はその呼び出しの拒否になり、ターン全体の失敗にはならない（review D1/R2-12）。
         let encoded: HostedEncodedToolInput;
         try {
           encoded = this.encodeToolInput(
@@ -5706,6 +6457,9 @@ export class HostedWorkspaceToolTurn {
         }
         // H3: the publication evidence chain pins the canonical input
         // digest for Monitor calls exactly like Shell calls.
+        //
+        // 日本語
+        // H3: パブリケーションの証拠チェーンは、シェル呼び出しと全く同様に Monitor 呼び出しの正規入力ダイジェストもピン留めする。
         let argsDigest: string | undefined;
         let inputDigest: string | undefined;
         try {
@@ -5717,6 +6471,8 @@ export class HostedWorkspaceToolTurn {
         } catch (cause) {
           if (!(cause instanceof ManagedToolProtocolError)) throw cause;
           // An arm's own, more specific refusal of the same input stands.
+          // 同じ入力に対して各分岐が出した、より具体的な拒否が優先される。
+          // 【補足】`??=` は「左辺が null/undefined のときだけ代入」する演算子。既存の validationError を上書きしない。
           validationError ??= `Hosted tool input cannot commit as protocol evidence: ${cause.message}`;
         }
         return {
@@ -5802,6 +6558,7 @@ export class HostedWorkspaceToolTurn {
     }
     if (unicodeErrors.some((error) => error !== undefined)) {
       // Profile, duplicate-id and truncated-input hard refusals still win.
+      // プロファイル・重複 id・切り詰められた入力に対する強い拒否は引き続き優先される。
       const requests = prepareRequests(calls);
       return this.refuseBatch(
         calls,
@@ -5879,6 +6636,13 @@ export class HostedWorkspaceToolTurn {
     // shape (#13803). A session message (H4d-b) commits a record and
     // touches no Runtime either, and H4e-b1's team tools touch only
     // the journal.
+    //
+    // 日本語
+    // H4b: エージェントだけのバッチは完全に自身のセッション内で動き、ランタイムを一切必要としない。共有の
+    // ローカルワークスペースは複数の実行メンバーを受け入れるが、排他マウントを持つプロバイダーでは、親が待機中に
+    // マウントを保持し続けると子をブロックしてしまう。マウントを取るのは、エージェント以外のツールを少なくとも 1 つ含む
+    // バッチだけ。ワークフロー起動も同じ形の子の起動である（#13803）。セッションメッセージ（H4d-b）もレコードを
+    // コミットするだけでランタイムには触れず、H4e-b1 のチームツールもジャーナルにしか触れない。
     if (
       !this.acquired &&
       requests.some(
@@ -5899,6 +6663,8 @@ export class HostedWorkspaceToolTurn {
       )
     ) {
       // Acquisition may have taken effect even when its reply is lost.
+      // 応答が失われても、取得は実際には効いている可能性がある。
+      // 【補足】そのため acquire() の失敗が曖昧な場合は uncertain 扱いとなり、マウントの返却は回復処理に任される。
       await this.acquire(false, signal);
     }
     if (signal.aborted) {
@@ -5974,6 +6740,10 @@ export class HostedWorkspaceToolTurn {
           // Publication mode: the record funnel of the detached family is
           // this Session's, exactly like without capture bytes — without it
           // a background exit's settle and tail could never reach the record.
+          //
+          // 日本語
+          // パブリケーションモード: デタッチ系統のレコード経路は、キャプチャバイトが無い場合と全く同じく、このセッションのもの。
+          // それが無いと、バックグラウンドの終了時の決着（settle）や末尾出力（tail）がレコードに届かない。
           this.publisher = this.backgroundLane.publisher ??=
             new HostedShellPublisher(
               this.session,
@@ -5993,6 +6763,10 @@ export class HostedWorkspaceToolTurn {
       };
       // A Hook can move a call to a background lane, so a Hook turn picks
       // its lanes once the Hooks have decided the input that will run.
+      //
+      // 日本語
+      // フックが呼び出しをバックグラウンドレーンに移すことがあるので、フック付きのターンは、実行される入力をフックが
+      // 決めた後でレーンを選ぶ。
       if (!this.hooks) await startPublisher(requests);
       messageId =
         restored?.saved.plan.batchId ??
@@ -6024,6 +6798,10 @@ export class HostedWorkspaceToolTurn {
       // A restored batch's Hooks decided its inputs before the wait, and
       // deciding again would find the Hook-modified input conflicting with the
       // saved Hook plans.
+      //
+      // 日本語
+      // 復元されたバッチは待機の前にフックが入力を決めている。もう一度決めると、フックが変更した入力が
+      // 保存済みのフック計画と矛盾していると判定されてしまう。
       if (this.hooks && restored) {
         const decided = this.nativeBatch.refusals;
         await this.restoreHookDecisions(requests, decided, asks);
@@ -6162,6 +6940,10 @@ export class HostedWorkspaceToolTurn {
     // A Write/Edit about to change an instruction file makes the cached
     // context stale whatever its outcome; the next turn reads it again. A
     // refused batch emptied `paths` above and changes nothing.
+    //
+    // 日本語
+    // 命令ファイルを変更しようとする Write/Edit は、結果がどうであれキャッシュ済みコンテキストを古くするので、
+    // 次のターンで再読み込みする。拒否されたバッチは上で `paths` を空にしており、何も変えない。
     if (touchesWorkspaceContext(paths)) this.context?.invalidate();
     if (refusals.every((reason) => reason !== undefined)) {
       const responses = requests.flatMap((_, index) => refusal(index)!);
@@ -6181,6 +6963,9 @@ export class HostedWorkspaceToolTurn {
     const reserved = new Map<number, string>();
     // Set once the batch's first call may run; every reservation is made
     // before that.
+    //
+    // 日本語
+    // バッチの最初の呼び出しが実行されうる時点で一度だけ設定される。すべての予約はそれより前に行われる。
     let executing = false;
     try {
       const bindings = [];
@@ -6191,6 +6976,11 @@ export class HostedWorkspaceToolTurn {
         // Broker pipeline below. Nor does a session message, a team tool,
         // or a session command, which commit only to this Session's
         // journal.
+        //
+        // 日本語
+        // 子の起動には予約すべきランタイム実行が無い。副作用はコントロールプレーンのリレーが所有するので、
+        // 下の Broker パイプラインには決して入らない。セッションメッセージ・チームツール・セッションコマンドも同様で、
+        // これらはこのセッションのジャーナルにだけコミットする。
         if (skipsRuntimeBroker(request)) continue;
         if (request.mcp) {
           const renewed = this.mcp!.toolInput(
@@ -6229,6 +7019,9 @@ export class HostedWorkspaceToolTurn {
                   // The reserve persists this logical id as the
                   // execution's turn id, exactly what the publisher's
                   // register reference names on the checkpoint axis.
+                  //
+                  // 日本語
+                  // 予約はこの論理 id を実行のターン id として永続化する。これは、パブリッシャーの登録参照がチェックポイント軸で指すものとまさに同じ。
                   this.promptId,
                 )
               : null;
@@ -6354,6 +7147,10 @@ export class HostedWorkspaceToolTurn {
             // Admitted-after-dropdown shells never hold a loose digest:
             // prepareV3's own gate means a call under the protocol ceiling
             // was refused long before this map gets another entry.
+            //
+            // 日本語
+            // ドロップダウン後に受け入れられたシェルが緩いダイジェストを持つことはない。prepareV3 自身のゲートにより、
+            // プロトコル上限未満の呼び出しは、このマップに新たなエントリが加わるずっと前に拒否されているため。
             argsDigest: request.argsDigest as string,
             requestDigest: request.digest,
             argsRef: routeRef,
@@ -6362,6 +7159,7 @@ export class HostedWorkspaceToolTurn {
             captureId: randomUUID(),
           });
           // H3: the record intent precedes every physical side effect.
+          // H3: レコードの意図（intent）は、あらゆる物理的な副作用より前に書かれる。
           if (request.background) {
             await this.childRuns!.admit({
               shellId: executionCallId,
@@ -6436,9 +7234,15 @@ export class HostedWorkspaceToolTurn {
           this.publisher &&
           // A refused request never funnels its identity: what admissions
           // failed to admit must not be registered either.
+          //
+          // 日本語
+          // 拒否された要求は自身の識別子を経路に流さない。受け入れられなかったものは登録もされてはならない。
           request.validationError === undefined &&
           // A publication lane serves only the detached family: foreground
           // Shell captures stay on the Runtime's publication there.
+          //
+          // 日本語
+          // パブリケーションレーンはデタッチ系統だけを扱う。フォアグラウンドのシェルキャプチャはそこではランタイムのパブリケーションに残る。
           (this.shell !== undefined || request.background || request.monitoring)
         ) {
           this.publisher!.register(
@@ -6449,6 +7253,11 @@ export class HostedWorkspaceToolTurn {
                 // to wake-<sha256>), the logical prompt id on the
                 // checkpoint axis — the execution's own (runtimeSessionId,
                 // turnId) is exactly that pair.
+                //
+                // 日本語
+                // 1 つのペア、2 つの軸: 実行軸ではマップされた Broker ランタイムセッション（ウェイクターンの arun_…:input は
+                // wake-<sha256> にマップされる）、チェックポイント軸では論理プロンプト id。実行自身の (runtimeSessionId, turnId)
+                // がまさにそのペアである。
                 sessionId: this.broker.runtimeSessionId,
                 promptId: this.promptId,
                 callId: request.runtimeCallId,
@@ -6457,6 +7266,11 @@ export class HostedWorkspaceToolTurn {
                 // prefixed argsDigest, while the legacy prepare's replay
                 // carries the bare input digest. Registration must name the
                 // same lane's value or the worker's prepare never matches it.
+                //
+                // 日本語
+                // ワーカーは、要求が実際に通ったレーンのディスパッチ参照をリプレイする。v3 の prepare は接頭辞付きの argsDigest を
+                // 保存・リプレイし、従来の prepare のリプレイは素の入力ダイジェストを持つ。登録は同じレーンの値を指さなければ
+                // ならず、さもないとワーカーの prepare は一致しない。
                 argsDigest: prepared
                   ? (request.argsDigest as string)
                   : request.inputDigest!,
@@ -6478,6 +7292,10 @@ export class HostedWorkspaceToolTurn {
             // The guard compares the register's reference identity, which
             // is the Runtime identity above; the raw logical promptId only
             // equals it for ids the mapping carries through unchanged.
+            //
+            // 日本語
+            // ガードは登録の参照識別子（上のランタイム識別子）を比較する。生の論理 promptId がそれと等しくなるのは、
+            // マッピングが変更せずに通す id の場合だけ。
             this.broker.runtimeSessionId,
           );
         }
@@ -6488,6 +7306,7 @@ export class HostedWorkspaceToolTurn {
           promptId: this.promptId,
         });
       // H3: dispatch is durable the moment the checkpoint commits.
+      // H3: チェックポイントがコミットされた瞬間に、ディスパッチは永続的になる。
       for (const [index, request] of requests.entries()) {
         if (!request.background && !request.monitoring) continue;
         const executionCallId = reserved.get(index)!;
@@ -6528,6 +7347,10 @@ export class HostedWorkspaceToolTurn {
               // One pair, two axes, as at the publisher: the mapped
               // Broker Runtime Session against the execution, the logical
               // prompt id against the checkpoint's identity.
+              //
+              // 日本語
+              // パブリッシャーのときと同じく 1 つのペア、2 つの軸: 実行に対してはマップされた Broker ランタイムセッション、
+              // チェックポイントの識別子に対しては論理プロンプト id。
               sessionId: this.broker.runtimeSessionId,
               promptId: this.promptId,
               callId: saved.runtimeCallId,
@@ -6572,6 +7395,7 @@ export class HostedWorkspaceToolTurn {
                   (cause instanceof DOMException &&
                     ['AbortError', 'TimeoutError'].includes(cause.name))) &&
                 // A batch its limit never admits at once fits no sooner.
+                // 上限が同時には決して受け入れないバッチは、待っても収まらない。
                 unreservableBatchFit(cause, shellBindings.size) === undefined;
               if (!retryable || attempt === 2) throw cause;
               await new Promise((resolve) => setTimeout(resolve, 250));
@@ -6620,6 +7444,9 @@ export class HostedWorkspaceToolTurn {
       const responses: Part[] = [];
       // b3b decision 4: the batch's command park names every command call
       // that survived validation; the first of them commits the checkpoint.
+      //
+      // 日本語
+      // b3b 決定 4: バッチのコマンド待機は、検証を通過したすべてのコマンド呼び出しを指す。その最初の呼び出しがチェックポイントをコミットする。
       const commandRuns: HarnessCommandWaitRun[] = requests.flatMap(
         (request, index) =>
           request.command && refusals[index] === undefined
@@ -6994,6 +7821,12 @@ export class HostedWorkspaceToolTurn {
             // would push the committed tool_result past the inline bound and
             // leave the Session unable to list (and thus delete) its own
             // schedules. The slice keeps same-cron schedules distinguishable.
+            //
+            // 日本語
+            // ラベルはテキストとペイロードの両方に、バイト数で制限した断片として入れる。ゴールは定義ごとに最大 4 KiB
+            // （有効な定義は 32 個）、ウェイクアッププロンプトは最大 10,000 文字なので、どちらかを丸ごと入れると
+            // コミットする tool_result がインライン上限を超え、セッションが自分のスケジュールを一覧（ひいては削除）
+            // できなくなる。断片にしても、同じ cron 式のスケジュールは区別できる。
             const lines = [
               ...union.definitions.map(
                 (definition) =>
@@ -7294,6 +8127,9 @@ export class HostedWorkspaceToolTurn {
         ) {
           // A glob result is a path list: keep the prefix that fits rather
           // than omitting the whole result, so the model can narrow and retry.
+          //
+          // 日本語
+          // glob の結果はパスの一覧なので、結果全体を省くのではなく収まる先頭部分を残し、モデルが範囲を絞って再試行できるようにする。
           if (request.call.name === 'glob') {
             const fits = (candidate: Part[]) =>
               Buffer.byteLength(
@@ -7377,6 +8213,10 @@ export class HostedWorkspaceToolTurn {
       // reservation precedes the batch's first call. Each execution is read
       // before its cancel: one the Broker still holds as `prepared` was
       // never dispatched.
+      //
+      // 日本語
+      // 上限による拒否は予約からしか来ず、すべての予約はバッチの最初の呼び出しより前に行われる。各実行は
+      // キャンセルの前に読み取る。Broker がまだ `prepared` として保持しているものは一度もディスパッチされていない。
       const limitRefusal =
         !executing && isPublicationLimitRefusal(cause) ? cause : undefined;
       const undispatched = new Set<string>();
@@ -7399,6 +8239,10 @@ export class HostedWorkspaceToolTurn {
       // start. A Shell or Monitor execution settles with the Broker's own
       // not-started result: the execution half of what close_not_started
       // checks.
+      //
+      // 日本語
+      // キャンセルされると、未ディスパッチの実行は決着し、もう開始できない。シェルや Monitor の実行は Broker 自身の
+      // 「未開始」結果で決着する。これは close_not_started が確認する内容のうち実行側の半分にあたる。
       const neverStarted =
         limitRefusal &&
         reservedIds.every(
@@ -7415,6 +8259,9 @@ export class HostedWorkspaceToolTurn {
       }> = [];
       // The ids whose child run or monitor record (when the call has one)
       // settled as never started.
+      //
+      // 日本語
+      // 子ランまたは monitor レコード（呼び出しが持つ場合）が「未開始」として決着した id の集合。
       const recordsSettled = new Set<string>();
       const settleNeverStarted = async (
         executionCallId: string,
@@ -7484,6 +8331,9 @@ export class HostedWorkspaceToolTurn {
         } catch (closeCause) {
           // A reservation the limit refused, or never reached, has no row:
           // its close failing is expected and not worth a line.
+          //
+          // 日本語
+          // 上限で拒否された、あるいは到達しなかった予約には行（row）が無いので、そのクローズが失敗するのは想定どおりで、ログに残す価値もない。
           if (!limitRefusal || saved.originalBinding !== undefined)
             writeStderrLineSafe(
               'qwen serve: Tool publication close was not confirmed: ' +
@@ -7497,6 +8347,10 @@ export class HostedWorkspaceToolTurn {
         // A Monitor whose close was not confirmed (its reservation was
         // refused, or the close failed) settles on the Broker's not-started
         // record. A background Shell still needs its process ledger (#13801).
+        //
+        // 日本語
+        // クローズが確認されなかった Monitor（予約が拒否されたか、クローズが失敗した）は、Broker の未開始レコードで決着する。
+        // バックグラウンドのシェルはそれに加えてプロセス台帳（process ledger）が必要である（#13801）。
         if (request?.monitoring && neverStarted.has(executionCallId)) {
           await settleNeverStarted(executionCallId, request, false);
           continue;
@@ -7523,6 +8377,9 @@ export class HostedWorkspaceToolTurn {
         }
         // The original process ledger proved the background Shell never
         // started. Publication absence alone proves nothing.
+        //
+        // 日本語
+        // 元のプロセス台帳が、バックグラウンドのシェルが開始されなかったことを証明した。パブリケーションが無いことだけでは何も証明しない。
         await settleNeverStarted(executionCallId, request, true);
       }
       if (
@@ -7543,12 +8400,21 @@ export class HostedWorkspaceToolTurn {
         // the Session keeps taking prompts. A reservation granted before the
         // refusal whose close was not confirmed holds its slot only until
         // its grant expires.
+        //
+        // 日本語
+        // バッチのどの呼び出しも実行されておらず、今後も開始できないので、バッチは拒否として回答され、ターンは続行する。
+        // モデルには理由が見え、セッションはプロンプトを受け付け続ける。拒否より前に許可された予約のうちクローズが
+        // 確認されなかったものは、その許可が期限切れになるまでスロットを保持する。
         writeStderrLineSafe(
           `qwen serve: Tool publication refused batch ${messageId} before any call started: ${limitRefusal.message}`,
         );
         // Only the calls that capture output reserve: the answer tells the
         // model whether waiting can help them, and that the others can go
         // in a batch without them (#14518).
+        //
+        // 日本語
+        // 予約するのは出力をキャプチャする呼び出しだけ。回答はモデルに、待てばそれらが通るかどうかと、
+        // それ以外はそれらを除いたバッチで実行できることを伝える（#14518）。
         const capturing = requests.flatMap((request, index) => {
           const id = reserved.get(index);
           return id !== undefined && shellBindings.has(id) ? [index] : [];
@@ -7586,6 +8452,11 @@ export class HostedWorkspaceToolTurn {
       // may have started, or its record may not have settled. Answering it
       // would tell the model a call never ran that might have, so the turn
       // waits for recovery instead.
+      //
+      // 日本語
+      // それ以外の失敗では、予約された呼び出しのいずれかの結果が証明できない（開始された可能性がある、またはレコードが
+      // 決着していない可能性がある）。それに回答すると、実行されたかもしれない呼び出しを「実行されなかった」と
+      // モデルに伝えてしまうので、ターンは回復を待つ。
       throw new HostedToolRecoveryRequiredError(cause);
     } finally {
       if (renewTimer) clearInterval(renewTimer);
@@ -7600,6 +8471,12 @@ export class HostedWorkspaceToolTurn {
    * abandoned one, or one still open when the window closes, proves no
    * stop. A publication execution (`v3`) must also settle with the Broker's
    * not-started result; a started one that was cancelled settles otherwise.
+   *
+   * 日本語
+   * キャンセルされた実行のうち開始せずに決着したもの。1 つでもそうでないものがあれば何も返さない。証人になるのは
+   * 決着済みのレコードだけで、欠落・不明・放棄、あるいはウィンドウが閉じた時点でまだ開いているレコードは、停止を
+   * 証明しない。パブリケーション実行（`v3`）は Broker の未開始結果でも決着しなければならない。開始後に
+   * キャンセルされたものは別の形で決着する。
    */
   private async settledNeverStarted(
     ids: readonly string[],
@@ -7632,6 +8509,10 @@ export class HostedWorkspaceToolTurn {
    * pre-dispatch refusal or its `reason`. A reserved execution resolves its
    * await_runtime item with that answer, after the tool_result commits, in
    * the order the Runtime result path uses.
+   *
+   * 日本語
+   * どの呼び出しも開始されなかったバッチに回答する。各呼び出しはディスパッチ前の拒否、またはその `reason` を受け取る。
+   * 予約済みの実行は、tool_result のコミット後に、ランタイムの結果経路と同じ順序で、その回答で await_runtime 項目を解決する。
    */
   private async answerUnstartedBatch(
     requests: readonly HostedPreparedRequest[],
@@ -7744,6 +8625,11 @@ export class HostedWorkspaceToolTurn {
    * watch's physical start attaches through the same idempotent rule —
    * a journaled receipt verdict first, attach only when this identity
    * still lacks its start receipt.
+   *
+   * 日本語
+   * H3 の Monitor ウォッチの決着処理。acceptBackgroundShell の鏡像。未開始の拒否はレコードに start_failed として
+   * 決着させる。決着済みのデタッチハンドルは 2 つ目のジャーナル受領なしで blocked として着地し、ウォッチの物理的な
+   * 開始は同じ冪等な規則でアタッチする。まずジャーナル済みの受領判定を見て、この識別子にまだ開始受領が無い場合にだけアタッチする。
    */
   private async acceptMonitor(
     request: {
@@ -7766,6 +8652,10 @@ export class HostedWorkspaceToolTurn {
       // "this start never happened". Settling the record first and then
       // seeing the proof refused would freeze a run that actually started
       // into a line no later fact may ever touch.
+      //
+      // 日本語
+      // 決着の前に証明する。「この開始は起きなかった」の権威は所有者のクローズゲートである。先にレコードを決着させてから
+      // 証明が拒否されると、実際には開始していたランを、後のどんな事実も触れられない行として凍結してしまう。
       const parts = await this.acceptShell(
         request.call,
         executionCallId,
@@ -7817,6 +8707,10 @@ export class HostedWorkspaceToolTurn {
       // A watch that ended before this attach left its finalize refused:
       // with the start receipt now committed, its own settle — tail
       // observation included — completes without any client retry.
+      //
+      // 日本語
+      // このアタッチより前に終わったウォッチは finalize が拒否されたままになっている。開始受領がコミットされた今、
+      // そのウォッチ自身の決着（末尾の観測を含む）はクライアントの再試行なしで完了する。
       await this.publisher?.settleAttached(executionCallId);
     }
     // The observation lifecycle lives exactly once per owning process,
@@ -7824,11 +8718,21 @@ export class HostedWorkspaceToolTurn {
     // fresh accept starts it, and a replay after a restart — whose
     // journal already carries the receipt — must resume it, or the
     // watch's lines, terminal conditions and settle never arrive.
+    //
+    // 日本語
+    // 観測のライフサイクルは、所有プロセスごとにちょうど 1 回だけ存在する。キーはこの呼び出しが新しいかどうかではなく、
+    // ライブなレコードである。新規の受け入れはそれを開始し、再起動後のリプレイ（ジャーナルには既に受領がある）は
+    // それを再開しなければならない。さもないと、ウォッチの出力行・終了条件・決着が届かなくなる。
     const monitorRecord = this.monitors!.record(executionCallId);
     // A parked watch has stopReason null like a live one, but its quota or
     // idle window already ended it as unproven — resuming it would commit a
     // post-quota observation the record refuses, silently. Only a live
     // record is resumed (#13856 R1-55).
+    //
+    // 日本語
+    // 待機状態（parked）のウォッチは、ライブなものと同じく stopReason が null だが、クォータまたはアイドルウィンドウに
+    // よって既に「未証明」として終わっている。それを再開すると、レコードが拒否するクォータ後の観測を黙ってコミットする
+    // ことになる。再開するのはライブなレコードだけ（#13856 R1-55）。
     if (
       monitorRecord?.stopReason === null &&
       monitorRecord.run.state !== 'recovery_blocked'
@@ -7980,12 +8884,20 @@ export class HostedWorkspaceToolTurn {
    * never grow across hops, always 17 chars plus the call id. Calls keyed
    * verbatim for every other turn — re-driven batches and resumed Hook
    * results both name the same run again and again.
+   *
+   * 日本語
+   * ランチャーと回復プローブで共有する、子ラン id の唯一の導出（上のエクスポート関数 hostedChildRunIdFor と同じ説明）。
+   * ウェイクターンのターン id には既にそれを依頼した子ランが埋め込まれている（`<childRunId>:accept:notify` または
+   * `<childRunId>:blocked:notify`）ため、そのまま起動の基底に使うとホップごとに接尾辞が伸び、3 ホップ目で 128 文字の
+   * 系譜上限に達する。リプレイで安定するキーに必要なのは決定性であり可読性ではないので、ウェイクターンの識別子を
+   * 有界ダイジェストに縮める（常に 17 文字＋呼び出し id）。それ以外のターンでは呼び出しをそのままキーにする。
    */
   private childRunIdFor(callId: string): string {
     return hostedChildRunIdFor(this.promptId, callId);
   }
 
   /** The message id one send_message call mints, replay-stable. */
+  // 1 回の send_message 呼び出しが発行するメッセージ id。リプレイしても同じ値になる。
   private messageIdFor(callId: string): string {
     return sessionMessageId({
       senderSessionId:
@@ -8000,6 +8912,11 @@ export class HostedWorkspaceToolTurn {
    * opens its sender's outbox entry (or a continuation launch); the control
    * plane's relay hands it over, so nothing here waits on the target.
    * A re-driven batch names the same message or continuation again.
+   *
+   * 日本語
+   * H4d-b: `send_message` を 1 件コミットし、呼び出しに回答する。メッセージは送信者の送信箱（outbox）エントリ
+   * （または継続起動）を開くだけで、受け渡しはコントロールプレーンのリレーが行うので、ここでは相手を待たない。
+   * 再実行されたバッチは同じメッセージまたは継続を再び指す。
    */
   private async acceptSessionMessage(
     request: { call: ToolCallRequestInfo },
@@ -8080,6 +8997,7 @@ export class HostedWorkspaceToolTurn {
     if (route.kind === 'refused') return answer(route.reason, true);
     this.agentDispatched.add(request.call.callId);
     // A member addressed by its task id is answered as one (H4e-b2).
+    // タスク id で宛てられたメンバーは、メンバーとして回答される（H4e-b2）。
     return answer(hostedRouteAnswer(this.childAgents!, route), false);
   }
 
@@ -8091,6 +9009,12 @@ export class HostedWorkspaceToolTurn {
    * single send or launch can reach them. A replay finds what the call
    * committed before it resolves `to`, so it answers the committed send
    * even after the team has changed.
+   *
+   * 日本語
+   * H4e-b2 決定 3 と 4: リーダーの `send_message` を、名前でメンバーへ、または "*" で全メンバーへ送る。名前宛ては、
+   * メンバーの最初のランのタスク id 宛てと全く同じ経路を、task_id 形式がその呼び出しに発行する id で辿る。
+   * ブロードキャストの各受信者は独自の id を持ち、単一の送信や起動ではそこに届かない。リプレイは `to` を解決する前に
+   * その呼び出しがコミットしたものを見つけるので、チームが変わった後でもコミット済みの送信について回答する。
    */
   private async acceptTeamMessage(
     request: { call: ToolCallRequestInfo },
@@ -8150,6 +9074,10 @@ export class HostedWorkspaceToolTurn {
       // rule keeps it unchanged, so a team deleted or replaced since means
       // the broadcast answers for the recipients it reached and sends to
       // nobody new.
+      //
+      // 日本語
+      // リプレイは最初のランが読んだ名簿にだけ送る。バッチ規則がそれを不変に保つので、その後チームが削除・置換されて
+      // いれば、ブロードキャストは到達済みの受信者について回答し、新たには誰にも送らない。
       if (
         committed.length > 0 &&
         (team === undefined ||
@@ -8181,11 +9109,18 @@ export class HostedWorkspaceToolTurn {
       // Sent: the call committed a send to the member. Arrived: that send
       // did not reach a run that proved it never started, nor did its
       // delivery fail, which only a replay can find.
+      //
+      // 日本語
+      // Sent: 呼び出しがメンバーへの送信をコミットした。Arrived: その送信が「開始されなかった」と証明されたランに
+      // 届いたのではなく、配信も失敗していない（失敗はリプレイでしか分からない）。
       let sent = 0;
       let arrived = 0;
       let unconfirmed = 0;
       // A cancelled Turn sends to no further member: each send may launch
       // a continuation, which spends the Session's launches.
+      //
+      // 日本語
+      // キャンセルされたターンはそれ以上のメンバーに送らない。各送信は継続を起動する可能性があり、それはセッションの起動枠を消費するため。
       let cancelled = false;
       const committedByPosition = new Map(
         committed.map((each) => [each.position, each]),
@@ -8244,6 +9179,10 @@ export class HostedWorkspaceToolTurn {
       // The replay: sendToChild answers the committed send by its ids.
       // The name and its label hold only while the member's team is open;
       // a former member's continuation is a plain child (decision 6).
+      //
+      // 日本語
+      // リプレイ: sendToChild はコミット済みの送信にその id で回答する。名前とそのラベルはメンバーのチームが開いている間だけ
+      // 有効で、元メンバーの継続は通常の子として扱われる（決定 6）。
       const route = await send('', messageId, callKey);
       if (route.kind === 'refused') return answer(route.reason, true);
       this.agentDispatched.add(callId);
@@ -8287,6 +9226,11 @@ export class HostedWorkspaceToolTurn {
    * plane's relay owns creation and delivery from there. The launch is
    * replay-safe by its derived record key: a re-driven batch names the
    * same child Run id, so nothing creates a second child Session.
+   *
+   * 日本語
+   * H4b: 子セッションを 1 つ起動し、その専用経路で呼び出しを完了させる。意図（intent）はあらゆる物理的な効果より先に
+   * コミットされ、そこから先の作成と配信はコントロールプレーンのリレーが所有する。起動は導出されたレコードキーにより
+   * リプレイ安全であり、再実行されたバッチは同じ子ラン id を指すので、2 つ目の子セッションは作られない。
    */
   private async acceptChildAgent(
     request: {
@@ -8301,6 +9245,10 @@ export class HostedWorkspaceToolTurn {
     // child running is documented, but a batch that re-enters here after
     // its abort (a sibling's abandoned wait returned control) must not
     // stamp a new child the cancelled turn never started.
+    //
+    // 日本語
+    // キャンセルされたターンはそれ以上何も受け入れない。既に起動済みの子が動き続けることは仕様どおりだが、中断後に
+    // ここへ再入したバッチ（兄弟の放棄された待機が制御を返した場合）が、キャンセルされたターンが開始していない新しい子を作ってはならない。
     if (signal.aborted) {
       this.noteDiagnostic(request.call.callId, {
         execution: 'not_started',
@@ -8337,6 +9285,10 @@ export class HostedWorkspaceToolTurn {
     // The v1 pin: the parent's own definition, documented by its
     // definition resource's digest (the control plane reads the pin from
     // the committed body when it stamps the child's lineage).
+    //
+    // 日本語
+    // v1 のピン: 親自身の定義を、その定義リソースのダイジェストで記録する（コントロールプレーンは子の系譜を
+    // 刻むときに、コミット済みの本体からピンを読む）。
     const definition = {
       definitionId: `hosted-agent/${this.profile ?? 'unknown'}`,
       definitionRevision: 1,
@@ -8346,6 +9298,10 @@ export class HostedWorkspaceToolTurn {
     // the launch commits anything; a replay whose run is already on the
     // roster has nothing left to join, and one whose team changed since
     // still answers for the child it launched.
+    //
+    // 日本語
+    // H4e-b1: 名前付きの起動はチームメンバーになる。チームのチェックは起動が何かをコミットする前に行われる。
+    // ランが既に名簿に載っているリプレイには参加すべきものが残っておらず、その後チームが変わったリプレイでも、自分が起動した子については回答する。
     const rawName = request.call.args['name'];
     let member: HostedTeamMembership | undefined;
     let joining = false;
@@ -8381,6 +9337,11 @@ export class HostedWorkspaceToolTurn {
     // committed envelope, whose preamble may follow a team changed since.
     // H4e-b3 decision 9: the plan-mode attribute follows the roster entry —
     // a fresh join has none in this build; a re-driven launch reads it.
+    //
+    // 日本語
+    // H4e-b2 決定 5: メンバーの起動プロンプトは前文で始まり、それはエンベロープの一部なのでその上限にも含まれる。
+    // リプレイはコミット済みのエンベロープで続行し、その前文はその後変わったチームに従っている可能性がある。
+    // H4e-b3 決定 9: plan-mode 属性は名簿エントリに従う。新規の参加ではこのビルドでは付かず、再実行された起動はそれを読む。
     const launchPrompt =
       member === undefined
         ? prompt
@@ -8395,6 +9356,10 @@ export class HostedWorkspaceToolTurn {
     // can ever answer. Translate the throw into the same refusal: an
     // over-size prompt is a model-correctable argument error, never a
     // recovery-blocked Turn.
+    //
+    // 日本語
+    // エンベロープの上限は受け入れ処理の byte_limit 拒否で強制されるが、その分岐が回答する前にエンコーダーがサイズエラーを
+    // 投げてしまう。その例外を同じ拒否に変換する。大きすぎるプロンプトはモデルが修正可能な引数エラーであり、回復ブロックされたターンではない。
     const extensionAgent =
       request.call.args['subagent_type'] === undefined
         ? undefined
@@ -8412,6 +9377,11 @@ export class HostedWorkspaceToolTurn {
     // re-derived from the live catalog on every drive, and the strict snapshot
     // comparison must fingerprint only the stable tool set or an ephemeral
     // name would trigger a false recovery.
+    //
+    // 日本語
+    // クライアントファイル系ツール名は世代（generation）単位で、登録とともに消える（再接続、登録解除、ハーネス再起動）。
+    // そのため意図的に永続的な起動ピンには含めない。毎回の駆動でライブなカタログから再導出され、厳密なスナップショット比較は
+    // 安定したツール集合だけを指紋化しなければならない。さもないと一時的な名前が誤った回復を引き起こす。
     const allowed = (this.advertised ?? [])
       .map((tool) => tool.name!)
       .filter(
@@ -8466,6 +9436,12 @@ export class HostedWorkspaceToolTurn {
     // read committed records only, so a refusal re-derives on replay.
     // #13753 I2: the launch's isolation, fixed on its record for every
     // later revision and replay; I3 adds the read-only snapshot.
+    //
+    // 日本語
+    // クォータが制限するのは「新しい」子だけ。再実行されたバッチは同じラン id を指し、`children.admit` はそのリプレイに
+    // 同じ回答を返す。リプレイされた子を `count_limit` や起動予算に数えると、既に実行中の起動を拒否してしまう。
+    // どちらの数もコミット済みレコードだけを読むので、拒否はリプレイ時に再導出される。
+    // #13753 I2: 起動の isolation は、以降のすべての改訂とリプレイのためにレコードに固定される。I3 では読み取り専用スナップショットが加わる。
     const isolation = request.call.args['isolation'];
     const workspaceMode =
       isolation === 'worktree' || isolation === 'snapshot'
@@ -8525,6 +9501,11 @@ export class HostedWorkspaceToolTurn {
       // classifies, committed immediately after the admission so the
       // uncovered window is two statements (the same shape the Runtime
       // batch accepts between its intents and commitAwaitRuntimeBatch).
+      //
+      // 日本語
+      // 永続的な待機（#13708）: 再起動したハーネスは、待機状態のターンを辞退する代わりに、チェックポイントからこの待機に
+      // 再入する。上の意図台帳が証拠であり、このチェックポイントは回復処理が分類するもの。受け入れの直後にコミットするので、
+      // 保護されない窓は 2 文だけ（ランタイムバッチがその意図と commitAwaitRuntimeBatch の間で許すのと同じ形）。
       await this.harness.commitAwaitAgent(
         [
           {
@@ -8559,6 +9540,7 @@ export class HostedWorkspaceToolTurn {
       });
       if ('ended' in joined) {
         // A run that finished first still delivers its result, unlabeled.
+        // 先に終わったランも、ラベルなしで結果を届ける。
         const ended =
           joined.ended.run.state === 'settled'
             ? convertToFunctionResponse(
@@ -8605,6 +9587,10 @@ export class HostedWorkspaceToolTurn {
    * The workflow launch of the batch (#13803 K1): the same discipline as
    * {@link acceptChildAgent}, with the script-derived pin opening the chain
    * and the workflow envelope as the launch evidence.
+   *
+   * 日本語
+   * バッチのワークフロー起動（#13803 K1）。{@link acceptChildAgent} と同じ規律で、スクリプトから導出したピンが
+   * チェーンの起点となり、ワークフローのエンベロープが起動の証拠になる。
    */
   private async acceptChildWorkflow(
     request: {
@@ -8636,6 +9622,9 @@ export class HostedWorkspaceToolTurn {
     const childRunId = this.childRunIdFor(request.call.callId);
     // The launch pin (decision 2): computed from the exact script bytes
     // that ride the envelope — the child re-verifies before it runs.
+    //
+    // 日本語
+    // 起動ピン（決定 2）: エンベロープに乗る正確なスクリプトのバイト列から計算する。子は実行前に再検証する。
     const definition = workflowDefinitionPin(script);
     let envelopeBytes: number;
     try {
@@ -8690,6 +9679,10 @@ export class HostedWorkspaceToolTurn {
       // The durable wait (#13708), parked exactly as acceptChildAgent parks
       // it: without it a Harness restart declines this Turn with
       // unresolved_after_settle while the child keeps running.
+      //
+      // 日本語
+      // 永続的な待機（#13708）。acceptChildAgent と全く同じように待機させる。これが無いと、子が動き続けている間に
+      // ハーネスが再起動すると、このターンを unresolved_after_settle で辞退してしまう。
       await this.harness.commitAwaitAgent(
         [
           {
@@ -8731,6 +9724,12 @@ export class HostedWorkspaceToolTurn {
    * a replayed resume meets the run's already-committed tool_result and
    * skips only the commit — the acceptance and the resolve are themselves
    * replay-safe and must still run so the wait leaves its consumed marker.
+   *
+   * 日本語
+   * フォアグラウンド待機の回復経路（#13708）: 死んだ所有者の awaitChildToolResult が行っていたポーリングに、
+   * チェックポイントがまだ借りているすべてのランについて再入する。exactly-once はプロセスではなくジャーナル済み集合に依拠する。
+   * リプレイされた再開は、ランの既にコミット済みの tool_result に出会い、コミットだけを飛ばす。受け入れと解決
+   * （resolve）自体はリプレイ安全で、待機が消費済みマーカーを残すために引き続き実行しなければならない。
    */
   async resumeAgentWaitRuns(
     runs: readonly HarnessAgentWaitRun[],
@@ -8758,6 +9757,10 @@ export class HostedWorkspaceToolTurn {
    * H4e-b1: one team tool call, run by the Session's team funnel against
    * the committed team and board. A refusal answers the call as its error
    * and commits nothing; nothing here touches the Workspace.
+   *
+   * 日本語
+   * H4e-b1: チームツール呼び出し 1 件を、セッションのチーム経路がコミット済みのチームとボードに対して実行する。
+   * 拒否は呼び出しのエラーとして回答し何もコミットしない。ここではワークスペースに一切触れない。
    */
   private async acceptTeamTool(
     request: { call: ToolCallRequestInfo },
@@ -8800,6 +9803,9 @@ export class HostedWorkspaceToolTurn {
     }
     // A long board folds to the inline bound with its marker; the fit
     // predicate, not an estimate, measures the fold.
+    //
+    // 日本語
+    // 長いボードはマーカー付きでインライン上限まで折り込む。折り込みを測るのは推定ではなく fit 判定関数である。
     let parts = answer(text);
     for (
       let head = Math.floor(text.length / 2);
@@ -8823,6 +9829,11 @@ export class HostedWorkspaceToolTurn {
    * (whose member-addressed form is one, while to `"parent"` stays the
    * journal-only plain lane), since a command parks the Turn while the
    * leader answers.
+   *
+   * 日本語
+   * H4e-b3 決定 4 と 6（b3c の決定 8）: メンバーのボードコマンド 1 件の引数チェックとバッチ規則。コマンド呼び出しが
+   * バッチを共有できるのは、他のコマンド呼び出しと `send_message`（メンバー宛ての形式はコマンドであり、`"parent"` 宛ては
+   * ジャーナルだけの通常レーンのまま）だけ。コマンドはリーダーが回答する間ターンを待機させるため。
    */
   private commandArgumentError(
     call: ToolCallRequestInfo,
@@ -8905,6 +9916,17 @@ export class HostedWorkspaceToolTurn {
    * owner re-arms from whichever one it resumes, and a timed-out leader
    * stays unanswering for every later command, across restarts as across
    * seconds. */
+  // 日本語
+  // （1 つ目の JSDoc。内容は acceptSessionCommand の説明）H4e-b3 決定 4: メンバーのボードコマンド 1 件。バッチの最初の
+  // コマンド呼び出しが実行される前に、ターンはバッチの全コマンド呼び出しを指す `await_command` チェックポイントを
+  // コミットする。各呼び出しはその後、送信エントリをコミットし、自分のジャーナルで返信をポーリングする（`await_agent` が
+  // 子の受け入れに対して行うのと同様）。リレーの `handover` と `answered` がコミットされる経路チェーンを保持することはない。
+  // 待機は、返信が来たとき、エントリ自身のコミットから 2 分後、またはターンとともに終わる。ターン内で 1 度タイムアウトが
+  // 起きると、以降のコマンド呼び出しはすべて即座に拒否される。
+  // （2 つ目の JSDoc）決定 4 のロックはターンのメモリだけでなく、ターンの永続状態である。ターンのすべての
+  // チェックポイントがそれを持つので、引き継いだ所有者はどれから再開しても再びロックを有効にし、タイムアウトした
+  // リーダーは、数秒後でも再起動をまたいでも、以降のすべてのコマンドに対して応答しないままになる。
+  // 【補足】1 つ目の JSDoc は本来 acceptSessionCommand（下にある）の説明で、syncCommandTimedOutFromDurable の前に並んでいる。
   private async syncCommandTimedOutFromDurable(): Promise<void> {
     if (this.commandTimedOut) return;
     const authorization =
@@ -8916,6 +9938,7 @@ export class HostedWorkspaceToolTurn {
       this.commandTimedOut = true;
   }
 
+  // 【補足】このメソッドの説明（H4e-b3 決定 4）は、上の syncCommandTimedOutFromDurable() の前に置かれた 1 つ目の JSDoc にある。
   private async acceptSessionCommand(
     request: { call: ToolCallRequestInfo },
     model: string,
@@ -8945,6 +9968,10 @@ export class HostedWorkspaceToolTurn {
     // command call of the batch. Batch siblings replay the same run set;
     // a fully folded earlier batch left no durable wait, and a later
     // batch of this Turn parks afresh under its own run set.
+    //
+    // 日本語
+    // このバッチの最初のコマンド呼び出しが実行される前に、待機はバッチの全コマンド呼び出しを指す。バッチ内の兄弟は同じ
+    // ラン集合をリプレイする。完全に折り込まれた以前のバッチは永続的な待機を残しておらず、このターンの後続バッチは自分のラン集合で新たに待機する。
     const parkKey = batchRuns.map((run) => run.commandId).join(':');
     if (!this.commandParks.has(parkKey)) {
       const argsRef = await this.session.resources.publish(
@@ -8975,6 +10002,10 @@ export class HostedWorkspaceToolTurn {
       // The lock refuses only a call that sent nothing. A call whose
       // outbound already exists is the one whose own wait timed out,
       // named again by a re-driven batch: its journal answers it.
+      //
+      // 日本語
+      // ロックが拒否するのは、何も送信していない呼び出しだけ。送信エントリが既に存在する呼び出しは、自分の待機が
+      // タイムアウトしたもので、再実行されたバッチによって再び指されたもの。それにはジャーナルが回答する。
       const parts =
         commands.command(commandId) === undefined
           ? await answer(SESSION_COMMAND_LEADER_UNANSWERING_TEXT, true)
@@ -8986,6 +10017,9 @@ export class HostedWorkspaceToolTurn {
             );
       // The locked run still folds, or the Turn's wait never completes —
       // its answer rides the batch the same as a call that ran.
+      //
+      // 日本語
+      // ロックされたランもやはり折り込む。さもないとターンの待機は完了しない。その回答は、実行された呼び出しと同様にバッチに乗る。
       await this.harness.resolveAwaitCommand(commandId, { timedOut: true });
       return parts;
     }
@@ -9003,11 +10037,17 @@ export class HostedWorkspaceToolTurn {
     } catch (cause) {
       // byte_limit and budget_exhausted are the funnel's member-facing
       // refusals; a store fault is recovery's, never the call's answer.
+      //
+      // 日本語
+      // byte_limit と budget_exhausted は経路がメンバーに見せる拒否。ストアの障害は回復処理のものであり、呼び出しの回答には決してしない。
       if (isMessageRefusal(cause)) {
         const parts = await answer(cause.message, true);
         // A normal local refusal still owes the parked wait its fold —
         // a durable wait it leaves behind turns the Turn's next call
         // into a recovery fault.
+        //
+        // 日本語
+        // 通常のローカル拒否でも、待機中の待ちに折り込みを返す義務がある。永続的な待機を残すと、ターンの次の呼び出しが回復時の障害になってしまう。
         await this.harness.resolveAwaitCommand(commandId);
         return parts;
       }
@@ -9015,6 +10055,9 @@ export class HostedWorkspaceToolTurn {
     }
     // The bound measures from the entry's own commit, so a resumed wait
     // keeps what is left instead of a fresh 2 minutes.
+    //
+    // 日本語
+    // 上限はエントリ自身のコミットから測るので、再開された待機は新たに 2 分ではなく、残り時間を維持する。
     const anchor = commands.outboundCommittedAt(commandId) ?? Date.now();
     const deadline = anchor + COMMAND_WAIT_MS;
     for (;;) {
@@ -9063,6 +10106,10 @@ export class HostedWorkspaceToolTurn {
         // The lock is stamped at detection time — before this Turn's next
         // commit, so a crash in the settle/tool_result window between the
         // accepting-to-unknown write and its answer can never un-lock it.
+        //
+        // 日本語
+        // ロックは検出した時点で刻まれる。このターンの次のコミットより前なので、accepting→unknown の書き込みとその回答の間の
+        // 決着／tool_result ウィンドウでクラッシュしても、ロックが外れることはない。
         await this.harness.markCommandWaitTimeout();
         const parts = await this.answerCommandByJournal(
           commands,
@@ -9072,6 +10119,9 @@ export class HostedWorkspaceToolTurn {
         );
         // The fold restates the Turn's lock: a replacement owner of this
         // Turn re-arms from it and refuses the next command too.
+        //
+        // 日本語
+        // 折り込みはターンのロックを改めて記録する。このターンを引き継いだ所有者はそこから再びロックを有効にし、次のコマンドも拒否する。
         await this.harness.resolveAwaitCommand(commandId, {
           timedOut: true,
         });
@@ -9088,6 +10138,12 @@ export class HostedWorkspaceToolTurn {
    * effect; rejected, cancelled and unknown are said so, with a reply
    * that landed mid-race still read. The settle's conflict is the race's
    * own evidence, so once it loses the journal is re-read and answered.
+   *
+   * 日本語
+   * 決定 14: ジャーナルにコミットされた内容によるコマンド呼び出しの回答。planned のエントリはキャンセルして「未送信」と回答し、
+   * handed-over のものはコマンドがリーダーに届き書き込みが反映された可能性があると伝える。rejected・cancelled・unknown は
+   * その旨を伝え、競合の最中に着地した返信もやはり読む。決着時の競合（conflict）はその競合自身の証拠なので、負けたら
+   * ジャーナルを読み直して回答する。
    */
   private async answerCommandByJournal(
     commands: HostedSessionCommandSession,
@@ -9102,6 +10158,11 @@ export class HostedWorkspaceToolTurn {
       if (record === undefined) {
         // 未发送：没有记录要结算，直接给了计划态的答案，不再走
         // settle（那只会抛 "has no record to revise"）。
+        //
+        // 日本語
+        // （日本語訳）未送信: 決着させるべきレコードが無いので、計画状態の回答を直接返し、settle は経由しない
+        // （経由すると "has no record to revise" が投げられるだけ）。
+        // 【補足】元のコメントは中国語（簡体字）で書かれている。
         const unsent = convertToFunctionErrorResponse(
           name,
           callId,
@@ -9126,6 +10187,10 @@ export class HostedWorkspaceToolTurn {
           // A call consumes only the reply it commits now: one already
           // answered may have read the not-sent or unknown evidence before
           // the relay's reply landed, and never read this one.
+          //
+          // 日本語
+          // 呼び出しが消費（consume）するのは、今コミットする返信だけ。既に回答済みの呼び出しは、リレーの返信が着地する前に
+          // 「未送信」や「不明」の証拠を読んだ可能性があり、この返信は読んでいない。
           if (!journaled?.has(callId)) await commands.commitConsumed(commandId);
           return parts;
         }
@@ -9145,6 +10210,9 @@ export class HostedWorkspaceToolTurn {
         sessionCommandEvidenceText(
           // The accepted/consumed arm above returned already; what remains
           // of the delivery vocabulary is exactly the settle-relevant five.
+          //
+          // 日本語
+          // 受理済み／消費済みの分岐は上で既に return している。配信状態の語彙で残っているのは、決着に関係するちょうど 5 つ。
           state as
             | 'planned'
             | 'accepting'
@@ -9162,6 +10230,7 @@ export class HostedWorkspaceToolTurn {
   }
 
   /** A long board answer folds to the inline bound, as the team tools'. */
+  // 長いボードの回答は、チームツールのものと同様にインライン上限まで折り込む。
   private async commitCommandReply(
     request: { call: Pick<ToolCallRequestInfo, 'name' | 'callId'> },
     text: string,
@@ -9199,6 +10268,13 @@ export class HostedWorkspaceToolTurn {
    * journaled set keeps a replayed fold silent — the resolve still runs
    * so the wait advances. A call already answered never consumes: what
    * it read is the journaled answer, which may predate the reply.
+   *
+   * 日本語
+   * コマンド待機の回復経路（決定 4）: 死んだ所有者の acceptSessionCommand が行っていたポーリングに、チェックポイントが
+   * まだ借りているすべてのランについて、エントリ自身のコミットから測った残りの上限時間で再入する。再起動でターンの
+   * メモリ上のマウントは失われているので、チェックポイントのフラグが示すリースが最初に戻り、ジャーナル済み集合が
+   * リプレイされた折り込みを黙らせる（それでも待機を進めるために resolve は実行される）。既に回答済みの呼び出しは
+   * 決して消費しない。それが読んだのはジャーナル済みの回答であり、返信より前のものかもしれないため。
    */
   async resumeCommandWaitRuns(
     runs: readonly HarnessCommandWaitRun[],
@@ -9227,6 +10303,9 @@ export class HostedWorkspaceToolTurn {
           if (record === undefined) {
             // A call the lock refused before it sent anything: the same
             // fixed answer the live arm gives every later call.
+            //
+            // 日本語
+            // 何かを送る前にロックで拒否された呼び出し。ライブ経路が以降のすべての呼び出しに返すのと同じ固定の回答。
             const locked = convertToFunctionErrorResponse(
               run.toolName,
               run.functionCallId,
@@ -9245,6 +10324,13 @@ export class HostedWorkspaceToolTurn {
             // was settled first (the timeout arm settles, then answers),
             // so a reply the relay copied in since is not what it read
             // and is never consumed: it only folds.
+            //
+            // 日本語
+            // 自分の待機がタイムアウトした呼び出し。死んだ所有者は検出時にロックを刻み、決着させる前に死んだかもしれない。
+            // それにはジャーナルが回答する（planned のエントリは未送信としてキャンセル、handed-over のものは不明）。後続呼び出しの
+            // 拒否を返してはならない。さもないとエントリは生きたまま残り、待機が終わった後でリレーが配信してしまう。既に回答済みの
+            // 呼び出しは先に決着している（タイムアウト経路は決着させてから回答する）ので、その後リレーがコピーした返信はそれが
+            // 読んだものではなく、決して消費されず、折り込まれるだけである。
             await this.answerCommandByJournal(
               commands,
               request,
@@ -9265,6 +10351,11 @@ export class HostedWorkspaceToolTurn {
           // under any signal: a cancelled recovery must not fall into
           // arm that would try (and fail) to settle a record that does
           // not exist.
+          //
+          // 日本語
+          // チェックポイントが、送信エントリがコミットされなかった呼び出しを指している。死んだ所有者は 2 つのステップの間で
+          // 終了しており、今後どのプロセスもそれをコミットしない。この回答はどんなシグナルのもとでも成り立つ。キャンセルされた
+          // 回復処理が、存在しないレコードを決着させようとする（そして失敗する）分岐に落ちてはならない。
           const unsent = convertToFunctionErrorResponse(
             run.toolName,
             run.functionCallId,
@@ -9300,6 +10391,9 @@ export class HostedWorkspaceToolTurn {
             );
             // The same rule as the journal arm: only the reply committed
             // now is the one the call read.
+            //
+            // 日本語
+            // ジャーナル経路と同じ規則: 呼び出しが読んだのは、今コミットされた返信だけ。
             if (!journaled.has(run.functionCallId))
               await commands.commitConsumed(run.commandId);
             await this.harness.resolveAwaitCommand(run.commandId);
@@ -9326,6 +10420,10 @@ export class HostedWorkspaceToolTurn {
           // The lock is stamped at detection time — before the journal
           // arm's next commit, so a crash between the settle and the
           // tool_result write can never un-lock it.
+          //
+          // 日本語
+          // ロックは検出時に刻まれる。ジャーナル経路の次のコミットより前なので、決着と tool_result の書き込みの間で
+          // クラッシュしてもロックが外れることはない。
           await this.harness.markCommandWaitTimeout();
           await this.answerCommandByJournal(
             commands,
@@ -9349,6 +10447,11 @@ export class HostedWorkspaceToolTurn {
    * committed chain — a crashed Session resumes into this same wait and
    * answers from the settled run and its acceptance, never from relay
    * memory. A failed or cancelled child is read and told, never revived.
+   *
+   * 日本語
+   * フォアグラウンド経路: 呼び出しの回答は常にコミット済みのチェーンから再導出される。クラッシュしたセッションは
+   * この同じ待機に再開して、リレーのメモリからではなく、決着したランとその受け入れから回答する。失敗した、または
+   * キャンセルされた子は読み取って伝えるだけで、決して復活させない。
    */
   private async awaitChildToolResult(
     children: HostedChildAgentSession,
@@ -9382,6 +10485,10 @@ export class HostedWorkspaceToolTurn {
         // #14387: a recovery-blocked child is an ending too — its outcome
         // is unwitnessed, but the wait must not poll forever: the parent
         // gets the blocked line as its tool result and the await resolves.
+        //
+        // 日本語
+        // #14387: 回復ブロックされた子も 1 つの終わり方である。結果は確認されていないが、待機が永遠にポーリングしては
+        // ならない。親はブロックされた旨の行をツール結果として受け取り、待機は解決する。
         if (
           record.run.state === 'failed' ||
           record.run.state === 'cancelled' ||
@@ -9409,6 +10516,11 @@ export class HostedWorkspaceToolTurn {
           // fit predicate measures exactly the record this commit writes.
           // #13753 I2: a worktree child's merge outcome follows the result
           // and survives the fold, which cuts only the result.
+          //
+          // 日本語
+          // 回答はそれでも着地しなければならない。親を待機させる代わりに、受理された結果をマーカー付きでインライン上限まで
+          // 折り込む（全バイトは受け入れレコードに残る）。fit 判定はこのコミットが書くレコードそのものを測る。
+          // #13753 I2: worktree 子のマージ結果は結果の後ろに続き、折り込みは結果だけを切り詰めるのでそれは残る。
           const fitted = fitChildResultInline(
             request.call.name,
             request.call.callId,
@@ -9436,6 +10548,10 @@ export class HostedWorkspaceToolTurn {
    * Starts the observation loop for a watch fresh out of its v3 start,
    * once per Session lifetime: the loop resumes an already-attached
    * record and is fed lines through the Session publisher's fan-out.
+   *
+   * 日本語
+   * v3 の開始直後のウォッチについて観測ループを開始する（セッションの生存期間中 1 回だけ）。ループは既にアタッチ済みの
+   * レコードを再開し、セッションのパブリッシャーのファンアウトを通じて出力行を受け取る。
    */
   private async resumeMonitorWatch(
     executionCallId: string,
@@ -9444,9 +10560,16 @@ export class HostedWorkspaceToolTurn {
     // Phase 3b: when the worker owns the observation, its policy runs the
     // windows and the applier commits the observation entries; starting a
     // Harness loop here would observe the same watch twice.
+    //
+    // 日本語
+    // フェーズ 3b: ワーカーが観測を所有する場合、ウィンドウはワーカーのポリシーが回し、観測エントリは applier がコミットする。
+    // ここでハーネスのループを開始すると同じウォッチを二重に観測してしまう。
     if (this.workerOwnsObservation) return;
     // The lane is Shell-mode or the publication lane, whichever this turn
     // owns — the detached family's loops park on it either way.
+    //
+    // 日本語
+    // レーンは、このターンが所有する shell モードのレーンかパブリケーションレーンのどちらか。デタッチ系統のループはどちらの場合もそこで待機する。
     const lane = this.shell ?? this.backgroundLane;
     if (!lane || !this.publisher || !this.monitors) return;
     const loops = (lane.monitorLoops ??= new Map());
@@ -9458,6 +10581,9 @@ export class HostedWorkspaceToolTurn {
     ) as Record<string, unknown>;
     // The watch runs on this turn's Runtime Session; its auto-stop asks
     // the worker there, and that Session outlives the turn as a hold.
+    //
+    // 日本語
+    // ウォッチはこのターンのランタイムセッション上で動く。その自動停止はそこにいるワーカーに問い合わせ、そのセッションは保持（hold）としてターンより長く生きる。
     const executor = new HostedMonitorRemoteExecutor(this.publisher, {
       broker: this.broker,
       sessionKey: this.session.authority.sessionHeader.sessionKey,
@@ -9474,6 +10600,10 @@ export class HostedWorkspaceToolTurn {
     // Register the loop only after its start went through: a failed resume
     // leaves no dead entry to short-circuit every later one (the fan-out
     // rides the remote executor, not this map, so line order is unaffected).
+    //
+    // 日本語
+    // ループを登録するのは開始が成功した後だけ。失敗した再開が、以降のすべての再開を短絡させる死んだエントリを残さないようにする
+    // （ファンアウトはこのマップではなくリモート実行器に乗るので、行の順序には影響しない）。
     await loop.resumeAttached({
       ownerScopeId: this.session.authority.sessionHeader.sessionKey.sessionId,
       executionCallId,
@@ -9492,6 +10622,11 @@ export class HostedWorkspaceToolTurn {
    * settled detached handle lands as the third durable receipt family —
    * blocked delivery, null resultRef, resolve — with the physical start
    * attached to the record from the same facts before history is written.
+   *
+   * 日本語
+   * H3 のバックグラウンドシェルの決着処理。証明された未開始の拒否は、そのまま未開始系統に乗る（レコード上では start_failed として決着）。
+   * 決着済みのデタッチハンドルは 3 つ目の永続受領系統（blocked 配信、resultRef は null、resolve）として着地し、
+   * 物理的な開始は履歴が書かれる前に同じ事実からレコードにアタッチされる。
    */
   private async acceptBackgroundShell(
     request: {
@@ -9514,6 +10649,10 @@ export class HostedWorkspaceToolTurn {
       // "this start never happened". Settling the record first and then
       // seeing the proof refused would freeze a run that actually started
       // into a line no later fact may ever touch.
+      //
+      // 日本語
+      // 決着の前に証明する。「この開始は起きなかった」の権威は所有者のクローズゲートである。先にレコードを決着させてから
+      // 証明が拒否されると、実際には開始していたランを、後のどんな事実も触れられない行として凍結してしまう。
       const parts = await this.acceptShell(
         request.call,
         executionCallId,
@@ -9549,6 +10688,10 @@ export class HostedWorkspaceToolTurn {
       // replay-tolerant: a retry after a crash between attach and journal
       // finds its own start receipt on this identity and must not mint a
       // rerun; any mismatched receipt stays the funnel's rerun refusal.
+      //
+      // 日本語
+      // 履歴が書かれる前に、物理的な開始をレコードにアタッチする。リプレイ耐性あり: アタッチとジャーナルの間のクラッシュ後の
+      // 再試行は、この識別子上に自分の開始受領を見つけ、再実行（rerun）を作ってはならない。一致しない受領は経路側の再実行拒否のまま。
       const existing = this.childRuns!.record(executionCallId);
       if (existing === undefined || existing.startReceiptRef === null) {
         await this.childRuns!.attach(
@@ -9568,6 +10711,9 @@ export class HostedWorkspaceToolTurn {
       }
       // A Shell that ended before this attach left its finalize refused:
       // with the start receipt now committed, the settle completes here.
+      //
+      // 日本語
+      // このアタッチより前に終わったシェルは finalize が拒否されたままになっている。開始受領がコミットされた今、決着はここで完了する。
       await this.publisher?.settleAttached(executionCallId);
     }
     let ref: ManagedSessionDurableRef;
@@ -10076,6 +11222,12 @@ export class HostedWorkspaceToolTurn {
    * A Hook may also have taken the Workspace mount, so every call is admitted
    * again after the last Hook, changed or not. Records each refusal and each
    * PreToolUse ask still owed to the owner, and returns the final requests.
+   *
+   * 日本語
+   * 各呼び出しのモデル入力に対して PreToolUse を 1 回実行し、それが残した入力を受け入れる。次に、承認モードが問い合わせる
+   * 各呼び出しについて、その入力に対して PermissionRequest を 1 回実行し、それを置換できるのは allow だけ。フックがワークスペースの
+   * マウントを取っている可能性もあるので、最後のフックの後、変更の有無にかかわらず全呼び出しを再度受け入れ判定する。
+   * 各拒否と、所有者にまだ問い合わせるべき各 PreToolUse の ask を記録し、最終的な要求を返す。
    */
   private async decideHookInputs(
     requests: HostedPreparedRequest[],
@@ -10174,6 +11326,10 @@ export class HostedWorkspaceToolTurn {
    * a time in the model's order, and returns the refusal for each call that
    * will not run. Nothing runs once the turn is cancelled. A call in `asks`
    * is asked about whatever the mode or a PermissionRequest Hook decided.
+   *
+   * 日本語
+   * 承認モードが事前承認しない各呼び出しについて、モデルの順序で 1 件ずつ問い合わせ、実行されない呼び出しそれぞれの拒否を返す。
+   * ターンがキャンセルされたら何も実行しない。`asks` にある呼び出しは、モードや PermissionRequest フックが何を決めたかに関係なく問い合わせる。
    */
   private async approve(
     requests: readonly HostedPreparedRequest[],
@@ -10217,6 +11373,10 @@ export class HostedWorkspaceToolTurn {
           // (decision 9 replaces the interactive dialog); classifying here too
           // would double-gate every tick and lose the durable admission record.
           // cron_create rides the same arm-time review for its schedule.
+          //
+          // 日本語
+          // その設定（arm）の経路受け入れ審査が唯一の分類である（決定 9 が対話的ダイアログを置き換える）。ここでも分類すると
+          // 毎回のティックを二重にゲートし、永続的な受け入れレコードも失われる。cron_create も、スケジュールについて同じ設定時の審査に乗る。
           request.loop ||
           request.cronCreate ||
           !hostedApprovalAsks(settings, request.call.name, globProfile)
@@ -10610,6 +11770,9 @@ export class HostedWorkspaceToolTurn {
     };
   }
 
+  // 【補足】1 件の呼び出しについて承認（Action）を問い合わせ、回答を待つ。承認されれば undefined、拒否・期限切れ・
+  // キャンセルならモデルに返す拒否文（APPROVAL_REFUSALS 等）を返す。approve() から呼ばれる。
+  // ask_user_question で releaseQuestionMount が立っている場合は、待機中にワークスペースのマウントを手放す。
   private async ask(
     approval: HostedApprovalTurnOptions,
     call: ToolCallRequestInfo,
@@ -10719,6 +11882,9 @@ export class HostedWorkspaceToolTurn {
       );
       // Reject on abort so a leaked flag cannot park a real Session
       // un-cancelably; the runner SIGKILLs this generation after the barrier.
+      //
+      // 日本語
+      // 中断時には reject する。漏れたフラグが実際のセッションをキャンセル不能な待機状態にしないため。ランナーはバリアの後でこの世代を SIGKILL する。
       await new Promise<never>((_resolve, reject) => {
         const release = (): void =>
           reject(signal.reason ?? new Error('aborted'));
@@ -10728,6 +11894,9 @@ export class HostedWorkspaceToolTurn {
     }
     // Every durable wait registers; one that can never park carries the
     // reason, so a suspension attempt counts why the Session stays resident.
+    //
+    // 日本語
+    // すべての永続的な待機は登録される。決して待機状態（park）にできないものはその理由を持ち、サスペンドの試行時に、セッションが常駐し続ける理由として数えられる。
     const refusal =
       typeof captured === 'string' ? captured : this.nativeBatch?.uncaptured;
     const parkRegistration = {
@@ -10825,6 +11994,11 @@ export class HostedWorkspaceToolTurn {
    * is harness-local, never the worker) and commits its result through the
    * normal durable tool-result path. A dropped registration or a failed call
    * becomes the call's error response, never a Turn failure.
+   *
+   * 日本語
+   * クライアントのファイルシステム系ツール 1 件をハーネス内で実行し（リレーの MCP クライアントはハーネスローカルで、
+   * ワーカーではない）、通常の永続的な tool-result 経路で結果をコミットする。登録が落ちていたり呼び出しが失敗したりしても、
+   * それは呼び出しのエラー応答になり、ターンの失敗にはならない。
    */
   private async acceptClientFiles(
     request: HostedPreparedRequest,
@@ -10855,6 +12029,10 @@ export class HostedWorkspaceToolTurn {
         // A cancellation that landed while the browser round trip was in flight
         // must not be journalled as a tool result: re-check after the await and
         // let the abort propagate instead of committing a bogus failure.
+        //
+        // 日本語
+        // ブラウザとの往復が進行中に届いたキャンセルを、ツール結果としてジャーナルに残してはならない。await の後で再確認し、
+        // 偽の失敗をコミットする代わりに中断を伝播させる。
         signal.throwIfAborted();
         const converted = clientFilesResultParts(result);
         if (result.isError) {
@@ -10888,6 +12066,10 @@ export class HostedWorkspaceToolTurn {
     // It is the durable dispatch evidence completeHookResults reads: a call
     // denied at approval never reaches this accept path, so its refusal
     // response carries no executionStatus and must not fire an outcome hook.
+    //
+    // 日本語
+    // メモリー／todo／シェルの受け入れ経路と同様に、受け入れ経路の結果を刻む。これは completeHookResults が読む永続的な
+    // ディスパッチの証拠である。承認で拒否された呼び出しはこの経路に到達しないので、その拒否応答は executionStatus を持たず、結果フックを発火させてはならない。
     for (const part of parts) {
       if (part.functionResponse) {
         part.functionResponse.response = {
@@ -10971,6 +12153,8 @@ export class HostedWorkspaceToolTurn {
     }
   }
 
+  // 【補足】ランタイムの結果を「消費済み」として記録する（hosted-harness-model.ts から呼ばれる）。失敗時は結果が
+  // 不明になるので uncertain を立て、HostedToolRecoveryRequiredError を投げる。
   async consumeResults(): Promise<void> {
     try {
       await this.harness.consumeRuntimeResults();
@@ -10984,13 +12168,22 @@ export class HostedWorkspaceToolTurn {
   // provably holds the Runtime — the designed hold, not a wedge. The turn
   // settles clean and the Runtime Session stays owed to the close, which
   // drains it; the busy path keeps the honesty contract untouched.
+  //
+  // 日本語
+  // #13856: ライブなバックグラウンドランがランタイムを保持していることが証明できるため、ブローカーが解放を拒否した。
+  // これは設計どおりの保持であり、詰まり（wedge）ではない。ターンはクリーンに決着し、ランタイムセッションはクローズ処理が
+  // ドレインするまで残る。busy の経路は「正直さの契約」をそのまま維持する。
   private held = false;
 
   /** The turn ended with its Runtime Session held by a live run. */
+  // ターンが、ライブなランにランタイムセッションを保持されたまま終わった。
   get runtimeHeld(): boolean {
     return this.held;
   }
 
+  // 【補足】ターン終了時の後始末。ランタイムの継続（continuation）を「消費済み」またはフック停止として決着させ、
+  // MCP/フック/クリーンアップ債務が無ければブローカーのランタイムを解放する。結果が不明（uncertain）なら
+  // HostedToolRecoveryRequiredError を投げて回復に委ねる。409 runtime_session_held は設計上の保持として正常扱い。
   async finish(): Promise<void> {
     if (this.uncertain)
       throw new HostedToolRecoveryRequiredError('Tool outcome is unknown.');
@@ -11002,6 +12195,7 @@ export class HostedWorkspaceToolTurn {
       else await this.harness.settleConsumedRuntimeContinuation();
       if (!this.acquired) return;
       // Physical release follows the durable Turn terminal on the G3 stack.
+      // 物理的な解放は、G3 スタック上でターンの永続的な終端記録の後に行う。
       if (!this.mcp && !this.hooks && !this.cleanupOwed)
         await this.broker.release();
       if (this.mcp || this.hooks || !this.cleanupOwed) this.acquired = false;
@@ -11035,6 +12229,17 @@ export class HostedWorkspaceToolTurn {
   // attempt only up to RELEASE_MOUNT_VERDICT_BOUND_MS. The chain retries
   // on the BLOCK_MOUNT_RETRY_GAPS_MS cadence until the handback lands or a
   // final refusal ends it, and the daemon stops it at shutdown.
+  //
+  // 日本語
+  // 回復ブロックで終わる場合も、finish() が決着経路で行うのと同様に、ターンのワークスペース排他を終わらせる
+  // （#13800: 漏れたマウント 1 つが、同じストレージ上の無関係なツールターンをすべて詰まらせた）。返すのはマウントだけ
+  // （releaseMount() であって、永久に RELEASED になる release() ではない）なので、ランタイムセッションは回復処理のために
+  // READY の識別子を保つ。返却はそれを借りている取得の claim を指す。再度取得する再実行はその claim を置き換えるので、
+  // 古い返却がライブなマウントを解放することはない。通常レーンは自身のブローカーの claim（または引き継ぎ分岐の元の識別子）を
+  // 返し、フックと MCP のレーンはセッション単位のマウントを所有して自身の規律で応答する。失敗した試行はログに残すだけで
+  // 例外は投げない。ブロック判定はセッションに届かなければならず、最初の試行は RELEASE_MOUNT_VERDICT_BOUND_MS まで
+  // しか待たない。チェーンは返却が成功するか最終的な拒否で終わるまで BLOCK_MOUNT_RETRY_GAPS_MS の間隔で再試行し、
+  // デーモンはシャットダウン時にそれを止める。
   blockMountRetry?: Promise<void>;
   private mountOwner?: HostedWorkspaceBroker;
 
@@ -11059,6 +12264,7 @@ export class HostedWorkspaceToolTurn {
         const retry = retryableMountHandback(cause);
         const line = String(cause);
         // One line per distinct failure, not one per retry.
+        // 再試行ごとではなく、異なる失敗ごとに 1 行だけ出力する。
         if (line !== reported) {
           reported = line;
           writeStderrLineSafe(
@@ -11104,6 +12310,7 @@ export class HostedWorkspaceToolTurn {
     const owner = this.mountOwner ?? this.runtimeBroker;
     const claim = owner?.mountClaim();
     // A turn that never sent an acquire holds nothing to hand back.
+    // 取得要求を一度も送っていないターンは、返すべきものを何も保持していない。
     if (!owner || claim === undefined) return undefined;
     return async () => {
       await owner.releaseMount(claim);
@@ -11115,6 +12322,10 @@ export class HostedWorkspaceToolTurn {
   // deliberately does not touch it: the Session's ordered close (H3's
   // fifth slice) drains the stores, and background traffic keeps its
   // endpoint until then.
+  //
+  // 日本語
+  // パブリッシャーはターンをまたいでセッション上に生きているので、ターンのクローズでは意図的に触れない。
+  // セッションの順序付きクローズ（H3 の第 5 スライス）がストアをドレインし、それまではバックグラウンド通信がエンドポイントを保持する。
   async cleanup(): Promise<HostedCleanupResult | undefined> {
     if (this.hooks || this.mcp) return;
     let result: HostedCleanupResult | undefined;
@@ -11137,6 +12348,10 @@ export class HostedWorkspaceToolTurn {
    * finish() leaves a turn owing the cleanup debt holding its mount for
    * cleanup(), which runs only after the terminal record lands; a turn that
    * exits before then still holds it (#13800).
+   *
+   * 日本語
+   * finish() は、クリーンアップ債務を負うターンに cleanup() 用のマウントを保持させたままにする。cleanup() は終端レコードが
+   * 着地した後にしか実行されないので、それより前に終了したターンはまだマウントを保持している（#13800）。
    */
   get cleanupPending(): boolean {
     return this.cleanupOwed && !this.cleanedUp;
@@ -11145,6 +12360,7 @@ export class HostedWorkspaceToolTurn {
   async close(): Promise<void> {}
 }
 
+// 【補足】ファイル読み取りの範囲が大きすぎたときに返すガイダンス文。resident（常駐ワークスペース）では PDF のページ指定に触れない。
 export function hostedReadRangeGuidance(resident: boolean): string {
   return resident
     ? ' Request a smaller offset/limit range.'
@@ -11158,6 +12374,10 @@ const HOSTED_GLOB_TRUNCATION_HINT =
  * Keeps the longest whole-line prefix of a glob result that fits, followed by
  * a narrowing hint. Returns undefined when the response has no text output to
  * truncate or even the empty list does not fit.
+ *
+ * 日本語
+ * glob 結果のうち、収まる最長の「行単位の」先頭部分と、範囲を絞るためのヒントを残す。テキスト出力が無い応答、
+ * または空のリストすら収まらない場合は undefined を返す。
  */
 export function truncateHostedGlobResponse(
   parts: Part[],
@@ -11190,6 +12410,8 @@ export function truncateHostedGlobResponse(
   return undefined;
 }
 
+// 【補足】Write/Edit ツールの説明文に、バックアップ／取り消し（undo）の可否を追記した宣言一覧を返す。
+// MCP プロファイルではバックアップが無い旨、それ以外ではプリイメージをバックアップする旨を付け加える。
 export function hostedWorkspaceDeclarations(
   tools: readonly FunctionDeclaration[],
   mcp: boolean,

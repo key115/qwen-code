@@ -8,7 +8,8 @@
 // - groupServersBySource(): サーバー一覧を出所（user/project/...）ごとにまとめる（steps/ServerListStep.tsx から利用）
 // - getStatusColor()/getStatusIcon(): 接続状態を色・記号に変換（ServerListStep / ServerDetailStep）
 // - formatServerCommand(): 接続方式（http/sse/stdio）付きのコマンド表示文字列を作る
-// - isToolValid()/getToolInvalidReasons(): LLM から呼べるツールかの判定（MCPManagementDialog.tsx から利用）
+// - isToolValid()/getToolInvalidReasons(): LLM から呼べるツールかの判定（MCPManagementDialog.tsx のほか、
+//   extensions/views/McpServerActionsView.tsx と OpenTUI 版の ui/opentui/dialog-data.ts からも利用）
 // テストは同ディレクトリの utils.test.ts。
 // 【補足】t() は i18n（多言語化）関数で、英語のキー文字列を現在の UI 言語に翻訳して返す。
 

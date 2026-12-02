@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: Web Shell の「拡張機能（extensions）管理」画面。
+// - App.tsx（単独ページ）と plugins/PluginManagerPage.tsx（埋め込みタブ）から使われる。
+// - props.managed があればマネージドエージェント版（../managed/ManagedExtensionsManagerPage）に委譲し、
+//   無ければ NativeExtensionsManagerPage がデーモン（qwen serve）の拡張機能 API を直接使う。
+// - 機能: 一覧/検索、詳細（コマンド・スキル・エージェント・MCP サーバー・コンテキストファイル）、
+//   インストール（ソース指定 or アーカイブアップロード）、有効化/無効化（ユーザー既定とワークスペース別）、
+//   更新確認・更新・アンインストール。
+// - インストール等はデーモン側で非同期「操作（operation）」として実行され、画面は operationId を
+//   ポーリングして完了・失敗・入力待ち（waiting_for_input → ExtensionInteractionDialog）を処理する。
+// テストは同ディレクトリの ExtensionsManagerPage.test.tsx。
 import { ManagedExtensionsManagerPage } from '../managed/ManagedExtensionsManagerPage';
 import type { ManagedAgentProvider } from '../managed/managed-agent-provider';
 import {
@@ -120,10 +130,15 @@ import {
 } from '../ui/tooltip';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../ui/tabs';
 import type { EmbeddedManagerPage } from '../plugins/manager-page';
+// 【補足】有効化の適用範囲: user = ユーザー全体の既定、workspace = 現在のワークスペースだけの上書き。
 type Scope = 'user' | 'workspace';
+// 【補足】インストール方法: source = Git URL やパス等の文字列指定、archive = zip/tar.gz のアップロード。
 type InstallMethod = 'source' | 'archive';
+// 【補足】アップロードできるアーカイブの上限（10 MiB）。送信前にクライアント側で弾く。
 const MAX_EXTENSION_ARCHIVE_BYTES = 10 * 1024 * 1024;
 
+// 【補足】アップロードするアーカイブのファイル名検証: 拡張子が .zip/.tar.gz、UTF-8 で 255 バイト以下、
+// パス区切り文字（/ や \）や制御文字を含まないこと。サーバー側でのパストラバーサル等を防ぐための事前チェック。
 function isValidExtensionArchiveFilename(filename: string): boolean {
   if (!/\.(?:zip|tar\.gz)$/i.test(filename)) return false;
   if (new TextEncoder().encode(filename).length > 255) return false;
@@ -133,12 +148,19 @@ function isValidExtensionArchiveFilename(filename: string): boolean {
   });
 }
 
+// 【補足】一覧の 1 件。デーモンの概要（DaemonExtensionSummary）に、ワークスペース別の有効化情報
+// （defaultActivation = ユーザー既定、workspaceActivation = ワークスペース上書き or 'inherit'）を
+// 交差型（intersection type, `&`）で足したもの。Java ならサブクラスでフィールドを追加するイメージ。
 type ManagedExtensionEntry = DaemonExtensionSummary & {
   details?: DaemonExtensionEntry['details'];
   defaultActivation?: ExtensionActivationState;
   workspaceActivation?: 'inherit' | ExtensionActivationState;
 };
+// 【補足】useI18n() が返す t 関数の型を取り出す（ReturnType とインデックスアクセス型の組み合わせ）。
 type T = ReturnType<typeof useI18n>['t'];
+// 【補足】デーモンの操作が「入力待ち」になったときのダイアログ状態。owner はその操作が
+// インストール（install）由来か、更新などの変更操作（mutation）由来か。応答後にどちらのポーリングを
+// 再開するかの判定に使う。
 type PendingInteractionState = {
   operationId: string;
   interaction: ExtensionPendingInteraction;
@@ -164,6 +186,8 @@ function extensionTitle(extension: DaemonExtensionSummary): string {
   return extension.displayName || extension.name;
 }
 
+// 【補足】実効的な有効/無効の判定。優先順位: ワークスペースの明示設定 → ユーザー既定 →
+// デーモンが返した isActive（有効化情報を取得できなかった場合のフォールバック）。
 function extensionIsActive(extension: ManagedExtensionEntry): boolean {
   if (
     extension.workspaceActivation &&
@@ -182,6 +206,8 @@ function statusLabel(extension: ManagedExtensionEntry, t: T): string {
     : t('extensions.manage.status.disabled');
 }
 
+// 【補足】デーモンの更新状態（DaemonExtensionUpdateState の文字列ユニオン）を表示文言に変換する。
+// switch がユニオンの全ケースを網羅しているため、TypeScript は戻り値が必ずあると判断できる。
 function updateLabel(
   state: DaemonExtensionUpdateState | undefined,
   t: T,
@@ -211,6 +237,7 @@ function updateLabel(
   }
 }
 
+// 【補足】変更操作の進行中メッセージ（「有効化中…」など）。下の mutationSuccessMessage は完了時の文言。
 function mutationMessage(operation: string, name: string, t: T): string {
   switch (operation) {
     case 'enable':
@@ -250,6 +277,7 @@ function DetailField({ label, value }: { label: string; value: string }) {
   );
 }
 
+// 【補足】詳細画面の各タブ（コマンド・スキル等）で使う一覧表示。空なら Empty 表示にする。
 function CapabilityList({
   items,
   empty,
@@ -288,6 +316,11 @@ function CapabilityList({
   );
 }
 
+// 【補足】インストール/更新の途中でデーモンがユーザー入力を求めたときのダイアログ。
+// interaction.kind により 2 種類:
+//   - 'marketplace_plugin': マーケットプレイス内の複数プラグインから 1 つを選ぶ（ラジオボタン）。
+//   - 'setting': 拡張機能の設定値（API キー等）を入力する。sensitive なら password 入力にする。
+// ダイアログを閉じる操作は { cancelled: true } を送ってキャンセル扱いにする。
 function ExtensionInteractionDialog({
   pendingInteraction,
   submitting,
@@ -441,6 +474,7 @@ function ExtensionInteractionDialog({
   );
 }
 
+// 【補足】公開コンポーネント。managed 指定があればマネージドエージェント版、無ければネイティブ版を描画する。
 export function ExtensionsManagerPage(props: ExtensionsManagerPageProps) {
   return props.managed ? (
     <ManagedExtensionsManagerPage {...props.managed} onClose={props.onClose} />
@@ -462,6 +496,9 @@ function NativeExtensionsManagerPage({
   const actions = useWorkspaceActions();
   const signals = useWorkspaceEventSignals();
   const targetWorkspaceCwd = requestedWorkspaceCwd ?? workspace.workspaceCwd;
+  // 【補足】デーモンの機能フラグ（capabilities.features）で挙動を切り替える:
+  // - extension_activation_explicit_refresh: 有効化変更後、クライアントが明示的にランタイム再読み込みを要求する必要がある。
+  // - extension_list_details: 一覧は概要のみ返し、詳細は選択時に別 API で取得する（古いデーモンは一覧に詳細を含む）。
   const activationRequiresExplicitRefresh =
     workspace.capabilities?.features.includes(
       'extension_activation_explicit_refresh',
@@ -511,6 +548,10 @@ function NativeExtensionsManagerPage({
   const [selectedPlugin, setSelectedPlugin] = useState('');
   const [submittingInteraction, setSubmittingInteraction] = useState(false);
   const [operationsRecovered, setOperationsRecovered] = useState(false);
+  // 【補足】useRef は再描画を起こさない可変の箱。非同期コールバックから「最新の値」を参照するために使う
+  // （useState の値はクロージャに閉じ込められた描画時点のスナップショットなので古くなりうる）。
+  // mutationInFlightRef: 変更操作の多重実行防止フラグ。refreshTokenRef: 最新のランタイム再読み込みの番号。
+  // uninstallInFlightNameRef: アンインストール中の拡張機能名（再読込で一覧から消えても画面に残すため）。
   const mutationInFlightRef = useRef(false);
   const refreshTokenRef = useRef(0);
   const uninstallInFlightNameRef = useRef<string | null>(null);
@@ -524,6 +565,8 @@ function NativeExtensionsManagerPage({
     operation?: string;
   } | null>(null);
 
+  // 【補足】入力待ちダイアログを閉じて状態をリセットする。operationId を指定した場合は、
+  // 現在のダイアログがその操作のものであるときだけ閉じる（別操作のダイアログを誤って消さないため）。
   const clearInteraction = useCallback((operationId?: string) => {
     if (operationId && interactionOperationIdRef.current !== operationId) {
       return;
@@ -535,6 +578,8 @@ function NativeExtensionsManagerPage({
     setSelectedPlugin('');
   }, []);
 
+  // 【補足】入力待ちダイアログを表示する。ポーリングで同じ interaction が繰り返し届くため、
+  // interaction.id が変わったときだけ入力欄をクリアし、ユーザーの入力途中の値を消さないようにしている。
   const showInteraction = useCallback(
     (
       operationId: string,
@@ -552,6 +597,11 @@ function NativeExtensionsManagerPage({
     [],
   );
 
+  // 【補足】一覧の読み込み。2 つの API を Promise.all で並行に呼ぶ:
+  //   1. 拡張機能の概要（または詳細込みの状態）一覧
+  //   2. ワークスペースごとの有効化情報（projection）。失敗しても null として一覧表示は続行する。
+  // 結果をマージして extensions に設定し、ワークスペースの信頼状態（trusted）を返す。
+  // preserveMessage=true のときは画面上の通知メッセージを上書きしない（操作完了後の再読込で使う）。
   const load = useCallback(
     (preserveMessage = false) => {
       setLoading(true);
@@ -570,6 +620,8 @@ function NativeExtensionsManagerPage({
         .then(([status, activation]) => {
           // Keep the last known trust when the projection fails: defaulting
           // to trusted would re-arm a refresh the runtime must reject.
+          // 有効化情報の取得に失敗したときは、最後に分かっている信頼状態を維持する:
+          // 「信頼済み」を既定にすると、ランタイムが拒否するはずの再読み込みを再び有効にしてしまう。
           if (activation) {
             setWorkspaceTrusted(activation.trusted);
           }
@@ -591,6 +643,8 @@ function NativeExtensionsManagerPage({
                 : extension;
             },
           );
+          // 【補足】アンインストール処理中の拡張機能が新しい一覧から消えていても、完了するまでは
+          // 現在の項目を残しておく（詳細画面が途中で閉じてしまうのを防ぐ）。
           setExtensions((current) => {
             const uninstallName = uninstallInFlightNameRef.current;
             if (
@@ -620,6 +674,8 @@ function NativeExtensionsManagerPage({
           );
           // Resolve the trust this load observed so awaiting callers decide
           // on the fresh value, not the render-time state snapshot.
+          // この読み込みで観測した信頼状態を Promise の結果として返し、await している呼び出し側が
+          // 描画時点の state のスナップショットではなく最新の値で判断できるようにする。
           return activation ? activation.trusted : null;
         })
         .catch((error: unknown) => {
@@ -638,6 +694,11 @@ function NativeExtensionsManagerPage({
     void load();
   }, [load]);
 
+  // 【補足】画面を開いた時点でデーモン上で実行中の操作を復元する（ページ再読み込みや別タブで開始された
+  // 操作に追従するため）。進行中のインストール/変更操作があれば pendingInstall/pendingMutation に採用し、
+  // 下のポーリング effect が動き出す。失敗時は 2 秒から最大 30 秒まで倍々で待って再試行
+  // （指数バックオフ, exponential backoff）。復元が終わるまで（operationsRecovered=false）操作ボタンは無効。
+  // cleanup 関数で cancelled を立て、アンマウント後に state を更新しないようにしている。
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -661,6 +722,8 @@ function NativeExtensionsManagerPage({
         }
         // `refresh` reconciles the runtime; adopting it would lock the page
         // behind an action the user never started.
+        // `refresh` はランタイムの整合処理であり、これを採用するとユーザーが始めていない操作のせいで
+        // ページがロックされてしまう。そのため install と refresh 以外の操作だけを採用する。
         const activeMutation = operations.find(
           (operation) =>
             operation.operation !== 'install' &&
@@ -701,6 +764,8 @@ function NativeExtensionsManagerPage({
     };
   }, [actions]);
 
+  // 【補足】ワークスペースのイベント（SSE 等）で拡張機能の変更が通知されるとバージョン番号が増える。
+  // 変化を検知したら更新状態のキャッシュを捨てて、メッセージを保持したまま一覧を再読み込みする。
   const extensionsVersionRef = useRef(signals?.extensionsVersion ?? 0);
   useEffect(() => {
     const version = signals?.extensionsVersion ?? 0;
@@ -711,6 +776,12 @@ function NativeExtensionsManagerPage({
     }
   }, [load, signals?.extensionsVersion]);
 
+  // 【補足】インストール操作のポーリング。operationId の状態を 1 秒ごとに取得し、
+  //   - waiting_for_input: 入力待ちダイアログを表示し、5 秒間隔で状態確認を続ける
+  //   - failed: エラー表示して終了
+  //   - succeeded / succeeded_with_refresh_error: 完了表示（後者はランタイム再読込失敗の警告）して一覧再読込
+  //   - それ以外（実行中）: 進行中メッセージを出して継続
+  // 通信エラー時は 1 秒から最大 30 秒までの指数バックオフで再試行し、404（操作が存在しない）なら諦める。
   useEffect(() => {
     if (!pendingInstall) return;
 
@@ -803,6 +874,9 @@ function NativeExtensionsManagerPage({
     };
   }, [actions, clearInteraction, load, pendingInstall, showInteraction, t]);
 
+  // 【補足】入力待ちダイアログでの回答をデーモンへ送る。成功・失敗どちらでもダイアログを閉じ、
+  // pendingInstall/pendingMutation を同じ内容の新しいオブジェクトで置き換えることで、
+  // 依存配列の変化によりポーリング effect を再起動させる（すぐに次の状態を取りに行くため）。
   const submitInteraction = useCallback(
     (response: ExtensionInteractionResponse) => {
       if (!pendingInteraction) return;
@@ -837,6 +911,9 @@ function NativeExtensionsManagerPage({
     [actions, clearInteraction, connection.clientId, pendingInteraction],
   );
 
+  // 【補足】変更操作（有効化・無効化・更新・アンインストール）のポーリング。流れはインストール用と同じだが、
+  // 終了時に busyName・mutationInFlightRef・uninstallInFlightNameRef を解除し、
+  // アンインストール成功なら選択を解除して一覧に戻り、更新成功ならその拡張機能の更新状態キャッシュを消す。
   useEffect(() => {
     if (!pendingMutation) return;
 
@@ -967,6 +1044,8 @@ function NativeExtensionsManagerPage({
     void load();
   }, [load]);
 
+  // 【補足】更新確認。デーモンは全拡張機能の更新状態をまとめて返すので、それで updateStates を置き換え、
+  // 指定した拡張機能の状態をメッセージに表示する。
   const checkUpdates = useCallback(
     (name: string) => {
       setCheckingName(name);
@@ -994,6 +1073,10 @@ function NativeExtensionsManagerPage({
     [actions, connection.clientId, selectedName, t],
   );
 
+  // 【補足】インストール開始。アーカイブなら "upload:<ファイル名>" を表示用 source とする。
+  // 入力不正、操作の復元前、他の操作が進行中のいずれかなら何もしない（多重実行防止）。
+  // consent: true はユーザーがインストールに同意したことをデーモンに伝えるフラグ【推測】。
+  // 開始に成功すると operationId を pendingInstall に入れ、ポーリング effect が後続を引き継ぐ。
   const installExtension = useCallback(() => {
     const source =
       installMethod === 'archive'
@@ -1056,6 +1139,10 @@ function NativeExtensionsManagerPage({
     pendingMutation,
   ]);
 
+  // 【補足】変更操作の共通実行関数。run() はデーモン API 呼び出し（clientId を受け取る）。
+  // 戻り値に operationId があれば pendingMutation に入れて非同期操作としてポーリングに引き継ぎ、
+  // 無ければ（同期的に完了する古い API など）その場で後始末して一覧を再読み込みする。
+  // 他の操作が進行中なら false を返して何もしない（呼び出し側はそれでダイアログを閉じるか判断する）。
   const runMutation = useCallback(
     (
       name: string,
@@ -1130,6 +1217,10 @@ function NativeExtensionsManagerPage({
     ],
   );
 
+  // 【補足】ユーザー既定（scope='user'）またはワークスペース別（scope='workspace'）の有効化状態を変更する。
+  // 'inherit' はワークスペースの上書きを解除してユーザー既定に従わせる。
+  // 手順: 1) API 呼び出し → 2) waitForExtensionOperation() で完了待ち → 3) 一覧再読み込みで最新の信頼状態を得る
+  //       → 4) 必要ならランタイムの明示的な再読み込みを発火（結果は待たない）。
   const setScopeActivation = useCallback(
     async (
       extension: ManagedExtensionEntry,
@@ -1190,9 +1281,14 @@ function NativeExtensionsManagerPage({
         );
         // An untrusted runtime rejects this refresh; the reconciler is the
         // only path that can serve it.
+        // 信頼されていないランタイムはこの再読み込みを拒否する。その場合はデーモンの整合処理
+        // （reconciler）だけが反映できる。
         if (activationRequiresExplicitRefresh && observedTrust) {
           // A rejection from a superseded refresh must not evict the banner
           // of the refresh that is still current.
+          // 古くなった（後続に置き換えられた）再読み込みの失敗で、まだ最新である再読み込みの
+          // バナーを消してはならない。
+          // 【補足】そのため連番トークンを発行し、失敗時に最新トークンと一致するときだけエラーを表示する。
           const refreshToken = ++refreshTokenRef.current;
           void workspace.client
             .workspaceByCwd(targetWorkspaceCwd)
@@ -1235,6 +1331,8 @@ function NativeExtensionsManagerPage({
     [extensions, selectedName],
   );
 
+  // 【補足】詳細を別 API で取得するデーモンの場合、選択が変わるたびに詳細を読み込む。
+  // detailRetry を依存に含めているので、再試行ボタンでこの値を増やすと再取得される。
   useEffect(() => {
     if (!splitExtensionDetails || !selectedExtension) return;
     let cancelled = false;
@@ -1281,6 +1379,8 @@ function NativeExtensionsManagerPage({
         !archiveInvalid
       : Boolean(installSource.trim());
 
+  // 【補足】詳細から一覧へ戻る。戻った後、直前に見ていた拡張機能のカードにフォーカスを戻す
+  // （キーボード操作やスクリーンリーダーの利用者が位置を見失わないためのアクセシビリティ配慮）。
   const returnToList = useCallback(() => {
     returnFocusNameRef.current = selectedName;
     setSelectedName(null);
@@ -1365,6 +1465,7 @@ function NativeExtensionsManagerPage({
   );
 
   // Hoisted so both views show it beside the activation success it qualifies.
+  // 一覧・詳細の両方の画面で、対応する有効化成功メッセージの横に表示できるよう、ここで先に作っておく。
   const refreshNotice = refreshError ? (
     <ManagementNotice
       tone="error"
@@ -1377,6 +1478,8 @@ function NativeExtensionsManagerPage({
     </ManagementNotice>
   ) : null;
 
+  // 【補足】ここから描画。拡張機能が選択されていれば詳細画面、そうでなければ一覧画面を返す。
+  // currentDetail は「今選択中の拡張機能について取得した詳細」かどうかを参照の同一性で確認している。
   if (selectedExtension) {
     const currentDetail =
       detailResult?.summary === selectedExtension ? detailResult : null;

@@ -91,7 +91,8 @@ export interface MCPToolDisplayInfo {
   schema?: object;
   /** 工具注解 （ツールのアノテーション） */
   // 【補足】MCP 仕様の ToolAnnotations。readOnlyHint（読み取り専用）、destructiveHint（破壊的操作）、
-  // idempotentHint（冪等）、openWorldHint（外部世界と相互作用する）などのヒントで、ToolDetailStep で表示される。
+  // idempotentHint（冪等）、openWorldHint（外部世界と相互作用する）などのヒントで、steps/ToolListStep.tsx の
+  // 各行と、ツール詳細画面のヘッダー（MCPManagementDialog.tsx の renderStepHeader()）で表示される。
   annotations?: {
     title?: string;
     readOnlyHint?: boolean;

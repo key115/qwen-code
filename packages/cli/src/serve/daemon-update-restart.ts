@@ -52,7 +52,7 @@ export function createDaemonUpdateRestarter(options: {
   const argv = normalizeServeFastPathArgv(options.argv);
   // 【補足】次のいずれかなら再起動不可として undefined を返す:
   // execve が無い / Windows・IBM i（os400）では execve 不可 / Bun ランタイム /
-  // サブコマンドが `serve` でない / `--` 以降の生引数があり安全に再構成できない。
+  // サブコマンドが `serve` でない / 引数に `--` を含む（【推測】安全に再構成できないため）。
   if (
     !execve ||
     ['win32', 'os400'].includes(os.platform()) ||

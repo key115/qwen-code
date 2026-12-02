@@ -18,6 +18,14 @@
 // その結果、担当範囲の記録も全体を覆う保証もなく、取りまとめ役が行範囲を決めていた。
 // 現在は両経路とも差分をファイルへ直接出力し、シェルツールがモデルに返す出力の切り詰めを避けてから、このコマンドを実行する。
 
+// 【補足】このファイルの役割: `qwen review plan-diff <diff_path> --out <json>` の実装。
+// packages/cli/src/commands/review.ts でサブコマンドとして登録され、/review スキル
+// （packages/core/src/skills/bundled/review/SKILL.md の「plan-diff」節）がローカル差分や軽量モードで呼ぶ。
+// 同じ形式の計画 JSON を作る兄弟コマンドは fetch-pr.ts（PR のワークツリーあり）と capture-local.ts（ローカル作業ツリー）。
+// 主な依存: lib/diff-plan.ts の buildDiffPlan()（チャンク分割）、lib/report.ts の buildPlanReport()（共通レポート）、
+// lib/deadline.ts の captureDeadline()（実行期限）、lib/effort.ts の planEffortField()（作業量レベル）。
+// 出力 JSON は後続の agent-prompt / emit-workflow / check-coverage などが読み、チャンク担当エージェントの割り当てに使う。
+
 import type { CommandModule } from 'yargs';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -52,6 +60,7 @@ import {
 import { operatorReviewSettings } from './lib/review-settings.js';
 import { captureDeadline, validateDeadlineFlag } from './lib/deadline.js';
 
+// 【補足】yargs が解析した引数。diff_path は位置引数なのでスネークケース、オプションはキャメルケースで届く。
 interface PlanDiffArgs {
   diff_path: string;
   out: string;
@@ -81,6 +90,8 @@ interface PlanDiffArgs {
  *  fields the roster's Agent-0 requirement reads. */
 // fetch-pr を使わない差分の計画にはワークツリーがなく、呼び出し側が --pr と --repo で取得元を特定した場合だけ PR 識別情報がある（別リポジトリの軽量モード）。
 // ここで宣言し、条件付きスプレッドを別の実装に変えても、担当者 0 の要否に使うフィールドが知られずに消えないようにする。
+// 【補足】`PlanReport & {...}` は交差型（intersection type）で、PlanReport の全フィールドに右側のフィールドを足した型。
+// Java の「継承して項目を追加したクラス」に近いが、クラスではなく構造的な型の合成である。
 type PlanDiffResult = PlanReport & {
   diffPath: string;
   diffPathAbsolute: string;
@@ -94,6 +105,13 @@ type PlanDiffResult = PlanReport & {
   effort?: ReviewEffort;
 };
 
+// 【補足】処理の流れ:
+//   1. --deadline の検証（重い処理の前に引数エラーを出す）
+//   2. 差分ファイルの読み込み
+//   3. --pr / --repo の組の整合性と --host の形式を検証（TypeError → exit 2）
+//   4. buildDiffPlan() でチャンク分割し、captureDeadline() で実行期限を決定
+//   5. PR 識別情報・レポート共通部・期限・effort をスプレッド構文で 1 つのオブジェクトに合成
+//   6. --out に JSON を書き出し、差分が空なら警告、規模の要約を標準エラーに出す
 function runPlanDiff(args: PlanDiffArgs): void {
   const { diff_path: diffPath, out } = args;
   // A malformed or too-short --deadline is a usage error (exit 2, like
@@ -146,6 +164,8 @@ function runPlanDiff(args: PlanDiffArgs): void {
     );
   }
 
+  // 【補足】wall.fields は計画に書く期限フィールド（deadlineSeconds / deadlineSource、または空）、
+  // wall.explicit は「明示的な期限があるか」で、buildPlanReport() の監査ラウンド数の上限判断に渡す。
   const plan = buildDiffPlan(diffText, args.maxChunkLines);
   const wall = captureDeadline(process.env, args.deadline, plan);
   const result: PlanDiffResult = {
@@ -160,6 +180,8 @@ function runPlanDiff(args: PlanDiffArgs): void {
     // これにより別リポジトリの軽量レビューでも担当者 0 を必須にできる。
     // 識別情報もワークツリーもない差分だけの計画では、用意できない担当者を要求しない。
     // pr-context の成功時だけ渡すため、コンテキストが利用できることも示す。
+    // 【補足】`...(cond ? {a, b} : {})` は条件付きスプレッド。条件が偽なら空オブジェクトを展開するので、
+    // キー自体が結果に現れない（値が undefined のキーが残るのとは異なり、JSON にも出力されない）。
     ...(args.pr !== undefined && args.repo !== undefined
       ? {
           prNumber: String(args.pr),
@@ -220,9 +242,12 @@ function runPlanDiff(args: PlanDiffArgs): void {
       `${plan.testDiffLines} test, ${plan.docsDiffLines} docs, ` +
       `${plan.generatedDiffLines} generated) -> ${plan.chunks.length} review chunk(s)`,
   );
+  // 【補足】計画 JSON がエージェントの read_file 1 回で読める文字数上限を超えそうなら警告する（lib/report.ts）。
   warnOnReportSize(out, READ_FILE_CHAR_CAP);
 }
 
+// 【補足】yargs のコマンド定義。--effort と --deadline のオプション定義は parse-args.ts の
+// EFFORT_OPTION / deadlineOption() を共有し、他のサブコマンドと同じ説明・選択肢になるようにしている。
 export const planDiffCommand: CommandModule = {
   command: 'plan-diff <diff_path>',
   describe:

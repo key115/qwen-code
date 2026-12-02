@@ -44,12 +44,27 @@ import { UsageDashboardTab } from './UsageDashboardTab';
 import styles from './DaemonStatusDialog.module.css';
 import { XIcon } from 'lucide-react';
 
+// 【補足】このファイルの役割: デーモン（qwen serve 等のバックエンドプロセス）の状態ダッシュボードと、
+// 接続先（リモートデーモン）の切替・追加フォーム。App.tsx の「ステータス」パネル（activePanel === 'status'）
+// から DaemonStatusDialog が、設定画面の接続欄から DaemonConnectionsSettings（connectionsOnly モード）が使われる。
+// データは daemon-react-sdk.ts の useStatusReport()（= useDaemonStatusReport）で取得し、
+// 安価な summary を 5 秒ごとにポーリング、重い full（セッション詳細・ワークスペース診断・認証）は
+// 開いたときと手動更新時のみ取得する。タブは「概要 / 使用量 / メトリクス（時系列チャート）/ 診断」。
+// 接続フォームは /capabilities へのプローブでトークンの有効性を確かめてから接続先を切り替える。
+
 // The cheap in-memory summary is polled continuously; the expensive detail
 // (per-session, workspace diagnostics, auth — the daemon may spawn the ACP
 // child and aggregate several diagnostic surfaces to build it) is fetched only
 // on open and on an explicit refresh, so parking the dialog open never rehits
 // that path. Both surface as one dashboard: the summary/full split is a daemon
 // cost boundary, not something the operator should have to think about.
+//
+// 日本語
+// 安価なメモリ内サマリーは継続的にポーリングする。高価な詳細（セッション別情報、ワークスペース診断、認証 —
+// これを作るためにデーモンは ACP 子プロセスを起動し、複数の診断面を集約することがある）は、開いたときと
+// 明示的な更新時にだけ取得するので、ダイアログを開きっぱなしにしてもその経路を叩き続けない。
+// 両者は 1 つのダッシュボードとして見せる: summary/full の分割はデーモン側のコスト上の境界であり、
+// 運用者が意識すべきものではない。
 const REFRESH_INTERVAL_MS = 5000;
 
 // The dashboard splits into tabs once it carries live charts: monitoring
@@ -57,6 +72,12 @@ const REFRESH_INTERVAL_MS = 5000;
 // diagnostics (sessions/workspace you open when something is wrong) are
 // different intents — and 6 cards + 7 charts + diagnostics overflow one 70vh
 // scroll. Status badge / refresh / issues stay global above the tabs.
+//
+// 日本語
+// ライブチャートを載せた時点でダッシュボードをタブに分割した: 監視（眺めるチャート）、設定（ちらっと見る静的
+// カード）、診断（問題発生時に開くセッション/ワークスペース情報）は目的が異なり、カード 6 枚 + チャート 7 個 +
+// 診断では 70vh の 1 スクロールに収まらない。状態バッジ / 更新 / 問題一覧はタブの上に共通で置く。
+// 【補足】ReadonlyArray は読み取り専用配列型（Java の Collections.unmodifiableList に相当する型レベルの制約）。
 type DaemonTab = 'overview' | 'usage' | 'metrics' | 'diagnostics';
 const DAEMON_TABS: ReadonlyArray<{ id: DaemonTab; labelKey: string }> = [
   { id: 'overview', labelKey: 'daemon.tab.overview' },
@@ -64,6 +85,7 @@ const DAEMON_TABS: ReadonlyArray<{ id: DaemonTab; labelKey: string }> = [
   { id: 'metrics', labelKey: 'daemon.tab.metrics' },
   { id: 'diagnostics', labelKey: 'daemon.tab.diagnostics' },
 ];
+// 【補足】接続状態 → i18n キーの対応表。`as const` で値をリテラル型として固定する。
 const CONNECTION_STATUS_KEYS = {
   idle: 'daemon.connection.status.idle',
   connecting: 'daemon.connection.status.connecting',
@@ -71,6 +93,7 @@ const CONNECTION_STATUS_KEYS = {
   error: 'daemon.connection.status.error',
 } as const;
 
+// 【補足】以下は表示用のフォーマッター群（稼働時間、所要時間、バイト数、件数、パーセント）。
 function formatUptime(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
   const days = Math.floor(totalSeconds / 86400);
@@ -84,7 +107,7 @@ function formatUptime(ms: number): string {
 }
 
 function formatDurationMs(ms: number): string {
-  ms = Math.max(0, ms); // clamp clock-skew negatives to a "0ms" contract
+  ms = Math.max(0, ms); // clamp clock-skew negatives to a "0ms" contract （時計のずれで生じた負値は "0ms" に丸める）
   if (ms >= 60_000) return formatUptime(ms);
   if (ms >= 1000) return `${(ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1)}s`;
   return `${ms}ms`;
@@ -94,6 +117,8 @@ function formatBytes(bytes: number): string {
   // Adaptive unit: sub-MB windows (idle-pipe keep-alive traffic) would read a
   // misleading "0.0 MB", so drop to KB/B and show a nonzero value. RSS/heap are
   // always ≥ 1 MB, so those charts stay in MB/GB unchanged.
+  // 単位を自動調整する: 1MB 未満の区間（アイドル時のパイプのキープアライブ通信）は "0.0 MB" と誤解を招く
+  // 表示になるため、KB/B に落として 0 でない値を見せる。RSS/ヒープは常に 1MB 以上なので MB/GB のまま変わらない。
   const kb = bytes / 1024;
   if (kb < 1) return `${Math.round(bytes)} B`;
   const mb = kb / 1024;
@@ -103,6 +128,8 @@ function formatBytes(bytes: number): string {
 
 // Compact counts for chart peaks/current values: thousands collapse to "12.3k"
 // so token burn and request counts stay legible in the narrow legend.
+// チャートのピーク値/現在値用のコンパクトな件数表記: 千単位は "12.3k" にまとめ、トークン消費量や
+// リクエスト数が狭い凡例でも読めるようにする。
 function formatCount(value: number): string {
   const n = Math.round(value);
   if (n >= 10_000) {
@@ -115,6 +142,7 @@ function formatPercent(value: number): string {
   return `${value.toFixed(value >= 100 || value === 0 ? 0 : 1)}%`;
 }
 
+// 【補足】チャネルワーカー（外部チャット連携などの子プロセス）の状態に終了コード/シグナルを添えた文字列にする。
 function channelWorkerState(
   worker: DaemonStatusReport['runtime']['channelWorker'],
 ): string {
@@ -125,6 +153,8 @@ function channelWorkerState(
   return worker.state;
 }
 
+// 【補足】型ガード関数。戻り値型 `value is ...` により、true を返した分岐では value がその型として扱われる
+// （Java の instanceof + キャストをまとめたようなもの）。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -140,6 +170,12 @@ interface WorkspaceProblemCell {
 // individual warning/error entries out of the raw section data so the dashboard
 // can say *what* is wrong (e.g. "auth: No auth method configured"). Section
 // payloads differ but consistently carry status cells under these keys.
+//
+// 日本語
+// セクションの状態は個々のチェックの最悪値だが、サマリーのチップは件数しか持たないので
+// 「warning の preflight」だけでは中身が分からない。生のセクションデータから warning/error の個別項目を
+// 取り出し、ダッシュボードが「何が」悪いのか（例: "auth: No auth method configured"）を示せるようにする。
+// セクションのペイロードは形が異なるが、状態セルは一貫して以下のキーの下に入っている。
 const SECTION_CELL_KEYS = [
   'cells',
   'servers',
@@ -152,6 +188,8 @@ const SECTION_CELL_KEYS = [
   'budgets',
 ] as const;
 
+// 【補足】data の各キー配列を走査し、status が warning/error の要素だけを {label, status, message} に変換する。
+// ラベルは kind → name → serverName → キー名の順、メッセージは error → hint の順で採用する。
 function extractProblemCells(data: unknown): WorkspaceProblemCell[] {
   if (!isRecord(data)) return [];
   const problems: WorkspaceProblemCell[] = [];
@@ -177,6 +215,7 @@ function extractProblemCells(data: unknown): WorkspaceProblemCell[] {
   return problems;
 }
 
+// 【補足】状態レベル（ok/warning/error/unavailable）をバッジ用の CSS クラスに変換する。
 function levelClass(
   level: DaemonStatusReportLevel | 'unavailable',
 ): string | undefined {
@@ -207,6 +246,12 @@ function Row({ label, value }: { label: string; value: ReactNode }) {
 // so the visual bubble is `aria-hidden` to avoid a double read. Purpose: cut the
 // "what does this mean / why two 'errors'?" support questions the dense metrics
 // tab otherwise generates.
+//
+// 日本語
+// 自己説明的なメトリクス: チャートタイトル横の ⓘ にホバー/フォーカスすると平易な説明（何を測るか、単位、
+// 何が正常か）が表示される。ボタンの `aria-label` が支援技術へテキストを渡すので、二重読み上げを避けるため
+// 見た目の吹き出しは `aria-hidden` にする。目的: 密度の高いメトリクスタブが生みがちな「これは何の意味？
+// なぜ 'errors' が 2 つある？」という問い合わせを減らすこと。
 function InfoHint({ text }: { text: string }) {
   return (
     <span className={styles.infoHint}>
@@ -220,6 +265,11 @@ function InfoHint({ text }: { text: string }) {
   );
 }
 
+// 【補足】タイトル（と任意のヘルプ ⓘ）付きのカード枠。
+// 下の JSX コメントの訳: ⓘ は見出しの子ではなく兄弟要素にする。アクセシブルネームの算出アルゴリズムは
+// 子孫ボタンの `aria-label`（ヘルプ文全体）を見出し名に取り込むため、入れ子にするとスクリーンリーダーが
+// 見出し一覧で "Model API health Each failed attempt = 1 error…" と読み上げてしまう。flex のヘッダーで
+// 見た目の横並びは保つ。ヘルプのないカードは素の見出しのまま。
 function Card({
   title,
   help,
@@ -250,6 +300,8 @@ function Card({
   );
 }
 
+// 【補足】ワークスペース診断の 1 セクション（例: preflight, mcp）の行。状態バッジ・所要時間・エラー・
+// 問題のあるチェック項目・サマリーのチップを表示する。
 function WorkspaceSectionRow({
   name,
   section,
@@ -260,6 +312,8 @@ function WorkspaceSectionRow({
   const { t } = useI18n();
   const summaryEntries = Object.entries(section.summary ?? {});
   const problemCells = extractProblemCells(section.data);
+  // 【補足】下の JSX コメントの訳: このセクションを warning/error にした個別チェックの名前を示し、
+  // バッジだけで理由が分かるようにする。
   return (
     <div className={styles.workspaceRow}>
       <div className={styles.workspaceRowHead}>
@@ -300,6 +354,8 @@ function WorkspaceSectionRow({
   );
 }
 
+// 【補足】「診断」タブの中身。detail=full のときだけ含まれる report.full から、セッション一覧
+// （接続クライアント数・保留中プロンプト/権限確認）、ワークスペース診断、認証情報を表示する。
 function FullDetail({ report }: { report: DaemonStatusReport }) {
   const { t } = useI18n();
   const full = report.full;
@@ -377,6 +433,12 @@ function FullDetail({ report }: { report: DaemonStatusReport }) {
 // charts share an x-axis. Lining up "N tasks running at once" (concurrency)
 // against event-loop lag, queue wait, memory, and API latency shows *where* a
 // busy daemon is actually stalling.
+//
+// 日本語
+// ボトルネック分析用ダッシュボード: デーモンは負荷・スループット・レイテンシ・リソース逼迫・トークン消費を
+// 1 本の時間バケット化された系列としてサンプリングするので、これらのチャートは x 軸を共有する。
+// 「同時に N 件のタスクが実行中」（並行度）をイベントループ遅延、キュー待ち、メモリ、API レイテンシと
+// 並べることで、忙しいデーモンが実際に「どこで」詰まっているかが分かる。
 function MetricsCharts({ series }: { series: DaemonMetricsSeriesBucket[] }) {
   const { t } = useI18n();
   if (series.length === 0) {
@@ -386,9 +448,15 @@ function MetricsCharts({ series }: { series: DaemonMetricsSeriesBucket[] }) {
       </Card>
     );
   }
+  // 【補足】col は系列から 1 指標の列を取り出すヘルパー、chart は「タイトル・書式・線・ヘルプ」から
+  // カード入りの折れ線チャート（SvgLineChart.tsx）を作るヘルパー。
+  // 下の JSX コメントの訳（Model API health）: プロバイダー側のエラーと、それを吸収する自動リトライの比較。
+  // `?? 0` はこれらのフィールドより古いデーモン（古いデーモン + 新しい Web Shell）からのレポートに備えたもので、
+  // チャートが途切れず 0 として表示されるようにする。
   const col = (pick: (b: DaemonMetricsSeriesBucket) => number): number[] =>
     series.map(pick);
   // Bucket timestamps drive the hover tooltip's time header.
+  // バケットのタイムスタンプはホバー時ツールチップの時刻見出しに使う。
   const times = series.map((b) => b.t);
   const chart = (
     titleKey: string,
@@ -635,6 +703,9 @@ function MetricsCharts({ series }: { series: DaemonMetricsSeriesBucket[] }) {
   );
 }
 
+// 【補足】ダッシュボード本体。connectionsOnly=true のときは接続カード（とリモートアクセス設定）だけを表示する。
+// onChangeTarget は接続先を切り替える（既定はページ遷移する navigateToDaemon）、onAddConnection は
+// 別の接続先を追加するときの処理。戻り値 false は「切り替えられなかった」ことを表す。
 function DaemonStatusDialogInner({
   onChangeTarget,
   onAddConnection = onChangeTarget,
@@ -648,6 +719,8 @@ function DaemonStatusDialogInner({
   const workspace = useWorkspace();
   // Switching targets navigates the page, which only the standalone shell
   // owns; embedders keep a read-only view of the connection.
+  // 接続先の切替はページ遷移を伴い、それはスタンドアロンのシェルだけが持つ権限。埋め込み利用側は
+  // 接続情報を読み取り専用で表示する。
   const standalone = useContext(StandaloneContext);
   const [connectionAddress, setConnectionAddress] = useState(
     connectionsOnly ? '' : workspace.baseUrl,
@@ -663,6 +736,9 @@ function DaemonStatusDialogInner({
   // landing after the operator closed it — or after they edited the address —
   // would switch targets and reload the page out from under a session they had
   // already returned to. Same contract as the boot gate's retireProbe.
+  // 同一接続先へのプローブは、退役させない限りこのコンポーネントより長生きする: 親はパネルが開いている間だけ
+  // ダイアログをマウントするため、運用者が閉じた後（またはアドレスを編集した後）に届いた応答が接続先を
+  // 切り替え、既に戻っていたセッションの下でページを再読み込みしてしまう。起動ゲートの retireProbe と同じ約束事。
   const probeControllerRef = useRef<AbortController | null>(null);
   const probeTimerRef = useRef<number | null>(null);
   const retireConnectionProbe = useCallback(() => {
@@ -671,12 +747,15 @@ function DaemonStatusDialogInner({
     // Clear the 10 s abort timer too: an abort alone leaves it armed, and a
     // fetch stub or transport that ignores the signal would keep it alive for
     // the full window after the operator has gone.
+    // 10 秒の中断タイマーもクリアする: abort だけではタイマーが残り、シグナルを無視する fetch スタブや
+    // トランスポートだと、運用者が去った後もタイマー期間いっぱい生き続けてしまう。
     if (probeTimerRef.current !== null) {
       window.clearTimeout(probeTimerRef.current);
       probeTimerRef.current = null;
     }
     setConnectBusy(false);
   }, []);
+  // 【補足】アンマウント時のクリーンアップとして retireConnectionProbe を返す。
   useEffect(() => {
     return retireConnectionProbe;
   }, [retireConnectionProbe]);
@@ -685,6 +764,9 @@ function DaemonStatusDialogInner({
   // the tab order) + Arrow/Home/End moving focus and selection across the
   // tablist, so keyboard-only users can switch tabs without tabbing through all
   // the panel content in between.
+  // WAI-ARIA タブのキーボード対応: ローヴィング tabindex（アクティブなタブだけがタブ順に入る）+
+  // 矢印/Home/End でタブリスト内のフォーカスと選択を移動する。キーボードだけの利用者が、間にある
+  // パネル内容をすべて Tab で辿らずにタブを切り替えられる。
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const handleTabKeyDown = (
     e: KeyboardEvent<HTMLButtonElement>,
@@ -709,6 +791,8 @@ function DaemonStatusDialogInner({
   // Two independent fetches: the summary drives the always-live top cards and
   // rides the auto-refresh interval; the full report backs the detail sections
   // and is only pulled on open (autoLoad) and on manual refresh.
+  // 2 つの独立した取得: summary は常に最新の上部カードを駆動し、自動更新の間隔に乗る。full レポートは
+  // 詳細セクションを支え、開いたとき（autoLoad）と手動更新時にだけ取得する。
   const summary = useStatusReport({
     autoLoad: !connectionsOnly,
     detail: 'summary',
@@ -721,6 +805,8 @@ function DaemonStatusDialogInner({
   // `reload` is a stable callback; depend on it (not the hook object, which is
   // a fresh spread each render) so the poll interval is installed once rather
   // than torn down and reinstalled on every data update.
+  // `reload` は安定したコールバックなのでそれに依存する（フック戻り値のオブジェクトは毎レンダー新しく
+  // スプレッドされる）。こうするとポーリング間隔がデータ更新ごとに破棄・再設定されず、1 回だけ設定される。
   const summaryReload = summary.reload;
   const fullReload = full.reload;
 
@@ -728,6 +814,9 @@ function DaemonStatusDialogInner({
   // when the previous poll is still outstanding: useDaemonResource discards
   // stale completions but does not abort, and the client timeout is 30s, so a
   // degraded daemon could otherwise accumulate overlapping calls.
+  // タブがバックグラウンドのとき（サイドバーのポーリングと同じ）や、前回のポーリングがまだ終わっていない
+  // ときは 1 回分スキップする: useDaemonResource は古い完了結果を捨てるが中断はせず、クライアントの
+  // タイムアウトは 30 秒なので、調子の悪いデーモンだと呼び出しが重なって溜まっていきうる。
   const summaryPollInFlightRef = useRef(false);
   useEffect(() => {
     if (connectionsOnly) return undefined;
@@ -748,6 +837,8 @@ function DaemonStatusDialogInner({
 
   // Prefer the continuously-refreshed summary for the top cards; fall back to
   // the full report so the dashboard still renders if only that has landed.
+  // 上部カードには継続更新される summary を優先し、full しか届いていない場合でもダッシュボードを
+  // 描画できるよう full にフォールバックする。
   const report = summary.report ?? full.report;
   const fullReport = full.report;
   const loading = summary.loading || full.loading;
@@ -759,6 +850,10 @@ function DaemonStatusDialogInner({
   // latency. Fire-and-forget: the daemon route coalesces this with the tab's
   // own load and caches the records, and a prefetch failure is harmless (the
   // tab retries on mount). Range-independent on the server, so `today` is fine.
+  // ダイアログを開いたらすぐバックグラウンドで使用量の集計を温めておき、「使用量」タブを初めて押したときに
+  // トランスクリプト再生のコールドな待ち時間を払わずに済むようにする。投げっぱなし（fire-and-forget）:
+  // デーモンのルートはこれをタブ自身の読み込みと合流させて記録をキャッシュし、プリフェッチの失敗は無害
+  // （タブがマウント時に再試行する）。サーバー側は期間に依存しないので `today` で十分。
   useEffect(() => {
     if (connectionsOnly || availability !== 'available') return;
     void workspaceActions
@@ -780,6 +875,10 @@ function DaemonStatusDialogInner({
   // when the operator needs to re-enter a token or pick another target. While
   // reachable, only a failing summary with cached data marks the dashboard
   // link as errored; without a report, any load error does.
+  // ダッシュボードでも読み込み失敗画面でも描画する: デーモンに到達できない、トークンが拒否された、
+  // ランタイムがまだ起動中 — まさに運用者がトークンを入れ直したり別の接続先を選んだりしたい場面だから。
+  // 到達可能な間は、キャッシュ済みデータを持つ summary が失敗しているときだけ接続をエラー表示にする。
+  // レポートがなければ、どんな読み込みエラーでもエラー表示にする。
   const connectionFailed =
     unavailable ||
     (connectionsOnly
@@ -787,6 +886,8 @@ function DaemonStatusDialogInner({
       : report
         ? Boolean(summary.error && summary.report)
         : Boolean(error));
+  // 【補足】保存済みの接続先一覧（config/remote-connections.ts の localStorage 等に保存）。クリックで
+  // その接続先へ切り替え、× ボタンで記憶から削除する。
   const savedConnectionList = savedConnections.length > 0 && (
     <div
       role="group"
@@ -822,6 +923,12 @@ function DaemonStatusDialogInner({
       ))}
     </div>
   );
+  // 【補足】接続カード。スタンドアロン時だけアドレス・トークン入力フォームを出す。送信時の流れ:
+  //   1. getAllowedDaemonOrigin() で入力を許可されたオリジンに正規化（不正ならエラー表示）
+  //   2. HTTPS ページから HTTP デーモンへの接続（混在コンテンツ）は拒否
+  //   3. 接続先が現在と異なれば onAddConnection() で切り替え（プローブは起動ゲート側が行う）
+  //   4. 同じ接続先なら /capabilities にトークン付きでプローブし（10 秒でタイムアウト）、
+  //      401/403/その他で理由別のエラーを出す。成功したら接続先を記憶し、onChangeTarget() で再接続する
   const connectionCard = (
     <Card title={t('daemon.connection.title')}>
       <Row label={t('daemon.connection.target')} value={workspace.baseUrl} />
@@ -860,10 +967,15 @@ function DaemonStatusDialogInner({
             // target the typed token would overwrite the stored
             // credential before the page reloads, so probe it first —
             // a non-success response must not destroy the working token.
+            // 接続先が変わる場合は「書き込んでから遷移する」切替を維持する（起動ゲートが遷移先でプローブし、
+            // まだ許可されていないオリジンはここからだと CSP でブロックされる）。現在の接続先の場合、入力された
+            // トークンはページ再読み込み前に保存済みの認証情報を上書きするので、先にプローブする —
+            // 成功以外の応答で、動いているトークンを壊してはならない。
             if (daemonOrigin !== workspace.baseUrl) {
               const switched = onAddConnection(daemonOrigin, token);
               // A switch the credential cannot ride along on is refused rather
               // than landing the shell on the new target unauthenticated.
+              // 認証情報を引き継げない切替は、新しい接続先で未認証のままシェルを開くのではなく拒否する。
               setConnectionError(
                 switched === false
                   ? t('daemon.connection.switchUnavailable')
@@ -881,6 +993,9 @@ function DaemonStatusDialogInner({
             // the operator has already abandoned. The 10s self-abort
             // leaves the ref pointing at this controller, so it still
             // reports "the daemon did not answer".
+            // 退役処理は ref を同期的に null にするので、このチェックは、運用者が既に放棄した送信に対して
+            // 下のマイクロタスクのコールバックが動く前に評価される。10 秒の自己中断では ref はこの
+            // コントローラーを指したままなので、「デーモンが応答しなかった」と報告される。
             const owned = (): boolean =>
               probeControllerRef.current === controller;
             void createDaemonRestRequest(
@@ -923,12 +1038,15 @@ function DaemonStatusDialogInner({
                 if (!owned()) return;
                 // Fetch hides CORS failures behind the same error as network
                 // failures. Preserve the credential and offer both checks.
+                // fetch は CORS の失敗をネットワーク障害と同じエラーで隠してしまう。認証情報は保持し、
+                // 両方の確認方法を案内する。
                 setConnectionError(t('daemon.connection.unreachable'));
               })
               .finally(() => {
                 window.clearTimeout(timeout);
                 // Only release the ref if it still names this attempt: a
                 // newer probe may already own it.
+                // ref がまだこの試行を指しているときだけ解放する: より新しいプローブが既に所有しているかもしれない。
                 if (probeTimerRef.current === timeout) {
                   probeTimerRef.current = null;
                 }
@@ -958,6 +1076,8 @@ function DaemonStatusDialogInner({
               // Editing the address abandons the submit that armed the
               // probe: a late response must not switch to (and reload
               // onto) a target the operator has already typed over.
+              // アドレスの編集は、プローブを開始した送信を放棄することを意味する: 遅れて届いた応答で、
+              // 運用者が既に書き換えた接続先へ切り替え（て再読み込みし）てはならない。
               retireConnectionProbe();
               setConnectionAddress(event.target.value);
               setConnectionToken('');
@@ -1042,6 +1162,11 @@ function DaemonStatusDialogInner({
   // off the full report whenever it is available; keep the live counters on the
   // summary. The rollup then refreshes on open/manual rather than every 5s,
   // which only ever over-reports (safe) between full fetches.
+  // デーモンはワークスペース/preflight/MCP の問題を detail=full のときだけ追加し（`status` にも反映する）、
+  // そのため読み込み済みの full レポートが失敗していても、summary は問題一覧が空の "ok" になりうる。
+  // full レポートがあるときはバッジと問題一覧をそれで決め、ライブなカウンターは summary のままにする。
+  // 集約結果は 5 秒ごとではなく、開いたとき/手動更新時に更新されるが、full 取得の合間に起こるのは
+  // 過大報告（安全側）だけである。
   const rollupReport = fullReport ?? report;
 
   const { daemon, runtime, security, limits, capabilities } = report;
@@ -1049,9 +1174,29 @@ function DaemonStatusDialogInner({
   const rateRejected = Object.values(
     runtime.rateLimit.rejectedSinceStart,
   ).reduce((sum, count) => sum + count, 0);
+  // 【補足】null は「無制限」を意味するので、その場合は翻訳済みの「無制限」表記にする。
   const limitValue = (value: number | null) =>
     value === null ? t('daemon.limits.unlimited') : value;
 
+  // 【補足】以下の JSX 内にある英語の JSX コメント（{/* */}）の訳（JSX 内には追記できないためここにまとめる）:
+  // - ツールバーのエラー表示: 到達可能な間は、表示中のカウンター/時刻を担う summary が失敗していて、かつ
+  //   （今は古い）データを画面に残している場合だけ警告する。summary が一度も読めず full のフォールバックで
+  //   描画している場合や、full の取得だけが失敗した場合（診断タブで表示）は、使えるダッシュボードを誤って
+  //   異常と伝えてしまうので出さない。
+  // - ワークスペースのパスは長いので専用の全幅行にして 1 行に収める — 意味のある末尾（…/parent/workspace）が
+  //   見えるよう先頭側を省略し、ホバーで全パスを表示する。
+  // - 下のカウンターは、デーモンのランタイムが起動中や起動失敗のときにもっともらしい 0 に見えてしまうので、
+  //   健全なアイドル状態と誤解されないようその旨を明示する。
+  // - アクティビティのカウンター（これより古いデーモンはこのサブオブジェクトを省略する）。
+  // - チャネルワーカーが不調な理由を、素の「停止」で終わらせずに表示する — これらのフィールドは取得済み。
+  // - 受け入れ上限は REST 専用の上のカウンターではなく、全経路を合計したストリーム占有数（issue #17554）と
+  //   対にする。上限より古いデーモンはフィールドごと省略し、上限はあるが占有内訳がないデーモンは上限だけを表示する。
+  // - 使用量タブ（今日の合計 + 6 か月のヒートマップ）: アクティブなときだけマウントして重い集計をオンデマンドで
+  //   読み込む。ペイロード起因のクラッシュはダイアログ全体ではなくここに閉じ込める。
+  // - メトリクスタブ（ボトルネック分析用の時系列チャート）: 継続更新される summary で駆動するので、ポーリングの
+  //   たびに曲線が進む。履歴はデーモンが保持するため、ダイアログを閉じても失われない。
+  // - 診断タブ: 詳細セクションのクラッシュ（例: 不完全な detail=full ペイロード）をこの領域に閉じ込め、
+  //   上の健全なサマリーカードを生かしておく（外側の境界にダイアログ全体を置き換えさせない）。
   return (
     <div className={styles.dialog}>
       <div className={styles.toolbar}>
@@ -1176,6 +1321,8 @@ function DaemonStatusDialogInner({
                 // Front-truncate (ellipsis at the start) via CSS `direction:rtl`
                 // so the meaningful tail stays visible; `bdi` keeps the path's
                 // own characters in logical order despite the rtl context.
+                // CSS の `direction:rtl` で先頭側を省略（先頭に省略記号）し、意味のある末尾を見せる。
+                // `bdi` は rtl の文脈でもパス自身の文字を論理的な順序に保つ。
               >
                 <bdi>{daemon.workspaceCwd}</bdi>
               </span>
@@ -1465,6 +1612,7 @@ function DaemonStatusDialogInner({
             ) : (
               // Fetch resolved but the daemon omitted the `full` section — don't
               // hang on the loading placeholder forever.
+              // 取得は完了したがデーモンが `full` セクションを省略した — 読み込み中の表示のまま永遠に止まらないようにする。
               <div className={styles.empty}>{t('daemon.details.failed')}</div>
             )}
           </ErrorBoundary>
@@ -1480,6 +1628,14 @@ function DaemonStatusDialogInner({
 // surfaces the actual render error (distinct from a network failure). Because
 // the parent only mounts the dialog while open, closing and re-opening remounts
 // the boundary, so a transient bad payload recovers on the next open.
+//
+// 日本語
+// 不正または不完全なデーモン応答 — それはまさにデーモンが不調で、このダッシュボードが最も必要とされる
+// ときに起きやすい — で Web Shell 全体を真っ白にしてはならない。描画時の例外はダイアログ内に閉じ込め、
+// 関数形式のフォールバックで実際の描画エラー（ネットワーク障害とは区別される）を表示する。親は開いている
+// 間だけダイアログをマウントするので、閉じて開き直すと境界も再マウントされ、一時的な不正ペイロードは
+// 次に開いたときに回復する。
+// 【補足】ErrorBoundary は React のエラー境界（子の描画中の例外を捕捉する仕組み、Java の try/catch に近い役割）。
 export function DaemonStatusDialog({
   onChangeTarget = navigateToDaemon,
 }: {
@@ -1502,6 +1658,8 @@ export function DaemonStatusDialog({
   );
 }
 
+// 【補足】設定画面の「接続」欄向け（App.tsx でスタンドアロン時のみ表示）。ダッシュボードは出さず接続カードだけを表示し、
+// 新しい接続先の追加は既定で startRemoteConnectionAdd（config/remote-connections.ts）に委ねる。
 export function DaemonConnectionsSettings({
   onChangeTarget = navigateToDaemon,
   onAddConnection = startRemoteConnectionAdd,

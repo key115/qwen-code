@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./prompts.ts（LLM に送るシステムプロンプトの生成）のユニットテスト。
+// getCoreSystemPrompt() が組み立てる本文について、対話モード（interactive / headless / acp）、
+// サンドボックス種別（SANDBOX 環境変数）、Git リポジトリか否か、出力スタイル、todo_write の有無、
+// CodeModeOnly、セッションで宣言されたツール集合（#12032 の常駐ツールゲーティング）、
+// モデル別のツール呼び出し書式（qwen-coder / qwen-vl / gemma4 / 汎用）などの条件ごとに、
+// 含むべき文言・含んではならない文言をスナップショットと部分一致で検証する。
+// あわせて QWEN_SYSTEM_MD / QWEN_SYSTEM_IDENTITY_MD / QWEN_WRITE_SYSTEM_MD 環境変数による上書き・書き出し、
+// plan モードのリマインダー、会話圧縮用プロンプト、プロンプト層の結合順（assembleSystemPrompt）も確認する。
+// システムプロンプトはモデルの振る舞いを直接決めるため、文言の意図しない退行を防ぐ重要なテスト群。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   assembleSystemPrompt,
@@ -21,6 +30,8 @@ import {
 // The base-prompt builder lives with the client that calls it; these tests
 // pin it against the resolver here so the prompt and the per-turn reminder
 // cannot drift apart.
+// （ベースプロンプトの組み立て関数はそれを呼ぶクライアント側にある。これらのテストはそれを
+// ここのリゾルバと突き合わせて固定し、プロンプトとターンごとのリマインダーがずれないようにする）
 import { getMainSessionBaseSystemPrompt } from './client.js';
 import {
   BUILT_IN_OUTPUT_STYLES,
@@ -36,6 +47,10 @@ import path from 'node:path';
 import { QWEN_DIR } from '../config/storage.js';
 
 // Mock tool names if they are dynamically generated or complex
+// （ツール名が動的生成されたり複雑だったりする場合に備えてモックする）
+// 【補足】各ツールモジュールを Name だけを持つ軽量なスタブに置き換え、プロンプト生成時に
+// 本物のツール実装（ファイル I/O 等の依存）を読み込まないようにしている。
+// gitUtils と node:fs も丸ごとモックし、Git 判定やファイル読み込みをテストごとに制御する。
 vi.mock('../tools/ls', () => ({ LSTool: { Name: 'list_directory' } }));
 vi.mock('../tools/edit', () => ({ EditTool: { Name: 'edit' } }));
 vi.mock('../tools/glob', () => ({ GlobTool: { Name: 'glob' } }));
@@ -55,6 +70,7 @@ vi.mock('../utils/gitUtils', () => ({
 }));
 vi.mock('node:fs');
 
+// 【補足】getCoreSystemPrompt の多数の位置引数を、名前付きオプションで指定するための型。
 interface PromptOpts {
   memory?: string;
   model?: string;
@@ -67,7 +83,7 @@ interface PromptOpts {
   agentReachable?: boolean;
 }
 
-/** getCoreSystemPrompt with named options; omitted ones take their defaults. */
+/** getCoreSystemPrompt with named options; omitted ones take their defaults. （名前付きオプションで getCoreSystemPrompt を呼ぶ。省略したものは既定値になる） */
 const corePrompt = (o: PromptOpts = {}) =>
   getCoreSystemPrompt(
     o.memory,
@@ -82,13 +98,13 @@ const corePrompt = (o: PromptOpts = {}) =>
       : undefined,
   );
 
-/** Asserts `text` contains every `has` entry and none of the `lacks` ones. */
+/** Asserts `text` contains every `has` entry and none of the `lacks` ones. （`text` が `has` のすべてを含み、`lacks` のどれも含まないことを検証する） */
 function expectText(text: string, has: string[], lacks: string[] = []) {
   for (const s of has) expect(text).toContain(s);
   for (const s of lacks) expect(text).not.toContain(s);
 }
 
-/** resetAllMocks, then unsets the system-md env vars plus `extra`. */
+/** resetAllMocks, then unsets the system-md env vars plus `extra`. （resetAllMocks の後、system-md 系の環境変数と `extra` を未設定にする） */
 function resetPromptEnv(...extra: string[]) {
   vi.resetAllMocks();
   for (const name of [
@@ -101,17 +117,18 @@ function resetPromptEnv(...extra: string[]) {
   }
 }
 
+// 【補足】ファイル読み込みモックの既定内容、テスト用ホームディレクトリ、既定の system.md パス。
 const CUSTOM = 'custom system prompt';
 const HOME = '/Users/test';
 const DEFAULT_MD = path.resolve(path.join(QWEN_DIR, 'system.md'));
 
-/** Every file exists and every read returns `text`. */
+/** Every file exists and every read returns `text`. （すべてのファイルが存在し、どれを読んでも `text` を返す） */
 function mockAnyFile(text = CUSTOM) {
   vi.mocked(fs.existsSync).mockReturnValue(true);
   vi.mocked(fs.readFileSync).mockReturnValue(text);
 }
 
-/** Only `file` exists and reads as `text`; any other read throws. */
+/** Only `file` exists and reads as `text`; any other read throws. （`file` だけが存在して `text` として読め、それ以外の読み込みは例外を投げる） */
 function mockOnlyFile(file: string, text: string) {
   vi.mocked(fs.existsSync).mockImplementation(
     (p) => path.resolve(String(p)) === file,
@@ -122,6 +139,8 @@ function mockOnlyFile(file: string, text: string) {
   });
 }
 
+// 【補足】メインセッション用の Config スタブ。getMainSessionBaseSystemPrompt() や
+// resolveMainSessionOutputStyle() が参照するゲッターだけを持つ。interactive / acp で対話モードを切り替える。
 const makeConfig = (opts: {
   customPrompt?: string;
   style?: OutputStyleDefinition;
@@ -139,16 +158,17 @@ const makeConfig = (opts: {
   isTodoWriteEnabled: () => false,
 });
 
+// 【補足】getCoreSystemPrompt() の本文の内容を、条件ごとに検証するメインの describe。
 describe('Core System Prompt (prompts.ts)', () => {
   beforeEach(() => resetPromptEnv());
 
-  /** The prompt with SANDBOX unset, as most cases here pin it. */
+  /** The prompt with SANDBOX unset, as most cases here pin it. （ここの大半のケースが固定している、SANDBOX 未設定でのプロンプト） */
   function unsandboxed(o?: PromptOpts) {
     vi.stubEnv('SANDBOX', undefined);
     return corePrompt(o);
   }
 
-  /** No memory separator, the default identity (plus `more`), snapshot. */
+  /** No memory separator, the default identity (plus `more`), snapshot. （メモリ区切りが無く、既定の自己紹介文（と `more`）を含むことを確認し、スナップショットと比較する） */
   function expectBasePrompt(prompt: string, ...more: string[]) {
     expect(prompt).not.toContain('---\n\n');
     expectText(prompt, [
@@ -182,6 +202,8 @@ describe('Core System Prompt (prompts.ts)', () => {
     );
   });
 
+  // 【補足】todo_write ツールは既定で無効なので、プロンプトでもその使い方を案内しないこと。
+  // 存在しないツールを案内するとモデルが呼び出しを試みて失敗するため。
   it('does not advertise todo_write by default', () => {
     expectText(
       unsandboxed(),
@@ -201,6 +223,7 @@ describe('Core System Prompt (prompts.ts)', () => {
   it('instructs the model not to bypass denied tool calls through equivalent paths', () => {
     // Forbid equivalent paths for the denied action while allowing unrelated
     // safer alternatives.
+    // （拒否された操作を同等の別経路で行うことは禁じつつ、無関係でより安全な代替手段は許可する）
     expectText(unsandboxed(), [
       'denied action through another tool',
       'genuinely safer alternative that does not accomplish the denied action',
@@ -231,6 +254,9 @@ describe('Core System Prompt (prompts.ts)', () => {
     expect(prompt).toContain('not verification before claiming a change works');
   });
 
+  // 【補足】対話モードごとに、自己紹介文（role）とユーザーへの質問に関する指針が切り替わることを確認する。
+  // headless（`qwen -p` 等の非対話実行）では質問しても返答が来ないので「質問するな」、
+  // acp（IDE などのホスト経由）ではホストが質問を中継できる旨を伝える。
   it.each([
     [
       'interactive',
@@ -257,6 +283,8 @@ describe('Core System Prompt (prompts.ts)', () => {
     },
   );
 
+  // 【補足】headless では「ユーザーに承認を求めよ」「明確化の質問をせよ」といった待ちを生む文言を
+  // 含めず、「非対話の単発実行である」旨の注意が Examples 節より後ろ（＝モデルが後で読む位置）にあること。
   it('does not tell headless runs to wait for user input', () => {
     vi.mocked(isGitRepository).mockReturnValue(true);
     const prompt = unsandboxed({ mode: 'headless' });
@@ -276,6 +304,8 @@ describe('Core System Prompt (prompts.ts)', () => {
     ).toBeGreaterThan(prompt.lastIndexOf('# Examples'));
   });
 
+  // 【補足】すべてのツール呼び出し書式・CodeMode について、headless 用プロンプトの例
+  // （<example> 内の model: 応答）に疑問符が無い（追加質問をしない）ことを正規表現で全件確認する。
   it.each([
     ['general', 'gpt-4', false],
     ['qwen-coder', 'qwen3-coder', false],
@@ -304,6 +334,7 @@ describe('Core System Prompt (prompts.ts)', () => {
     },
   );
 
+  // 【補足】Git リポジトリでは、ユーザーの未コミットの変更を勝手に変更・ステージ・取り消ししないよう指示すること。
   it('instructs the model to preserve unrelated existing work', () => {
     vi.mocked(isGitRepository).mockReturnValue(true);
     expectText(unsandboxed(), [
@@ -314,6 +345,7 @@ describe('Core System Prompt (prompts.ts)', () => {
     ]);
   });
 
+  // 【補足】plan モードはユーザーが明示的に求めたときだけ使う（モデルが自発的に enter_plan_mode しない）こと。
   it('does not tell the model to enter plan mode without user opt-in', () => {
     expectText(
       unsandboxed(),
@@ -359,6 +391,8 @@ describe('Core System Prompt (prompts.ts)', () => {
     );
 
     // The Plan bullet and the tool-guidance bullet only point at the section.
+    // （Plan の箇条書きとツール案内の箇条書きは、そのセクションを指し示すだけにする）
+    // 【補足】同じ規則がプロンプト内で重複しないこと（出現回数 1 回）を match の件数で確認している。
     expect(prompt).toContain(
       "Track complex, ambiguous, or multi-step work with 'todo_write'",
     );
@@ -379,6 +413,8 @@ describe('Core System Prompt (prompts.ts)', () => {
     );
     // The removed sentences are covered by the why-only criterion and the
     // 'Tools vs. Text' rule; they must not creep back as a second statement.
+    // （削除した文は「理由（why）だけを書く」基準と 'Tools vs. Text' 規則でカバーされている。
+    // 2 つ目の記述として再び紛れ込んではならない）
     expect(prompt).not.toContain(
       'talk to the user or describe your changes through comments',
     );
@@ -413,10 +449,12 @@ describe('Core System Prompt (prompts.ts)', () => {
     const memory = 'This is custom user memory.\nBe extra polite.';
     const prompt = unsandboxed({ memory });
     expect(prompt.endsWith(`\n\n---\n\n${memory}`)).toBe(true);
-    expect(prompt).toContain('You are Qwen Code, an interactive CLI agent'); // Ensure base prompt follows
+    expect(prompt).toContain('You are Qwen Code, an interactive CLI agent'); // Ensure base prompt follows （ベースプロンプトが続いていることを確認）
     expect(prompt).toMatchSnapshot();
   });
 
+  // 【補足】ユーザーメモリ（QWEN.md 等の内容）と追加指示（append）は、どちらも `---` 区切りで末尾に付き、
+  // メモリ → 追加指示の順になる。カスタムシステムプロンプト使用時（getCustomSystemPrompt）も同じ順序。
   it('should append extra system prompt instructions after user memory when provided', () => {
     const memory = 'Remember the project conventions.';
     const append = 'Always answer in exactly one sentence.';
@@ -434,7 +472,9 @@ describe('Core System Prompt (prompts.ts)', () => {
     expect(getCustomSystemPrompt(...parts)).toBe(parts.join('\n\n---\n\n'));
   });
 
-  /** The prompt under SANDBOX=`value`, checked against `has`/`lacks`. */
+  // 【補足】以下 4 テストは SANDBOX 環境変数の値（汎用コンテナ / macOS Seatbelt の sandbox-exec /
+  // Linux の bwrap / 未設定）ごとに、サンドボックスに関する説明節が排他的に 1 つだけ入ることを検証する。
+  /** The prompt under SANDBOX=`value`, checked against `has`/`lacks`. （SANDBOX=`value` でのプロンプトを生成し、`has`/`lacks` と照合する） */
   function sandboxPrompt(
     value: string | undefined,
     has: string[],
@@ -448,6 +488,7 @@ describe('Core System Prompt (prompts.ts)', () => {
 
   it('should include sandbox-specific instructions when SANDBOX env var is set', () => {
     // Generic sandbox value
+    // （汎用のサンドボックス値）
     const prompt = sandboxPrompt(
       'true',
       ['# Sandbox'],
@@ -478,10 +519,14 @@ describe('Core System Prompt (prompts.ts)', () => {
         'changing the writable roots requires restarting',
         // /dev is a fresh minimal devtmpfs, so host device nodes are absent
         // (ENOENT), not read-only: the remedy is an argv change, not a root grant.
+        // （/dev は新規の最小限の devtmpfs なので、ホストのデバイスノードは読み取り専用ではなく存在しない
+        // （ENOENT）。対処は書き込み可能ルートの付与ではなく、起動引数（argv）の変更である）
         'minimal synthetic device tree',
         'QWEN_SANDBOX=bwrap qwen sandbox',
         // The inspection remedy is addressed to the user, from the project
         // directory, with the settings-derived scope of the report named.
+        // （確認方法の案内はユーザーに向けたもので、プロジェクトディレクトリから実行するよう伝え、
+        // 報告内容が設定に由来する範囲であることを明示する）
         'tell the user to run it from this project directory on the host',
         'Do NOT work around a refusal',
       ],
@@ -504,6 +549,7 @@ describe('Core System Prompt (prompts.ts)', () => {
     expect(prompt).toMatchSnapshot();
   });
 
+  // 【補足】Git リポジトリ内なら Git 関連の節を含め、そうでなければ git コマンドへの言及を一切しないこと。
   it('should include git instructions when in a git repo', () => {
     vi.mocked(isGitRepository).mockReturnValue(true);
     const prompt = unsandboxed();
@@ -522,7 +568,13 @@ describe('Core System Prompt (prompts.ts)', () => {
     expect(prompt).toMatchSnapshot();
   });
 
+  // 【補足】QWEN_SYSTEM_MD: システムプロンプト全体をファイルで置き換える環境変数。
+  // 'true'/'1' なら既定パス（~/.qwen/system.md）、パス文字列ならそのファイル、'false'/'0' なら無効。
+  // fs はモック化されており、existsSync / readFileSync の戻り値でファイルの有無・内容を制御している。
   describe('QWEN_SYSTEM_MD environment variable', () => {
+    // 【補足】loadCoreSystemPromptSource() で一度読み込んだ内容（source）を渡せば、モデルごとに
+    // プロンプトを描画してもファイルの再読み込みや QWEN_WRITE_SYSTEM_MD による書き出しが起きないこと。
+    // リクエストのたびにディスク I/O が走るのを防ぐ。モデルが違えばツール呼び出し書式が違うので本文は異なる。
     it('reuses loaded source text without per-request file reads or dumps', () => {
       vi.stubEnv('QWEN_SYSTEM_IDENTITY_MD', '/identity.md');
       vi.stubEnv('QWEN_WRITE_SYSTEM_MD', '/dump.md');
@@ -551,6 +603,7 @@ describe('Core System Prompt (prompts.ts)', () => {
       expect(fs.writeFileSync).not.toHaveBeenCalled();
     });
 
+    // 【補足】QWEN_SYSTEM_MD による全置換は、モデルが変わっても書式変換などせず原文のまま使うこと。
     it('keeps a loaded full override literal for every request model', () => {
       vi.stubEnv('QWEN_SYSTEM_MD', '/system.md');
       vi.mocked(fs.existsSync).mockReturnValue(true);
@@ -593,6 +646,8 @@ describe('Core System Prompt (prompts.ts)', () => {
       );
     });
 
+    // 【補足】読み込み先パスの解決ケース: 'true'/'1' は既定パス、明示パスは大文字小文字を保持、
+    // `~` はホームディレクトリに展開（os.homedir をスパイして固定）。
     const customMd = path.resolve('/custom/path/SyStEm.Md');
     const readCases: Array<[string, string, string, string?]> = [
       [
@@ -627,19 +682,22 @@ describe('Core System Prompt (prompts.ts)', () => {
     });
   });
 
+  // 【補足】QWEN_SYSTEM_IDENTITY_MD: プロンプト冒頭の自己紹介文（"You are Qwen Code, ..."）だけを
+  // ファイルの内容で差し替える環境変数（OEM・社内向けブランディング用途【推測】）。
+  // QWEN_SYSTEM_MD が設定されていればそちらが優先され、identity は無視される。
   describe('QWEN_SYSTEM_IDENTITY_MD environment variable', () => {
     const customIdentity =
       'You are Acme Code, an interactive CLI agent for Acme Corp.';
     const identityPath = path.resolve('/custom/identity.md');
 
-    /** Sample the default identity from the live prompt to avoid drift. */
+    /** Sample the default identity from the live prompt to avoid drift. （ずれを避けるため、既定の自己紹介文を実際のプロンプトから採取する） */
     const sampleDefaultIdentity = (): string => {
       vi.stubEnv('QWEN_SYSTEM_IDENTITY_MD', undefined);
       vi.stubEnv('QWEN_SYSTEM_MD', undefined);
       return getCoreSystemPrompt().split('\n\n', 1)[0];
     };
 
-    /** QWEN_SYSTEM_MD=`systemPath` (reading as `text`) plus an identity env. */
+    /** QWEN_SYSTEM_MD=`systemPath` (reading as `text`) plus an identity env. （QWEN_SYSTEM_MD=`systemPath`（内容は `text`）に加えて identity 環境変数も設定した状態でプロンプトを生成する） */
     function withSystemMdAndIdentity(systemPath: string, text: string) {
       vi.stubEnv('QWEN_SYSTEM_MD', systemPath);
       vi.stubEnv('QWEN_SYSTEM_IDENTITY_MD', identityPath);
@@ -651,7 +709,7 @@ describe('Core System Prompt (prompts.ts)', () => {
       return getCoreSystemPrompt();
     }
 
-    /** The prompt keeps the sampled default identity and reads no file. */
+    /** The prompt keeps the sampled default identity and reads no file. （プロンプトが採取した既定の自己紹介文のままで、ファイルを読まないことを検証する） */
     function expectDefaultIdentity(envValue?: string) {
       const defaultIdentity = sampleDefaultIdentity();
       if (envValue !== undefined) {
@@ -678,6 +736,8 @@ describe('Core System Prompt (prompts.ts)', () => {
       expect(withOverride.startsWith(customIdentity)).toBe(true);
       expect(withOverride).not.toContain('You are Qwen Code');
       // trimEnd() strips trailing spaces/newlines from the identity file.
+      // （trimEnd() が identity ファイル末尾の空白・改行を取り除く）
+      // 【補足】自己紹介文以降の本文が、上書き無しの場合と 1 バイトも違わないことを確認している。
       expect(withOverride.slice(customIdentity.length)).toBe(
         baseline.slice(defaultIdentity.length),
       );
@@ -701,6 +761,8 @@ describe('Core System Prompt (prompts.ts)', () => {
       expectText(prompt, [], [customIdentity, 'You are Qwen Code']);
     });
 
+    // 【補足】以下 3 テスト: 存在しないファイル・空白だけのファイル・ホームディレクトリを解決できない `~/` パスは、
+    // 黙って既定に戻すのではなく、原因が分かるメッセージ付きの例外にする（設定ミスに気付けるようにするため）。
     it('should throw when identity env points to a missing file', () => {
       const missingPath = path.resolve('/missing/identity.md');
       vi.stubEnv('QWEN_SYSTEM_IDENTITY_MD', missingPath);
@@ -729,12 +791,17 @@ describe('Core System Prompt (prompts.ts)', () => {
       );
     });
 
+    // 【補足】QWEN_SYSTEM_MD と違い、identity にはオン/オフのスイッチ値の意味が無いので、
+    // '0'/'false'/'1'/'true' はどれも上書きしない（ファイルパスとして扱わない）。
     it.each(['0', 'false', '1', 'true'] as const)(
       'should not override identity when env is switch value %s',
       (switchValue) => expectDefaultIdentity(switchValue),
     );
   });
 
+  // 【補足】QWEN_WRITE_SYSTEM_MD: 生成した既定のシステムプロンプトをファイルに書き出す（ダンプする）
+  // 環境変数。書き出したファイルを編集して QWEN_SYSTEM_MD で読み戻す使い方を想定している。
+  // 'false'/'0' なら書き出さず、'true'/'1' なら既定パス、パス指定ならそこ（`~` 展開あり）へ書く。
   describe('QWEN_WRITE_SYSTEM_MD environment variable', () => {
     it.each([
       [
@@ -789,6 +856,8 @@ describe('Core System Prompt (prompts.ts)', () => {
     });
   });
 
+  // 【補足】出力スタイル（./output-styles.ts）がシステムプロンプトにどう反映されるかの検証。
+  // スタイル節は本体（Core Mandates 等）の後ろ、メモリ・追加指示より前に入り、自己紹介文もスタイル向けに変わる。
   describe('outputStyle parameter', () => {
     const concise = getBuiltInOutputStyle('Concise')!;
     const learning = getBuiltInOutputStyle('Learning')!;
@@ -806,13 +875,18 @@ describe('Core System Prompt (prompts.ts)', () => {
       const prompt = corePrompt({ style: concise });
       expect(prompt).toContain('# Output Style: Concise');
       // The style refines the mandates, so it has to land after them...
+      // （スタイルは必須事項（mandates）を調整するものなので、その後ろに置かれなければならない…）
       expect(prompt.indexOf('# Output Style: Concise')).toBeGreaterThan(
         prompt.indexOf('# Core Mandates'),
       );
       // ...and the base prompt must still be intact.
+      // （…そしてベースプロンプトは損なわれずに残っていなければならない）
       expect(prompt).toContain('# Core Mandates');
     });
 
+    // 【補足】プロンプトは「安定層 → コンテキスト層 → 揮発層」の順に並ぶ（assembleSystemPrompt 参照）。
+    // スタイルは安定層の一部なのでメモリ（コンテキスト）や追加指示（揮発）より前に来る。
+    // 先頭側が安定しているほどプロンプトキャッシュが効きやすい【推測】。
     it('keeps the style ahead of the context and volatile layers', () => {
       const prompt = corePrompt({
         memory: 'MEMORY_MARKER',
@@ -859,6 +933,8 @@ describe('Core System Prompt (prompts.ts)', () => {
       expect(prompt).toContain('- When you see a <persisted-output> tag');
       // Everything else the base prompt carries must survive — dropping the
       // safety rules along with the workflow guidance would be a regression.
+      // （ベースプロンプトが持つそれ以外のすべては残っていなければならない。ワークフローの指針と一緒に
+      // 安全規則まで落としてしまうのは退行である）
       expectText(prompt, [
         '# Core Mandates',
         '# Executing actions with care',
@@ -875,6 +951,8 @@ describe('Core System Prompt (prompts.ts)', () => {
       ]);
     });
 
+    // 【補足】以下 3 テスト: Learning スタイル（ユーザーに TODO(human) を書かせて返答を待つ）は、
+    // 返答の来ない headless では丸ごと外し（自己紹介文も通常のものに戻す）、interactive / acp では残す。
     it('omits Learning from headless prompts that cannot receive a reply', () => {
       expectText(
         corePrompt({ mode: 'headless', style: learning }),
@@ -904,6 +982,8 @@ describe('Core System Prompt (prompts.ts)', () => {
     it('keeps the style section under a QWEN_SYSTEM_IDENTITY_MD override', () => {
       // The override owns the identity sentence verbatim, so the styled
       // wording is skipped there, but the style itself still has to land.
+      // （上書きファイルが自己紹介文をそのまま所有するので、スタイル向けの言い回しはそこでは使わないが、
+      // スタイル自体は依然として入らなければならない）
       const identityPath = path.resolve('/custom/identity.md');
       const customIdentity =
         'You are Acme Code, an interactive CLI agent for Acme Corp.';
@@ -918,16 +998,24 @@ describe('Core System Prompt (prompts.ts)', () => {
     it('does not bake the style into the QWEN_WRITE_SYSTEM_MD dump', () => {
       // The dump is meant to be reusable as a QWEN_SYSTEM_MD base; baking the
       // style in would apply it twice when that file is fed back.
+      // （ダンプは QWEN_SYSTEM_MD のベースとして再利用できることを意図している。スタイルを焼き込むと、
+      // そのファイルを読み戻したときにスタイルが二重に適用されてしまう）
       vi.stubEnv('QWEN_WRITE_SYSTEM_MD', 'true');
       corePrompt({ style: concise });
       const [, written] = vi.mocked(fs.writeFileSync).mock.calls[0];
       expect(written).not.toContain('# Output Style: Concise');
       // ...and the dumped identity sentence is the unstyled one.
+      // （…そしてダンプされた自己紹介文はスタイル無しのものである）
       expect(written).toContain(SWE_IDENTITY);
     });
   });
 });
 
+// 【補足】メインセッションについて、client.ts の getMainSessionBaseSystemPrompt(config) が描画するプロンプトと、
+// ターンごとのスタイルリマインダーを出すかの判定 resolveMainSessionOutputStyle(config) が常に一致することを、
+// カスタムプロンプト有無 × QWEN_SYSTEM_MD 有無 × スタイル（無し/Concise/Learning）× 対話モードの全組み合わせで検証する。
+// 後半では Config の各設定（モデル・CodeModeOnly・todo_write・シェル実行サンドボックス）がプロンプトに
+// 正しく伝わることも確認する。
 describe('main-session style: reminder decision matches prompt section', () => {
   const concise = getBuiltInOutputStyle('Concise')!;
   const learning = getBuiltInOutputStyle('Learning')!;
@@ -955,6 +1043,7 @@ describe('main-session style: reminder decision matches prompt section', () => {
     },
   );
 
+  // 【補足】4 重ループで 2×2×3×3 = 36 通りのケースを生成する（テーブルを手書きせずに網羅するため）。
   interface Case {
     name: string;
     customPrompt?: string;
@@ -988,6 +1077,11 @@ describe('main-session style: reminder decision matches prompt section', () => {
   // the rendered prompt means the reminder and the prompt cannot drift when
   // a new prompt condition is added. The client-side wiring is pinned by the
   // reminder tests in client.test.ts.
+  //
+  // 日本語
+  // LlmClient のターンごとのゲートはまさに resolveMainSessionOutputStyle(config) なので、その判定を描画済み
+  // プロンプトと突き合わせて固定すれば、新しいプロンプト条件が追加されてもリマインダーとプロンプトが
+  // ずれることはない。クライアント側の配線は client.test.ts のリマインダーのテストで固定している。
   it.each(cases)(
     'reminds if and only if the prompt carries the style section ($name)',
     ({ customPrompt, systemMd, style, flags }) => {
@@ -1001,6 +1095,7 @@ describe('main-session style: reminder decision matches prompt section', () => {
       expect(reminded).toBe(prompt.includes('# Output Style:'));
       if (customPrompt) {
         // The override replaces the base verbatim.
+        // （上書きはベースをそのまま置き換える）
         expectText(prompt, [customPrompt], ['You are Qwen Code']);
       } else if (!systemMd) {
         expect(prompt).toContain('You are Qwen Code');
@@ -1036,6 +1131,9 @@ describe('main-session style: reminder decision matches prompt section', () => {
     expect(getMainSessionBaseSystemPrompt(config)).toContain('todo_write');
   });
 
+  // 【補足】以下 3 テスト: ツール（シェルコマンド）実行用サンドボックスが有効な場合、CLI 本体のプロセスの状態
+  // （Outside of Sandbox）ではなく、コマンドが実際に動くサンドボックス（bwrap / Landlock）の制約
+  // （ファイルシステムの読み書き可否、ネットワーク許可、拒否時の対処方法）をプロンプトに記述すること。
   it('describes the admitted tool execution sandbox instead of the host process', () => {
     const config = {
       ...headlessConfig(),
@@ -1116,6 +1214,9 @@ describe('main-session style: reminder decision matches prompt section', () => {
   );
 });
 
+// 【補足】プロジェクト信頼ゲート: リポジトリ由来（source: 'project'）の出力スタイルは、ワークスペースが
+// 信頼されていない（isTrustedFolder() が false）ならプロンプトに入れない。悪意あるリポジトリが
+// システムプロンプトにテキストを注入するのを防ぐためのセキュリティ境界である。
 describe('main-session style: project trust gate', () => {
   const projectStyle: OutputStyleDefinition = {
     name: 'Team',
@@ -1130,7 +1231,7 @@ describe('main-session style: project trust gate', () => {
     source: 'user',
   };
 
-  /** An interactive session on `style`; isTrustedFolder only when given. */
+  /** An interactive session on `style`; isTrustedFolder only when given. （`style` を使う対話セッションの Config。isTrustedFolder は trusted が指定されたときだけ持つ） */
   const trustConfig = (style: OutputStyleDefinition, trusted?: boolean) => ({
     ...makeConfig({ style, interactive: true, acp: false }),
     ...(trusted === undefined ? {} : { isTrustedFolder: () => trusted }),
@@ -1142,6 +1243,8 @@ describe('main-session style: project trust gate', () => {
   // Trust can be revoked mid-session — the IDE branch flips the verdict in
   // place — while the catalog is read once at startup, so the gate has to hold
   // where the style is consumed, not only where it is loaded.
+  // （信頼はセッション途中で取り消されうる（IDE 経路はその場で判定を反転させる）一方、カタログは起動時に
+  // 一度読まれるだけである。そのためゲートは、スタイルを読み込む箇所だけでなく、使う箇所でも効かなければならない）
   it('drops a project style once the workspace is untrusted', () => {
     const config = trustConfig(projectStyle, false);
     expect(resolveMainSessionOutputStyle(config)).toBeUndefined();
@@ -1160,6 +1263,8 @@ describe('main-session style: project trust gate', () => {
 
   // The gate is about repo-authored prompts; a style from the user's own home
   // directory is theirs either way.
+  // （ゲートはリポジトリ作者が書いたプロンプトに関するもの。ユーザー自身のホームディレクトリにある
+  // スタイルは、どちらにせよユーザーのものである）
   it('keeps a user style in an untrusted workspace', () => {
     const config = trustConfig(userStyle, false);
     expect(resolveMainSessionOutputStyle(config)).toBe(userStyle);
@@ -1168,6 +1273,7 @@ describe('main-session style: project trust gate', () => {
     );
   });
 
+  // 【補足】isTrustedFolder を持たない Config（信頼判定が無い呼び出し元）では、従来どおり適用する。
   it('keeps a project style when the config reports no trust verdict', () => {
     expect(resolveMainSessionOutputStyle(trustConfig(projectStyle))).toBe(
       projectStyle,
@@ -1175,13 +1281,17 @@ describe('main-session style: project trust gate', () => {
   });
 });
 
+// 【補足】モデルごとのツール呼び出し書式: モデル名（または環境変数 QWEN_CODE_TOOL_CALL_STYLE）から、
+// プロンプト内の例を qwen-coder 系は XML 風、qwen-vl 系は JSON、gemma4 はネイティブトークン、
+// 明示的な general は角括弧形式で書き分ける。モデルが学習時に見た書式に合わせることで、
+// 正しいツール呼び出しを出力しやすくするため。
 describe('Model-specific tool call formats', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     vi.stubEnv('SANDBOX', undefined);
   });
 
-  /** The prompt for `model` outside a git repo. */
+  /** The prompt for `model` outside a git repo. （Git リポジトリ外での `model` 向けプロンプト） */
   function modelPrompt(model?: string, memory?: string) {
     vi.mocked(isGitRepository).mockReturnValue(false);
     return getCoreSystemPrompt(memory, model);
@@ -1191,6 +1301,9 @@ describe('Model-specific tool call formats', () => {
   const JSON_CALL = '{"name": "run_shell_command"';
   const BRACKET_CALL = '[tool_call: run_shell_command for';
 
+  // 【補足】「テストを書く」例の中で、書き込み先ファイルを write_file で作る前に、まず read_file で
+  // 読んで存在しないことを確認している（既存ファイルを上書きしない手順を示す）という並び順を、
+  // 全書式について文字列の位置関係で検証する。
   it.each([
     ['generic', 'gpt-4'],
     ['qwen-coder', 'qwen3-coder-7b'],
@@ -1226,6 +1339,7 @@ describe('Model-specific tool call formats', () => {
   it('should use XML format for qwen3-coder model', () => {
     const prompt = modelPrompt('qwen3-coder-7b');
     // XML-style calls, and neither the bracket nor the JSON style.
+    // （XML 風の呼び出しで、角括弧形式でも JSON 形式でもない）
     expectText(
       prompt,
       [
@@ -1243,6 +1357,7 @@ describe('Model-specific tool call formats', () => {
   it('should use JSON format for qwen-vl model', () => {
     const prompt = modelPrompt('qwen-vl-max');
     // JSON-style calls, and neither the bracket nor the XML-with-parameters style.
+    // （JSON 形式の呼び出しで、角括弧形式でもパラメーター付き XML 形式でもない）
     expectText(
       prompt,
       [
@@ -1260,6 +1375,7 @@ describe('Model-specific tool call formats', () => {
     vi.stubEnv('QWEN_CODE_TOOL_CALL_STYLE', 'general');
     const prompt = modelPrompt('gpt-4');
     // Bracket-style calls, and neither the XML nor the JSON style.
+    // （角括弧形式の呼び出しで、XML 形式でも JSON 形式でもない）
     expectText(
       prompt,
       [BRACKET_CALL, 'because it must run in the background]'],
@@ -1268,6 +1384,7 @@ describe('Model-specific tool call formats', () => {
     expect(prompt).toMatchSnapshot();
   });
 
+  // 【補足】汎用モデル（書式未指定）では Examples 節自体を出さないが、安全に関する節は残すこと。
   it.each([undefined, 'gpt-4'])(
     'omits automatic examples for the general model %s',
     (model) => {
@@ -1292,6 +1409,7 @@ describe('Model-specific tool call formats', () => {
       'User prefers concise responses.',
     );
     // XML-style calls plus the user memory behind its separator.
+    // （XML 風の呼び出しに加え、区切りの後ろにユーザーメモリがある）
     expectText(prompt, [
       '<tool_call>',
       XML_CALL,
@@ -1305,6 +1423,7 @@ describe('Model-specific tool call formats', () => {
     vi.stubEnv('SANDBOX', 'true');
     const prompt = modelPrompt('qwen-vl-plus');
     // JSON-style calls plus the sandbox instructions.
+    // （JSON 形式の呼び出しに加え、サンドボックスの説明がある）
     expectText(prompt, [JSON_CALL, '# Sandbox']);
     expect(prompt).toMatchSnapshot();
   });
@@ -1312,6 +1431,7 @@ describe('Model-specific tool call formats', () => {
   it('should use native Gemma 4 format for gemma4 models', () => {
     // Detected by regex; native token boundaries and quotes, and none of the
     // legacy/generic formats.
+    // （正規表現で検出される。ネイティブのトークン境界と引用符を使い、旧来/汎用の書式は一切含まない）
     const prompt = modelPrompt('unsloth/gemma-4-26B-A4B-it-qat');
     expectText(
       prompt,
@@ -1327,12 +1447,18 @@ describe('Model-specific tool call formats', () => {
   it('should override tool call format via QWEN_CODE_TOOL_CALL_STYLE env variable for gemma4', () => {
     vi.stubEnv('QWEN_CODE_TOOL_CALL_STYLE', 'gemma4');
     // A non-gemma model verifies the env var takes precedence.
+    // （gemma 以外のモデルを使うことで、環境変数が優先されることを確かめる）
     const prompt = modelPrompt('gpt-4');
     expect(prompt).toContain('<|tool_call>call:run_shell_command');
     expect(prompt).not.toContain(BRACKET_CALL);
   });
 });
 
+// 【補足】常駐ツールのゲーティング（issue #12032）: セッションが実際にモデルへ宣言（declare）している
+// ツール集合（declaredTools）に応じて、「## Using Your Tools」節の各ツール向け指針と「# Examples」節の例を
+// 間引く。宣言していないツールの使い方を案内してもモデルは呼べず、トークンの無駄にもなるため。
+// 安全に関する節やツール非依存の方針は常に残す。agentReachable は、Agent ツールが直接は宣言されていなくても
+// tool_search / tool_call のブリッジ経由で到達可能であることを示すフラグ。
 describe('resident tool gating (#12032)', () => {
   beforeEach(() => {
     resetPromptEnv('QWEN_CODE_TOOL_CALL_STYLE', 'SANDBOX');
@@ -1357,6 +1483,7 @@ describe('resident tool gating (#12032)', () => {
     expect(prompt).not.toContain('- **Subagent Delegation:**');
     expect(prompt).not.toContain('- **Codebase Search:**');
     // Shell policy survives because the shell itself is declared.
+    // （シェル自体は宣言されているので、シェルの方針は残る）
     expect(prompt).toContain('- **Background Processes:**');
   });
 
@@ -1367,6 +1494,7 @@ describe('resident tool gating (#12032)', () => {
     expect(prompt).not.toContain('- **Background Processes:**');
     expect(prompt).toContain('- **Subagent Delegation:**');
     // Policy that does not depend on the tool surface stays either way.
+    // （利用可能なツールの範囲に依存しない方針は、どちらの場合も残る）
     expect(prompt).toContain('- **Tool Fallback:**');
     expect(prompt).toContain('- **Respect Tool Decisions:**');
   });
@@ -1391,10 +1519,13 @@ describe('resident tool gating (#12032)', () => {
     expect(prompt).not.toContain(`[tool_call: ${ToolNames.GLOB}`);
     // `edit` is called from the refactor example's later paragraphs, past a
     // blank line: the block has to be gated as one unit, not per paragraph.
+    // （`edit` はリファクタリング例の後半の段落、空行より後ろで呼ばれている。したがって例のブロックは
+    // 段落単位ではなく 1 つのまとまりとしてゲートしなければならない）
     expect(prompt).not.toContain(`[tool_call: ${ToolNames.EDIT}`);
     expect(prompt).toContain('user: Write tests for someFile.ts');
   });
 
+  // 【補足】残る例が 1 つも無ければ、見出し「# Examples」だけが空で残ることもないこと（全書式で確認）。
   it.each(['gpt-4', 'qwen3-coder', 'qwen3-vl', 'gemma4'])(
     'omits the examples heading when no %s example tools are declared',
     (model) => {
@@ -1416,6 +1547,9 @@ describe('resident tool gating (#12032)', () => {
 
   // A `tools.eager` allowlist sized for file work, plus the tools that stay
   // declared whatever the allowlist says (they are exempt from eager demotion).
+  // （ファイル作業向けに絞った `tools.eager` の許可リストと、許可リストの内容に関わらず宣言され続ける
+  // ツール（eager からの降格の対象外）を合わせたもの）
+  // 【補足】NARROW_TOOLS はさらに絞った集合（write_file / edit / glob / grep を含まない）。
   const FILE_WORK_TOOLS: ReadonlySet<string> = new Set<string>([
     ToolNames.READ_FILE,
     ToolNames.WRITE_FILE,
@@ -1438,7 +1572,7 @@ describe('resident tool gating (#12032)', () => {
   const countExamples = (prompt: string) =>
     prompt.split('<example>').length - 1;
 
-  /** The two sections this change gates: tool policy, and the examples. */
+  /** The two sections this change gates: tool policy, and the examples. （この変更がゲートする 2 つの節: ツールの方針と、例） */
   function gatedParts(prompt: string): [string, string] {
     const guidance =
       prompt.match(/## Using Your Tools\n[\s\S]*?(?=\n#{1,2} )/)?.[0] ?? '';
@@ -1455,6 +1589,13 @@ describe('resident tool gating (#12032)', () => {
     // 委派与搜索规则占 818，未列入白名单的 monitor 规则占 317。
     // 示例仅调用文件工具和 shell，全部保留。字符区间允许措辞精简，
     // 同时检测节省量丢失；此口径不同于默认不声明 monitor 的真实会话。
+    //
+    // 日本語（上の中国語コメントの訳）
+    // 宣言スナップショットの無いベースラインはすべてのツールが利用可能と仮定するので、合計 1,135 文字が
+    // 削除される: 委譲（delegation）と検索の規則が 818、許可リストに無い monitor の規則が 317。
+    // 例はファイル系ツールとシェルしか呼ばないので、すべて残る。文字数の範囲指定は言い回しの簡略化を
+    // 許容しつつ、削減量が失われたことも検出する。この測り方は、既定で monitor を宣言しない実際の
+    // セッションとは異なる。
     const saved = full.length - trimmed.length;
     expect(saved).toBeGreaterThan(900);
     expect(saved).toBeLessThan(1_500);
@@ -1469,6 +1610,13 @@ describe('resident tool gating (#12032)', () => {
     // delegation (448) and codebase-search (368) bullets survive. Goes red
     // if the Agent bullets start dropping in a bridge-intact session (the
     // §4.6 regression) or if the monitor line stops dropping.
+    //
+    // 日本語
+    // ブリッジが生きている（bridge-intact）絞り込みセッションが既定の形である: tool_search/tool_call は
+    // `tools.eager` の対象外なので Agent は到達可能なままで、§4.6 により Agent の 2 つの箇条書きが残る。
+    // 落ちる方針テキストは monitor の行（このテストを追加したコミット時点で 317 文字）だけで、
+    // 委譲（448）とコードベース検索（368）の箇条書きは残る。ブリッジが生きているセッションで Agent の
+    // 箇条書きが落ち始めた場合（§4.6 の退行）や、monitor の行が落ちなくなった場合にこのテストは失敗する。
     const full = promptFor();
     const trimmed = corePrompt({
       model: 'gpt-4',
@@ -1488,6 +1636,8 @@ describe('resident tool gating (#12032)', () => {
   it('keeps the policy text of every tool that is declared', () => {
     // The other half of the invariant: gating must not take guidance for a
     // tool the session does have. Only the bullets whose tools are absent go.
+    // （不変条件のもう半分: ゲーティングは、セッションが実際に持っているツールの指針を取り除いてはならない。
+    // 消えるのは、ツールが存在しない箇条書きだけである）
     expectText(
       promptFor(FILE_WORK_TOOLS),
       [
@@ -1514,6 +1664,15 @@ describe('resident tool gating (#12032)', () => {
   // the policy that sends the model to the bridge to discover Agent at all, so
   // gating them whenever Agent is deferred would turn deferral into silent
   // removal — no other deferred tool's guidance drives its own discovery.
+  //
+  // 日本語
+  // `monitor` は `shouldDefer=true, alwaysLoad=false` で登録されているので、既定のセッションでは
+  // `getFunctionDeclarations()` に含まれず、したがってそこから作るプロンプトのスナップショットにも含まれない。
+  // 箇条書きはツールに従わなければならない: まだ遅延（defer）中の `monitor` を発見させるのは起動時
+  // リマインダーの役目であり、遅延中のツールの使い方の指針こそ #12032 がゲートで除くものである。
+  // Agent は唯一の例外（`agentReachable`）: その委譲の箇条書きは、そもそもモデルをブリッジへ向かわせて
+  // Agent を発見させる方針そのものなので、Agent が遅延中のたびにそれをゲートすると、遅延が黙った削除に
+  // なってしまう。他の遅延ツールの指針は、自分自身の発見を促すものではない。
   it('gates the monitor bullet on the session declaring monitor', () => {
     const withMonitor = new Set<string>([
       ...FILE_WORK_TOOLS,
@@ -1528,6 +1687,8 @@ describe('resident tool gating (#12032)', () => {
     );
   });
 
+  // 【補足】NARROW_TOOLS では、glob / edit / write_file を使う例（リファクタリング例とテスト作成例）の
+  // 2 ブロックが消え、シェルだけを使う例（node server.js）は残る。
   it('drops example blocks too once the allowlist is narrower', () => {
     const full = promptFor();
     const trimmed = promptFor(NARROW_TOOLS);
@@ -1545,16 +1706,20 @@ describe('resident tool gating (#12032)', () => {
     // getToolCallExamples picks a different notation per model, so a filter
     // that only understood `[tool_call: …]` would quietly stop gating the
     // examples for every Qwen model that has its own set.
+    // （getToolCallExamples はモデルごとに異なる書式を選ぶので、`[tool_call: …]` しか理解しない
+    // フィルターでは、独自の例を持つすべての Qwen モデルについて、例のゲーティングが黙って効かなくなる）
     for (const model of ['qwen3-coder', 'qwen3-vl', 'gemma4']) {
       const full = corePrompt({ model });
       const trimmed = corePrompt({ model, declaredTools: NARROW_TOOLS });
       expect(countExamples(trimmed)).toBe(countExamples(full) - 2);
       // Checked on the examples section alone: `glob` also appears in prose
       // this change deliberately leaves untouched.
+      // （例の節だけで確認する: `glob` は、この変更が意図的に手を付けない地の文にも現れるため）
       expect(gatedParts(trimmed)[1]).not.toContain(ToolNames.GLOB);
     }
   });
 
+  // 【補足】ゲート対象の 2 節を取り除いた残りは、ゲーティングの有無で 1 文字も変わらないこと。
   it('changes nothing outside the two gated sections', () => {
     const strip = (prompt: string) => {
       const [guidance, examples] = gatedParts(prompt);
@@ -1569,6 +1734,8 @@ describe('resident tool gating (#12032)', () => {
   it('never names an undeclared tool inside the gated sections', () => {
     // Extracted so the bridge-reachable arm below reads the gated text, the
     // declared set and the regex exactly as this one does.
+    // （関数として切り出してあるのは、下のブリッジ到達可能ケースが、ゲート対象テキスト・宣言集合・
+    // 正規表現をこちらとまったく同じ方法で読むようにするため）
     const leakedNames = (
       declaredTools: ReadonlySet<string>,
       agentReachable?: boolean,
@@ -1583,6 +1750,10 @@ describe('resident tool gating (#12032)', () => {
       // Mechanical sweep rather than hand-picked assertions: it catches
       // under-gating (a line that survived and should not have) and, read the
       // other way with a full set, over-gating.
+      // （手で選んだアサーションではなく機械的な総当たり: ゲートし損ね（残るべきでない行が残った）を
+      // 検出でき、全集合で逆向きに読めばゲートし過ぎも検出できる）
+      // 【補足】正規表現の `(?<![a-z_])` / `(?![a-z_])` は否定後読み/否定先読みで、ツール名が他の識別子の
+      // 一部としてではなく単独の語として現れた場合だけを検出する。
       return Object.values(ToolNames).filter(
         (name) =>
           name !== ToolNames.TOOL_CALL &&
@@ -1598,6 +1769,10 @@ describe('resident tool gating (#12032)', () => {
     // bridge-reachable retains the two Agent bullets (§4.6). Pinned exactly —
     // a second name leaking through that branch, here or in a future one,
     // fails this arm instead of shipping.
+    // （ゲート対象の節が宣言されていないツールを正当に名指しできる唯一の構成: `agent` を宣言から外しつつ
+    // ブリッジ経由で到達可能にしたセッションは、Agent の 2 つの箇条書きを保持する（§4.6）。完全一致で
+    // 固定しているので、その分岐（ここでも将来の別の分岐でも）から 2 つ目の名前が漏れれば、リリースされる
+    // 前にこのケースが失敗する）
     expect(leakedNames(NARROW_TOOLS, true)).toEqual([ToolNames.AGENT]);
   });
 
@@ -1610,12 +1785,18 @@ describe('resident tool gating (#12032)', () => {
     // legitimately name an undeclared tool — the one the new exception branch
     // creates — outside the invariant the design's §7 item 3 calls the
     // config-independent guard.
+    // （両方のケース: `agentReachable` 未設定では外したものが何も残ってはならず、設定時は例外がちょうど
+    // 1 つの名前分だけである。未設定側だけを総当たりすると、節が宣言外のツールを正当に名指しできる唯一の
+    // 構成（新しい例外分岐が生むもの）が、設計書 §7 項目 3 が「設定に依存しないガード」と呼ぶ不変条件の
+    // 対象外になってしまう）
     for (const agentReachable of [undefined, true]) {
       const leaked: string[] = [];
 
       // Withhold one tool at a time, against each model's example set: the
       // config-independent version of the invariant above, and the check that
       // would have caught the example notations going ungated.
+      // （各モデルの例セットに対して、ツールを 1 つずつ外していく: 上の不変条件の設定非依存版であり、
+      // 例の書式がゲートされなくなったことを捕捉できたはずのチェックである）
       for (const model of ['gpt-4', 'qwen3-coder', 'qwen3-vl', 'gemma4']) {
         vi.stubEnv(
           'QWEN_CODE_TOOL_CALL_STYLE',
@@ -1628,6 +1809,10 @@ describe('resident tool gating (#12032)', () => {
           // real guidance. Recorded as residue in the design's §6. `tool_call`
           // is also the literal protocol marker in every example notation, so a
           // text scan cannot distinguish that syntax from the bridge tool name.
+          // （`ask_user_question` は `tools.eager` の対象外なので実際には常に宣言されており、それを名指しする
+          // 対話モードの箇条書きは「質問をしない」方針も兼ねている。その箇条書きをゲートすると本当の指針が
+          // 落ちてしまう。これは設計書 §6 に残課題として記録されている。また `tool_call` はすべての例の書式で
+          // プロトコルのリテラル記号でもあるので、テキスト走査ではその構文とブリッジのツール名を区別できない）
           if (
             tool === ToolNames.ASK_USER_QUESTION ||
             tool === ToolNames.TOOL_CALL
@@ -1648,6 +1833,8 @@ describe('resident tool gating (#12032)', () => {
 
       // Distinct names, not occurrences: under the reachable arm the surviving
       // Agent bullet names `agent` on every model's set, and nothing else may.
+      // （出現回数ではなく異なる名前で比較する: 到達可能ケースでは、残った Agent の箇条書きがすべての
+      // モデルの例セットで `agent` を名指しするが、それ以外の名前は許されない）
       expect([...new Set(leaked.map((entry) => entry.split(': ')[1]))]).toEqual(
         agentReachable ? [ToolNames.AGENT] : [],
       );
@@ -1661,6 +1848,8 @@ describe('resident tool gating (#12032)', () => {
     // Reverse check: in code mode the tools are reached as `tools.<jsName>`
     // inside `exec` and are not declarations, so a narrow declared set must not
     // strip that guidance.
+    // （逆方向のチェック: コードモードではツールは `exec` 内から `tools.<jsName>` として呼ばれ、宣言
+    // （declaration）ではないので、狭い宣言集合がその指針を取り除いてはならない）
     expect(codeModePrompt(new Set([ToolNames.EXEC]))).toBe(codeModePrompt());
   });
 
@@ -1672,6 +1861,8 @@ describe('resident tool gating (#12032)', () => {
 
     // `/context` and the request share these session snapshots, so the prompt
     // must read them rather than recompute from a live registry.
+    // （`/context` コマンドと実際のリクエストはこれらのセッションスナップショットを共有するので、
+    // プロンプトは動的なツールレジストリから再計算するのではなく、スナップショットを読まなければならない）
     const gated = getMainSessionBaseSystemPrompt({
       ...base,
       getPromptToolSnapshot: () =>
@@ -1687,6 +1878,10 @@ describe('resident tool gating (#12032)', () => {
   });
 });
 
+// 【補足】CodeModeOnly: モデルが個々のツールを直接呼ぶ代わりに、`exec` ツールで JavaScript を実行し、
+// その中から `tools.<jsName>(args)` の形でツールを呼ぶモード。プロンプトの指針・例をそれに合わせて
+// 書き換えること（並列呼び出しの代わりに 1 つのプログラム内で Promise.allSettled でまとめる等）、
+// モデル別の書式ではなく共通の exec 例を使うこと、通常（Direct）モードには影響しないことを検証する。
 describe('CodeModeOnly tool guidance', () => {
   beforeEach(() => {
     resetPromptEnv('QWEN_CODE_TOOL_CALL_STYLE', 'SANDBOX');
@@ -1788,6 +1983,8 @@ describe('CodeModeOnly tool guidance', () => {
   });
 });
 
+// 【補足】getCustomSystemPrompt(custom, userMemory?): 設定で指定されたカスタムシステムプロンプト
+// （文字列、または parts 配列を持つ Content オブジェクト）にユーザーメモリを `---` 区切りで付け足す。
 describe('getCustomSystemPrompt', () => {
   const REVIEWER = 'You are a helpful assistant specialized in code review.';
 
@@ -1825,6 +2022,9 @@ describe('getCustomSystemPrompt', () => {
   });
 });
 
+// 【補足】getPlanModeSystemReminder(): plan モード中に毎ターン送る <system-reminder>。編集禁止、
+// 計画のループ手順、ツールがブロックされたときに回避策（ラッパーや難読化）で再試行しないこと、を含む。
+// プロンプトキャッシュを効かせるため、毎回同じ文字列（決定的）であることも確認する。
 describe('getPlanModeSystemReminder', () => {
   it('should return plan mode system reminder with proper structure', () => {
     const result = getPlanModeSystemReminder();
@@ -1853,6 +2053,8 @@ describe('getPlanModeSystemReminder', () => {
     ]);
     // list_directory is opt-in (off by default) — the reminder must not steer
     // the model toward a tool that is not registered.
+    // （list_directory はオプトイン（既定でオフ）なので、リマインダーが登録されていないツールへ
+    // モデルを誘導してはならない）
     expect(result).not.toContain('list_directory');
     expectText(result, ['does not approve the plan', 'exit Plan mode']);
   });
@@ -1862,6 +2064,8 @@ describe('getPlanModeSystemReminder', () => {
   });
 });
 
+// 【補足】getManualPlanExitSystemReminder(mode): ユーザーが exit_plan_mode を経ずに手動で承認モードを
+// 切り替えたときにモデルへ伝えるリマインダー。新しいモード名を示し、exit_plan_mode を呼ばないよう指示する。
 describe('getManualPlanExitSystemReminder', () => {
   it('should name the new mode and forbid exit_plan_mode', () => {
     const result = getManualPlanExitSystemReminder('default');
@@ -1883,6 +2087,10 @@ Plan mode is no longer active. This notice supersedes any earlier reminder that 
   });
 });
 
+// 【補足】resolvePathFromEnv(value): QWEN_SYSTEM_MD などの環境変数値を
+// { isSwitch: オン/オフ値か, value: 正規化した値または絶対パス, isDisabled: 無効化スイッチか } に変換する。
+// 空・空白は未設定扱い、'0'/'false'/'1'/'true'（大文字小文字無視）はスイッチ、それ以外はパスとして
+// 絶対パス化・`~` 展開する。ホームディレクトリが取れなければ例外にせず value: null を返す。
 describe('resolvePathFromEnv helper function', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -1962,6 +2170,8 @@ describe('resolvePathFromEnv helper function', () => {
   });
 });
 
+// 【補足】「新規アプリケーション作成」の長い手順はシステムプロンプトから外し、new-app スキルへの参照だけを
+// 残していることを検証する（常時送るプロンプトのトークン数を減らし、必要時だけスキルとして読み込む設計）。
 describe('New Applications workflow deferred to skill', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -1987,6 +2197,9 @@ describe('New Applications workflow deferred to skill', () => {
   });
 });
 
+// 【補足】getCompressionPrompt(): 会話履歴がコンテキストウィンドウを圧迫したときに、履歴を要約（圧縮）させる
+// ためのプロンプト。要約は <state_snapshot> XML の 9 つの節で構成し、下書き用の <analysis> は後で除去される。
+// 呼び出し元は services/chatCompressionService.ts。
 describe('getCompressionPrompt', () => {
   it('uses the <state_snapshot> XML envelope with all 9 required section tags', () => {
     const prompt = getCompressionPrompt();
@@ -2008,12 +2221,15 @@ describe('getCompressionPrompt', () => {
     expect(prompt).toContain('<analysis>');
     // Must signal that <analysis> is stripped (so the model knows it is a
     // drafting scratchpad, not part of the final summary).
+    // （<analysis> が除去されることを伝えなければならない（それが最終的な要約の一部ではなく、
+    // 下書き用のメモ書きだとモデルに分かるように））
     expect(prompt).toMatch(/<analysis>.*stripped|stripped.*<analysis>/is);
   });
 
   it('asks for the <all_user_messages> section to be chronological and inclusive', () => {
     const prompt = getCompressionPrompt();
     // The actual mandate text — verbatim-but-not-VERBATIM-policed.
+    // （実際の指示文。原文に近い形で確認するが、一字一句までは取り締まらない）
     expect(prompt).toMatch(/all user messages.*chronological/i);
     expect(prompt).toContain('"ok"');
     expect(prompt).toContain('"continue"');
@@ -2023,6 +2239,8 @@ describe('getCompressionPrompt', () => {
     // The trailer lives in postCompactAttachments.postProcessSummary, not in
     // the prompt. Keeping it out of the prompt saves output tokens per
     // compaction and prevents wording drift.
+    // （再開用の末尾文は postCompactAttachments.postProcessSummary 側にあり、プロンプトには無い。
+    // プロンプトから外しておくことで、圧縮のたびに出力トークンを節約でき、言い回しのぶれも防げる）
     const prompt = getCompressionPrompt();
     expect(prompt).not.toMatch(
       /resume.*directly|continue the conversation from where it left off/i,
@@ -2030,6 +2248,9 @@ describe('getCompressionPrompt', () => {
   });
 });
 
+// 【補足】resolveInteractionMode(config): Config から対話モードを決める。優先順位は
+// Zed 連携 または stream-json 入力 → 'acp'、対話的なテキスト入力 → 'interactive'、それ以外 → 'headless'。
+// この結果がプロンプトの自己紹介文や質問に関する指針を切り替える。
 describe('resolveInteractionMode', () => {
   const modeOf = (opts: {
     zed?: boolean;
@@ -2050,6 +2271,8 @@ describe('resolveInteractionMode', () => {
   it("resolves a stream-json session to 'acp' so the model may still ask questions", () => {
     // Must match the runtime question/permission sites, which treat a
     // stream-json session as ACP-capable (the host relays the question).
+    // （実行時の質問/権限確認の箇所と一致しなければならない。それらは stream-json セッションを ACP 対応
+    // （ホストが質問を中継する）として扱っている）
     expect(modeOf({ inputFormat: STREAM_JSON })).toBe('acp');
   });
 
@@ -2070,6 +2293,7 @@ describe('resolveInteractionMode', () => {
   it('treats a missing getInputFormat as a text session', () => {
     // getInputFormat is optional on the structural type; its absence must not
     // throw and must not resolve to 'acp'.
+    // （getInputFormat は構造的型の上では省略可能なので、それが無くても例外を投げず、'acp' と判定しないこと）
     const withoutFormat = (interactive: boolean) =>
       resolveInteractionMode({
         getExperimentalZedIntegration: () => false,
@@ -2080,6 +2304,10 @@ describe('resolveInteractionMode', () => {
   });
 });
 
+// 【補足】assembleSystemPrompt({ base, contextFiles, appendPrompt, autoMemory }): システムプロンプトの各層を
+// `---` 区切りで「安定（base）→ コンテキスト（QWEN.md 等）→ 揮発（追加指示・自動メモリ）」の順に結合する。
+// 空や空白だけの層は区切りごと省く。変わりにくいものを先頭に置くことでプロンプトキャッシュの再利用を
+// 狙っていると考えられる【推測】。
 describe('assembleSystemPrompt', () => {
   it('joins all layers in stable -> context -> volatile order', () => {
     const result = assembleSystemPrompt({
@@ -2120,6 +2348,8 @@ describe('assembleSystemPrompt', () => {
     // getCoreSystemPrompt(userMemory, ..., appendInstruction) must be
     // byte-identical to assembling its base with the same context slots —
     // both paths go through assembleSystemPrompt.
+    // （getCoreSystemPrompt(userMemory, ..., appendInstruction) は、同じコンテキスト枠を使ってベースを
+    // 組み立てた結果とバイト単位で同一でなければならない。どちらの経路も assembleSystemPrompt を通る）
     const base = getCoreSystemPrompt(undefined, undefined, undefined);
     const viaParams = getCoreSystemPrompt('MEMORY', undefined, 'APPEND');
     const viaAssembler = assembleSystemPrompt({

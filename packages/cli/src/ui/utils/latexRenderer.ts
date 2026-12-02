@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: LaTeX の数式を、端末で読めるプレーンテキスト（Unicode 記号）に簡易変換する。
+// 本格的な組版はせず、\frac → a/b、\sqrt → √(x)、^2 → ²、_i → ᵢ、\alpha → α のような置換だけを行う。
+// 呼び出し元: packages/cli/src/ui/utils/MarkdownDisplay.tsx（$$ 数式ブロック）、
+// InlineMarkdownRenderer.tsx（インライン数式）、TableRenderer.tsx（表のセル内の数式）。
+
+// 【補足】LaTeX コマンド → Unicode 記号の対応表。`Record<string, string>` は
+// 「キーも値も文字列のオブジェクト」の型（Java の Map<String, String> に近いが、実体は普通のオブジェクト）。
 const COMMAND_REPLACEMENTS: Record<string, string> = {
   '\\alpha': 'α',
   '\\beta': 'β',
@@ -48,6 +55,10 @@ const COMMAND_REPLACEMENTS: Record<string, string> = {
   '\\Rightarrow': '⇒',
   '\\Leftarrow': '⇐',
 };
+// 【補足】対応表のすべてのコマンドにマッチする正規表現を組み立てる。
+// 正規表現の選択（`|`）は左から順に試されるため、長いコマンドを先に並べ、短いコマンドが
+// 長いコマンドの先頭部分に一致して誤置換されるのを防いでいる（将来の追加に対する安全策でもある）。
+// 各コマンドの正規表現特殊文字（\ など）は `\\$&`（マッチした文字の前に \ を付ける）でエスケープしてから連結する。
 const COMMAND_REPLACEMENT_REGEX = new RegExp(
   Object.keys(COMMAND_REPLACEMENTS)
     .sort((a, b) => b.length - a.length)
@@ -55,8 +66,11 @@ const COMMAND_REPLACEMENT_REGEX = new RegExp(
     .join('|'),
   'g',
 );
+// 【補足】\frac や \sqrt の入れ子を再帰的に処理する深さの上限（深すぎる入れ子での処理暴走を防ぐ）。
 const MAX_RENDER_DEPTH = 10;
 
+// 【補足】上付き文字（^）・下付き文字（_）に使える Unicode 文字の対応表。
+// 対応する文字が無いものは元の文字のまま出力する（convertScript を参照）。
 const SUPERSCRIPT: Record<string, string> = {
   '0': '⁰',
   '1': '¹',
@@ -116,6 +130,9 @@ function convertScript(value: string, map: Record<string, string>): string {
   return [...value].map((char) => map[char] ?? char).join('');
 }
 
+// 【補足】openBraceIndex の `{` に対応する `}` を、入れ子の深さを数えながら探す。
+// 見つかれば中身（value）と閉じ括弧の次の位置（end）を返し、対応が取れなければ null。
+// バックスラッシュの次の文字（`\{` など）は括弧として数えない。
 function findBalancedGroup(
   input: string,
   openBraceIndex: number,
@@ -151,6 +168,9 @@ function findBalancedGroup(
   return null;
 }
 
+// 【補足】`\command{...}{...}` 形式（引数 groupCount 個）を探し、render(引数配列) の結果に置き換える。
+// 引数がそろわない（括弧の対応が取れない）箇所は 1 文字ずつ素通しして先へ進む。
+// 例: replaceBraceCommand('\\frac{a}{b}', 'frac', 2, ([n, d]) => `${n}/${d}`) → 'a/b'
 function replaceBraceCommand(
   input: string,
   command: string,
@@ -193,6 +213,13 @@ function replaceBraceCommand(
   return output;
 }
 
+// 【補足】LaTeX 文字列をプレーンテキストに変換する公開関数。処理順:
+// 1. \frac{a}{b} → a/b（分子・分母は再帰的に変換、depth で入れ子を制限）
+// 2. \sqrt{x} → √(x)
+// 3. ^{...} / ^x → 上付き文字、_{...} / _x → 下付き文字
+// 4. ギリシャ文字や演算子のコマンド → Unicode 記号
+// 5. \left \right（括弧サイズ指定）を削除、`\,`（細い空白）を空白に、連続空白を 1 つにまとめる
+// 例: "\\frac{x^2}{2}" → "x²/2"
 export function renderInlineLatex(input: string, depth = 0): string {
   let output = input.trim();
   if (depth > MAX_RENDER_DEPTH) {

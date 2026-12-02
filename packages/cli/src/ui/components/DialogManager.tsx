@@ -63,12 +63,28 @@ import { t } from '../../i18n/index.js';
 import { getDialogMaxHeight } from '../utils/layoutUtils.js';
 import { getReasoningEffortsForConfig } from '../../acp-integration/model-configuration.js';
 
+// 【補足】このファイルの役割: 画面下部（入力欄の位置）に表示するダイアログを 1 つだけ選んで描画する
+// 「ダイアログの交通整理役」。UIStateContext の各フラグ（isXxxDialogOpen 等）を上から順に調べ、
+// 最初に該当したダイアログを返す（if の並び順がそのまま優先順位）。どれも該当しなければ null。
+// 優先度の高い順のおおまかな流れ:
+//   1. 起動直後の案内（Welcome back、worktree 終了確認、IDE 連携の案内、コマンド形式移行の案内）
+//   2. セキュリティ・権限系の確認（フォルダ信頼、MCP サーバー承認、プロジェクト hooks 承認、シェル確認、同意確認）
+//   3. 拡張機能・プロバイダー更新・設定入力などの要求
+//   4. スラッシュコマンドで開く設定系ダイアログ（テーマ、エディター、モデル、設定、承認モード ...）
+//   5. 認証（AuthDialog、外部認証/Qwen OAuth の進行表示）
+//   6. 管理系（サブエージェント、スキル、拡張、hooks、統計、MCP、セッション再開/削除、巻き戻し、差分）
+//   7. バックグラウンドタスク一覧（最低優先）
+// 主な呼び出し元: layouts/DefaultAppLayout.tsx、layouts/ScreenReaderAppLayout.tsx。
+// 状態と操作は AppContainer.tsx が UIStateContext / UIActionsContext として提供する。
+
 interface DialogManagerProps {
   addItem: UseHistoryManagerReturn['addItem'];
   terminalWidth: number;
 }
 
 // Props for DialogManager
+// （DialogManager の props）
+// 【注意: 実装との差異】このコメントは位置がずれており、実際にはコンポーネント本体の直前にある（props 定義は上の interface）。
 export const DialogManager = ({
   addItem,
   terminalWidth,
@@ -81,10 +97,15 @@ export const DialogManager = ({
   const { dialogOpen: bgTasksDialogOpen } = useBackgroundTaskViewState();
   const { constrainHeight, terminalHeight, staticExtraHeight, mainAreaWidth } =
     uiState;
+  // 【補足】ダイアログの高さ予算を 2 種類用意する:
+  // - constrainedDialogHeight: アプリ全体が高さ制限モード（constrainHeight）のときだけ値を持つ。通常のダイアログ用
+  // - listDialogHeight: 常に有限の値。長いリスト系ダイアログが内部の仮想化（表示範囲だけ描画）に使う
   const dialogMaxHeight = getDialogMaxHeight(terminalHeight, staticExtraHeight);
   const constrainedDialogHeight = constrainHeight ? dialogMaxHeight : undefined;
   // Long list-style dialogs use this finite budget for their own internal
   // virtualization even when the outer app layout is not height-constrained.
+  // 長いリスト形式のダイアログは、外側のアプリレイアウトが高さ制限されていない場合でも、
+  // 自身の内部仮想化のためにこの有限の行数予算を使う。
   const listDialogHeight = dialogMaxHeight;
 
   if (uiState.showWelcomeBackDialog && uiState.welcomeBackInfo?.hasHistory) {
@@ -113,6 +134,8 @@ export const DialogManager = ({
   if (uiState.showIdeRestartPrompt) {
     return <IdeTrustChangeDialog reason={uiState.ideTrustRestartReason} />;
   }
+  // 【補足】`uiState.currentIDE!` の `!` は非 null アサーション（TypeScript に「null ではない」と伝えるだけで実行時チェックはない）。
+  // shouldShowIdePrompt が true のときは currentIDE が設定済みである前提。
   if (uiState.shouldShowIdePrompt) {
     return (
       <IdeIntegrationNudge
@@ -168,6 +191,7 @@ export const DialogManager = ({
       />
     );
   }
+  // 【補足】allowHistoryScroll が指定された確認要求は高さを制限しない（長い内容を履歴側でスクロールして読めるように）。
   if (uiState.confirmationRequest) {
     return (
       <ConsentPrompt
@@ -186,6 +210,12 @@ export const DialogManager = ({
   // Extension install/update requests (consent, setting input, plugin choice)
   // are rendered inside the ExtensionsManagerDialog when it is open, so the
   // dialog keeps its tab/list state instead of being unmounted.
+  //
+  // 日本語
+  // 拡張機能のインストール/更新要求（同意・設定入力・プラグイン選択）は、ExtensionsManagerDialog が
+  // 開いている間はそのダイアログの中で描画する。こうすることでダイアログがアンマウントされず、
+  // タブやリストの状態が保たれる。
+  // 【補足】要求はキュー（配列）で、先頭の 1 件だけを表示する。処理されると次の要求が表示される。
   if (
     uiState.confirmUpdateExtensionRequests.length > 0 &&
     !uiState.isExtensionsManagerDialogOpen
@@ -203,6 +233,9 @@ export const DialogManager = ({
   if (uiState.providerUpdateRequest) {
     // Keyed per prompt so a queued prompt opens on its default choice
     // instead of the row highlighted in the previous one.
+    // プロンプトごとに key を変えることで、キューに積まれた次のプロンプトが、前のプロンプトで
+    // ハイライトされていた行ではなく自身の既定の選択肢で開くようにする。
+    // 【補足】React は key が変わると別コンポーネントとして作り直す（内部 state がリセットされる）。
     return (
       <ProviderUpdatePrompt
         key={uiState.providerUpdateRequest.id}
@@ -217,6 +250,7 @@ export const DialogManager = ({
   ) {
     const request = uiState.settingInputRequests[0];
     // Use settingName as key to force re-mount when switching between different settings
+    // 別の設定項目に切り替わったときに強制的に再マウントするため、settingName を key に使う
     return (
       <SettingInputPrompt
         key={request.settingName}
@@ -294,6 +328,10 @@ export const DialogManager = ({
       />
     );
   }
+  // 【補足】設定ダイアログで一部の項目（テーマ、エディター、fast/vision モデル）が選ばれたときは、
+  // 専用ダイアログに切り替える。それ以外は設定ダイアログを閉じる。
+  // 再起動が必要な設定変更時は process.exit(0) で終了する（自動再起動用の終了コード RELAUNCH_EXIT_CODE=42 ではなく 0 なので、
+  // 再起動はユーザーが手動で行う想定と思われる【推測】）。
   if (uiState.isSettingsDialogOpen) {
     return (
       <Box flexDirection="column">
@@ -389,6 +427,9 @@ export const DialogManager = ({
       </Box>
     );
   }
+  // 【補足】Arena は複数モデルに同じタスクを並行実行させて比較する機能。
+  // activeArenaDialog の値（'start' | 'status' | 'stop' | 'select'）でどの画面を出すかを決める。
+  // status/select は ArenaManager が無ければ何も返さず、後続の判定に進む（フォールスルー）。
   if (uiState.activeArenaDialog === 'start') {
     return (
       <ArenaStartDialog
@@ -440,6 +481,9 @@ export const DialogManager = ({
     );
   }
 
+  // 【補足】認証処理中の進行表示。OpenAI 互換（USE_OPENAI）で外部認証の状態があればその進行表示を、
+  // Qwen OAuth ならデバイス認可フロー（ブラウザで URL を開いてコードを承認する方式）の進行表示を出す。
+  // キャンセル/タイムアウト時は認証状態を Updating に戻して認証ダイアログを再表示させる。
   if (uiState.auth.isAuthenticating) {
     if (
       uiState.auth.pendingAuthType === AuthType.USE_OPENAI &&
@@ -460,6 +504,8 @@ export const DialogManager = ({
 
     // OpenAI authentication now handled through AuthDialog with coding-plan/custom sub-modes
     // Qwen OAuth remains as a separate flow
+    // OpenAI 系の認証は現在、coding-plan / custom のサブモードを持つ AuthDialog で扱う。
+    // Qwen OAuth は引き続き別フローとして扱う。
     if (uiState.auth.pendingAuthType === AuthType.QWEN_OAUTH) {
       return (
         <QwenOAuthProgress
@@ -554,6 +600,7 @@ export const DialogManager = ({
     );
   }
 
+  // 【補足】削除ダイアログでは複数選択を許可し、現在のセッションは削除できないよう disabledIds で無効化する。
   if (uiState.isDeleteDialogOpen) {
     const currentSessionId = config.getSessionId();
     return (
@@ -612,6 +659,12 @@ export const DialogManager = ({
   // dialog is part of the shared dialogsVisible machinery (see
   // AppContainer) so its visibility mutes the composer and the global
   // Ctrl+C / Esc handlers route through `closeAnyOpenDialog`.
+  //
+  // 日本語
+  // バックグラウンドタスクのダイアログ — 最低優先度。他のダイアログ（権限、信頼確認、認証など）が
+  // 常に優先される。このダイアログは共通の dialogsVisible の仕組み（AppContainer を参照）の一部なので、
+  // 表示中は入力欄（composer）が無効化され、グローバルな Ctrl+C / Esc ハンドラーは
+  // `closeAnyOpenDialog` を経由して処理される。
   if (bgTasksDialogOpen) {
     return (
       <BackgroundTasksDialog

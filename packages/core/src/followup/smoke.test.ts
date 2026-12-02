@@ -26,7 +26,20 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 
+// 【補足】このファイルの役割: 先読み提案（followup）機能の主要モジュールが組み合わせて動くことを確かめる
+// スモークテスト（ヘッダーの説明の訳: 「スモークテスト — followup のコアモジュールが連携して動作することの E2E 検証」）。
+// 対象モジュール:
+//   - suggestionGenerator.ts: LLM が生成した「次の入力候補」を表示してよいかのフィルタ
+//   - overlayFs.ts / speculationToolGate.ts: 先行実行（speculation）中のファイル書き込みの隔離とツール許可判定
+//   - agents/forkedAgent.ts: メイン会話のパラメーター（CacheSafeParams）の保存。先行実行・候補生成の
+//     フォーク問い合わせがプロンプトキャッシュを再利用できるよう、メインターンと同じ設定を使うためのもの
+//   - speculation.ts の ensureToolResultPairing: 履歴中の対応の取れないツール呼び出しの除去
+// 個々の詳細は各モジュールの単体テスト（overlayFs.test.ts / speculation.test.ts 等）で検証している。
+
 describe('SMOKE TESTS — E2E Verification', () => {
+  // 【補足】Smoke 1: 現実的な LLM 出力に対する候補フィルタ。ユーザーが次に打ちそうな指示（'commit this' 等）は通し、
+  // 'done' や 'Let me check that' のような AI 側の発話・メタ的な文・感謝などは候補として表示しないこと。
+  // getFilterReason はフィルタ理由を名前付きで返し（'done' / 'meta_text' / 'meta_wrapped'）、通す場合は null。
   describe('Smoke 1: Filter against realistic LLM outputs', () => {
     const good = [
       'commit this',
@@ -65,6 +78,8 @@ describe('SMOKE TESTS — E2E Verification', () => {
     });
   });
 
+  // 【補足】Smoke 2: OverlayFs の一連の流れ。オーバーレイに書く → 読み取りはオーバーレイに解決されるが実ファイルは
+  // 元のまま → applyToReal で実ファイルに反映 → cleanup、という往復（round-trip）を通しで確認する。
   describe('Smoke 2: OverlayFs full round-trip', () => {
     it('write → read overlay → apply → verify real file', async () => {
       const dir = join(tmpdir(), `smoke-${randomUUID().slice(0, 8)}`);
@@ -89,6 +104,10 @@ describe('SMOKE TESTS — E2E Verification', () => {
     });
   });
 
+  // 【補足】Smoke 3: ツールゲートとオーバーレイの連携。AUTO_EDIT モードでは EDIT ツールは 'redirect'（書き込み先を
+  // オーバーレイへ変更）と判定され、rewritePathArgs で引数の file_path がオーバーレイ（qwen-speculation 配下）に書き換わる。
+  // その後の READ_FILE も同じオーバーレイパスに解決され、実ファイルは変更されないこと。
+  // evaluateToolCall は引数オブジェクトをその場で書き換える（破壊的変更）ので、readArgs を後で確認している。
   describe('Smoke 3: ToolGate → OverlayFs integration', () => {
     it('write redirects to overlay, read resolves from overlay', async () => {
       const dir = join(tmpdir(), `smoke-gate-${randomUUID().slice(0, 8)}`);
@@ -126,6 +145,9 @@ describe('SMOKE TESTS — E2E Verification', () => {
     });
   });
 
+  // 【補足】Smoke 4: CacheSafeParams のライフサイクル。保存 → 取得 → 保存元オブジェクトを変更しても保存済みの値は
+  // 変わらない（保存時/取得時に複製されて隔離されている）→ clear で null に戻る、を確認する。
+  // CacheSafeParams はモジュール単位のグローバル変数なので、最初に clearCacheSafeParams() で他テストの影響を消している。
   describe('Smoke 4: CacheSafeParams lifecycle', () => {
     it('save → get → mutate → verify isolation → clear', () => {
       clearCacheSafeParams();
@@ -159,6 +181,8 @@ describe('SMOKE TESTS — E2E Verification', () => {
     });
   });
 
+  // 【補足】Smoke 5: 最後のモデルメッセージに対応する functionResponse の無い functionCall（孤立した呼び出し）が
+  // 除去され、テキスト部分は残ること。LLM API は応答の無いツール呼び出しを含む履歴を受け付けないため。
   describe('Smoke 5: ensureToolResultPairing', () => {
     it('strips orphaned functionCalls, keeps text', () => {
       const messages = [

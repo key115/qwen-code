@@ -14,10 +14,20 @@ import type {
   VoiceRecorderStartOptions,
 } from '../hooks/use-voice-input.js';
 
+// 【補足】このファイルの役割: 音声処理ツール SoX（`sox -d` で既定の録音デバイスから入力）を子プロセスで起動し、
+// 一時ディレクトリの WAV ファイル（16kHz・モノラル・16bit）に録音する VoiceRecorder 実装。
+// voice-recorder.ts の createVoiceRecorder() がネイティブ録音の次のフォールバックとして使う（全 OS 共通）。
+// arecord 版と違い、SoX の silence エフェクトで無音による自動停止に対応する。
+
 // SoX `silence` effect: stop after 2.0s below 3% amplitude (matches CC).
+// SoX の `silence` エフェクト: 振幅 3% 未満が 2.0 秒続いたら停止する（CC に合わせた値）。
+// 【補足】引数の意味: 前半 `1 0.1 3%` = 3% を超える音が 0.1 秒続くまで先頭の無音を捨てる、
+// 後半 `1 2.0 3%` = 3% 未満が 2.0 秒続いたら録音を終える。【推測】CC は Claude Code を指す。
 const SILENCE_EFFECT_ARGS = ['silence', '1', '0.1', '3%', '1', '2.0', '3%'];
 const MAX_STDERR_LENGTH = 4096;
 
+// 【補足】stderr の保持上限（文字数）。長時間録音でメモリを使いすぎないよう、エラー表示用に先頭だけ残す。
+// toSoxError: spawn の ENOENT（sox コマンドが無い）をインストールを促すメッセージに変換する。
 function toSoxError(error: Error): Error {
   if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
     return new Error(
@@ -36,6 +46,9 @@ function formatSoxExitError(code: number | null, stderr: string): Error {
   );
 }
 
+// 【補足】状態: spawnError = 起動失敗の例外（stop() で再送出）、stopRequested = stop() による停止要求中か
+// （自発的な終了＝無音検出と区別するため）、onAutoStop = 無音で自動停止したときに呼ぶコールバック、
+// その他は arecord-recorder.ts と同様（子プロセス・録音先・終了結果・終了待ち Promise・stderr）。
 class SoxRecorder implements VoiceRecorder {
   private child: ChildProcess | null = null;
   private tmpDir: string | null = null;
@@ -99,6 +112,10 @@ class SoxRecorder implements VoiceRecorder {
         this.closeResult = { code, signal };
         // SoX exited on its own with a clean status while we were still
         // recording => the silence effect fired. Notify the hook to finalize.
+        //
+        // 日本語
+        // 録音中に SoX が正常終了ステータスで自ら終了した => silence エフェクトが発動した。
+        // フック（use-voice-input）に通知して確定処理をさせる。
         if (!this.stopRequested && code === 0 && this.onAutoStop) {
           this.onAutoStop();
         }
@@ -107,6 +124,7 @@ class SoxRecorder implements VoiceRecorder {
     });
 
     try {
+      // 【補足】プロセスが起動できた（'spawn' イベント）時点で start() 完了。起動自体の失敗は 'error' イベントで届く。
       await new Promise<void>((resolve, reject) => {
         child.once('spawn', resolve);
         child.once('error', (error: Error) => {
@@ -120,6 +138,8 @@ class SoxRecorder implements VoiceRecorder {
     }
   }
 
+  // 【補足】まだ動いていれば SIGINT で止め、終了を待って WAV を読む。既に（無音検出で）終了済みなら
+  // closeResult がセット済みなので kill せずにそのまま読む。異常終了・空ファイルはエラー。finally で必ず後片付け。
   async stop(): Promise<RecordedVoiceAudio> {
     if (!this.child || !this.tmpDir || !this.filePath) {
       throw new Error('Voice recorder was not started.');

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: web-shell-pairing.ts の registerWebShellPairingRoutes() が登録する
+// Web Shell の端末ペアリング API（招待の発行 POST /web-shell/pairing、招待コードと端末トークンの交換
+// POST /web-shell/pairing/exchange、端末一覧 GET /web-shell/devices、失効 DELETE /web-shell/devices/:id）のテスト。
+// 本番（packages/cli/src/serve/server.ts）と同じ順序でミドルウェア（アクセスログ → 自己オリジン判定 → CORS →
+// ペアリングルート → Bearer 認証 → レート制限）を組み、認証・オリジン照合・有効期限・件数上限・
+// レート制限・LAN アドレス選択・TLS 判定といったセキュリティ上の約束事を検証する。
 import express from 'express';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -23,14 +29,25 @@ import { createRateLimiter, type RateLimiterInstance } from '../rate-limit.js';
 import type { DaemonLogger } from '../daemon-logger.js';
 import { installAccessLogMiddleware } from '../server/access-log.js';
 
+// 【補足】LAN インターフェース候補の列挙をモック化する（既定は空配列）。実マシンのネットワーク構成に
+// テスト結果が左右されないようにし、個別テストで候補数を作り分けるため。
 vi.mock('../local-control/lan-interfaces.js', () => ({
   listLanCandidates: vi.fn(() => []),
 }));
 
+// 【補足】テストで使う Host（authority = ホスト:ポート）とオリジン。limiters は作成したレート制限器を記録し、
+// afterEach で dispose（内部タイマー等の後始末）するための配列。
 const authority = 'qwen.test:4170';
 const origin = `http://${authority}`;
 const limiters: RateLimiterInstance[] = [];
 
+// 【補足】本番に近い構成のテスト用アプリを組み立てる。
+// - hostname: デーモンの bind アドレス（'0.0.0.0' 等のワイルドカードかループバックかでペアリングの可否が変わる）。
+// - token: プライマリ（運用者）の Bearer トークン。undefined なら認証なしの開放状態。
+// - options.allowOrigins: CORS で許可する外部オリジン。rateLimit: レート制限を有効にする（mutation 枠は 1 分 2 回）。
+//   logger: アクセスログを記録する偽ロガー。
+// 戻り値の issue() は運用者として招待を発行するリクエスト、exchange(code) は招待コードで端末トークンを得るリクエスト。
+// /probe は Bearer 認証が通るかを確かめるための 204 を返すダミールート。
 function setup(
   hostname = '0.0.0.0',
   token: string | undefined = 'runtime-secret',
@@ -82,12 +99,16 @@ function setup(
   return { app, credentials, issue, exchange };
 }
 
+// 【補足】招待 URL のフラグメント（`#pairing=<code>`）からペアリングコードを取り出す。
+// フラグメントはブラウザーがサーバーへ送らない部分なので、秘密値の受け渡しに使われている。
 function codeOf(response: { body: { url: string } }): string {
   return new URLSearchParams(new URL(response.body.url).hash.slice(1)).get(
     'pairing',
   )!;
 }
 
+// 【補足】テストごとにレート制限器を破棄し、spyOn 等のモックを元に戻し、LAN 候補のモックを空配列に戻す。
+// `limiters.splice(0)` は配列の全要素を取り出しつつ配列を空にするイディオム。
 afterEach(() => {
   for (const limiter of limiters.splice(0)) limiter.dispose();
   vi.restoreAllMocks();
@@ -95,6 +116,9 @@ afterEach(() => {
 });
 
 describe('Web Shell pairing', () => {
+  // 【補足】不正な交換リクエストを大量に送ってレート制限（429）を受けた後でも、運用者の正規リクエスト（GET /probe）の
+  // アクセスログは失われないことを検証。交換失敗は「認証前の拒否」として別の予算でログ抑制されるため、
+  // 攻撃的な洪水が運用者用のログ予算を食い潰さない。Date.now を固定してレート制限の時間窓を動かさない。
   it('preserves operator access logs after a throttled exchange flood', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1000);
     const logger: DaemonLogger = {
@@ -138,6 +162,8 @@ describe('Web Shell pairing', () => {
     );
   });
 
+  // 【補足】CORS で許可された外部オリジンからの交換は、CORS ヘッダーは返すが、招待のオリジンと一致しないので 401 で拒否し、
+  // しかも招待を消費しないことを検証。許可リスト外のオリジンは CORS 層で 403。最後に正しいオリジンから交換すると成功する。
   it('rejects an allowlisted foreign Origin without consuming the invitation', async () => {
     const allowedOrigin = 'http://allowed.test';
     const { issue, exchange } = setup('0.0.0.0', 'runtime-secret', {
@@ -153,6 +179,8 @@ describe('Web Shell pairing', () => {
     expect((await exchange(code)).status).toBe(200);
   });
 
+  // 【補足】招待の発行は Bearer 認証の後でレート制限（mutation 枠 = 1 分 2 回）されることを検証。
+  // 認証失敗（401）は枠を消費せず、3 回目の正規発行が 429（retry-after: 30 秒）になる。
   it('rate-limits issuance after bearer authentication', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1000);
     const { issue } = setup('0.0.0.0', 'runtime-secret', { rateLimit: true });
@@ -171,6 +199,9 @@ describe('Web Shell pairing', () => {
     expect(rejected.headers['retry-after']).toBe('30');
   });
 
+  // 【補足】不正な交換が続くと（認証前のレート制限で）429 になるが、429 で弾かれた正しいコードの招待は消費されず、
+  // 時間窓が過ぎた後（Date.now を 31 秒に進める）に同じコードで交換できることを検証。
+  // 交換で得たトークンはプライマリ相当の資格情報として検証が通る。
   it('rate-limits invalid exchanges without consuming a throttled invitation', async () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
     const { credentials, issue, exchange } = setup(
@@ -198,6 +229,10 @@ describe('Web Shell pairing', () => {
     );
   });
 
+  // 【補足】正常系: 既定構成で招待を発行でき（有効期限 60 秒、平文 HTTP なので encrypted: false、キャッシュ禁止）、
+  // URL に運用者のトークンが含まれないこと、招待コード自体は資格情報として使えないこと、
+  // 交換は 1 回だけ成功し、得られたトークンは運用者トークンとも local-control 用とも別の独立した資格情報で、
+  // Bearer 認証を通過できることを検証。
   it('issues by default and exchanges once for an independent primary credential', async () => {
     const { app, credentials, issue, exchange } = setup();
     const issued = await issue();
@@ -210,6 +245,9 @@ describe('Web Shell pairing', () => {
     // An empty qrText hides the QR panel entirely and leaves the operator
     // with no code to scan; the route initializes it to '' before the
     // qrcode callback assigns it.
+    // 日本語
+    // qrText が空だと QR パネル自体が非表示になり、運用者はスキャンするコードを得られない。
+    // ルートは qrcode のコールバックが代入する前に '' で初期化しているので、空でないことを確認する。
     expect(typeof issued.body.qrText).toBe('string');
     expect(issued.body.qrText.length).toBeGreaterThan(0);
     expect(issued.body.url).not.toContain('runtime-secret');
@@ -235,6 +273,8 @@ describe('Web Shell pairing', () => {
     ).toBe(204);
   });
 
+  // 【補足】交換で端末に UUID 形式の deviceId が付き、端末一覧 API で id と作成日時だけが返り、
+  // 端末トークン（資格情報）は一覧に一切含まれないことを検証。
   it('names a paired device and lists it without exposing its credential', async () => {
     const { app, issue, exchange } = setup();
     const paired = await exchange(codeOf(await issue()));
@@ -255,6 +295,8 @@ describe('Web Shell pairing', () => {
     expect(JSON.stringify(listed.body)).not.toContain(paired.body.token);
   });
 
+  // 【補足】端末を個別に失効させると、その端末のトークンだけが使えなくなり（401）、他の端末は影響を受けないこと、
+  // 既に失効済みの端末を再度失効させると 404 になることを検証。
   it('revokes one paired device without touching the others', async () => {
     const { app, issue, exchange } = setup();
     const first = await exchange(codeOf(await issue()));
@@ -280,6 +322,7 @@ describe('Web Shell pairing', () => {
     expect((await revoke(first.body.deviceId)).status).toBe(404);
   });
 
+  // 【補足】端末の一覧・失効には認証（Bearer）が必須であることを検証。
   it('requires a credential to list or revoke devices', async () => {
     const { app, issue, exchange } = setup();
     const paired = await exchange(codeOf(await issue()));
@@ -296,6 +339,9 @@ describe('Web Shell pairing', () => {
     ).toBe(401);
   });
 
+  // 【補足】招待の有効期限（60 秒）の扱いを検証。時刻 1000ms で 3 件発行し 1 件を交換、46 秒時点で新たに発行しても
+  // 他の招待は無効化されず（スキャン中の招待は交換できる）、61 秒時点で未使用の古い招待は期限切れ（401）になる。
+  // 一方、交換済みの端末トークンは招待の期限とは無関係に有効なまま。
   it('expires invitations without expiring connected devices or invalidating in-progress scans', async () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
     const { credentials, issue, exchange } = setup();
@@ -315,6 +361,8 @@ describe('Web Shell pairing', () => {
     );
   });
 
+  // 【補足】認証なしの発行、不正なコード、異なる Host での交換（招待に記録したオリジンと不一致）は 401、
+  // 許可されていないオリジンは 403 で拒否し、それらの失敗で招待が消費されないことを検証。
   it('denies unauthenticated issuance, invalid codes and wrong origins', async () => {
     const { app, issue, exchange } = setup();
     expect((await request(app).post('/web-shell/pairing')).status).toBe(401);
@@ -335,6 +383,8 @@ describe('Web Shell pairing', () => {
     expect((await exchange(codeOf(issued))).status).toBe(200);
   });
 
+  // 【補足】ループバックに bind している場合（省略表記 127.1 や IPv4 射影表記を含む）は他端末から届かないため、
+  // ペアリングを無効（active: false）にし、既存の Local Control 経路に任せることを検証。
   it.each(['127.0.0.1', '127.1', '127.0.1', '::ffff:127.0.0.1'])(
     'keeps loopback on the existing Local Control path for %s',
     async (hostname) => {
@@ -346,6 +396,9 @@ describe('Web Shell pairing', () => {
     },
   );
 
+  // 【補足】Local Control 用リスナー（tagListener で kind: 'local-control' を付けたサーバー）経由では、
+  // プライマリの招待コードを交換できず、ペアリングの発行も無効（active: false）になることを検証。
+  // 資格情報の種類（リスナー）を混同させないためのセキュリティ境界。
   it('never exchanges a primary invitation on the Local Control listener', async () => {
     const { app, credentials, issue } = setup();
     const issued = await issue();
@@ -370,6 +423,8 @@ describe('Web Shell pairing', () => {
     ).toEqual({ active: false });
   });
 
+  // 【補足】トークン無し（認証不要）の組み込みアプリでは、非ループバックでもペアリングを有効にしないことを検証
+  // （誰でも通れる状態で端末トークンを発行しても意味が無く危険なため）。
   it('does not create pairing on an embedded tokenless non-loopback app', async () => {
     const app = express();
     registerWebShellPairingRoutes(app, new CredentialStore(), '0.0.0.0');
@@ -378,6 +433,8 @@ describe('Web Shell pairing', () => {
     });
   });
 
+  // 【補足】ワイルドカード bind で LAN 候補が複数ある場合、address 未指定や候補外のアドレス（evil.test）では
+  // 招待を発行せずインターフェース一覧を返して選ばせ、候補内のアドレスを指定したときだけそのアドレスの招待 URL を返すことを検証。
   it.each(['127.0.0.1', '0.0.0.0', '[::]'])(
     'offers a network choice for %s access and accepts only eligible addresses',
     async (host) => {
@@ -404,6 +461,7 @@ describe('Web Shell pairing', () => {
     },
   );
 
+  // 【補足】ワイルドカード bind で LAN 候補が 1 つも無い場合は、空の interfaces を返すことを検証。
   it('answers an empty network choice when a wildcard bind has no LAN candidate', async () => {
     const { app } = setup();
     const response = await request(app)
@@ -413,9 +471,12 @@ describe('Web Shell pairing', () => {
     expect(response.status).toBe(200);
     // The client's no-network copy and its re-poll gate key on exactly this
     // shape.
+    // クライアント側の「ネットワークなし」表示と再ポーリングの判定は、まさにこの形に依存している。
     expect(response.body).toEqual({ active: true, interfaces: [] });
   });
 
+  // 【補足】特定アドレスに bind していてループバック経由で発行した場合、招待には bind アドレスのオリジンが記録され、
+  // そのオリジンでしか交換できないことを検証。
   it('redeems an invitation only at the substituted bound origin', async () => {
     const { app, exchange } = setup('192.168.1.5');
     const issued = await request(app)
@@ -427,10 +488,13 @@ describe('Web Shell pairing', () => {
     const code = codeOf(issued);
     // The stored origin is the substituted one: redemption dialed back at
     // the loopback address fails, and only the bound address redeems.
+    // 保存されるオリジンは置き換え後のもの: ループバックアドレスに戻って交換しようとすると失敗し、
+    // bind アドレス経由のときだけ交換できる。
     expect((await exchange(code, '127.0.0.1:4170')).status).toBe(401);
     expect((await exchange(code, '192.168.1.5:4170')).status).toBe(200);
   });
 
+  // 【補足】ワイルドカード bind で LAN 候補が 1 つだけなら、選択肢を返さず自動的にそのアドレスで招待 URL を作ることを検証。
   it('auto-selects the only LAN candidate on a wildcard bind', async () => {
     vi.mocked(listLanCandidates).mockReturnValue([
       { interfaceName: 'en0', address: '192.168.1.2' },
@@ -445,6 +509,7 @@ describe('Web Shell pairing', () => {
     expect(new URL(response.body.url).origin).toBe('http://192.168.1.2:4170');
   });
 
+  // 【補足】'0'、'0.0'、'[::0]'、IPv4 射影表記など、さまざまな綴りのワイルドカード bind でも LAN 選択肢を返すことを検証。
   it.each(['0', '0.0', '[::0]', '::ffff:0.0.0.0'])(
     'offers the LAN choice on a wildcard bind spelled %s',
     async (hostname) => {
@@ -463,6 +528,8 @@ describe('Web Shell pairing', () => {
     },
   );
 
+  // 【補足】特定アドレス bind にループバック経由でアクセスした場合、招待 URL のホストは bind アドレスに置き換えられることを検証
+  // （別端末から 127.0.0.1 では届かないため）。
   it('substitutes the bound address when a specific bind is reached over loopback', async () => {
     const { app } = setup('192.168.1.5');
     const response = await request(app)
@@ -473,6 +540,7 @@ describe('Web Shell pairing', () => {
     expect(new URL(response.body.url).origin).toBe('http://192.168.1.5:4170');
   });
 
+  // 【補足】IPv6 アドレスに bind している場合、URL のホストは角括弧付き（[2001:db8::5]）で設定されることを検証。
   it('brackets a raw IPv6 bind when substituting the bound address', async () => {
     const { app } = setup('2001:db8::5');
     const response = await request(app)
@@ -482,9 +550,11 @@ describe('Web Shell pairing', () => {
     expect(response.status).toBe(200);
     // Assigning the unbracketed literal to URL.hostname would silently
     // no-op and leave the QR pointing at the browser's own loopback.
+    // 角括弧なしのリテラルを URL.hostname に代入すると黙って無視され、QR はブラウザー自身のループバックを指したままになってしまう。
     expect(new URL(response.body.url).hostname).toBe('[2001:db8::5]');
   });
 
+  // 【補足】有効な招待は最大 64 件で、上限に達すると最も古い招待だけが追い出されることを検証（2 番目は交換できる）。
   it('evicts only the oldest live invitation at the cap', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1000);
     const { issue, exchange } = setup();
@@ -495,6 +565,8 @@ describe('Web Shell pairing', () => {
     expect((await exchange(codeOf(second))).status).toBe(200);
   });
 
+  // 【補足】招待件数の上限に加え、ペアリング済み端末が上限（128 台）に達したら新しい交換を 409 で拒否し、
+  // 既存の端末の資格情報は失効させないことを検証。
   it('bounds invitations and refuses excess devices without revoking existing credentials', async () => {
     const { credentials, issue, exchange } = setup();
     const first = await issue();
@@ -509,11 +581,16 @@ describe('Web Shell pairing', () => {
   });
 });
 
+// 【補足】TLS（HTTPS）で待ち受けた場合に、発行した招待が「暗号化あり」と報告されることを検証するグループ。
 describe('Web Shell pairing over TLS', () => {
   // Long-lived self-signed cert (CN=localhost, SAN IP:127.0.0.1), used only
   // to put a real TLSSocket under the route — `req.protocol` must come from
   // the socket, not a forwarded header. Not a real secret; the same fixture
   // as server/self-origin.test.ts.
+  // 日本語
+  // 長期間有効な自己署名証明書（CN=localhost, SAN IP:127.0.0.1）。ルートの下に本物の TLSSocket を置くためだけに使う。
+  // `req.protocol` は転送ヘッダーではなくソケットから決まらなければならないため。本物の秘密情報ではなく、
+  // server/self-origin.test.ts と同じフィクスチャ。
   const TLS_CERT = `-----BEGIN CERTIFICATE-----
 MIIDJzCCAg+gAwIBAgIUfuVC8Ulq3HIg+1tf36JrjAa6dr4wDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDYzMDAyMjIxOVoYDzIxMjYw
@@ -564,6 +641,8 @@ ARaOwZHpfsTw4Aq74yAWUKXumVGFXQpZMRj/QWgQEItTYF7rJVARIssv5miDbHvW
 -----END PRIVATE KEY-----
 `;
 
+  // 【補足】HTTPS サーバー（ポート 0 = 空きポートを OS に選ばせる）で待ち受け、発行結果が encrypted: true、
+  // URL が https:// になることを検証。finally で環境変数を元に戻し、サーバーを閉じる。
   it('reports issued pairings as encrypted over a TLS socket', async () => {
     const { app } = setup();
     const server = createHttpsServer({ cert: TLS_CERT, key: TLS_KEY }, app);
@@ -572,6 +651,8 @@ ARaOwZHpfsTw4Aq74yAWUKXumVGFXQpZMRj/QWgQEItTYF7rJVARIssv5miDbHvW
     );
     // The fixture is self-signed; the client half of the handshake must not
     // anchor it while the server half keeps real TLSSocket semantics.
+    // フィクスチャは自己署名なので、ハンドシェイクのクライアント側ではそれを信頼の起点として検証させない
+    // （NODE_TLS_REJECT_UNAUTHORIZED=0）。一方、サーバー側は本物の TLSSocket の振る舞いを保つ。
     const previous = process.env['NODE_TLS_REJECT_UNAUTHORIZED'];
     process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = '0';
     try {
@@ -583,6 +664,7 @@ ARaOwZHpfsTw4Aq74yAWUKXumVGFXQpZMRj/QWgQEItTYF7rJVARIssv5miDbHvW
       expect(issued.status).toBe(200);
       // A TLS operator told "unencrypted" learns to ignore the warning that
       // matters on the plain-HTTP daemon next door.
+      // TLS の運用者に「暗号化なし」と表示してしまうと、隣で動く平文 HTTP デーモンでこそ重要な警告を無視する癖がついてしまう。
       expect(issued.body.encrypted).toBe(true);
       expect(issued.body.url).toContain('https://');
     } finally {

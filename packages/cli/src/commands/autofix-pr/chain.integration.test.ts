@@ -24,6 +24,13 @@
 // クローンのリモートはローカルパスで、insteadOf も git remote -v で展開され、設定で github.com の URL に見せることはできない。
 // 照合自体は ../review/lib/remote-match.test.ts の対象。
 
+// 【補足】このファイルの役割: `qwen autofix-pr` のサブコマンド群（prepare / schedule / sync / snapshot / ci-log /
+// push / reply / rerun / status / cleanup と gate）を、/autofix-pr スキルと同じ順番でつなげて動かす結合テスト。
+// 各サブコマンドの単体テスト（*.test.ts）は gh をプロセス内でモックするが、ここでは
+// 「前のヘルパーが書いたファイルを次のヘルパーが正しく読めるか」「gh へどんな書き込み呼び出しをしたか」
+// 「ユーザーのチェックアウトを汚していないか」を、実 git と偽 gh（__fixtures__/fake-gh.mjs）で確認する。
+// 各テストの末尾では共通して、GitHub への書き込み一覧（writes）、ベアリポジトリへのプッシュ履歴（expectPushes）、
+// ユーザーのチェックアウトが開始前と同一であること（checkoutState）を検証する。
 import {
   describe,
   it,
@@ -50,6 +57,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import yargs from 'yargs';
 
+// 【補足】標準出力・標準エラーをモックし、各ヘルパーが出す JSON 行を読み取れるようにする。
+// remote-match はローカルパスのリモートを github.com のリモートとみなせないため、常に origin が一致したことにする。
 const mocks = vi.hoisted(() => ({
   stdout: vi.fn((_line: string) => {}),
   stderr: vi.fn((_line: string) => {}),
@@ -70,10 +79,14 @@ import { autofixPrCommand } from '../autofix-pr.js';
 import { setGhHost } from '../review/lib/gh.js';
 import { MAX_PUSHES, REPLY_MARKER } from './state.js';
 
+// 【補足】偽 gh スクリプトの絶対パス。import.meta.url（この ESM ファイル自身の URL）から相対で解決する
+// （CommonJS の __dirname に相当する手段が ESM には無いため）。
 const FAKE_GH = fileURLToPath(
   new URL('./__fixtures__/fake-gh.mjs', import.meta.url),
 );
 
+// 【補足】以下の型は fake-gh.mjs が読む「GitHub 側の世界（World）」の JSON 形式。
+// 文字列リテラルのユニオン型（'SUCCESS' | 'FAILURE' ...）は、Java の enum のように取りうる値を限定する。
 type Conclusion = 'SUCCESS' | 'FAILURE' | 'TIMED_OUT';
 
 interface Job {
@@ -139,9 +152,12 @@ interface World {
   loseNextAnswer?: boolean;
 }
 
+// 【補足】Output はヘルパーが標準出力に出す JSON 1 行分、Event は snapshot ファイル中のイベント 1 件。
+// `Record<string, unknown> & { type: string }` は交差型で、任意のキーに加えて type を必ず持つことを表す。
 type Output = Record<string, unknown>;
 type Event = Record<string, unknown> & { type: string };
 
+// 【補足】シェルスクリプト（偽 gh のラッパー、argv-shim、post-receive フック）を使うので Windows ではスキップする。
 describe.skipIf(process.platform === 'win32')(
   'autofix-pr chain',
   // A case runs dozens of `gh` calls, each a process of its own.
@@ -174,6 +190,9 @@ describe.skipIf(process.platform === 'win32')(
     });
     afterAll(() => rmSync(home, { recursive: true, force: true }));
 
+    // 【補足】run: git を同期実行するヘルパー。prHead: ベアリポジトリの feat ブランチ＝「GitHub 上の PR の先端」。
+    // readWorld / updateWorld: 偽 GitHub の状態（world.json）を読み書きし、テストから CI 結果やコメントを追加する。
+    // ghLogEntries / ghCalls: 偽 gh が記録した呼び出しログ。unsupported 付きは偽 gh が知らない呼び出し。
     const run = (cwd: string, ...args: string[]) =>
       execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
     const prHead = () => run(bare, 'rev-parse', 'refs/heads/feat');
@@ -211,6 +230,9 @@ describe.skipIf(process.platform === 'win32')(
      * the line's fields on the error. */
     // CLI と同じく yargs で1つのヘルパーの引数を解析して出力を取得する。
     // 終了コード1で標準エラーの最終行に JSON を出して拒否した場合は、その行の各フィールドを持つエラーで拒否する。
+    // 【補足】本物の CLI と同じ yargs 設定（strict、exitProcess(false)）で autofixPrCommand を実行する。
+    // ヘルパーは拒否時に process.exitCode = 1 とし標準エラー最終行に {refused, next, message} を出すので、
+    // それを例外に変換して `rejects.toMatchObject({ refused, next })` で検証できるようにしている。
     async function cli(...argv: string[]): Promise<Output[]> {
       mocks.stdout.mockClear();
       mocks.stderr.mockClear();
@@ -241,6 +263,9 @@ describe.skipIf(process.platform === 'win32')(
      * split into arguments by a real shell. */
     // スケジューラーが実行する gate を再現する。
     // schedule が出力したコマンドを実際のシェルで引数に分割する。
+    // 【補足】schedule が出力した gate コマンド文字列を sh -c で実行する。QWEN_CODE_CLI を argv-shim に向けるので、
+    // 実際にはシェルが分割した引数が NUL 区切りでファイルに書かれる。それを読み戻して cli() に渡すことで、
+    // シェルのクォート処理を経た後の引数が正しいことまで確認できる。
     async function gate(command: string): Promise<Output[]> {
       const out = join(dir, 'argv');
       execFileSync('sh', ['-c', command], {
@@ -251,6 +276,8 @@ describe.skipIf(process.platform === 'win32')(
       return cli(...argv.slice(1));
     }
 
+    // 【補足】以下はスキルの各手順を 1 関数にまとめたヘルパー。prepare は PR #7 の監視を準備し専用作業ツリーを作る
+    // （ホストは ghe.example.com を明示）。schedule は定期タスク（gate コマンドとタスク ID）を登録する。
     async function prepare(): Promise<{ report: Output; worktree: string }> {
       const output = await cli(
         'prepare',
@@ -301,6 +328,8 @@ describe.skipIf(process.platform === 'win32')(
       return run(other, 'rev-parse', 'HEAD');
     }
 
+    // 【補足】reply に渡す計画ファイル（返信・要約・対応済み ID・人の対応が必要な項目）をクローンの .qwen/tmp に書く。
+    // 実際の運用ではモデル（修正エージェント）がこの計画を作る。
     function writePlan(plan: object) {
       const path = join(clone, '.qwen', 'tmp', 'autofix-pr-7-plan.json');
       writeFileSync(path, JSON.stringify(plan));
@@ -392,6 +421,14 @@ describe.skipIf(process.platform === 'win32')(
       }
     }
 
+    // 【補足】各テスト前の環境構築:
+    // 1. 変更する環境変数を savedEnv に退避する（afterEach で復元）。
+    // 2. bin/gh（偽 gh を node で起動するラッパー）と argv-shim を作り、PATH の先頭に bin を置く。
+    // 3. src リポジトリで main（base）と feat（feature）を作り、bare.git にクローンして「GitHub 上のリポジトリ」とする。
+    //    post-receive フックでプッシュを pushes.log に記録し、refs/pull/7/head を feat の先端に追従させる（GitHub と同じ挙動）。
+    // 4. ユーザーのクローン（clone）を作り、未コミットの変更と未追跡ファイルを置いて「ユーザー固有の作業」とし、
+    //    その状態を checkoutBefore に保存する（監視がユーザーの作業を壊さないことの検証用）。
+    // 5. 偽 GitHub の初期状態（world.json）を書き、cwd をクローンに移す。
     beforeEach(() => {
       dir = realpathSync(mkdtempSync(join(tmpdir(), 'autofix-chain-')));
       for (const key of [
@@ -515,6 +552,8 @@ describe.skipIf(process.platform === 'win32')(
       process.chdir(clone);
     });
 
+    // 【補足】各テスト後、偽 gh が「未対応」として記録した呼び出しが無いことを確認する（ヘルパーが失敗を
+    // 黙って続行していないか）。その後、cwd・環境変数・gh ホスト設定を元に戻し、一時ディレクトリを削除する。
     afterEach(() => {
       try {
         // Some helpers take a failed `gh` call for no answer and go on.
@@ -533,6 +572,9 @@ describe.skipIf(process.platform === 'win32')(
       }
     });
 
+    // 【補足】基本シナリオ: prepare → schedule → sync → snapshot（CI 失敗・レビュースレッド・レビュー・信頼できない
+    // コメントの 4 イベント）→ ci-log → 修正コミット → push → reply（応答喪失後の再実行で二重投稿しない）→ status →
+    // gate（第三者コメントは wait として一度だけ報告、自分の返信や成功 CI は報告しない）→ マージで stop → cleanup。
     it('runs a watch from prepare to cleanup: one round fixes a check and a thread, and the merge ends it', async () => {
       const head = prHead();
       ci(head, 11, { test: 'FAILURE', lint: 'SUCCESS' }, 'expected 3, got 4\n');
@@ -718,6 +760,8 @@ describe.skipIf(process.platform === 'win32')(
       expect(checkoutState()).toBe(checkoutBefore);
     });
 
+    // 【補足】--once の周期中に他の人が PR ブランチへプッシュした場合: push は強制プッシュせず resync を求め、
+    // sync が merge を指示し、マージコミットを上に積んでプッシュする（相手のコミットを失わない）ことを確認する。
     it('carries a push someone made during the round: push asks to resync, and the merge goes out on top', async () => {
       const head = prHead();
       ci(head, 11, { test: 'FAILURE' }, 'expected 3, got 4\n');
@@ -776,6 +820,8 @@ describe.skipIf(process.platform === 'win32')(
       expect(checkoutState()).toBe(checkoutBefore);
     });
 
+    // 【補足】PR の変更と無関係な失敗（ECONNRESET 等）は先端ごとに 1 回だけ CI を再実行（rerun）する。
+    // 再実行後も失敗したら 2 回目の rerun は拒否され、人の対応待ち（needsHuman）として残すことを確認する。
     it('re-runs a failure from outside the PR once per head, and leaves the next failure for a person', async () => {
       const head = prHead();
       ci(head, 11, { test: 'FAILURE', lint: 'SUCCESS' }, 'ECONNRESET\n');
@@ -843,6 +889,8 @@ describe.skipIf(process.platform === 'win32')(
       expect(checkoutState()).toBe(checkoutBefore);
     });
 
+    // 【補足】タイムアウトしたジョブの再実行で、GitHub の応答が失われた（loseNextAnswer）場合も再実行 1 回分として数え、
+    // その後の 2 回目の rerun を拒否することを確認する（応答が無くても実際には再実行されている可能性があるため）。
     it('re-runs a job that timed out once, counting the re-run whose answer was lost', async () => {
       const head = prHead();
       const timedOut =
@@ -933,6 +981,9 @@ describe.skipIf(process.platform === 'win32')(
       expect(checkoutState()).toBe(checkoutBefore);
     });
 
+    // 【補足】同じチェックが監視自身の 3 回のプッシュで失敗し続けたら exhausted（回数切れ）として修正エージェントに渡さず、
+    // 人の対応待ちにする。途中でどの周期も結果を読まなかった先端（second）の結果は GitHub に問い合わせて数に含める。
+    // ベースブランチが進んだ場合の baseBehind ヒントの有無も確認する。
     it('leaves a check for a person once three pushes of the watch failed it, asking GitHub about a head no round read', async () => {
       const head = prHead();
       ci(head, 11, { test: 'FAILURE' }, 'expected 3, got 4\n');
@@ -1074,6 +1125,9 @@ describe.skipIf(process.platform === 'win32')(
       expect(checkoutState()).toBe(checkoutBefore);
     });
 
+    // 【補足】マージ競合（CONFLICTING）は修正エージェントが解消できなければ人の対応待ちにし、同じ先端では再通知しない。
+    // 監視がプッシュした直後で GitHub がマージ可否を未計算（UNKNOWN）の先端でも同様に扱い、
+    // 他の人のプッシュで新しい先端になったら再び conflict として gate が起動することを確認する。
     it('leaves a conflict for a person once per head, including a head the watch pushed before GitHub computed it', async () => {
       const head = prHead();
       updateWorld((world) => {
@@ -1168,6 +1222,8 @@ describe.skipIf(process.platform === 'win32')(
       expect(checkoutState()).toBe(checkoutBefore);
     });
 
+    // 【補足】PR 作成者の権限を collaborators API で確認する。write 権限がある作成者の PR は定期監視できるが、
+    // read 権限のみや 404（コラボレーターでない）の作成者の PR は schedule を拒否し --once / --audit のみ許可する。
     it("asks GitHub whether the PR's author can push: a writer's PR may be watched, anyone else's only once", async () => {
       updateWorld((world) => {
         world.pr.author = 'bob';
@@ -1213,6 +1269,10 @@ describe.skipIf(process.platform === 'win32')(
       expect(checkoutState()).toBe(checkoutBefore);
     });
 
+    // 【補足】in-place 監視（ユーザー自身のチェックアウトで修正する方式）の一連の流れ:
+    // 定期登録 → 初回修正とプッシュ → 新しいコメントで gate が一度だけ起動し、次回は催促しない →
+    // 別セッションが --take-over で引き継ぎ、元のセッションの gate は watched_elsewhere で停止 →
+    // cleanup でユーザーのチェックアウト・ブランチ・プッシュ済みコミットを残す。
     it('runs a scheduled in-place watch end to end: schedule, gate without re-nagging, take-over resume, and cleanup keeping checkout', async () => {
       // Dedicated clean checkout on the PR head branch tracking origin/feat.
       // origin/feat を追跡する PR の先端ブランチにある、変更のない専用チェックアウト。
@@ -1360,6 +1420,9 @@ describe.skipIf(process.platform === 'win32')(
       expectPushes([[head, fixedSha]]);
     });
 
+    // 【補足】修正済みのレビュースレッドを、プッシュ後の reply で resolve（解決済み）にすること、
+    // --no-resolve 指定時は解決しないこと、先端の巻き戻しや 2 つの周期のスナップショット交差など
+    // 「この周期のプッシュで修正されたとは言えない」場合に解決を拒否することを確認する。
     it('resolves fixed review threads through reply after push, and keeps them open under --no-resolve', async () => {
       const head = prHead();
       updateWorld((world) => {

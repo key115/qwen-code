@@ -7,7 +7,8 @@
 // 【補足】このファイルの役割: `qwen serve --open-with-auth` オプションの前処理。
 // ループバック限定・Web Shell 必須であることを検証し、Bearer トークンが未設定なら一時的なランダム
 // トークン（32 バイト、base64url）を生成して options.token に設定する。
-// 呼び出し元: packages/cli/src/serve/fast-path.ts（動的 import で applyOpenWithAuth(parsed.options) を呼ぶ）。
+// 呼び出し元: packages/cli/src/serve/fast-path.ts（動的 import で applyOpenWithAuth(parsed.options) を呼ぶ）、
+// packages/cli/src/commands/serve.ts（applyOpenWithAuth(serveOptions)）。
 import { randomBytes } from 'node:crypto';
 import { writeStderrLine } from '../utils/stdioHelpers.js';
 import { isLoopbackBind } from './loopback-binds.js';
@@ -24,8 +25,9 @@ type OpenWithAuthOptions = Pick<
   requireWebShell?: boolean;
 };
 
-// 【補足】options を直接書き換える（戻り値なし）。条件を満たさなければ Error を投げ、呼び出し元が
-// メッセージを stderr に出して終了する。既存トークン（引数や環境変数 QWEN_SERVER_TOKEN_ENV）があればそれを優先する。
+// 【補足】options を直接書き換える（戻り値なし）。条件を満たさなければ Error を投げる（fast-path.ts では
+// 呼び出し元がメッセージを stderr に出して終了する）。既存トークン（--token 引数や環境変数 QWEN_SERVER_TOKEN）が
+// あればそれを優先する。
 // 一時トークンを使った場合は、他クライアント向けには明示的な共有トークンを使うよう stderr に案内する。
 export function applyOpenWithAuth(options: OpenWithAuthOptions): void {
   if (!isLoopbackBind(options.hostname)) {

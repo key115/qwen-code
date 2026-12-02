@@ -54,7 +54,7 @@ export function registerPermissionRoutes(
   } = deps;
 
   // 【補足】セッション指定版の処理の流れ:
-  //   1. ボディ（回答内容）と X-Client-Id 相当のヘッダーを解析（不正なら各ヘルパーが 400 を返し、
+  //   1. ボディ（回答内容）と任意の X-Qwen-Client-Id ヘッダーを解析（不正なら各ヘルパーが 400 を返し、
   //      undefined / null が返るので即 return）
   //   2. requireSessionRuntime でセッションが属するワークスペースのランタイムを特定
   //   3. Conversations 用の内部ランタイム（live-conversation）なら、ドレインと競合しないよう

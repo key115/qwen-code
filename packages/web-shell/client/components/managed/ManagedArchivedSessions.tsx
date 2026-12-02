@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: マネージドエージェントの「アーカイブ済みセッション」一覧（サイドバー内）。
+// ManagedSessionsPage.tsx から描画される。provider.listSessions({ archiveState: 'archived' }) を
+// 50 件ずつカーソルでページングして取得し、「もっと見る」で次ページを追記する。
+// 件数・読み込み中・エラーの状態は onStatusChange で親（サイドバー等）に通知し、
+// ManagedAgentWebShell.tsx / sidebar/WebShellSidebar.tsx が ManagedArchivedSessionsStatus 型を参照している。
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useI18n } from '../../i18n';
 import { Button } from '../ui/button';
@@ -6,6 +11,7 @@ import type {
   ManagedAgentSessionSummary,
 } from './managed-agent-provider';
 
+// 【補足】親へ通知する一覧の状態（件数・読み込み中か・エラーか）。
 export interface ManagedArchivedSessionsStatus {
   count: number;
   loading: boolean;
@@ -41,6 +47,10 @@ export function ManagedArchivedSessions({
     error?: string;
   }>({ sessions: [], loading: true });
 
+  // 【補足】cursor（次ページ）か attempt（再試行ボタン）が変わるたびに 1 ページ取得する。
+  // 既存の一覧と新しいページを Map で sessionId をキーに重複除去しながら結合する
+  // （Map は挿入順を保つので表示順は維持され、同じ ID は新しい値で上書きされる）。
+  // cleanup で AbortController を中断し、古いリクエストの結果を反映しないようにする。
   useEffect(() => {
     const abort = new AbortController();
     setPage((current) => ({ ...current, loading: true, error: undefined }));
@@ -85,6 +95,9 @@ export function ManagedArchivedSessions({
   // Hold the host callback in a ref: it is commonly an inline arrow whose
   // identity changes on every host render, and re-running on that identity
   // would emit a fresh status object forever (render → emit → render).
+  // ホストのコールバックは ref に保持する: これは多くの場合インラインのアロー関数で、ホストが
+  // 再描画されるたびに参照（identity）が変わる。その参照の変化で effect を再実行すると、毎回新しい
+  // 状態オブジェクトを通知し続けることになる（描画 → 通知 → 描画 の無限ループ）。
   const statusChange = useRef(onStatusChange);
   useEffect(() => {
     statusChange.current = onStatusChange;
@@ -95,6 +108,8 @@ export function ManagedArchivedSessions({
   // Presence, not identity: a host may supply the callback only after the
   // list has settled (a props update or `shell.update`), and the ref alone
   // would never deliver the current status to it.
+  // 参照ではなく「有無」を依存にする: ホストは一覧が確定した後になって初めてコールバックを渡すことが
+  // ある（props の更新や `shell.update`）。ref だけでは、そのコールバックへ現在の状態が届かない。
   const hasStatusChange = onStatusChange !== undefined;
   useEffect(() => {
     statusChange.current?.({

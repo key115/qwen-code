@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 起動時ヘッダーに表示する「QWEN」の ASCII アートロゴを定義する。
+// 主な利用元: components/Header.tsx（端末幅が足りるときだけロゴを表示）、opentui/opentui-header.tsx。
+// テンプレートリテラルの先頭・末尾の改行もロゴ文字列の一部なので、中身は編集しないこと。
 export const shortAsciiLogo = `
  ▄▄▄▄▄▄  ▄▄     ▄▄ ▄▄▄▄▄▄▄ ▄▄▄    ▄▄
 ██╔═══██╗██║    ██║██╔════╝████╗  ██║

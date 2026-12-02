@@ -18,12 +18,21 @@
  * 入力全体を拒否する。
  */
 
+// 【補足】このファイルの役割: ユーザー定義のフック（hooks）が出力を要求した端末エスケープシーケンス
+// （terminalSequence）を、安全なものだけに限定して端末へ書き出す。
+// フックは外部スクリプトなので、任意のエスケープシーケンス（画面書き換え・クリップボード操作など）を
+// そのまま流すと端末を悪用される恐れがある。そのため許可リスト方式で厳密に検証する（セキュリティ対策）。
+// 主な呼び出し元: packages/cli/src/ui/hooks/useTerminalNotification.ts の writeTerminalSequence()。
+// 用語: OSC（Operating System Command）= `ESC ]` で始まる端末制御シーケンス、BEL = ベル文字（\x07）、
+// ST（String Terminator）= `ESC \`。
 import { BEL, wrapForMultiplexer } from './osc.js';
 
 const ESC = '\x1b';
 const ST_CHAR = '\\';
 
 /** OSC codes that hooks are allowed to emit. （フックから出力できる OSC コード。） */
+// 【補足】0/1/2 はウィンドウ・アイコンのタイトル設定、9 は iTerm2 等の通知、99 は kitty の通知、
+// 777 は rxvt 系（urxvt 等）の通知に使われる OSC コード【推測】。いずれも通知・タイトル用途に限られる。
 const ALLOWED_OSC_CODES = new Set([0, 1, 2, 9, 99, 777]);
 
 /**
@@ -37,6 +46,8 @@ const ALLOWED_OSC_CODES = new Set([0, 1, 2, 9, 99, 777]);
  * 入力全体が有効なら生のシーケンス文字列の配列を返す。
  * 一部でも不正なら `null` を返す。
  */
+// 【補足】入力を先頭から走査する簡易な字句解析。トップレベルで許されるのは「単独 BEL」と「OSC シーケンス」だけで、
+// 通常の文字を含め、それ以外が 1 文字でもあれば全体を null（拒否）にする。空入力も null。
 export function parseAllowedTerminalSequences(input: string): string[] | null {
   if (!input) return null;
 
@@ -85,6 +96,9 @@ interface OscParseResult {
   end: number;
 }
 
+// 【補足】start 位置から 1 つの OSC シーケンスを読み、成功すれば {raw: シーケンス全体, end: 次の読み取り位置} を返す。
+// 手順: 1) 数値コードを読む → 2) 許可リストにあるか確認 → 3) ';' を確認 → 4) BEL か ST まで読み進める。
+// ペイロード中に ST 以外の ESC があれば、別のシーケンスを紛れ込ませる試みとみなして拒否する。
 function parseOscSequence(input: string, start: number): OscParseResult | null {
   // start points at ESC, start+1 is ']'
   //
@@ -130,7 +144,7 @@ function parseOscSequence(input: string, start: number): OscParseResult | null {
       // BEL terminator
       //
       // 日本語
-      // 終端文字 BEL
+      // 終端文字 BEL の場合
       return {
         raw: input.slice(start, position + 1),
         end: position + 1,
@@ -145,7 +159,7 @@ function parseOscSequence(input: string, start: number): OscParseResult | null {
       // ST terminator (ESC \)
       //
       // 日本語
-      // 終端文字 ST（ESC \）
+      // 終端文字 ST（ESC \）の場合
       return {
         raw: input.slice(start, position + 2),
         end: position + 2,
@@ -156,6 +170,8 @@ function parseOscSequence(input: string, start: number): OscParseResult | null {
     //
     // 日本語
     // ST 以外の入れ子の ESC は不正。許可済みシーケンスのペイロード内は例外。
+    // 【注意: 実装との差異】英語コメントの「許可済みシーケンスのペイロード内は例外」は実装と合わない。
+    // このループ自体が許可済みシーケンスのペイロードの走査であり、ST 以外の ESC は例外なく拒否（null）している。
     if (
       char === ESC &&
       (position + 1 >= input.length || input[position + 1] !== ST_CHAR)
@@ -188,6 +204,9 @@ function parseOscSequence(input: string, start: number): OscParseResult | null {
  *
  * 出力した場合は `true`、拒否した場合は `false`。
  */
+// 【補足】writeRaw は端末へ加工せずに書き込む関数（呼び出し元から注入される）。
+// wrapForMultiplexer() は tmux/screen 内で実行されている場合に、OSC を外側の端末まで届けるための
+// パススルー形式（DCS で包む）に変換する（実装は core 側、packages/cli/src/utils/osc.ts から再エクスポート）。
 export function emitTerminalSequence(
   sequence: string,
   writeRaw: (data: string) => void,

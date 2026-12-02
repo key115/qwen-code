@@ -8,6 +8,18 @@ import type {
 } from './managed-agent-provider';
 import { managedRequestId } from './managed-session-storage';
 
+// 【補足】このファイルの役割: Managed セッションの「コンテキスト圧縮（会話履歴を要約して
+// コンテキストウィンドウのトークン使用量を減らす処理）」をサーバーに依頼し、完了までポーリングで
+// 見届ける React フック useManagedContextCompression を提供する。
+// 主な呼び出し元: ManagedSessionsPage.tsx（戻り値の controls をコンテキスト使用量 UI に渡す）。
+// 設計のポイント（use-managed-approval-change.ts と同じパターン）:
+// - 要求内容（intent）を sessionStorage に保存してから送信し、リロード後も同じ操作の追跡を再開できる
+// - expectedCompactionRevision による楽観的並行性制御で、二重圧縮や古い状態からの圧縮を防ぐ
+// - サーバーが受理したら operationId を保存し、以後は query でステータスをポーリングする
+// - 他のタブ等で開始された圧縮（summary.contextCompressionOperationId）も検知して追跡する
+
+// 【補足】保存される圧縮要求。送信前は expectedCompactionRevision + idempotencyKey、
+// 受理後は operationId を持つ（どちらか一方があれば有効）。
 interface CompressionIntent {
   sessionId: string;
   expectedCompactionRevision?: number;
@@ -15,6 +27,7 @@ interface CompressionIntent {
   operationId?: string;
 }
 
+// 【補足】sessionStorage から intent を読み、対象セッションのものか・必要な項目があるかを検証する。
 function readIntent(
   key: string,
   sessionId?: string,
@@ -38,6 +51,7 @@ function readIntent(
   }
 }
 
+// 【補足】intent を保存（undefined なら削除）。ストレージが使えなければ false。
 function persist(key: string, intent?: CompressionIntent): boolean {
   try {
     if (intent) sessionStorage.setItem(key, JSON.stringify(intent));
@@ -48,6 +62,8 @@ function persist(key: string, intent?: CompressionIntent): boolean {
   }
 }
 
+// 【補足】中断可能な sleep。ms 経過、または signal が中断されたら resolve する（reject はしない）。
+// ポーリング間隔の待機に使う。待機後に呼び出し側で throwIfAborted() して中断を検出する。
 function pause(signal: AbortSignal, ms: number): Promise<void> {
   return new Promise((resolve) => {
     const done = () => {
@@ -61,6 +77,12 @@ function pause(signal: AbortSignal, ms: number): Promise<void> {
   });
 }
 
+// 【補足】引数:
+// - provider / clientId / sessionId / summary: 対象セッションと API クライアント
+// - refreshSummary: セッション概要の再取得（圧縮結果の反映確認に使う）
+// - canStart: 現時点で圧縮を開始してよいか（ページ側の状態、例: ターン実行中でないか）を返す関数
+// 戻り値: pending / busy / errorCode / result などの状態、controls（UI 用操作一式）、
+// usageInvalidated（圧縮によりトークン使用量表示が古くなったか）、confirm（未確認操作の確認再開）。
 export function useManagedContextCompression(
   provider: ManagedAgentProvider,
   clientId: string,
@@ -83,6 +105,8 @@ export function useManagedContextCompression(
   const pendingRef = useRef(state.pending);
   const running = useRef(false);
   const lifetime = useRef<AbortController | undefined>(undefined);
+  // 【補足】settledOperation: 最後に完了を見届けた operationId。summary にまだ同じ ID が残っていても
+  // 再追跡しないために使う。
   const settledOperation = useRef<string | undefined>(undefined);
   const summaryRef = useRef(summary);
   summaryRef.current = summary?.sessionId === sessionId ? summary : undefined;
@@ -95,6 +119,15 @@ export function useManagedContextCompression(
     Boolean(provider.contextCompression) &&
     summaryRef.current?.capabilities.contextCompression === true;
 
+  // 【補足】圧縮操作の送信・追跡のメイン処理。処理の流れ:
+  // 1) operationId があれば query（追跡再開）、無ければ submit（新規送信、冪等キー付き）
+  // 2) ループ: 応答の同一性（種別・セッション・ID・リビジョン）を検証 → intent を更新保存
+  //    - failed: エラーコードを表示して終了
+  //    - completed: 結果（compressed / noop）とリビジョンの整合性を検証し、概要を再取得して
+  //      compactionRevision が反映されていれば成功として終了
+  //    - pending / running / recovery_blocked: 1 秒 → 2 秒 → 3 秒（上限）の間隔で再ポーリング
+  // 3) 全体に 60 秒のタイムアウト。受理前の 4xx（401/404/408/429 を除く）は確定的失敗として intent を破棄、
+  //    それ以外の失敗は 'unconfirmed' として intent を残し、後で confirm から再開できるようにする
   async function run(original: CompressionIntent) {
     const owner = lifetime.current;
     const api = provider.contextCompression;
@@ -162,6 +195,7 @@ export function useManagedContextCompression(
             await refreshRef.current(abort.signal);
           } catch {
             // The Session summary poll retries.
+            // セッション概要のポーリング側でリトライされるので、ここでは無視する。
           }
           return;
         }
@@ -178,6 +212,7 @@ export function useManagedContextCompression(
                 operation.expectedCompactionRevision)
           )
             throw new Error('Invalid context compression result');
+          // 【補足】圧縮が行われたら、概要に反映されるまでの間「使用量表示は古い」とマークする。
           if (operation.outcome === 'compressed')
             setState((current) => ({
               ...current,
@@ -231,6 +266,7 @@ export function useManagedContextCompression(
           await refreshRef.current(abort.signal);
         } catch {
           // The Session summary poll retries.
+          // セッション概要のポーリング側でリトライされるので、ここでは無視する。
         }
       } else update(intent, 'unconfirmed');
     } finally {
@@ -244,6 +280,8 @@ export function useManagedContextCompression(
     }
   }
 
+  // 【補足】key（プロバイダー + セッション）や clientId が変わったら lifetime を作り直し、
+  // 保存済みで受理済み（operationId あり）の intent があれば追跡を再開する。
   useEffect(() => {
     const abort = new AbortController();
     lifetime.current = abort;
@@ -257,6 +295,8 @@ export function useManagedContextCompression(
     // eslint-disable-next-line react-hooks/exhaustive-deps -- identity defines the operation lifetime
   }, [key, provider, clientId]);
 
+  // 【補足】セッション概要が「進行中の圧縮操作」を報告していて、手元で追跡していなければ、
+  // その操作の追跡を開始する（別タブや別クライアントが開始した圧縮にも追従するため）。
   useEffect(() => {
     const operationId = summaryRef.current?.contextCompressionOperationId;
     if (
@@ -273,6 +313,8 @@ export function useManagedContextCompression(
     // eslint-disable-next-line react-hooks/exhaustive-deps -- summary polling must not restart an existing query
   }, [key, provider, clientId, summary?.contextCompressionOperationId]);
 
+  // 【補足】UI から呼ばれる圧縮開始関数。可否を確認し、現在の compactionRevision を期待値として
+  // intent を作成・保存してから run を呼ぶ。保存できなければ送信しない（結果を追跡できなくなるため）。
   async function compress() {
     const current = summaryRef.current;
     if (
@@ -298,6 +340,7 @@ export function useManagedContextCompression(
     await run(intent);
   }
 
+  // 【補足】未確認の intent がある、実行中、またはサーバー側で未完了の圧縮があれば「ブロック中」。
   function isBlocked() {
     const remote = summaryRef.current?.contextCompressionOperationId;
     return Boolean(
@@ -315,6 +358,8 @@ export function useManagedContextCompression(
   const blocked = Boolean(
     visible.pending || (remote && remote !== settledOperation.current),
   );
+  // 【補足】UI（hooks/useContextUsageControls の ContextCompressionControls）向けの操作一式。
+  // 機能非対応かつブロック中でもなければ undefined にして、圧縮ボタン自体を表示させない。
   const controls: ContextCompressionControls | undefined =
     supported || blocked
       ? {

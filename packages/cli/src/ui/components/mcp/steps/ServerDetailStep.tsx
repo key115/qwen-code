@@ -210,9 +210,12 @@ export const ServerDetailStep: React.FC<ServerDetailStepProps> = ({
   // 【補足】errorMessage は型には定義されているが、MCPManagementDialog.tsx の fetchServerData() では
   // 設定されないため、/mcp ダイアログ経由では Error 行は通常表示されない。
   // 【補足】`?.()` はオプショナルな関数呼び出しで、コールバックが undefined なら何もしない。
+  // 【補足】JSX 内コメントの訳:
+  // - 服务器详情: サーバーの詳細
+  // - 操作列表: 操作の一覧。選ばれたアクションを対応するコールバックに振り分ける
   return (
     <Box flexDirection="column" gap={1}>
-      {/* 服务器详情 （サーバーの詳細） */}
+      {/* 服务器详情 */}
       <Box flexDirection="column">
         <Box>
           <Box width={LABEL_WIDTH}>
@@ -341,7 +344,7 @@ export const ServerDetailStep: React.FC<ServerDetailStepProps> = ({
         )}
       </Box>
 
-      {/* 操作列表 （操作の一覧。選ばれたアクションを対応するコールバックに振り分ける） */}
+      {/* 操作列表 */}
       <Box>
         <RadioButtonSelect<ServerAction>
           items={actions}

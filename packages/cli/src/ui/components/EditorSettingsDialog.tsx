@@ -23,6 +23,12 @@ import { isEditorAvailable } from '@qwen-code/qwen-code-core/utils/editor.js';
 import { useKeypress } from '../hooks/useKeypress.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: /editor で開く「優先エディター（preferredEditor）選択ダイアログ」。
+// 差分の確認や外部エディターでの編集（Ctrl+X Ctrl+E 等）に使うエディター（VS Code, Vim, ...）を選び、
+// どのスコープ（User / Workspace）の設定に保存するかも選ばせる。左側が選択欄、右側が現在の設定の説明。
+// 選択肢と「未インストール」「サンドボックスでは使用不可」の判定は ../editors/editorSettingsManager.ts が担う。
+// 主な呼び出し元: components/DialogManager.tsx（onSelect は uiActions.handleEditorSelect）。
+
 const debugLogger = createDebugLogger('EDITOR_SETTINGS_DIALOG');
 
 interface EditorDialogProps {
@@ -53,6 +59,8 @@ export function EditorSettingsDialog({
     { isActive: true },
   );
 
+  // 【補足】先頭は常に 'None'（type: 'not_set'）。選択中スコープの設定値と一致する項目を初期選択にし、
+  // 一覧に無い値（サポート外のエディター）が保存されていればデバッグログに記録して先頭を選ぶ。
   const editorItems: EditorDisplay[] =
     editorSettingsManager.getAvailableEditorDisplays();
 
@@ -68,6 +76,7 @@ export function EditorSettingsDialog({
     editorIndex = 0;
   }
 
+  // 【補足】'not_set'（None）を選んだら undefined を渡し、設定値を消す（未設定に戻す）。
   const handleEditorSelect = (editorType: EditorType | 'not_set') => {
     if (editorType === 'not_set') {
       onSelect(undefined, selectedScope);
@@ -85,6 +94,8 @@ export function EditorSettingsDialog({
     setSelectedScope(scope);
   };
 
+  // 【補足】もう一方のスコープにも preferredEditor が設定されていれば、「(Also) Modified in ...」と注記する。
+  // ApprovalModeDialog の getScopeMessageForSetting と同じ目的の処理をここでは手書きしている。
   let otherScopeModifiedMessage = '';
   const otherScope =
     selectedScope === SettingScope.User
@@ -101,6 +112,9 @@ export function EditorSettingsDialog({
         : `(Modified in ${otherScope})`;
   }
 
+  // 【補足】右側に表示する「実際に有効なエディター」は、全スコープ統合後（settings.merged）の値で決まる。
+  // 設定されていても利用できない（未インストール等）なら 'None' と表示する。
+  // `as EditorType` は型アサーション（キャスト）で、文字列を EditorType として扱うよう TypeScript に伝えるだけ。
   let mergedEditorName = 'None';
   if (
     settings.merged.general?.preferredEditor &&
@@ -112,6 +126,7 @@ export function EditorSettingsDialog({
       ];
   }
 
+  // 【補足】RadioButtonSelect の key={selectedScope} は、スコープが変わったら作り直して initialIndex を反映させるため。
   return (
     <Box
       borderStyle="round"

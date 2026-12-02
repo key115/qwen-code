@@ -954,7 +954,8 @@ export class ManagedRuntimeLedger {
 
   // 【補足】記録済みグループに SIGKILL を送り、budgetMs 以内の終了を待つ。
   // 送信前に「既に消えていないか」と「記録が差し替わっていないか」を確認する。
-  // managed-runtime-tool-executor.ts の Shell キャンセル処理などから呼ばれる。
+  // managed-runtime-tool-executor.ts の Shell 完了処理（SSH フォアグラウンド専用モード時。通常のキャンセルでは
+  // waitForGroupExit() を使う）と、上の stopWitnessedGroup() から呼ばれる。
   async stopGroup(pgid: number, budgetMs: number): Promise<ProcessLiveness> {
     const record = this.groups.get(pgid);
     if (record === undefined) return 'gone';

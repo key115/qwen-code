@@ -12,6 +12,16 @@ import type { ManagedPermissionRules } from './managed-agent-provider';
 import { parseManagedPermissionRules } from '@qwen-code/qwen-code-core/managed-runtime/managed-permission-rules.js';
 import { managedRequestId } from './managed-session-storage';
 
+// 【補足】このファイルの役割: Managed セッションの「承認モード（ツール実行をどこまで自動許可するか）」
+// やプランモード、権限ルール（permission rules）の変更を行う React フック useManagedApprovalChange を提供する。
+// 主な呼び出し元: ManagedSessionsPage.tsx（承認モード切り替え UI）。
+// 設計のポイント:
+// - 変更要求（intent）を送信前に sessionStorage に保存し、送信結果が不明（タイムアウト・リロード等）でも
+//   同じ冪等キー（idempotencyKey）で「確認の続行（confirm）」ができるようにする
+// - 楽観的並行性制御: expectedRevision（現在の承認リビジョン）を送り、サーバー側で競合を検出させる
+// - 送信成功後もセッション概要とオプションを読み直し、変更が本当に反映されたかを確認してから完了とする
+
+// 【補足】保存される変更要求（intent）の形。sessionStorage に JSON で保存される。
 interface ApprovalIntent {
   sessionId: string;
   approvalMode: ManagedApprovalMode;
@@ -22,6 +32,9 @@ interface ApprovalIntent {
   permissionRules?: ManagedPermissionRules;
 }
 
+// 【補足】sessionStorage から保存済みの intent を読み、形式を実行時に検証する。
+// 別セッションのもの・壊れたデータ・ストレージ使用不可の場合は undefined を返す。
+// permissionRules は core パッケージの parseManagedPermissionRules で再検証（不正なら例外 → catch）。
 function readIntent(
   key: string,
   sessionId: string | undefined,
@@ -58,6 +71,7 @@ function readIntent(
   }
 }
 
+// 【補足】intent を保存（undefined なら削除）する。ストレージが使えなければ false を返す。
 function persist(key: string, intent?: ApprovalIntent): boolean {
   try {
     if (intent) sessionStorage.setItem(key, JSON.stringify(intent));
@@ -68,6 +82,8 @@ function persist(key: string, intent?: ApprovalIntent): boolean {
   }
 }
 
+// 【補足】「確定的な失敗」を表すサーバーのエラーコード。これらはリトライしても結果が変わらないので、
+// 保存済み intent を破棄してエラーを表示する。それ以外の失敗は結果不明（'unconfirmed'）として intent を残す。
 const DEFINITIVE_ERRORS = new Set([
   'unsupported_approval_mode',
   'approval_selection_conflict',
@@ -78,6 +94,14 @@ const DEFINITIVE_ERRORS = new Set([
   'invalid_permission_rules',
 ]);
 
+// 【補足】引数:
+// - provider: Managed API クライアント（provider.approvalChange が承認変更 API）
+// - clientId: ブラウザ単位のクライアント ID
+// - sessionId / summary: 対象セッションとその概要（現在の承認モード・リビジョン・フェーズ等）
+// - refreshSummary: セッション概要を再取得する関数（変更の反映確認に使う）
+// - interactive: 操作可能な画面か（読み取り専用表示なら false）
+// 戻り値: pending（未確認の変更要求）、busy、errorCode、options（選択可能なモード等）、
+// submit（変更開始）、confirm（未確認の変更の確認を再実行）、reloadOptions などを含むオブジェクト。
 export function useManagedApprovalChange(
   provider: ManagedAgentProvider,
   clientId: string,
@@ -101,7 +125,12 @@ export function useManagedApprovalChange(
     loading: boolean;
     error: boolean;
   }>({ key, loading: false, error: false });
+  // 【補足】optionsRevision を +1 するとオプション読み込み用の useEffect が再実行される。
   const [optionsRevision, setOptionsRevision] = useState(0);
+  // 【補足】以下の ref は非同期処理（run / submit）から最新値を参照するためのもの。
+  // - running: 送信処理の多重実行防止フラグ
+  // - lifetime: 現在のセッション（key）に紐づく AbortController。セッション切り替えやアンマウントで中断され、
+  //   古い非同期処理が新しい状態を書き換えないようにする
   const pendingRef = useRef(state.pending);
   const running = useRef(false);
   const lifetime = useRef<AbortController | undefined>(undefined);
@@ -114,6 +143,7 @@ export function useManagedApprovalChange(
     summaryRef.current?.capabilities.approvalModeChange === true &&
     Boolean(provider.approvalChange);
 
+  // 【補足】key（＝プロバイダー + セッション）が変わるたびに lifetime を作り直し、保存済み intent を読み込む。
   useEffect(() => {
     const abort = new AbortController();
     lifetime.current = abort;
@@ -124,6 +154,8 @@ export function useManagedApprovalChange(
     return () => abort.abort();
   }, [key, provider, clientId, sessionId]);
 
+  // 【補足】選択可能な承認モード等のオプションを取得する。サーバー側のリビジョンが手元の概要より
+  // 新しければ、概要も再取得して整合させる。
   useEffect(() => {
     const abort = new AbortController();
     optionsRef.current = undefined;
@@ -142,7 +174,7 @@ export function useManagedApprovalChange(
             try {
               await refreshRef.current(abort.signal);
             } catch {
-              /* The summary poll retries. */
+              /* The summary poll retries. （概要のポーリング側でリトライされるので、ここでは無視する） */
             }
           }
         })
@@ -163,6 +195,14 @@ export function useManagedApprovalChange(
     summary?.approvalRevision,
   ]);
 
+  // 【補足】intent を実際に送信し、反映を確認する。処理の流れ:
+  // 1) 実行可能条件（未中断・非実行中・操作可能・同一セッション）を確認
+  // 2) 30 秒のタイムアウトと lifetime の中断を連動させた AbortController を用意
+  // 3) api.submit で送信（冪等キー・requestId は intent に保存済みのものを再利用）
+  // 4) 応答の内容が intent と一致し、リビジョンが進んでいることを検証
+  // 5) セッション概要を再取得し、承認モード・プランモードが反映されたか確認
+  // 6) 権限ルールを変更した場合はオプションを再取得して反映を確認
+  // 7) 成功なら intent を削除。確定的エラーなら intent を削除してエラー表示、それ以外は 'unconfirmed' で保持
   async function run(intent: ApprovalIntent) {
     const owner = lifetime.current;
     const api = provider.approvalChange;
@@ -183,6 +223,8 @@ export function useManagedApprovalChange(
     owner.signal.addEventListener('abort', stop, { once: true });
     const timer = setTimeout(stop, 30_000);
     let accepted = false;
+    // 【補足】pending の更新を ref・sessionStorage・state に同時反映するヘルパー。
+    // 保存に失敗したら errorCode を 'storage_unavailable' に置き換える。
     const update = (pending?: ApprovalIntent, errorCode?: string) => {
       if (owner.signal.aborted) return;
       pendingRef.current = pending;
@@ -265,6 +307,8 @@ export function useManagedApprovalChange(
       return true;
     } catch (failure) {
       if (owner.signal.aborted) return;
+      // 【補足】サーバーが受理した後（accepted）の失敗は「反映確認の失敗」なので確定的エラーとはみなさない。
+      // `instanceof` で HTTP エラークラスかを判定してから status / code を参照している（型の絞り込み）。
       const definitive =
         !accepted &&
         failure instanceof JavaManagedAgentHttpError &&
@@ -276,7 +320,7 @@ export function useManagedApprovalChange(
         try {
           await refreshRef.current(abort.signal);
         } catch {
-          /* The summary poll retries. */
+          /* The summary poll retries. （概要のポーリング側でリトライされるので、ここでは無視する） */
         }
       } else update(intent, 'unconfirmed');
     } finally {
@@ -290,6 +334,11 @@ export function useManagedApprovalChange(
     }
   }
 
+  // 【補足】UI から呼ばれる変更開始関数。送信してよい条件をすべて確認したうえで intent を作成・保存し、run を呼ぶ。
+  // 主な拒否条件: 処理中/未確認の変更がある、機能非対応、選択不可のモード、
+  // 実行中ターンの最中（ライブ変更に非対応、またはプラン/権限ルール変更を含む場合）、
+  // 手元のリビジョンがオプションと不一致（古い情報に基づく変更の防止）、現在と同じ内容。
+  // intent の保存に失敗したら送信しない（結果不明時に確認を続行できなくなるため）。
   async function submit(
     approvalMode: ManagedApprovalMode,
     planMode?: boolean,
@@ -351,6 +400,8 @@ export function useManagedApprovalChange(
     return run(intent);
   }
 
+  // 【補足】state の key が現在の key と異なる（セッション切り替え直後で useEffect がまだ走っていない）
+  // 描画では、古いセッションの状態を見せないよう、その場で sessionStorage から読み直した値を使う。
   const visible =
     state.key === key
       ? state

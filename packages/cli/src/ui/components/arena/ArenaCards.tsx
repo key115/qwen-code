@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - Arena（同じタスクを複数のモデル／エージェントに並行して解かせ、結果を比較する機能）の
+//   結果カードを描画する。会話履歴の 1 項目として表示される。
+// - 呼び出し元: ../HistoryItemDisplay.tsx。履歴項目の type が 'arena_agent_complete' なら
+//   ArenaAgentCard（エージェント 1 体の完了カード）、'arena_session_complete' なら
+//   ArenaSessionCard（セッション全体の比較サマリー）を描く。
+// - データ型 ArenaAgentCardData は ../../types.ts で定義される。
+
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
@@ -13,8 +21,10 @@ import type { ArenaAgentCardData } from '../../types.js';
 import type { ArenaDiffSummary } from '@qwen-code/qwen-code-core';
 
 // ─── Helpers ────────────────────────────────────────────────
+// （ヘルパー。見出しのみで、実際のヘルパー関数はセッションカードの前に定義されている）
 
 // ─── Agent Complete Card ────────────────────────────────────
+// （エージェント完了カード）
 
 interface ArenaAgentCardProps {
   agent: ArenaAgentCardData;
@@ -31,6 +41,11 @@ export const ArenaAgentCard: React.FC<ArenaAgentCardProps> = ({
   const inTokens = agent.inputTokens.toLocaleString();
   const outTokens = agent.outputTokens.toLocaleString();
 
+  // 【補足】カードの構成（下の JSX コメントの訳を兼ねる）:
+  // - 1 行目: ステータスアイコン＋ラベル＋ステータス文言＋所要時間
+  // - 2 行目: トークン数（合計と入力／出力の内訳）。toLocaleString() で 3 桁区切りにしている。
+  // - 3 行目: ツール呼び出し数。失敗が 1 件以上あるときだけ成功（✓）／失敗（✕）の件数を色付きで併記する。
+  // - エラー行: エラーで終了した場合のみ表示。
   return (
     <Box flexDirection="column" width={width}>
       {/* Line 1: Status icon + text + label + duration */}
@@ -76,6 +91,7 @@ export const ArenaAgentCard: React.FC<ArenaAgentCardProps> = ({
 };
 
 // ─── Session Complete Card ──────────────────────────────────
+// （セッション完了カード）
 
 interface ArenaSessionCardProps {
   sessionStatus: string;
@@ -88,6 +104,12 @@ interface ArenaSessionCardProps {
 /**
  * Calculate diff stats from a unified diff string.
  * Returns the stats string and individual counts for colored rendering.
+ *
+ * 日本語
+ * unified diff 形式の文字列から差分の統計を計算する。
+ * 統計文字列（`+追加/-削除`）と、色付き描画用の個別の件数を返す。
+ * 【補足】集計済みの diffSummary があればそれを優先する。無ければ diff を 1 行ずつ見て、
+ * `+` / `-` で始まる行を数える（ファイルヘッダーの `+++` / `---` は除外）。
  */
 function getDiffStats(
   diff: string | undefined,
@@ -118,6 +140,7 @@ function getDiffStats(
   return { text: `+${additions}/-${deletions}`, additions, deletions };
 }
 
+// 【補足】ファイル一覧に表示する最大件数。超えた分は「, +N more」とまとめる。
 const MAX_FILE_LIST_ITEMS = 4;
 
 function formatFileList(files: string[] | undefined): string {
@@ -132,6 +155,8 @@ function formatFileList(files: string[] | undefined): string {
   return `${visible.join(', ')}${suffix}`;
 }
 
+// 【補足】エージェントが変更したファイル一覧。modifiedFiles を優先し、無ければ diffSummary の
+// ファイルパス、どちらも無ければ空配列。`??` は左辺が null/undefined のときだけ右辺を使う演算子。
 function getAgentFiles(agent: ArenaAgentCardData): string[] {
   return (
     agent.modifiedFiles ??
@@ -140,6 +165,11 @@ function getAgentFiles(agent: ArenaAgentCardData): string[] {
   );
 }
 
+// 【補足】「Files Modified」欄のグループ分け。
+//   1. 各ファイルを変更したエージェント数を数える（同じエージェント内の重複は Set で除く）。
+//   2. 2 体以上が変更したファイルを 'common'（共通）グループにする。
+//   3. 1 体だけが変更したファイルを `<ラベル>-only` グループとしてエージェントごとに追加する。
+// 例: A が x,y、B が y,z を変更 → common: [y]、A-only: [x]、B-only: [z]。
 function getComparisonFileGroups(
   agents: ArenaAgentCardData[],
 ): Array<{ label: string; files: string[] }> {
@@ -168,10 +198,19 @@ function getComparisonFileGroups(
   return groups;
 }
 
+// 【補足】ツリー表示の枝記号。最後の要素は └─、それ以外は ├─。
 function getTreeBranch(index: number, total: number): string {
   return index === total - 1 ? '└─' : '├─';
 }
 
+// 【補足】Arena セッション全体の比較サマリーカード。
+// - sessionStatus が idle / completed のときだけ、ステータス一覧・変更ファイル・アプローチ要約・
+//   トークン効率の各欄を表示する。cancelled / それ以外（失敗）ではタイトルとヒント枠のみ。
+// - props の task と totalDurationMs は HistoryItemDisplay から渡されるが、ここでは分割代入で
+//   取り出しておらず表示に使っていない。
+// - 末尾のヒント（下の JSX コメント「Hint」）: idle なら「/arena select で詳細な差分を見るか勝者を選ぶ」、
+//   completed なら「/arena select で勝者を選ぶ」を案内する。
+// - 「Title - neutral color (not green)」: タイトルは成功色（緑）ではなく中立色で表示する。
 export const ArenaSessionCard: React.FC<ArenaSessionCardProps> = ({
   sessionStatus,
   agents,

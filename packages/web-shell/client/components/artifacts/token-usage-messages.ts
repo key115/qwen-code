@@ -4,8 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: トークン使用量パネル（TokenUsagePanel.tsx 等）の UI 文言辞書。
+// 英語（EN）・簡体字中国語（ZH）・ロシア語（RU）を同じキーで定義し、client/i18n.tsx・i18n-zh-cn.ts・
+// i18n-ru.ts がそれぞれスプレッド構文（...TOKEN_USAGE_MESSAGES_EN 等）で全体の翻訳テーブルに取り込む。
+// transcript 用ビルドでは token-usage-messages.transcript-stub.ts（空）に差し替えられる。
+// ruPlural はロシア語の複数形（1 / 2〜4 / 5 以上 等で語形が変わる）を選ぶヘルパー（utils/plural.ts）。
 import { ruPlural } from '../../utils/plural.js';
 
+// 【補足】文言は固定文字列か、差し込み変数（vars）を受け取って文字列を返す関数のどちらか。
+// 例: 'tokenUsage.tokensPerSecond' は (v) => `${v?.rate} tok/s` で、呼び出し側が { rate: '12.3' } を渡す。
+// `v?.rate ?? ''` は「v が undefined でも落ちず、rate が無ければ空文字」という安全な参照。
 type TokenUsageMessage =
   | string
   | ((vars?: Record<string, string | number>) => string);
@@ -78,6 +86,7 @@ export const TOKEN_USAGE_MESSAGES_EN: Record<string, TokenUsageMessage> = {
     `Total ${v?.total ?? 0} · Input ${v?.input ?? 0} (cache ${v?.cached ?? 0}) · Output ${v?.output ?? 0}`,
 };
 
+// 【補足】簡体字中国語版。キー集合は EN と一致させる。
 export const TOKEN_USAGE_MESSAGES_ZH: Record<string, TokenUsageMessage> = {
   'tokenUsage.total': '总 Token',
   'tokenUsage.shareTooltip': (v) => `Token 占比：${v?.percent ?? '0.0'}%`,
@@ -144,6 +153,7 @@ export const TOKEN_USAGE_MESSAGES_ZH: Record<string, TokenUsageMessage> = {
     `总计 ${v?.total ?? 0} · 输入 ${v?.input ?? 0}（缓存 ${v?.cached ?? 0}） · 输出 ${v?.output ?? 0}`,
 };
 
+// 【補足】ロシア語版。件数を含む文言は ruPlural() で名詞の語形を切り替える。
 export const TOKEN_USAGE_MESSAGES_RU: Record<string, TokenUsageMessage> = {
   'tokenUsage.total': 'Всего токенов',
   'tokenUsage.shareTooltip': (v) => `Доля токенов: ${v?.percent ?? '0.0'}%`,

@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: マネージドエージェントのセッション「診断（diagnostics）」ダイアログ。
+// ManagedSessionsPage.tsx と ManagedChildSessionView.tsx から開かれる。4 つのタブを持つ:
+//   - context:    コンテキストウィンドウの使用状況（入力/キャッシュトークン数、カテゴリ別内訳）
+//   - statistics: モデル呼び出し統計（リクエスト数、トークン、レイテンシ、TTFT、失敗内訳）。
+//                 ツール/ファイル/スキルの統計は ManagedActivityView.tsx に委譲する。
+//   - resources:  セッションが使えるスキルと MCP サーバー（ツール/リソース/プロンプトの検出状態）
+//   - agents:     サブエージェント呼び出しのツリー（ManagedInvocationTree）。ページング可能。
+// データ取得・ポーリングは use-managed-diagnostics.ts の useManagedDiagnostics() が担当する。
 import { useState } from 'react';
 import { ManagedActivityView } from './ManagedActivityView';
 import { ManagedInvocationTree } from './ManagedInvocationTree';
@@ -26,6 +34,8 @@ import {
   type ManagedDiagnosticsTab,
 } from './use-managed-diagnostics';
 
+// 【補足】API 型からの型抽出。NonNullable<X> は X から null/undefined を除いた型、
+// keyof は型のプロパティ名のユニオンを得る（例: コンテキスト内訳のカテゴリ名）。
 type ModelBucket = NonNullable<ManagedDiagnosticStats['statistics']>['totals'];
 type ContextCategory = keyof NonNullable<
   ManagedDiagnosticContextUsage['context']
@@ -40,6 +50,8 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+// 【補足】サーバーが返す「カバレッジ不足理由」コード（snake_case）を翻訳キーへ対応付けて列挙表示する。
+// 未知のコードは 'unknownCoverage'（不明な理由）として表示し、新しいサーバーとの互換性を保つ。
 function CoverageReasons({ reasons }: { reasons: string[] }) {
   const t = useManagedDiagnosticsText();
   const labels = {
@@ -77,6 +89,8 @@ function CoverageReasons({ reasons }: { reasons: string[] }) {
   );
 }
 
+// 【補足】context タブの内容。トークン数は推定値であり（'estimated' の注記）、stale なら
+// 最新でない可能性がある旨を表示する。
 function ContextSnapshot({ value }: { value: ManagedDiagnosticContextUsage }) {
   const t = useManagedDiagnosticsText();
   const context = value.context;
@@ -135,6 +149,9 @@ function ContextSnapshot({ value }: { value: ManagedDiagnosticContextUsage }) {
   );
 }
 
+// 【補足】モデル呼び出しの指標表示。token() は使用量（usage）が分かっているリクエストの割合を考慮し、
+// 全リクエストで不明なら「不明」、一部だけ分かっているなら「値 (既知: n/総数)」と表示する。
+// TTFT（Time To First Token、最初のトークンまでの時間）は平均、速度は出力トークン数 / 生成時間（tokens/s）。
 function ModelMetrics({ metrics }: { metrics: ModelBucket }) {
   const t = useManagedDiagnosticsText();
   const token = (key: keyof ModelBucket['tokens']) => {
@@ -190,6 +207,8 @@ function ModelMetrics({ metrics }: { metrics: ModelBucket }) {
   );
 }
 
+// 【補足】statistics タブ（model）の内容。全体合計 → 呼び出し元別（main/hook/compression）→ モデル別 →
+// 上位以外のモデルの合算（overflow）→ 直近の呼び出し の順に表示する。
 function StatisticsSnapshot({ value }: { value: ManagedDiagnosticStats }) {
   const t = useManagedDiagnosticsText();
   const statistics = value.statistics;
@@ -250,6 +269,8 @@ function StatisticsSnapshot({ value }: { value: ManagedDiagnosticStats }) {
   );
 }
 
+// 【補足】resources タブの内容。スキル一覧と MCP サーバー一覧を表示する。MCP サーバーごとに、
+// 選択中のリビジョン、最後の接続試行/実行の状態、ツール・リソース・プロンプトの検出（discovery）状態を出す。
 function ResourcesSnapshot({ value }: { value: ManagedDiagnosticResources }) {
   const t = useManagedDiagnosticsText();
   return (
@@ -388,6 +409,13 @@ function ResourcesSnapshot({ value }: { value: ManagedDiagnosticResources }) {
   );
 }
 
+// 【補足】診断ダイアログ本体。
+// - running: セッションが実行中か。実行中かつ statistics/agents タブなら、use-managed-diagnostics.ts が
+//   5 秒間隔（タブ表示中のみ）でデータを再取得する。
+//   agents タブではサブエージェントの状態が変わり続けるため常に running 扱いにしている。
+// - revision: この値が変わったら診断を取り直すためのキー（呼び出し元が状態の各リビジョンを連結して作る）。
+// - enabled: statistics タブでモデル以外（tools/files/skills）を表示中は ManagedActivityView が自前で
+//   取得するので、useManagedDiagnostics の取得を止める。
 export function ManagedDiagnosticsPanel({
   provider,
   sessionId,
@@ -423,6 +451,8 @@ export function ManagedDiagnosticsPanel({
     revision,
     enabled: tab !== 'statistics' || statisticsKind === 'model',
   });
+  // 【補足】snapshot は kind（タブ種別）を判別子とする判別共用体。snapshot.kind で分岐すると
+  // snapshot.value の型が自動的に絞り込まれる（下の JSX の三項演算子の連鎖を参照）。
   const snapshot = read.snapshot;
   return (
     <Dialog

@@ -53,7 +53,6 @@ const debugLogger = createDebugLogger('NON_INTERACTIVE');
 /**
  * Extracts user message parts from a CLI protocol message.
  *
- *
  * 日本語
  * CLI プロトコルのメッセージからユーザーメッセージのパーツ（Part）を抽出する。
  * 【補足】content が文字列ならそのまま返す。配列なら text ブロックは { text } に、それ以外のブロック
@@ -96,7 +95,6 @@ export function extractPartsFromUserMessage(
 /**
  * Computes Usage information from SessionMetrics using computeSessionStats.
  * Aggregates token usage across all models in the session.
- *
  *
  * 日本語
  * computeSessionStats を使って SessionMetrics から Usage（使用量）情報を計算する。
@@ -167,7 +165,8 @@ export function buildInitialSystemReminders(config: Config): Part[] {
 // 【補足】parts 配列の先頭に連続する functionResponse（ツール実行結果）パーツの直後に additions を挿入する。
 // ツール結果はモデルの関数呼び出しに対応する位置に置く必要があるため、リマインダー等はその後ろに入れる。
 // 例: [fr1, fr2, text] + [rem] → [fr1, fr2, rem, text]。全部 functionResponse なら末尾に追加。
-// 呼び出し元: acp-integration/session/Session.ts（システムリマインダーや通知パーツの挿入）。
+// 呼び出し元: nonInteractiveCli.ts の runNonInteractive()（最初の入力へのリマインダー挿入）、
+// acp-integration/session/Session.ts（システムリマインダーや通知パーツの挿入）。
 export function insertAfterFunctionResponses(
   parts: Part[],
   additions: Part[],
@@ -182,7 +181,6 @@ export function insertAfterFunctionResponses(
 
 /**
  * Load slash command names using getAvailableCommands
- *
  *
  * 日本語
  * getAvailableCommands を使ってスラッシュコマンド名を読み込む。
@@ -698,7 +696,6 @@ export function createAgentToolProgressHandler(
 /**
  * Converts function response parts to a string representation.
  * Handles functionResponse parts specially by extracting their output content.
- *
  *
  * 日本語
  * 関数レスポンス（functionResponse）のパーツを文字列表現に変換する。

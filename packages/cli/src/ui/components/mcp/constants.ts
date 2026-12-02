@@ -15,8 +15,8 @@
 // 表示件数の上限やサーバー出所の並び順などの定数を集約している。
 // 実際に参照されているのは VISIBLE_TOOLS_COUNT（steps/ToolListStep.tsx）、VISIBLE_RESOURCES_COUNT
 // （steps/ResourceListStep.tsx）、SOURCE_ORDER（utils.ts の groupServersBySource()）。
-// 【推測】MAX_DISPLAY_TOOLS / MAX_DISPLAY_PROMPTS / VISIBLE_LOGS_COUNT / STATUS_TEXT はこのディレクトリ内では
-// 参照が見当たらず、過去の実装の名残と思われる。
+// MAX_DISPLAY_TOOLS / MAX_DISPLAY_PROMPTS / VISIBLE_LOGS_COUNT / STATUS_TEXT は packages 配下のソースで
+// 参照が見当たらない。【推測】過去の実装の名残と思われる。
 
 /**
  * 最大显示工具数量

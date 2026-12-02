@@ -20,7 +20,7 @@
 // 【補足】このファイルの役割: ビルド時のモジュール差し替え用スタブ。
 // ルートの esbuild.config.js の alias 設定で `'is-in-ci'` の import 先がこのファイルに
 // 置き換えられる（Java でいえばクラスパス上の実装を差し替えるイメージ）。
-// CI 環境変数が立っている端末（例: GitHub Actions 上の tmux など）でも Ink の対話 UI を描画させるのが目的。
+// CI 系の環境変数が設定されている環境でも Ink の対話 UI を描画させるのが目的。
 
 const isInCi = false;
 

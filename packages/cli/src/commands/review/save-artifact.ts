@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen review save-artifact` サブコマンドの実装。
+// /review スキルの最終段（SKILL.md の手順8）で、正規化済みの指摘 JSON（findings）、
+// compose-review が生成した判定 JSON（composed verdict）、既に書き出した Markdown レポートの 3 つを
+// 検証して束ね、`.qwen/reviews/` 配下にバージョン付き（schemaVersion: 1）の永続 JSON 文書として保存する。
+// 登録元は packages/cli/src/commands/review.ts の `.command(saveArtifactCommand)`。
+// 保存した文書は Web Shell の readWorkspaceFile などから、ワークスペースルート相対のパスで参照される。
+// 入力はディスク上のファイル（別プロセスが書いたもの）なので、各フィールドを「許可リスト方式」で
+// 1 つずつ形式検査し、未知のフィールドは成果物に持ち込まない設計になっている。
 import { atomicWriteFileSync } from '@qwen-code/qwen-code-core';
 import {
   existsSync,
@@ -46,6 +54,10 @@ import {
 } from './lib/convergence.js';
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
 
+// 【補足】PersistedVerdict は「ディスクに永続化する判定」の型。
+// compose-review の ComposeReviewResult から、実行中にしか意味のないフィールドを
+// Omit<T, K>（T から K のキーを除いた型を作る TypeScript のユーティリティ型）で除き、
+// 一部を任意（`?:`）に再定義している。Java でいえば DTO から一時フィールドを外した永続用クラスに近い。
 interface PersistedVerdict
   extends Omit<
     ComposeReviewResult,
@@ -127,6 +139,9 @@ interface PersistedVerdict
   fixedFindings?: FixedFinding[];
 }
 
+// 【補足】保存する JSON 文書全体の形（バージョン 1）。`schemaVersion: 1` はリテラル型で、
+// 値が 1 以外ならコンパイルエラーになる（Java の定数フィールドより強い型レベルの固定）。
+// markdownReportPath はワークスペースルートからの相対パス（区切りは常に `/`）。
 export interface ReviewArtifactV1 {
   schemaVersion: 1;
   target: string;
@@ -153,6 +168,9 @@ export interface SavedReviewArtifact {
   workspacePath: string;
 }
 
+// 【補足】CLI フラグ（--findings / --composed / --report / --target / --effort / --out /
+// --workspace-root）を yargs がパースした結果の型。yargs はケバブケースのフラグを
+// キャメルケース（workspaceRoot）にも展開するため、このフィールド名で受け取れる。
 interface SaveArtifactArgs {
   findings: string;
   composed: string;
@@ -195,6 +213,9 @@ function workspaceRoot(explicit?: string): string {
   return resolve(explicit ?? process.cwd());
 }
 
+// 【補足】child が parent と同じか、その配下にあるかを判定する（パストラバーサル対策の基本検査）。
+// relative() の結果が空文字なら同一、`..` で始まる・絶対パス（Windows で別ドライブ）なら外側と判断する。
+// `..foo` のような名前を誤検出しないよう、`..` 単独と `..${sep}` 始まりだけを外側とみなしている。
 function isWithin(parent: string, child: string): boolean {
   const rel = relative(parent, child);
   return (
@@ -203,6 +224,8 @@ function isWithin(parent: string, child: string): boolean {
   );
 }
 
+// 【補足】CLI 引数のパスをルート基準で絶対パス化し、ワークスペース外を指していれば例外にする。
+// label はエラーメッセージ用の表示名。
 function workspacePath(root: string, value: string, label: string): string {
   const absolute = resolve(root, value);
   if (!isWithin(root, absolute)) {
@@ -213,6 +236,9 @@ function workspacePath(root: string, value: string, label: string): string {
   return absolute;
 }
 
+// 【補足】ルートから対象パスまでの各階層を 1 つずつたどり、途中にシンボリックリンクがあれば拒否する。
+// isWithin は文字列上の包含しか見ないため、リンク経由でワークスペース外へ書き込む・読み込む
+// 経路（symlink 攻撃）をここで塞ぐ。lstatSync はリンク自体の情報を返す（statSync はリンク先を返す）。
 function rejectSymlinkPath(root: string, path: string, label: string): void {
   const rel = relative(root, path);
   let current = root;
@@ -245,6 +271,10 @@ function readJson(path: string, label: string): unknown {
   }
 }
 
+// 【補足】以下 object / string / nonEmptyString / stringArray / event は、`unknown` 型の JSON 値を
+// 実行時に検査して具体的な型へ絞り込む小さな検証ヘルパー。TypeScript の型はコンパイル時にしか
+// 存在しないため、ディスクから読んだ値は Java のように自動で型チェックされず、こうした手書き検証が必要になる。
+// 失敗時は label（例: 'Composed verdict.body'）入りのメッセージで例外を投げる。
 function object(value: unknown, label: string): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error(`${label} must be an object.`);
@@ -308,6 +338,14 @@ function recommendationCode(
   return code as Recommendation['code'];
 }
 
+// 【補足】compose-review の出力 JSON（判定）を検証し、永続化する PersistedVerdict を組み立てる。
+// 方針:
+//   1. 必須フィールド（event / body / baseEvent / cappedBy など）は形が違えば即例外。
+//   2. 後から追加されたフィールドは、古いビルドが書いた JSON でも読めるよう欠落を許す。
+//      ただし欠落を「既定値で補う」か「欠落のまま保持する」かはフィールドごとに意味で決めている
+//      （deferredCount は 0 で補うが、postedInline は未観測なので undefined のまま、など）。
+//   3. 戻り値は入力オブジェクトをそのまま返さず、許可したフィールドだけで新しく組み立てる（許可リスト方式）。
+// saveReviewArtifact() から呼ばれる。
 function validateVerdict(value: unknown): PersistedVerdict {
   const verdict = object(value, 'Composed verdict');
   const downgradedFrom = verdict['downgradedFrom'];
@@ -614,6 +652,8 @@ function validateVerdict(value: unknown): PersistedVerdict {
       'Composed verdict.bodyTrim must carry a non-negative integer `sections` and boolean `deferralList` / `fold` / `truncated`.',
     );
   }
+  // 【補足】`...(x === undefined ? {} : { x })` はスプレッド構文による条件付きプロパティ追加。
+  // undefined のときはキー自体を作らないので、JSON.stringify 後も「欠落」がそのまま保存される。
   return {
     bodyTrim: {
       sections: trim['sections'],
@@ -678,6 +718,9 @@ function validateVerdict(value: unknown): PersistedVerdict {
   };
 }
 
+// 【補足】指摘レポート JSON の検証。findings 配列を findings.ts の validateFindings/buildReport で
+// 正規形に作り直し、渡された counts 等と isDeepStrictEqual（深い構造比較）で完全一致するかを確かめる。
+// 件数を手で書き換えた・findings と counts が食い違うといった不整合なレポートの永続化を防ぐ。
 function validateFindingsReport(value: unknown): FindingsReport {
   const report = object(value, 'Canonical findings report');
   if (typeof report['outcomesRecorded'] !== 'boolean') {
@@ -699,6 +742,15 @@ function validateFindingsReport(value: unknown): FindingsReport {
   return supplied;
 }
 
+// 【補足】このコマンドの本体。処理手順:
+//   1. ルートを決め、4 つのパス（findings / composed / report / out）をワークスペース内に限定して絶対化。
+//   2. report と out は `.qwen/reviews/` 配下のファイルであることを要求（ディレクトリ自体は不可）。
+//   3. 出力が入力ファイルを上書きしないこと（isSameFile でハードリンク等も考慮）、経路にシンボリックリンクがないことを確認。
+//   4. effort を検証（low は composed 判定を持たないので非対応）。
+//   5. findings / composed を読み込んで検証し、Markdown レポートが読めるファイルであることを確認。
+//   6. ReviewArtifactV1 を組み立て、atomicWriteFileSync（一時ファイル→リネームの原子的書き込み、
+//      noFollow でリンク追従なし）で保存し、絶対パスと相対パスを返す。
+// 呼び出し元は下の saveArtifactCommand.handler と save-artifact.test.ts。
 export function saveReviewArtifact(
   args: SaveArtifactArgs,
 ): SavedReviewArtifact {
@@ -787,6 +839,10 @@ export function saveReviewArtifact(
   };
 }
 
+// 【補足】yargs の CommandModule 定義。builder でフラグを宣言し、handler で saveReviewArtifact を実行して
+// 結果 JSON（path / workspacePath）を stdout に、人向けのログを stderr に出す。
+// stdout を機械可読に保つことで、スキル側がそのまま record_artifact などに渡せる。
+// effort の choices から low を除くのは、saveReviewArtifact 内の low 拒否と同じ理由。
 export const saveArtifactCommand: CommandModule = {
   command: 'save-artifact',
   describe:

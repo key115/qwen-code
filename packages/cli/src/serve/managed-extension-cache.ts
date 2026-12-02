@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Runtime で使う拡張機能（extension）パッケージ（tar.gz アーカイブ）の
+// ローカルキャッシュ。SHA-256 ダイジェストをキーにアーカイブを保存し、セッションごとに専用ディレクトリへ
+// 展開（materialize）し、展開後のファイルツリーが改ざん・変化していないかを検証する。
+// 利用元: managed-extension-runtime.ts（ManagedExtensionRuntime がディレクトリ <runtime>/packages で生成し、
+// パッケージのアップロード API で upload()、ピン留め時に materialize()/restoreMaterialized()、
+// ツール読み取り時に verifyMaterialized() を呼ぶ）。
+// 安全対策: サイズ上限 100MiB、ダイジェスト照合、tar エントリの種類・パス（絶対パスや '..'）・件数・
+// 展開後サイズの検証（上限値は core の archive-safety.ts と共有）、展開時のパーミッション無視。
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -20,11 +28,24 @@ import {
 export const MANAGED_EXTENSION_ARCHIVE_MAX_BYTES = 100 * 1024 * 1024;
 const DIGEST = /^[0-9a-f]{64}$/u;
 
+// 【補足】キャッシュディレクトリの構成:
+//   <digest>.tar.gz              アップロード済みアーカイブ
+//   <digest>-<UUID>/             展開済みディレクトリ（展開のたびに新規作成）
+//   <digest>-<UUID>.integrity    展開ツリーのダイジェスト（verifyMaterialized の比較基準）
+//   .upload-<UUID> / .quarantine-<UUID>  アップロード途中・差し替え中の一時ファイル
+// `constructor(readonly directory: string)` はパラメータプロパティ（フィールド宣言と代入を兼ねる）。
 export class ManagedExtensionCache {
   constructor(readonly directory: string) {
     if (!path.isAbsolute(directory)) throw new Error('Invalid package cache.');
   }
 
+  // 【補足】ストリーム source からアーカイブを受け取って保存する。手順:
+  //   1. Transform ストリームでバイト数を数えつつ SHA-256 を計算し、100MiB を超えたらエラーで中断
+  //   2. 一時ファイル .upload-<UUID> に排他作成（flags 'wx' = 既存なら失敗）で書き込む
+  //   3. 計算したダイジェストが指定 digest と一致し、tar の内容が安全なら <digest>.tar.gz に rename
+  // rename は同一ファイルシステム内でアトミックなので、途中状態のアーカイブが見えることはない。
+  // finally で一時ファイルを必ず削除する（rename 済みなら既に存在せず force: true で無視される）。
+  // pipeline() はストリームを連結し、どこかでエラーが起きれば全体を破棄して reject する Promise 版 API。
   async upload(digest: string, source: Readable): Promise<void> {
     this.assertDigest(digest);
     await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -57,11 +78,15 @@ export class ManagedExtensionCache {
     }
   }
 
+  // 【補足】アーカイブを新しいディレクトリに展開し、そのパスを返す（公開 API。digest の形式だけ先に検証する）。
   materialize(digest: string): Promise<string> {
     this.assertDigest(digest);
     return this.extract(digest);
   }
 
+  // 【補足】展開の実処理: キャッシュ済みアーカイブのダイジェストと安全性を再検証してから、
+  // <digest>-<UUID> に tar を展開し（strict: 警告もエラー扱い、noChmod: アーカイブ内のモードを適用しない）、
+  // 展開ツリーのダイジェストを .integrity ファイルに記録する。失敗時は展開途中のディレクトリを削除する。
   private async extract(digest: string): Promise<string> {
     const archive = this.archivePath(digest);
     const hash = createHash('sha256');
@@ -71,6 +96,8 @@ export class ManagedExtensionCache {
     await this.validateArchive(archive);
     // Each materialization has its own directory: a caller never replaces a
     // directory another Session has pinned.
+    // 展開ごとに専用のディレクトリを使う。これにより、ある呼び出し元が、別のセッションがピン留め
+    // している（使用中の）ディレクトリを置き換えてしまうことがない。
     const destination = path.join(this.directory, `${digest}-${randomUUID()}`);
     await fs.mkdir(destination, { mode: 0o700 });
     try {
@@ -92,6 +119,13 @@ export class ManagedExtensionCache {
     }
   }
 
+  // 【補足】既存の展開ディレクトリ directory を検証し、壊れて（変化して）いれば作り直す修復処理。
+  // 1. directory がキャッシュ直下の <digest>-<UUID 36 文字> であることを確認（範囲外のパスを触らない）
+  // 2. verifyMaterialized() が通ればそのまま終了
+  // 3. 通らなければ新しく展開し、古いディレクトリと .integrity を .quarantine-<UUID> に退避してから、
+  //    新しい展開物を元の名前に rename し、再検証してから退避物を削除する
+  // finally で新規展開側の残骸（rename 済みなら存在しない）を必ず消す。
+  // 呼び出し元: managed-extension-runtime.ts の ManagedExtensionRuntime.prepare()（下記英語コメントの「明示的な準備」）。
   async restoreMaterialized(digest: string, directory: string): Promise<void> {
     this.assertDigest(digest);
     if (
@@ -107,6 +141,7 @@ export class ManagedExtensionCache {
       return;
     } catch {
       // Only explicit preparation repairs assets; ordinary tool reads only verify.
+      // 資産を修復するのは明示的な準備処理（このメソッド）だけで、通常のツール読み取りは検証のみを行う。
     }
     const fresh = await this.materialize(digest);
     const quarantine = path.join(this.directory, `.quarantine-${randomUUID()}`);
@@ -131,6 +166,9 @@ export class ManagedExtensionCache {
     }
   }
 
+  // 【補足】展開ディレクトリが改変されていないかを検証する（修復はしない）。キャッシュ直下で名前が
+  // <digest>- で始まり、シンボリックリンクでない実ディレクトリであり、ツリーのダイジェストが
+  // .integrity の記録と一致すること。不一致なら 'drifted'（ずれた）として例外を投げる。
   async verifyMaterialized(digest: string, directory: string): Promise<void> {
     this.assertDigest(digest);
     if (
@@ -145,6 +183,9 @@ export class ManagedExtensionCache {
       throw new Error('Extension package assets drifted.');
   }
 
+  // 【補足】ディレクトリツリー全体の決定的なダイジェストを計算する。各エントリを名前順（ロケール 'en' 固定）に
+  // 再帰で巡回し、「相対パス + 種別」と、ファイルなら中身の SHA-256 を順に 1 つのハッシュへ投入する。
+  // ファイル・ディレクトリ以外（シンボリックリンク等）が見つかったら安全でないとして拒否する。
   private async treeDigest(directory: string): Promise<string> {
     const hash = createHash('sha256');
     const visit = async (relative: string): Promise<void> => {
@@ -175,6 +216,11 @@ export class ManagedExtensionCache {
     return hash.digest('hex');
   }
 
+  // 【補足】tar を展開せずに一覧（tar.t）だけ読み、各エントリを検査する。拒否条件:
+  // 通常ファイル/ディレクトリ以外（シンボリックリンク・ハードリンク・デバイス等）、バックスラッシュや NUL を含む、
+  // 絶対パス・Windows のドライブ指定（C: 等）、'..' による親ディレクトリへの脱出（Zip Slip 対策）、
+  // 同じパスの重複、エントリ数・展開後合計サイズ・パス合計長の上限超過。
+  // 違反を見つけたら読み取りストリームを destroy して打ち切り、最後に例外を投げる。
   private async validateArchive(file: string): Promise<void> {
     let count = 0;
     let bytes = 0;

@@ -142,6 +142,8 @@ export function registerUsageStatsRoutes(
     return cache!.promise;
   };
 
+  // 【補足】キャッシュ済みのソースから、要求された期間とヒートマップ日数で毎回集計し直して返す。
+  // 読み込み失敗時は stderr にログを出し、500（usage_dashboard_failed）を返す。
   app.get('/usage/dashboard', async (req, res) => {
     const range = parseRange(req.query['range']);
     const heatmapDays = parseHeatmapDays(req.query['heatmapDays']);

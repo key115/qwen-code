@@ -6,6 +6,13 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: managed-github.ts（隠しサブコマンド `qwen channel managed-github`）のハンドラーのテスト。
+// チャネル設定の読み込み、制御プレーンのクライアント、設定ファイル、プロキシ解決、GitHub アダプター本体をモックにし、
+// --cwd の受け渡し、GitHub 以外のチャネルの拒否、外向きプロキシの受け渡しを検証する。
+// ポリシー計算の実動作は managed-github-policy.test.ts（実アダプター使用）側で検証している。
+// ハンドラーは SIGINT を受けるまで待つため、各テストで process.emit('SIGINT') を送って終了させる。
+
+// 【補足】チャネル設定の読み込みを差し替え、要求された名前で GitHub 設定を 1 件返す（cwd は defaultCwd）。
 vi.mock('./runtime.js', () => ({
   loadChannelsConfig: vi.fn(() => ({})),
   parseConfiguredChannels: vi.fn(
@@ -33,6 +40,7 @@ vi.mock('./proxy.js', () => ({
   resolveProxyUrl: vi.fn(() => 'http://proxy.internal:8080'),
 }));
 
+// 【補足】生成された ManagedGithubAdapter に渡された cwd を記録する。
 const adapterInstances: Array<{ cwd: string }> = [];
 vi.mock('@qwen-code/channel-github', () => ({
   ManagedGithubAdapter: vi
@@ -77,6 +85,8 @@ beforeEach(() => {
 });
 
 describe('managed-github command workspace resolution', () => {
+  // 【補足】--cwd が設定読み込み・チャネル解析の既定 cwd・settings 読み込みに使われ、
+  // アダプターには解決済みの cwd が渡ることを検証する。
   it('threads --cwd through channel config resolution, matching the Legacy daemon', async () => {
     // Keep the resolved config cwd distinct from the raw --cwd: the adapter's
     // state directory follows the resolved one, while the proxy reads the raw
@@ -101,6 +111,7 @@ describe('managed-github command workspace resolution', () => {
     expect(loadSettings).toHaveBeenCalledWith('/daemon/workspace');
   });
 
+  // 【補足】指定したチャネルが GitHub 以外なら、アダプターを作らずに例外で終了することを検証する。
   it('refuses a channel that is not GitHub', async () => {
     vi.mocked(parseConfiguredChannels).mockResolvedValueOnce([
       { name: 'gh', config: { type: 'email', cwd: '/workspace' } },
@@ -111,6 +122,7 @@ describe('managed-github command workspace resolution', () => {
     expect(adapterInstances).toEqual([]);
   });
 
+  // 【補足】settings の proxy 設定から外向きプロキシを解決し、GitHub API 用の依存オブジェクト生成に渡すことを検証する。
   it('resolves the egress proxy and hands it to the deps', async () => {
     const running = handler(argv('/daemon/workspace'));
     await new Promise((resolve) => setImmediate(resolve));

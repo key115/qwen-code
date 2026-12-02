@@ -1,4 +1,4 @@
-// 【補足】このファイルの役割: `qwen serve` デーモンが、外部チャット連携（Slack/DingTalk 等の
+// 【補足】このファイルの役割: `qwen serve` デーモンが、外部チャット連携（DingTalk/Telegram/Feishu 等の
 // チャネルアダプタ）を動かす「チャネルワーカー」子プロセスを fork で起動・監視・再起動・停止する
 // スーパーバイザー（監督役）を提供する。Erlang/Akka の supervisor と同じ考え方。
 // - ワーカーとは Node.js の IPC チャネルで通信し、ready / heartbeat / 起動レポート / webhook タスク /
@@ -770,7 +770,7 @@ export function resolveWorkerCaCertPath(
 }
 
 // 【補足】ワーカープロセスの環境変数を組み立てる:
-// - 再起動ラッパーを無効化（QWEN_CODE_NO_RELAUNCH）し、デーモン起動であることを示す QWEN_CODE_SERVE=1 を付与。
+// - 子プロセス側での自己再起動（relaunch: メモリ設定等のため Node を起動し直す処理）を無効化（QWEN_CODE_NO_RELAUNCH）し、デーモン起動であることを示す QWEN_CODE_SERVE=1 を付与。
 // - TLS 用 CA、ワーカー識別用センチネル（ランダム UUID）、デーモン URL・ワークスペースを設定。
 // - 親の各種トークン（サーバートークン・外部ツールガード・マネージドランタイムブローカー等）は削除し、
 //   ワーカーに渡すべきデーモントークンだけを改めて設定する（秘密の最小権限化）。

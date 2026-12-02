@@ -35,6 +35,15 @@ import {
 } from '../../ui/utils/textUtils.js';
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
 
+// 【補足】このファイルの役割: `qwen sessions controllers add|list|remove` の実装。
+// packages/cli/src/commands/sessions.ts で `qwen sessions` のサブコマンドとして登録される。
+// 実データ（コントローラーの登録簿 = レジストリ）の読み書きは
+// packages/core/src/ipc/peer-controllers.ts（addPeerController など）が担当し、
+// 保存先は通常 ~/.qwen/peer-controllers.json。ファイルにはトークンのハッシュだけが残り、
+// 平文トークンは add の実行時に 1 度だけ表示される。
+// 発行したトークンは、外部プログラムがセッションの受信箱（inbox, IPC）に接続する際の
+// 最初の auth メッセージで提示する。
+
 /** A code unit may occupy two display columns; two more separate the fields. */
 // コード単位1つが表示上は2列を占める場合がある。
 // フィールドの間はさらに2列空ける。
@@ -56,12 +65,15 @@ function sanitize(value: string): string {
   return sanitizeTerminalText(value).replace(/[\t\n]/g, '');
 }
 
+// 【補足】文字数ではなく端末上の表示幅（全角は 2 列）で右側を空白埋めする。
+// string-width ライブラリで幅を測るので、日本語ラベルでも列がそろう。
 function padDisplay(str: string, width: number): string {
   const currentWidth = stringWidth(str);
   if (currentWidth >= width) return str;
   return str + ' '.repeat(width - currentWidth);
 }
 
+// 【補足】エポックミリ秒を "YYYY-MM-DD HH:MM"（UTC）に整形する。不正値なら 'unknown'。
 function formatCreated(createdAt: number): string {
   const date = new Date(createdAt);
   return Number.isNaN(date.getTime())
@@ -78,6 +90,10 @@ interface AddArgs {
   json?: boolean;
 }
 
+// 【補足】`add`: トークンを発行して表示する。--json なら 1 行の JSON、そうでなければ
+// トークン本体・接続時の auth メッセージ例・受け手セッション側の前提条件を案内する。
+// 失敗時は process.exit(1)。直後の `return` はテストで process.exit をモックした場合にも
+// 後続処理へ進まないためのもの。
 async function handleAdd(argv: AddArgs): Promise<void> {
   let added: { record: PeerControllerRecord; token: string };
   try {
@@ -136,6 +152,8 @@ interface ListArgs {
   json?: boolean;
 }
 
+// 【補足】`list`: 登録済みコントローラーを表示する。--json なら JSON Lines（1 件 1 行）、
+// そうでなければ ID / LABEL / CREATED の表形式。ラベルは無害化してから列幅で切り詰める。
 async function handleControllerList(argv: ListArgs): Promise<void> {
   let records: PeerControllerRecord[];
   try {
@@ -193,6 +211,8 @@ interface RemoveArgs {
   id?: string;
 }
 
+// 【補足】`remove <id>`: ID を指定して失効させる。該当なし（null）ならエラー終了。
+// エラーメッセージに含める ID も利用者入力なので sanitize() してから表示する。
 async function handleRemove(argv: RemoveArgs): Promise<void> {
   let removed: PeerControllerRecord | null;
   try {
@@ -228,6 +248,8 @@ async function handleRemove(argv: RemoveArgs): Promise<void> {
   );
 }
 
+// 【補足】yargs のネストしたコマンド定義。親 `controllers` 自体のハンドラーは空で、
+// demandCommand(1, ...) によりサブコマンド無しで呼ばれたときはエラーとヘルプを表示する。
 export const controllersCommand: CommandModule = {
   command: 'controllers',
   describe: 'Manage the controller tokens that may drive your sessions',
@@ -282,4 +304,5 @@ export const controllersCommand: CommandModule = {
   handler: () => {},
 };
 
+// 【補足】単体テスト（controllers.test.ts）から各ハンドラーを直接呼ぶためのエクスポート。
 export { handleAdd, handleControllerList, handleRemove };

@@ -12,8 +12,8 @@ import { type RestartReason } from '../hooks/useIdeTrustListener.js';
 import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 
 // 【補足】このファイルの役割: IDE 連携（VS Code 拡張など）経由でワークスペースの信頼（trust）状態が
-// 変わったときに表示する警告ダイアログ。信頼状態は起動時に読み込まれる設定・権限に影響するため、
-// 反映には CLI の再起動が必要で、'r' キーで relaunchApp()（utils/processUtils.ts）を呼んで再起動する。
+// 変わったときに表示する警告ダイアログ。変更の反映には Qwen Code の再起動が必要で（【推測】信頼状態は
+// 起動時に読み込む設定・権限に影響するため）、'r' キーで relaunchApp()（utils/processUtils.ts）を呼んで再起動する。
 // 呼び出し元: packages/cli/src/ui/components/DialogManager.tsx（uiState.ideTrustRestartReason がある場合）。
 // 再起動理由（RestartReason）は hooks/useIdeTrustListener.ts が判定する。
 
@@ -35,6 +35,7 @@ export const IdeTrustChangeDialog = ({ reason }: IdeTrustChangeDialogProps) => {
     { isActive: true },
   );
 
+  // 【補足】reason ごとに文言を変える: 'CONNECTION_CHANGE'（IDE 接続の変化）、'TRUST_CHANGE'（IDE 側の信頼設定の変化）。
   let message = 'Workspace trust has changed.';
   if (reason === 'NONE') {
     // This should not happen, but provides a fallback and a debug log.

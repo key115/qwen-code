@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Agent View のスーパーバイザーがディスクに保存する状態
+// （supervisor-store.ts）の読み書きを検証する単体テスト。保存先は ~/.qwen 相当の
+// グローバルディレクトリ配下で、主に次のファイルを扱う:
+//   - daemon/roster.json      … 一覧表示用のセッション名簿（表示名・ピン留めなど）
+//   - daemon/supervisor.json  … 稼働中スーパーバイザーの pid・ソケットパス・認証トークン
+//   - jobs/<id>/state.json    … セッションの状態（実行中/完了、プロセス生存など）
+//   - jobs/<id>/launch.json / activity.json / worker.json … 起動情報・活動要約・ワーカー情報
+// 検証の柱は「壊れたファイルへの耐性」「未知フィールドの保持（前方互換）」「並行書き込みの直列化」
+// 「セッション ID の正規化（パストラバーサル対策・大文字小文字の同一視）」「秘密情報の秘匿」。
+// 本番の利用元は supervisor-process.ts / supervisor-dispatch.ts / commands/sessions/ps.ts など。
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -41,6 +51,8 @@ import type {
 } from './protocol.js';
 
 describe('agent view supervisor store', () => {
+  // 【補足】各テストは専用の一時ディレクトリを globalDir として使い、実ユーザーの
+  // ~/.qwen を汚さないようにしている（StoreOptions.globalDir で保存先を差し替え可能）。
   let tempDir: string;
 
   beforeEach(() => {
@@ -51,6 +63,8 @@ describe('agent view supervisor store', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】保存先パスのレイアウトを固定する。'../bad/id' のような ID は sanitizeSessionId() で
+  // basename（'id'）だけに切り詰められ、jobs/ の外へ出られない（パストラバーサル対策）ことも確認する。
   it('uses daemon and jobs directories under the global qwen dir', () => {
     expect(getAgentViewStorePaths({ globalDir: tempDir })).toEqual({
       globalDir: tempDir,
@@ -72,6 +86,8 @@ describe('agent view supervisor store', () => {
     });
   });
 
+  // 【補足】roster.json が無い場合も、JSON として壊れている場合も、例外にせず空の名簿を返す
+  // ことを検証する（一覧表示がファイル破損だけで使えなくならないように）。
   it('returns an empty roster when the file is missing or corrupt', async () => {
     await expect(readAgentViewRoster({ globalDir: tempDir })).resolves.toEqual({
       schemaVersion: 1,
@@ -90,6 +106,10 @@ describe('agent view supervisor store', () => {
     });
   });
 
+  // 【補足】名簿の upsert（無ければ追加、あれば更新）・並び順・削除を検証する。
+  // 並び順は compareRosterEntries() により「ピン留めが先、その中では updatedAt の新しい順」。
+  // よって two（ピン留め）→ three（最新）→ one。one の 2 回目の upsert では displayName が
+  // 更新されつつ、1 回目に入れた未知フィールド custom: 'keep' が残る（マージされる）ことも確認する。
   it('upserts, sorts, and removes roster entries while preserving fields', async () => {
     await upsertAgentViewRosterEntry(
       rosterEntry('one', {
@@ -141,6 +161,9 @@ describe('agent view supervisor store', () => {
     ]);
   });
 
+  // 【補足】20 件の upsert を Promise.all で同時に走らせても、全件が名簿に残ることを検証する。
+  // 「読む → 変更 → 書く」が並行に走ると後勝ちで更新が消える（lost update）ため、
+  // supervisor-store.ts は withMutationQueue() でファイルごとに処理を直列化している。
   it('serializes concurrent roster upserts', async () => {
     await Promise.all(
       Array.from({ length: 20 }, (_, index) =>
@@ -160,6 +183,9 @@ describe('agent view supervisor store', () => {
     );
   });
 
+  // 【補足】名簿のエントリ照合が正規化済み ID（小文字化）で行われることを検証する。
+  // 'MySession' と 'mysession' は同一扱いになり 1 件にまとまる。update/remove も大文字小文字を
+  // 問わず一致し、存在しない ID の update は undefined を返す。
   it('matches roster entries by sanitized session id', async () => {
     await upsertAgentViewRosterEntry(rosterEntry('MySession'), {
       globalDir: tempDir,
@@ -198,6 +224,8 @@ describe('agent view supervisor store', () => {
     ).resolves.toMatchObject({ sessions: [] });
   });
 
+  // 【補足】正規化導入前に書かれたなどの理由で、大文字小文字違いの重複が既にファイルに
+  // 存在する場合でも、update 時に 1 件へ統合されることを検証する（移行時の後始末）。
   it('collapses pre-existing case-variant roster duplicates on update', async () => {
     await writeAgentViewRoster(
       {
@@ -236,6 +264,9 @@ describe('agent view supervisor store', () => {
     ]);
   });
 
+  // 【補足】state.json の上書き時に、新しい値で更新しつつ既存の未知フィールド（customState）を
+  // 保持することを検証する。新しいバージョンの CLI が追加したフィールドを古い CLI が
+  // 消してしまわないための前方互換性。書き込み時にセッション用 tmp/ ディレクトリも作られる。
   it('writes session files and preserves unknown fields on updates', async () => {
     await writeAgentViewSessionState(
       sessionState('session-1', {
@@ -265,6 +296,8 @@ describe('agent view supervisor store', () => {
     ).toBe(true);
   });
 
+  // 【補足】patchAgentViewSessionState() が指定フィールドだけを書き換え、他（processState や
+  // customState）はそのまま残すことを検証する。
   it('patches only the specified session state fields', async () => {
     await writeAgentViewSessionState(
       sessionState('session-1', {
@@ -291,6 +324,7 @@ describe('agent view supervisor store', () => {
     });
   });
 
+  // 【補足】state.json が無いセッションへのパッチは何もせず正常終了する（ファイルを新規作成しない）。
   it('does nothing when patching a session that has no state file', async () => {
     await expect(
       patchAgentViewSessionState(
@@ -301,6 +335,9 @@ describe('agent view supervisor store', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】条件付きパッチ（patchAgentViewSessionStateIf: 現在の状態を見て書くかどうか決める）は、
+  // state.json が壊れていると 'is corrupt' で例外になることを検証する。通常の読み込みは壊れた
+  // ファイルを「無い」扱いにするが、判定を伴う書き込みでは誤判定を避けるため明示的に失敗させる。
   it('rejects a conditional verdict write when state is corrupt', async () => {
     const paths = getAgentViewSessionPaths('corrupt', {
       globalDir: tempDir,
@@ -317,6 +354,8 @@ describe('agent view supervisor store', () => {
     ).rejects.toThrow('is corrupt');
   });
 
+  // 【補足】一覧は必須フィールドの揃った有効な state のみを updatedAt の新しい順で返し、
+  // sessionId しか無い不完全な state.json は除外されることを検証する。
   it('lists valid session states sorted by most recent update', async () => {
     await writeAgentViewSessionState(
       sessionState('older', {
@@ -340,6 +379,9 @@ describe('agent view supervisor store', () => {
     expect(states.map((state) => state.sessionId)).toEqual(['newer', 'older']);
   });
 
+  // 【補足】state.json の位置にディレクトリを作って「読めないエントリ」を再現し、それが一覧全体を
+  // 失敗させず個別に除外されることを検証する。一覧が失敗するとスーパーバイザーが「到達不能」と
+  // 誤認して重複起動しかねない（supervisor-store.ts の readJsonRecord() のコメント参照）。
   it('isolates an unreadable session entry instead of failing the list', async () => {
     await writeAgentViewSessionState(sessionState('healthy'), {
       globalDir: tempDir,
@@ -353,6 +395,9 @@ describe('agent view supervisor store', () => {
     expect(states.map((state) => state.sessionId)).toEqual(['healthy']);
   });
 
+  // 【補足】スナップショット（state + 名簿 + launch/activity/worker をまとめた表示用データ）を検証する。
+  // 名簿エントリが結合されることに加え、秘密情報が伏せられること（launch.env は {}、
+  // worker.hostAuthToken は除去）を確認する。スナップショットは IPC で他プロセスへ渡るため。
   it('includes roster entries in session snapshots', async () => {
     await writeAgentViewSessionState(sessionState('session-1'), {
       globalDir: tempDir,
@@ -412,6 +457,8 @@ describe('agent view supervisor store', () => {
     expect(snapshots[0]?.worker).not.toHaveProperty('hostAuthToken');
   });
 
+  // 【補足】ownership: 'unmanaged'（スーパーバイザー管理外のセッション）では launch/activity/worker を
+  // 読みに行かず、スナップショットにも含めないことを検証する。
   it('does not read auxiliary records for unmanaged snapshots', async () => {
     await writeAgentViewSessionState(
       sessionState('session-1', { ownership: 'unmanaged' }),
@@ -428,6 +475,8 @@ describe('agent view supervisor store', () => {
     expect(snapshots[0]).not.toHaveProperty('worker');
   });
 
+  // 【補足】launch/activity/worker/supervisor の各ファイルが、書いた内容（未知フィールド custom* を含む）
+  // をそのまま読み戻せる（ラウンドトリップ）ことを検証する。直接の read 関数では秘匿処理は行われない。
   it('round trips launch, activity, worker, and supervisor files', async () => {
     const launch: AgentViewLaunchFile = {
       schemaVersion: 1,
@@ -487,12 +536,17 @@ describe('agent view supervisor store', () => {
     ).resolves.toMatchObject(supervisor);
   });
 
+  // 【補足】macOS/Windows の既定ファイルシステムは大文字小文字を区別しないため、ID を小文字化して
+  // 'ABC123' と 'abc123' が同じディレクトリを指すようにしていることを検証する。
   it('normalizes session ids for case-insensitive filesystems', () => {
     expect(getAgentViewSessionPaths('ABC123', { globalDir: tempDir })).toEqual(
       getAgentViewSessionPaths('abc123', { globalDir: tempDir }),
     );
   });
 
+  // 【補足】読み込み時の正規化で、型が誤っている任意フィールド（summary が数値、queuedPromptCount が
+  // 文字列など）が取り除かれることを検証する。JSON は実行時に型保証が無いため、TypeScript の型を
+  // 信じて誤った値を UI へ流さないようにしている。
   it('strips wrong-typed optional fields during normalization', async () => {
     const paths = getAgentViewSessionPaths('session-1', {
       globalDir: tempDir,
@@ -538,6 +592,8 @@ describe('agent view supervisor store', () => {
   });
 });
 
+// 【補足】テストデータ生成ヘルパー。必須フィールドを既定値で埋め、overrides で一部だけ上書きする。
+// Partial<T> は「T の全プロパティを省略可能にした型」。スプレッド構文 ...overrides で後勝ちマージする。
 function rosterEntry(
   sessionId: string,
   overrides: Partial<AgentViewRosterEntry> = {},
@@ -552,6 +608,7 @@ function rosterEntry(
   };
 }
 
+// 【補足】state.json 用のテストデータ生成ヘルパー（既定は管理対象・アイドル・プロセス生存・未アタッチ）。
 function sessionState(
   sessionId: string,
   overrides: Partial<AgentViewSessionStateFile> = {},

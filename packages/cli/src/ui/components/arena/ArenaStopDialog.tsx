@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - `/arena stop` で開く Arena セッション停止ダイアログ。停止後の成果物の扱いを選ばせる:
+//   「cleanup」＝worktree とセッションファイルをすべて削除、「preserve」＝後で調べられるよう残す。
+// - 呼び出し元: ../DialogManager.tsx（uiState.activeArenaDialog === 'stop'）。
+// - 設定 agents.arena.preserveArtifacts が有効なら preserve を初期選択にする。
+
 import type React from 'react';
 import { useCallback, useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -19,6 +25,7 @@ import type { DescriptiveRadioSelectItem } from '../shared/DescriptiveRadioButto
 
 const debugLogger = createDebugLogger('ARENA_STOP_DIALOG');
 
+// 【補足】停止時の動作。文字列リテラルのユニオン型で、Java の enum に近い役割を持つ。
 type StopAction = 'cleanup' | 'preserve';
 
 interface ArenaStopDialogProps {
@@ -34,6 +41,8 @@ export function ArenaStopDialog({
 }: ArenaStopDialogProps): React.JSX.Element {
   const [isProcessing, setIsProcessing] = useState(false);
 
+  // 【補足】結果メッセージを履歴に追加し、チャット記録にも `/arena stop` の結果として残す
+  // （ArenaSelectDialog.tsx の pushMessage と同じ実装）。
   const pushMessage = useCallback(
     (result: { messageType: 'info' | 'error'; content: string }) => {
       const item: HistoryItemWithoutId = {
@@ -52,11 +61,20 @@ export function ArenaStopDialog({
         });
       } catch {
         // Best-effort recording
+        // （記録はベストエフォート。失敗しても無視する）
       }
     },
     [addItem, config],
   );
 
+  // 【補足】停止処理の流れ（async）:
+  //   1. 二重実行を isProcessing で防ぎ、ダイアログを閉じる。
+  //   2. セッションが実行中／初期化中なら cancel() でエージェントを止める。
+  //   3. waitForSettled() で起動処理（エラー処理・リスナー解除を含む）が落ち着くのを待つ。
+  //   4. preserve なら cleanupRuntime()（プロセス・バックエンド・メモリだけ解放し、ディスク上の
+  //      worktree とセッションファイルは残す）、cleanup なら cleanup()（worktree も削除）。
+  //   5. config.setArenaManager(null) でセッションを手放し、結果を履歴に表示する。
+  //   途中の例外はデバッグログに記録し、エラーメッセージとして表示する。
   const onStop = useCallback(
     async (action: StopAction) => {
       if (isProcessing) return;
@@ -152,6 +170,7 @@ export function ArenaStopDialog({
     [],
   );
 
+  // 【補足】選択肢の初期位置（0＝cleanup、1＝preserve）。処理中は Esc も選択リストも無効にする。
   const defaultIndex = configPreserve ? 1 : 0;
 
   useKeypress(

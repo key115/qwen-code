@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-runtime-bootstrap.ts の runManagedRuntimeBootstrap()（SSH ランタイム
+// のブートストラップ。stdin で JSON エンベロープを受け取り、stdout に 1 行の JSON 応答を返す）を
+// 実際の別プロセスとして起動し、ワークスペースへのファイルアップロード経路を検証するプロセス結合テスト。
+// TypeScript ソースを直接実行するため、tsx のローダーを登録する小さなエントリースクリプト（entry.mjs）を
+// 一時ディレクトリに生成して node で起動する。主な観点:
+//   - --workspace-file-upload 専用エントリーでのみ大きなバイナリを受理し、上限超過入力を拒否すること
+//   - 一度も開始されなかったアップロードを「墓標（tombstone）」で確定させ、後から書き込ませないこと
+//   - 書き込み中プロセスが生きている間は pending、SIGKILL で死んだ後は回復して completed になること
+//   - 待機ヘルパー waitForCleanupMarker のタイムアウト予算の扱い（CI の不安定さ対策 #16580）
+
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -15,6 +25,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createSettleTimeout } from '../test-utils/settle-timeout.js';
 
+// 【補足】api は tsx の ESM ローダー API の file URL、source はテスト対象 TS ソースの URL、tsconfig は
+// CLI パッケージの tsconfig.json の実パス。createRequire は ESM から CommonJS の require.resolve を使うための関数。
 const api = pathToFileURL(
   createRequire(import.meta.url).resolve('tsx/esm/api'),
 ).href;
@@ -28,6 +40,10 @@ describe('Managed Workspace upload bootstrap processes', () => {
   let envelope: Record<string, unknown>;
   const children = new Set<ChildProcessWithoutNullStreams>();
 
+  // 【補足】各テストの準備: 一時ディレクトリ下に workspace を作り、そのルートの同一性（dev/ino）や
+  // 状態保存ディレクトリ・許可ルートを含む基本エンベロープ（operation: 'probe'）を用意する。
+  // さらに tsx ローダーを登録してから runManagedRuntimeBootstrap(--help の有無, --workspace-file-upload の有無)
+  // を呼ぶエントリースクリプト entry.mjs を生成する。
   beforeEach(async () => {
     temporary = await fs.realpath(
       await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-upload-process-')),
@@ -52,6 +68,7 @@ describe('Managed Workspace upload bootstrap processes', () => {
     );
   });
 
+  // 【補足】まだ終了していない子プロセスを SIGKILL し、exit を待ってから一時ディレクトリを削除する。
   afterEach(async () => {
     for (const child of children) {
       if (child.exitCode === null && child.signalCode === null) {
@@ -63,6 +80,7 @@ describe('Managed Workspace upload bootstrap processes', () => {
     await fs.rm(temporary, { recursive: true, force: true });
   });
 
+  // 【補足】アップロードのメタデータ（一意な uploadId、保存先パス、サイズ、SHA-256）を作る。
   function metadata(bytes: Buffer) {
     return {
       protocolVersion: 1,
@@ -73,6 +91,9 @@ describe('Managed Workspace upload bootstrap processes', () => {
     };
   }
 
+  // 【補足】ブートストラップを子プロセスとして起動し、stdin に input を書いて閉じる。
+  // finished は終了コード 0 なら stdout を JSON として解析して resolve する Promise（stdout が 64 KiB 未満の
+  // 1 行であることも検証）。非 0 なら stderr 付きで reject する。
   function launch(
     input: string,
     args = ['--workspace-file-upload'],
@@ -92,6 +113,8 @@ describe('Managed Workspace upload bootstrap processes', () => {
     });
     child.stdin.on('error', () => {
       /* A bounded reader may close before a rejected oversized write finishes. */
+      // 上限付きの読み手は、拒否される巨大な書き込みが終わる前にパイプを閉じることがある。
+      // 【補足】そのときの EPIPE などのエラーで未処理例外にならないよう、ここで握りつぶしている。
     });
     child.stdin.end(input);
     const finished = new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -119,6 +142,15 @@ describe('Managed Workspace upload bootstrap processes', () => {
   // re-reading it as a predicate would let the cap go inert and poll to the
   // lane ceiling. The helper already reserves the reporting second, and a
   // disabled test timeout still yields the finite cap here.
+  //
+  // 日本語
+  // 子プロセスは unlink フックに到達する前に、Node を起動し、tsx ローダーを登録し、ブートストラップを
+  // import しなければならない。固定の反復回数では CI の負荷下で実際の I/O と競合してしまう（#16580）ため、
+  // 代わりに実時間の締め切りに対してポーリングする。予算は一度だけ取得すること: ヘルパーの第 2 引数は
+  // 返す値の大きさの上限であって経過時間ではないので、述語として毎回読み直すと上限が効かなくなり、
+  // レーン全体の上限までポーリングし続けてしまう。ヘルパーは報告用の 1 秒をすでに確保しており、
+  // テストのタイムアウトが無効（0）でもここでは有限の上限が得られる。
+  // 【補足】entered（マーカーファイル）が現れるまで 25ms 間隔で待ち、予算を使い切ったら説明的なエラーを投げる。
   async function waitForCleanupMarker(
     entered: string,
     testTimeoutMs: number,
@@ -140,6 +172,8 @@ describe('Managed Workspace upload bootstrap processes', () => {
     }
   }
 
+  // 【補足】--help ではケイパビリティ（読み取り workspaceFiles とアップロード workspaceFileUpload が
+  // 別々に宣言される）だけを返すこと。
   it('advertises the upload handshake separately from read access', async () => {
     const response = await launch('', ['--help']).finished;
     expect(response).toEqual({
@@ -148,6 +182,8 @@ describe('Managed Workspace upload bootstrap processes', () => {
     });
   });
 
+  // 【補足】128 KiB のバイナリを base64 で送ると、通常エントリー（引数なし）では ok: false で何も書かれず、
+  // アップロード専用エントリーでは completed になり、内容がバイト単位で一致することを検証。
   it('accepts a large binary payload only through the bounded dedicated entry', async () => {
     const bytes = Buffer.alloc(128 * 1024, 0xfa);
     const info = metadata(bytes);
@@ -164,6 +200,7 @@ describe('Managed Workspace upload bootstrap processes', () => {
     expect(await fs.readFile(path.join(root, info.path))).toEqual(bytes);
   });
 
+  // 【補足】専用エントリーはアップロード以外の操作（probe）を拒否し、12 MiB を 1 バイト超える入力も拒否する。
   it('rejects non-upload operations and transport input beyond 12 MiB', async () => {
     expect(await launch(JSON.stringify(envelope)).finished).toMatchObject({
       ok: false,
@@ -174,6 +211,9 @@ describe('Managed Workspace upload bootstrap processes', () => {
     expect(await fs.readdir(root)).toEqual([]);
   });
 
+  // 【補足】まだ開始していない uploadId に upload-status を問い合わせると、failed
+  // （ssh_runtime_file_upload_not_started）として墓標化され、その後に同じ uploadId で upload を送っても
+  // 同じ失敗応答が返りファイルは作られないことを検証（遅れて届いた要求による書き込みを防ぐ）。
   it('tombstones a never-started upload before a later process can mutate', async () => {
     const bytes = Buffer.from('late');
     const info = metadata(bytes);
@@ -203,6 +243,13 @@ describe('Managed Workspace upload bootstrap processes', () => {
     expect(await fs.readdir(root)).toEqual([]);
   });
 
+  // 【補足】書き込みプロセスのクラッシュ回復の検証:
+  //   1. fs.unlink を差し替えた paused.mjs で起動し、一時ファイル削除（後片付け）の直前で
+  //      マーカーファイルを書いて永久に停止させる
+  //   2. マーカーを待ってから upload-status を問い合わせると、書き手が生きているので pending
+  //   3. 元のプロセスを SIGKILL した後の upload-status では回復処理が走り completed になり、
+  //      ファイル内容が一致し、ワークスペースには目的のファイルだけが残る（一時ファイルが消えている）
+  // `({ task })` は Vitest のテストコンテキストで、task.timeout からテストのタイムアウト値を得る。
   it('keeps a live writer pending and recovers the original path after its process dies', async ({
     task,
   }) => {
@@ -251,6 +298,10 @@ describe('Managed Workspace upload bootstrap processes', () => {
       // from `task.timeout` leaves a second to report, while ignoring it
       // would let the runner timeout fire first and lose the descriptive
       // error that #16580's lane depends on.
+      // マーカーを決して書かない子プロセスを待機させ、ポーリングに予算を使い切らせる。この上限は
+      // 意図的に小さい: 予算を `task.timeout` から導けば報告用に 1 秒が残るが、それを無視すると
+      // ランナーのタイムアウトが先に発火し、#16580 のレーンが頼りにしている説明的なエラーが失われる。
+      // 【補足】テストのタイムアウト（3 秒）内に 'Original upload did not reach cleanup.' が出ることを検証。
       const parked = path.join(temporary, 'parked.mjs');
       await fs.writeFile(
         parked,
@@ -274,6 +325,10 @@ describe('Managed Workspace upload bootstrap processes', () => {
       // A cap below the ceiling separates a captured budget from re-reading
       // the helper as a predicate: the predicate stays above its floor until
       // the ceiling, so the throw would land near 4s instead of near 1s.
+      // 上限（cap）を全体の天井より低くすることで、「予算を一度だけ取得する」実装と「ヘルパーを
+      // 述語として読み直す」実装を区別できる。後者では天井までは述語が下限を上回り続けるため、
+      // 例外は約 1 秒ではなく約 4 秒後に発生してしまう。
+      // 【補足】cap 1 秒を指定し、2.5 秒未満で失敗することを確認している。
       const startedAt = performance.now();
       await expect(
         waitForCleanupMarker(

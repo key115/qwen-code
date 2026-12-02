@@ -10,7 +10,7 @@
 // 1 つのワークスペースの失敗がリクエスト全体を失敗させない設計。
 // - 登録元: packages/cli/src/serve/server.ts の registerSessionCatalogRoutes(app, workspaceRegistry)
 // - 主な利用元: packages/sdk-typescript/src/daemon/DaemonClient.ts の listSessionsCatalog()
-//   （Web Shell 等のマルチワークスペース UI がサイドバーのセッション一覧に使う）
+//   （SDK の公開 API。【推測】マルチワークスペース UI が複数プロジェクトのセッション一覧をまとめて取るため）
 // - 1 ワークスペース分の一覧取得本体: packages/cli/src/serve/server/session-list.ts の
 //   listWorkspaceSessionsForResponse()
 // 【補足】zod はスキーマを宣言して実行時に入力を検証するライブラリ。Java の Bean Validation に近いが、
@@ -45,7 +45,7 @@ import {
 import { runWithWorkspaceRuntimeStorage } from '../workspace-runtime-storage.js';
 import { resolveRuntimeWorktreeRootSetting } from '../server/worktree-root.js';
 
-// 【補足】同時に読み込むワークスペース数の上限（ディスク I/O を一度に集中させないため）。
+// 【補足】同時に読み込むワークスペース数の上限（【推測】ディスク I/O を一度に集中させないため）。
 const READ_CONCURRENCY = 4;
 
 // 【補足】リクエストボディのスキーマ。

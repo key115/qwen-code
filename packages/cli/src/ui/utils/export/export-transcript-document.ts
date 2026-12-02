@@ -27,6 +27,36 @@ import {
   transformRichMarkdownTasks,
 } from './markdown-document-policy.js';
 
+// 【補足】このファイルの役割: HTML エクスポート用の「トランスクリプト文書（Export Transcript Document）」を
+// 生成・検証する。文書は HTML テンプレートに埋め込まれ、ブラウザ側のレンダラーが描画する JSON 構造。
+// 生成の流れ（createTranscriptDocumentVersion()）:
+//   1. applyRecordExportPolicy(): チャット記録（JSONL の生レコード）から、表示してよい種類だけを残す。
+//   2. projectChatRecordsToDaemonTranscript()（@qwen-code/sdk/daemon/transcript）: レコードを
+//      デーモン UI と同じ「トランスクリプトブロック」列（user/assistant/tool/permission …）に投影する。
+//   3. sanitizeBlock() など: 各ブロックから安全な項目だけを抜き出し、ID の不透明化、ホームディレクトリ
+//      パスの伏字化、URL・画像の安全確認、サイズ予算（ExportBudget）による切り詰めを行う。
+//   4. fitDocumentToEnvelope(): 全体サイズが上限を超えたら末尾のブロックを削って収める。
+//   5. validateVersionedTranscriptDocument(): JSON Schema と意味的な安全性チェックで最終検証する。
+// 設計方針は「安全側に倒す（fail closed）」: 想定外の値は落とし、診断情報（diagnostics）に記録して
+// 文書の complete フラグを false にする。生成物は第三者へ共有されうるため、個人情報や
+// 実行可能コンテンツが漏れないことを最優先にしている。
+// 呼び出し元: packages/cli/src/ui/utils/export/formatters/html.ts の toHtml() /
+// renderExportTranscriptDocumentToHtml()。関連: export-transcript-document-v1.schema.json（JSON Schema）、
+// markdown-document-policy.ts（Markdown の無害化）、html-script-data.ts（<script> 埋め込み用エスケープ）。
+// 【補足】ファイル先頭の `import ... with { type: 'json' }` は Import Attributes 構文で、JSON ファイルを
+// モジュールとして読み込む（Java のリソース読み込みに近いが、ビルド時に解決される）。
+
+// 【補足】エクスポート文書のリソース上限（V1 スキーマ基準）。巨大なセッションでもブラウザが固まらず、
+// HTML ファイルが際限なく大きくならないようにする。`1_000` の `_` は数値の桁区切り。
+// Object.freeze で実行時にも書き換え不可にしている。maxBlocks / maxEnvelopeBytes は
+// web-templates 側の EXPORT_TRANSCRIPT_RENDERER_LIMITS と一致していることが html.ts で検証される。
+//   - maxTextBytes: 1 テキスト項目あたり / maxVisibleTextBytes: 文書全体の可視テキスト合計
+//   - maxRasterBytes / maxTotalRasterBytes: 画像 1 枚 / 画像合計
+//   - maxEnvelopeBytes: JSON 全体（HTML 埋め込み時のエスケープ後）のバイト数
+//   - maxObjectDepth / maxObjectProperties / maxArrayLength: JSON 構造の深さ・幅
+//   - maxRichRenderTasks: 言語指定付きコードブロック（ブラウザ側でハイライト等のリッチ描画をするもの）の
+//     文書全体での件数。超えた分は markdown-document-policy.ts の transformRichMarkdownTasks() で
+//     `text` 指定のコードブロックに格下げされる。
 export const EXPORT_TRANSCRIPT_LIMITS_V1 = Object.freeze({
   maxBlocks: 1_000,
   maxTextBytes: 400 * 1024,
@@ -40,12 +70,18 @@ export const EXPORT_TRANSCRIPT_LIMITS_V1 = Object.freeze({
   maxRichRenderTasks: 100,
 });
 
+// 【補足】文書に添付される診断情報 1 件。code（例: 'record_invalid'）ごとに件数を集計したもの。
+// 何が除外・切り詰め・無害化されたかを、内容を漏らさずに閲覧者へ伝えるために使う。
+// `readonly` は再代入不可のプロパティ（Java の final フィールドに近いが、コンパイル時のみの制約）。
 export interface ExportTranscriptDiagnosticV1 {
   readonly code: string;
   readonly severity: 'info' | 'warning' | 'error';
   readonly count: number;
 }
 
+// 【補足】HTML のヘッダー部分に表示するセッション情報。createMetadataPresentation() で作られる。
+// 作業ディレクトリのフルパスは含めず projectName（末尾のディレクトリ名）だけにするなど、表示用に絞った形。
+// complete は「欠落なく出力できたか」、truncated は「上限で切り詰めたか」を表す。
 export interface ExportMetadataPresentationV1 {
   readonly title?: string;
   readonly startedAt?: string;
@@ -66,6 +102,15 @@ export interface ExportMetadataPresentationV1 {
   readonly linesRemoved?: number;
 }
 
+// 【補足】以下はデーモン UI のトランスクリプトブロック型（@qwen-code/sdk/daemon）から、
+// エクスポートしてよいプロパティだけを選んだ型の定義群。TypeScript の型ユーティリティを多用している:
+//   - Extract<U, X>: ユニオン型 U から X に代入可能なメンバーだけを取り出す（ここでは kind で絞り込み）
+//   - Pick<T, K> / Omit<T, K>: 型 T からプロパティ K だけを残す / 除く
+//   - Exclude<U, X>: ユニオン型 U から X を除く
+//   - `A & B`: 交差型（両方のプロパティを持つ型）
+// Java ならエクスポート専用の DTO クラスを手書きするところを、元の型から機械的に導出している。
+// 元の型にプロパティが追加されても、ここで Pick していない限りエクスポートには含まれない（許可リスト方式）。
+// `raw: null` は、元の型では生データを持つ raw を必ず null にすることで生データの持ち出しを防ぐ印。
 type DaemonPromptCancelledTranscriptBlock = Extract<
   DaemonTranscriptBlock,
   { kind: 'prompt_cancelled' }
@@ -96,6 +141,10 @@ interface ExportTranscriptQuestionV1 {
   raw: null;
 }
 
+// 【補足】ToolPreviewOf<K> は DaemonToolPreview のうち kind が K のものを取り出すジェネリック型。
+// `K extends DaemonToolPreview['kind']` は型パラメータの制約（Java の <K extends ...> に相当）で、
+// `T['kind']` はインデックスアクセス型（プロパティ kind の型、ここでは文字列リテラルのユニオン）。
+// ToolPreviewPick<K, P> はその型から kind と指定プロパティ P だけを残す。
 type ToolPreviewOf<K extends DaemonToolPreview['kind']> = Extract<
   DaemonToolPreview,
   { kind: K }
@@ -108,6 +157,8 @@ type ExportTodoListPreviewV1 = ToolPreviewPick<
   'todo_list',
   'entries' | 'truncated' | 'planId' | 'revision'
 >;
+// 【補足】ツール呼び出しの「入力側プレビュー」（何を実行しようとしたか）。kind で判別するユニオン型
+// （判別可能ユニオン: discriminated union）。sanitizeToolPreview() が kind ごとに安全な形へ変換する。
 type ExportToolPreviewV1 =
   | { kind: 'ask_user_question'; questions: ExportTranscriptQuestionV1[] }
   | ToolPreviewPick<'command', 'command' | 'cwd'>
@@ -126,12 +177,15 @@ type ExportToolPreviewV1 =
   | ToolPreviewPick<'key_value', 'rows'>
   | ExportTodoListPreviewV1
   | ToolPreviewPick<'generic', 'summary'>;
+// 【補足】ツールの「結果側プレビュー」（実行結果の要約）。sanitizeResultPreview() が生成する。
 type ExportToolResultPreviewV1 =
   | ExportTodoListPreviewV1
   | Extract<DaemonToolResultPreview, { kind: 'question_answers' }>
   | { kind: 'text'; text: string }
   | { kind: 'generic'; summary: string };
 
+// 【補足】権限確認（ツール実行の許可ダイアログ）がどう決着したかを、エクスポート用に粗く分類した値。
+// classifyPermissionResolutionForExport() が選択肢 ID からこの 5 種のいずれかに丸める。
 export type ExportPermissionResolutionV1 =
   | 'approved'
   | 'rejected'
@@ -142,6 +196,11 @@ export type ExportPermissionResolutionV1 =
 /**
  * The workspace agent that wrote a user or assistant block: an agent's reply
  * (`agent_message`) or a message it posted into the session.
+ *
+ * 日本語
+ * user ブロックまたは assistant ブロックを書いたワークスペースエージェント。
+ * エージェントの返答（`agent_message`）か、エージェントがセッションに投稿したメッセージが該当する。
+ * 【補足】名前だけを持ち、エージェントの ID 等の内部情報は含めない。
  */
 export interface ExportTranscriptAuthorV1 {
   name: string;
@@ -154,6 +213,8 @@ type ExportTextTranscriptBlockBaseV1 = Pick<
   | 'collapsed'
   | 'parentToolCallId'
 > & { streaming?: false };
+// 【補足】テキスト系ブロック: thought（モデルの思考過程）/ user / assistant。
+// エクスポート時点ではストリーミングは完了しているので streaming は false 固定。
 type ExportTextTranscriptBlockV1 =
   | (ExportTextTranscriptBlockBaseV1 & { kind: 'thought' })
   | (ExportTextTranscriptBlockBaseV1 & {
@@ -177,6 +238,8 @@ type ExportToolTranscriptBlockV1 = Pick<
   | 'subagentType'
   | 'background'
 > & {
+  // 【補足】エクスポートには終了状態だけを載せる（実行中の状態は terminalToolStatus() で cancelled 扱い）。
+  // 'cancelled' と 'canceled' の両方の綴りを許容している（元データ側の表記揺れへの対応と思われる【推測】）。
   status: 'completed' | 'failed' | 'cancelled' | 'canceled';
   preview: ExportToolPreviewV1;
   resultPreview?: ExportToolResultPreviewV1;
@@ -217,6 +280,7 @@ type ExportPromptCancelledTranscriptBlockV1 = Pick<
   ExportBlockBaseKeys | 'reason'
 >;
 
+// 【補足】V1 文書に含めうるブロックの全種類。デーモン側の 'debug' ブロックは含まれない（sanitizeBlock で除外）。
 export type ExportTranscriptBlockV1 =
   | ExportTextTranscriptBlockV1
   | ExportToolTranscriptBlockV1
@@ -226,6 +290,8 @@ export type ExportTranscriptBlockV1 =
   | ExportStatusTranscriptBlockV1
   | ExportPromptCancelledTranscriptBlockV1;
 
+// 【補足】HTML に埋め込まれる文書のルート。schemaVersion はリテラル型 1 で、V2 と区別する判別子になる。
+// rendererVersion はこの文書を描画できるテンプレートのバージョン（html.ts で一致を検証）。
 export interface ExportTranscriptDocumentV1 {
   readonly schemaVersion: 1;
   readonly rendererVersion: string;
@@ -234,7 +300,9 @@ export interface ExportTranscriptDocumentV1 {
   readonly metadata: ExportMetadataPresentationV1;
 }
 
-/** V2 adds only replay's canonical routing tag to an existing user block. */
+/** V2 adds only replay's canonical routing tag to an existing user block. （V2 は既存の user ブロックに、リプレイ処理が付ける正規のルーティングタグだけを追加する。） */
+// 【補足】具体的には、cron（スケジュール実行）が自動投入したユーザーメッセージに
+// `meta: { source: 'cron' }` を付けられるようにしただけで、他の構造は V1 と同じ。
 export type ExportTranscriptBlockV2 =
   | ExportTranscriptBlockV1
   | (Extract<ExportTranscriptBlockV1, { kind: 'user' }> & {
@@ -253,12 +321,17 @@ type ExportTranscriptDocument =
   | ExportTranscriptDocumentV1
   | ExportTranscriptDocumentV2;
 
+// 【補足】文書生成のオプション。html.ts の toHtml() が rendererVersion（テンプレートのバージョン）と
+// exportedAt（ISO 8601 形式のエクスポート時刻）を渡す。
 export interface CreateExportTranscriptDocumentOptions {
   readonly rendererVersion: string;
   readonly exportedAt: string;
   readonly title?: string;
 }
 
+// 【補足】V2 の JSON Schema は、V1 のスキーマ（JSON ファイル）をスプレッド構文 `...` で複製し、
+// schemaVersion の定数値と userBlock の meta プロパティだけを差し替えて作る（別ファイルを持たない）。
+// $id の `.invalid` ドメインは実在しない識別子用（外部取得されない）。
 const exportTranscriptDocumentV2Schema = {
   ...exportTranscriptDocumentV1Schema,
   $id: 'https://qwen-code.invalid/export-transcript-document-v2.schema.json',
@@ -283,6 +356,10 @@ const exportTranscriptDocumentV2Schema = {
   },
 };
 
+// 【補足】文書を作れない/検証に失敗したときに投げる例外。メッセージには機械可読な code だけを含め、
+// 会話内容を含めない（エラーメッセージ経由での情報漏えいを防ぐ）。
+// `constructor(readonly code: string)` はパラメータプロパティ構文で、引数宣言と同時に
+// 読み取り専用フィールド code を定義・代入する（Java ならフィールド宣言 + this.code = code を書くところ）。
 export class ExportTranscriptDocumentError extends Error {
   constructor(readonly code: string) {
     super(`Cannot create export transcript document: ${code}.`);
@@ -290,6 +367,8 @@ export class ExportTranscriptDocumentError extends Error {
   }
 }
 
+// 【補足】公開 API。records はチャット記録の生レコード列（型未検証なので unknown）、sessionData は
+// 正規化済みデータのうち開始時刻とメタデータだけを使う。html.ts の toHtml() から呼ばれる。
 export function createExportTranscriptDocumentV1(
   records: readonly unknown[],
   sessionData: Pick<ExportSessionData, 'startTime' | 'metadata'>,
@@ -306,6 +385,8 @@ export function createExportTranscriptDocumentV2(
   return createTranscriptDocumentVersion(records, sessionData, options, 2);
 }
 
+// 【補足】関数オーバーロード宣言。schemaVersion に 1 を渡せば V1 型、2 なら V2 型が戻り値になると
+// 型システムに教える。Java のオーバーロードと違い、実装本体は最後の 1 つ（1 | 2 を受ける版）だけ。
 function createTranscriptDocumentVersion(
   records: readonly unknown[],
   sessionData: Pick<ExportSessionData, 'startTime' | 'metadata'>,
@@ -324,6 +405,14 @@ function createTranscriptDocumentVersion(
   options: CreateExportTranscriptDocumentOptions,
   schemaVersion: 1 | 2,
 ): ExportTranscriptDocument {
+  // 【補足】文書生成の本体。処理手順:
+  //   1. オプション（rendererVersion / exportedAt）の形式を検証
+  //   2. applyRecordExportPolicy() で生レコードを選別し、表示対象の uuid を集める
+  //   3. projectChatRecordsToDaemonTranscript() でブロック列に投影（ブロック数上限付き）
+  //   4. 表示対象レコード由来のブロックだけに絞り、sanitizeBlock() で 1 つずつ安全化
+  //      （可視テキストの累計上限を超えたら、そのブロックの消費を巻き戻して打ち切り）
+  //   5. メタデータ表示部を作り、complete / truncated フラグを決める
+  //   6. fitDocumentToEnvelope() で全体サイズを上限内に収め、最後にスキーマ等で自己検証して返す
   if (!isSafeRendererVersion(options.rendererVersion)) {
     throw new ExportTranscriptDocumentError('invalid_renderer_version');
   }
@@ -341,6 +430,8 @@ function createTranscriptDocumentVersion(
   }
   const budget = new ExportBudget(diagnostics);
   const ids = new OpaqueDocumentIds();
+  // 【補足】ブロックの元レコード（sourceRecordIds）が 1 つでも表示対象なら残す。元レコードを持たない
+  // ブロック（投影処理が合成した通知など）も残す。内部専用 system レコード由来のブロックはここで落ちる。
   const visibleBlocks = projection.blocks.filter((block) => {
     const sourceRecordIds = block.sourceRecordIds ?? [];
     return (
@@ -350,6 +441,8 @@ function createTranscriptDocumentVersion(
   });
   const blocks: ExportTranscriptBlockV2[] = [];
   for (const block of visibleBlocks) {
+    // 【補足】チェックポイント/リストア方式: ブロック処理前に予算の消費量を保存し、途中で累計上限を
+    // 超えたらそのブロックを丸ごと捨てて消費量も元に戻す（中途半端なブロックを出力しない）。
     const checkpoint = budget.checkpoint();
     const safe = sanitizeBlock(block, budget, ids, diagnostics, schemaVersion);
     if (budget.cumulativeTextBudgetExceeded) {
@@ -366,6 +459,9 @@ function createTranscriptDocumentVersion(
     budget,
   );
   const truncated = initialTruncated || budget.truncated;
+  // 【補足】degraded（劣化あり）は、レコード除外・投影の不完全・切り詰め・エラー診断・内容欠落の
+  // いずれかがあった状態。これが true だと metadata.complete が false になり、HTML 上で
+  // 「完全なエクスポートではない」ことが閲覧者に示される。
   const degraded =
     !policy.complete ||
     !projection.complete ||
@@ -385,6 +481,8 @@ function createTranscriptDocumentVersion(
     metadata,
   };
   document = fitDocumentToEnvelope(document, diagnostics);
+  // 【補足】生成した側でも公開の検証関数を通す（自己検証）。サニタイズ漏れがあれば
+  // 不完全な HTML を出す代わりに例外で止める。
   if (schemaVersion === 1) {
     assertExportTranscriptDocumentV1(document);
   } else {
@@ -393,6 +491,11 @@ function createTranscriptDocumentVersion(
   return document;
 }
 
+// 【補足】文書全体の JSON サイズ（HTML 埋め込み用エスケープ後）が maxEnvelopeBytes を超える場合、
+// 先頭から何ブロック残せば収まるかを二分探索（binary search）で求めて末尾を切り落とす。
+// 残せる最大のブロック数 low を探す: middle 個で収まれば low = middle、収まらなければ high = middle - 1。
+// Math.ceil で中点を切り上げているのは low = middle のとき無限ループしないため。
+// ブロック 0 個でも収まらない（メタデータ・診断だけで超過）場合は例外にする。
 function fitDocumentToEnvelope(
   document: ExportTranscriptDocument,
   diagnostics: DiagnosticCounter,
@@ -433,6 +536,9 @@ function fitDocumentToEnvelope(
   return fitted;
 }
 
+// 【補足】`asserts value is T` はアサーション関数の戻り値型。この関数が例外を投げずに戻れば、
+// 呼び出し側では value が T 型として扱われる（型の絞り込み）。html.ts の
+// renderExportTranscriptDocumentToHtml() と、本ファイルの自己検証から呼ばれる。
 export function assertExportTranscriptDocumentV1(
   value: unknown,
 ): asserts value is ExportTranscriptDocumentV1 {
@@ -445,6 +551,15 @@ export function assertExportTranscriptDocumentV2(
   validateVersionedTranscriptDocument(value, exportTranscriptDocumentV2Schema);
 }
 
+// 【補足】文書の多段検証。順序に意味がある:
+//   1. assertDepthAndArrayBudgets: 深さ・配列長を先に確認（巨大/深すぎる入力でスキーマ検証が重くなるのを防ぐ）
+//   2. サイズ上限の確認
+//   3. SchemaValidator.validateStrict（packages/core の JSON Schema 検証）で構造を厳格検証
+//   4. assertSemanticSafety: スキーマでは表現できない値の安全性（URL・パス・画像・ラベル等）
+//   5. assertDocumentConsistency: ID の一意性やブロック間参照の整合性
+//   6. assertNoForbiddenFields: 禁止されたフィールド名が紛れ込んでいないか
+//   7. assertResourceBudgets: テキスト・画像・リッチ描画の合計予算
+// `Parameters<typeof f>[0]` は「関数 f の第 1 引数の型」を取り出す型ユーティリティ。
 function validateVersionedTranscriptDocument(
   value: unknown,
   schema: Parameters<typeof SchemaValidator.validateStrict>[0],
@@ -467,6 +582,13 @@ function validateVersionedTranscriptDocument(
   assertResourceBudgets(value);
 }
 
+// 【補足】生レコードの選別ポリシー。戻り値:
+//   - records: 投影処理に渡すレコード（表示対象 + system 全般 + 内部用 Code Mode のツール結果）
+//   - visibleRecordIds: 最終的にブロックとして表示してよいレコードの uuid 集合
+//   - complete: 不正/未知のレコードを捨てた場合は false
+// system レコードは表示しない subtype でも投影には渡す（会話の構造を正しく再生するのに必要なため【推測】）が、
+// visibleRecordIds には入れないので、そこから生じたブロックは後で除外される。
+// 未知の type は内容が安全か判断できないので除外し、error 診断を付ける（fail closed）。
 function applyRecordExportPolicy(
   records: readonly unknown[],
   diagnostics: DiagnosticCounter,
@@ -501,6 +623,10 @@ function applyRecordExportPolicy(
       const uuid = record['uuid'];
       // The internal result projects no block of its own, but the replay
       // machine stamps its uuid on the history-gap notice, which must survive.
+      //
+      // 日本語
+      // 内部用のツール結果は自分自身のブロックを生成しないが、リプレイ処理がその uuid を
+      // 「履歴の欠落（history-gap）」通知に刻むので、その通知が除外されないよう表示対象に含める。
       if ((visible || internalCodeModeToolResult) && typeof uuid === 'string') {
         visibleRecordIds.add(uuid);
       }
@@ -515,6 +641,8 @@ function applyRecordExportPolicy(
   return { records: projectionRecords, visibleRecordIds, complete };
 }
 
+// 【補足】エクスポートで表示してよい system レコードの subtype の許可リスト。
+// ここに無い subtype（内部的な記録）は投影には使われるが表示されず、'record_internal_excluded' 診断になる。
 const VISIBLE_SYSTEM_RECORD_SUBTYPES = new Set([
   'slash_command',
   'notification',
@@ -527,6 +655,12 @@ const VISIBLE_SYSTEM_RECORD_SUBTYPES = new Set([
   // admits them; listed so the set names every visible subtype. Replay
   // projects their display text (an agent reply as an assistant block), and
   // the block carries its agent as `author`.
+  //
+  // 日本語
+  // セッションのマルチエージェント関連レコードは `type: 'user'` なので、上のゲート（type 判定）で既に
+  // 許可されている。ここに列挙しているのは、このセットが表示対象の subtype をすべて網羅するようにするため。
+  // リプレイ処理はその表示テキストを投影し（エージェントの返答は assistant ブロックになる）、
+  // ブロックにはそのエージェントが `author` として付く。
   'agent_mention',
   'agent_message',
 ]);
@@ -538,6 +672,12 @@ function sanitizeBlock(
   diagnostics: DiagnosticCounter,
   schemaVersion: 1 | 2,
 ): ExportTranscriptBlockV2 | undefined {
+  // 【補足】デーモンのブロック 1 つをエクスポート用ブロックへ変換する中心処理。undefined を返すと除外。
+  // 方針: 新しいオブジェクトに許可した項目だけを詰め直す（元オブジェクトをコピーしない）。
+  //   - ID は OpaqueDocumentIds で連番の不透明 ID（例: block-0）に置き換え、元の UUID を出さない
+  //   - 時刻は 0 固定（個々の発言時刻はエクスポートしない）
+  //   - テキストは budget.text / plainText / label を通して、サイズ上限・ホームパス伏字化・URL 安全化を適用
+  // `...(cond ? { key: value } : {})` は「条件を満たすときだけプロパティを追加する」定番パターン。
   const common = {
     id: ids.get('block', block.id),
     kind: block.kind,
@@ -545,6 +685,8 @@ function sanitizeBlock(
     createdAt: 0,
     updatedAt: 0,
   };
+  // 【補足】switch (block.kind) はユニオン型の判別。各 case 内では block の型が自動で絞り込まれる。
+  // default の assertNever(block) は、新しい kind が追加されたのに case を書き忘れるとコンパイルエラーにする仕掛け。
   switch (block.kind) {
     case 'user':
     case 'assistant':
@@ -556,6 +698,7 @@ function sanitizeBlock(
             return safe ? [safe] : [];
           })
         : undefined;
+      // 【補足】添付ファイルは中身を安全に扱えないためエクスポートしない。件数だけ診断に残し、内容欠落として扱う。
       if (block.files && block.files.length > 0) {
         diagnostics.add(
           'file_attachment_excluded',
@@ -565,6 +708,8 @@ function sanitizeBlock(
         );
         budget.markContentLoss();
       }
+      // 【補足】書き手エージェント名は block.meta 内のエージェントメッセージ用メタデータから取り出す。
+      // 思考ブロックやサブエージェント（parentToolCallId を持つ）配下のブロックには付けない。
       const authorName =
         block.kind === 'thought' || block.parentToolCallId
           ? undefined
@@ -572,6 +717,7 @@ function sanitizeBlock(
               block.meta?.[QWEN_AGENT_MESSAGE_META_KEY],
             )?.author?.name.trim();
       // V2 preserves only the canonical routing tag, not surrounding metadata.
+      // V2 では正規のルーティングタグ（source: 'cron'）だけを保持し、周辺のメタデータは保持しない。
       const automaticSource =
         block.kind === 'user' &&
         schemaVersion === 2 &&
@@ -615,6 +761,9 @@ function sanitizeBlock(
       let resultPreview = block.resultPreview
         ? sanitizeResultPreview(block.resultPreview, budget, diagnostics, ids)
         : undefined;
+      // 【補足】結果プレビューが無い場合の補完:
+      //   - 完了したファイル編集は差分プレビュー自体が成果なので、定型文「File change applied」を付ける
+      //   - それ以外で完了/失敗なのに結果が無いのは表示の欠落なので、プレースホルダー文言 + error 診断
       if (
         !resultPreview &&
         block.preview.kind === 'file_diff' &&
@@ -662,6 +811,8 @@ function sanitizeBlock(
         text: budget.plainText(block.text),
         ...(block.stream ? { stream: block.stream } : {}),
       };
+    // 【補足】user_shell はユーザー自身が直接実行したシェルコマンド（【推測】`!` によるシェルモード）。コマンド文字列内の URL
+    // （トークン等を含みうる）は sanitizeEmbeddedUrls で安全化し、cwd はホームパスを伏字化する。
     case 'user_shell':
       return {
         ...common,
@@ -677,6 +828,9 @@ function sanitizeBlock(
           : {}),
         ...(block.stream ? { stream: block.stream } : {}),
       };
+    // 【補足】permission はツール実行の許可確認ブロック。選択肢 ID は不透明 ID に置き換え、
+    // 決着（resolved）は classifyPermissionResolutionForExport() で 5 分類に丸める。
+    // 丸めで情報が失われた（lossy）場合は警告診断を付ける。
     case 'permission': {
       const toolName = budget.optionalLabel(block.toolName, 128);
       const toolKind = budget.optionalLabel(block.toolKind, 128);
@@ -729,6 +883,7 @@ function sanitizeBlock(
         kind: 'prompt_cancelled',
         ...(block.reason ? { reason: budget.plainText(block.reason) } : {}),
       };
+    // 【補足】デバッグ用ブロックは内部情報なのでエクスポートしない。
     case 'debug':
       diagnostics.add('debug_block_excluded', 'info');
       return undefined;
@@ -737,6 +892,12 @@ function sanitizeBlock(
   }
 }
 
+// 【補足】ツール入力側プレビューを kind ごとに安全化する。共通ルール:
+//   - ファイルパス・cwd は safePath() で末尾の名前（basename）だけに縮める（絶対パスやユーザー名を出さない）
+//   - コマンド文字列は sanitizeEmbeddedUrls()、取得先 URL は safeDisplayUrl() で URL を安全化
+//   - 自由テキストは plainText（Markdown 解釈なし）、名前類は label（長さ制限 + 制御文字除去）
+//   - 画像サムネイルは許可された data: URL のみ（dataImageUrl）
+//   - 生データ（raw）は常に null、元の ID は不透明 ID に置換
 function sanitizeToolPreview(
   preview: DaemonToolPreview,
   budget: ExportBudget,
@@ -790,6 +951,8 @@ function sanitizeToolPreview(
           : {}),
       };
     case 'file_read': {
+      // 【補足】`as [number, number]` はタプル型（長さ 2 の固定配列型）へのアサーション。
+      // 行範囲の各値は safeCount() で非負の整数に正規化する。
       const range = preview.range
         ? ([safeCount(preview.range[0]), safeCount(preview.range[1])] as [
             number,
@@ -914,6 +1077,10 @@ function sanitizeToolPreview(
   }
 }
 
+// 【補足】ツール結果側プレビューを安全化する。shell_result は出力テキストだけを 'text' に変換し、
+// 終了コード等の付随情報は落とす。それ以外の未知の kind は summary があれば 'generic' として残す。
+// 引数名の先頭 `_`（_diagnostics）は「未使用だがシグネチャを揃えるため受け取る」慣習（lint の未使用警告回避）。
+// text / summary は budget.text()（Markdown として無害化）を通すので、Markdown 表示される前提。
 function sanitizeResultPreview(
   preview: DaemonToolResultPreview,
   budget: ExportBudget,
@@ -940,12 +1107,15 @@ function sanitizeResultPreview(
     };
   }
   if (!preview.summary?.trim()) return undefined;
+  // 【補足】無害化の結果が空白だけになった場合は 'generic'（summary 必須）ではなく 'text' で返す。
   const summary = budget.text(preview.summary);
   return summary.trim()
     ? { kind: 'generic', summary }
     : { kind: 'text', text: summary };
 }
 
+// 【補足】TODO リスト（エージェントの作業計画）のプレビューを安全化する。各項目 ID・依存先（blockedBy）・
+// プラン ID は不透明 ID に置換し、項目どうしの参照関係は保ったまま元の ID を隠す。
 function sanitizeTodoPreview(
   preview: DaemonTodoListPreview,
   budget: ExportBudget,
@@ -975,6 +1145,8 @@ function sanitizeTodoPreview(
   };
 }
 
+// 【補足】ツールの状態を終了状態に揃える。セッションが途中で終わる等で pending / in_progress のまま
+// 残ったツールは、エクスポート時点で「凍結」されたものとして 'cancelled' 扱いにし、警告診断を付ける。
 function terminalToolStatus(
   status: string,
   diagnostics: DiagnosticCounter,
@@ -993,6 +1165,10 @@ function terminalToolStatus(
   return 'cancelled';
 }
 
+// 【補足】HTML ヘッダーに表示するメタデータを作る。各文字列は safeMetadataLabel() で検証し、
+// 安全でなければ項目ごと落として診断を付ける。cwd はフルパスではなく safePath() による末尾の名前だけを
+// projectName として出す。数値は safeCount() で非負整数化し、コンテキスト使用率は 100 を上限にする。
+// 戻り値型 Omit<..., 'complete' | 'truncated'> は、その 2 項目は呼び出し側で後から決めることを表す。
 function createMetadataPresentation(
   sessionData: Pick<ExportSessionData, 'startTime' | 'metadata'>,
   options: CreateExportTranscriptDocumentOptions,
@@ -1079,8 +1255,18 @@ function createMetadataPresentation(
   };
 }
 
+// 【補足】可視テキストの累計上限のうち、「省略しました」等の代替文言を書くために取っておく予約分（64 KiB）。
+// 通常テキストは (maxVisibleTextBytes - 予約分) までしか使わせず、上限到達後も代替文言を出せるようにする。
 const REQUIRED_TEXT_FALLBACK_RESERVE_BYTES = 64 * 1024;
 
+// 【補足】エクスポート 1 回分のリソース予算と、テキスト/画像の安全化窓口をまとめたクラス。
+// 文書内の文字列・画像はすべてこのクラスのメソッドを通して出力される:
+//   - plainText(): ホームパス伏字化 + テキスト予算（Markdown として解釈されない項目用）
+//   - text(): 上記に加えて Markdown 文書の無害化（URL 正規化・画像置換・リッチ描画の件数制限）
+//   - label() / optionalLabel(): 短い名前用（長さ制限・制御文字除去・任意でホームパス伏字化）
+//   - array(): 配列長の上限で切る / image() / dataImageUrl(): 画像の種類・サイズ・署名を検証
+// 何かを削った/置き換えたときは truncated = true と診断を記録する。
+// cumulativeTextBudgetExceeded は文書全体のテキスト予算を使い切った印で、呼び出し側がブロック追加を打ち切る。
 class ExportBudget {
   visibleTextBytes = 0;
   totalRasterBytes = 0;
@@ -1090,6 +1276,9 @@ class ExportBudget {
 
   constructor(private readonly diagnostics: DiagnosticCounter) {}
 
+  // 【補足】checkpoint() / restore() は消費量のスナップショットと巻き戻し。
+  // truncated フラグや診断は巻き戻さない（切り詰めが起きた事実は残す）。
+  // `ReturnType<ExportBudget['checkpoint']>` は checkpoint メソッドの戻り値型を参照する書き方。
   checkpoint(): {
     visibleTextBytes: number;
     totalRasterBytes: number;
@@ -1121,10 +1310,13 @@ class ExportBudget {
     this.diagnostics.add(code, 'warning');
   }
 
+  // 【補足】診断コードは呼び出し側で付けた上で、「内容が欠けた」ことだけを記録する。
   markContentLoss(): void {
     this.truncated = true;
   }
 
+  // 【補足】テキスト中の /home/<user>/… や /Users/<user>/… などのホームディレクトリパスを伏字化する。
+  // 伏字化後も未処理のホームパスが残っていると判定されたら、テキスト全体を置き換える（fail closed）。
   private homeSafeText(value: string): string {
     const redaction = redactHomePaths(value);
     for (const code of redaction.omissions) this.markTruncated(code);
@@ -1134,6 +1326,8 @@ class ExportBudget {
     return '[home path omitted]';
   }
 
+  // 【補足】`redact = true` はデフォルト引数（省略時の値）。safePath() で既に basename 化したパスなど、
+  // 伏字化が不要/逆効果な値では false を渡す。伏字化で長さが変わりうるので safeLabel を 2 回かけている。
   label(value: unknown, maxLength: number, redact = true): string {
     const initiallySafe = safeLabel(value, maxLength);
     const redacted = redact ? this.homeSafeText(initiallySafe) : initiallySafe;
@@ -1160,6 +1354,13 @@ class ExportBudget {
     return this.applyTextBudget(this.homeSafeText(value));
   }
 
+  // 【補足】Markdown として表示されるテキスト（発言本文など）の安全化。手順:
+  //   1. ホームパスの伏字化
+  //   2. sanitizeMarkdownDocument(): リンク URL を normalizeNavigableUrl() で http(s) 等の安全なものに限定し、
+  //      画像は許可された data: URL の画像だけを残して他は「[image omitted]」に置換
+  //   3. transformRichMarkdownTasks(): 言語指定付きコードブロックを数え、上限超過分は text 扱いに格下げ
+  //   4. テキスト予算の適用
+  // 構文が複雑すぎて解析できない Markdown は、代替文言に置き換えて警告診断を付ける（onComplexityLimit）。
   text(value: string): string {
     value = this.homeSafeText(value);
     const onComplexityLimit = (): void => {
@@ -1209,6 +1410,9 @@ class ExportBudget {
     );
   }
 
+  // 【補足】テキスト予算の判定。1 項目の上限（maxTextBytes）か累計上限（予約分を除く）を超えたら、
+  // 本文の代わりに fallback 文言を返す。予約分を含めた上限にも fallback が入らなければ空文字を返す。
+  // バイト数は UTF-8 換算（日本語は 1 文字 3 バイト程度になる点に注意）。
   private applyTextBudgetWithFallback(value: string, fallback: string): string {
     const bytes = utf8Bytes(value);
     const normalTextLimit =
@@ -1234,6 +1438,9 @@ class ExportBudget {
     return value;
   }
 
+  // 【補足】画像（base64 データ + MIME タイプ）の検証。許可するのは PNG/JPEG/GIF/WebP のラスター画像のみ
+  // （SVG はスクリプトを含められるため不可）。デコード後サイズの 1 枚上限・合計上限に加え、
+  // hasRasterSignature() で先頭バイト（マジックナンバー）が MIME と一致し、アニメーション GIF でないことを確認する。
   image(image: {
     data: string;
     mimeType: string;
@@ -1277,6 +1484,8 @@ const SAFE_RASTER_MIME_TYPES = new Set([
   'image/webp',
 ]);
 
+// 【補足】`data:image/<png|jpeg|gif|webp>;base64,<データ>` 形式の URL だけを受け付けて分解する。
+// 正規表現は文字列全体（^…$）に一致させ、余計なパラメータや base64 以外の文字を含むものは拒否する。
 function parseApprovedImageDataUrl(
   value: string,
 ): { data: string; mimeType: string } | undefined {
@@ -1295,6 +1504,10 @@ function formatApprovedImageDataUrl(image: {
   return `data:${image.mimeType};base64,${image.data}`;
 }
 
+// 【補足】診断情報を code 単位で集計するクラス。同じ code が複数回来たら件数を加算し、
+// 重大度（severity）は最も重いものに引き上げる。affectsCompleteness=true の診断が 1 つでもあれば
+// 「完全性が失われた」とみなし、文書の metadata.complete が false になる。
+// toArray() は code の辞書順で並べるので、同じ入力からは常に同じ出力になる（決定的な出力）。
 class DiagnosticCounter {
   private readonly entries = new Map<
     string,
@@ -1335,6 +1548,10 @@ class DiagnosticCounter {
   }
 }
 
+// 【補足】元の ID（UUID やツール呼び出し ID）を、出現順の連番による不透明 ID（例: `tool-call-3`）に置き換える。
+// 同じ (kind, 元 ID) には常に同じ ID を返すので、ブロック間の参照関係（parentToolCallId 等）は保たれる。
+// キーの区切りに `\u0000`（NUL 文字）を使い、kind と元 ID の連結が衝突しないようにしている。
+// 連番は kind をまたいで共通のカウンター（nextOrdinal）を使う。
 class OpaqueDocumentIds {
   private readonly ids = new Map<string, string>();
   private nextOrdinal = 0;
@@ -1351,6 +1568,8 @@ class OpaqueDocumentIds {
   }
 }
 
+// 【補足】権限確認の決着を表すトークン（選択肢の kind や optionId）を、承認/拒否/取消/期限切れに
+// 分類するための対応表。ACP やツール確認 UI ごとに表記が異なる（allow_once, proceed_always_user …）ため列挙している。
 const APPROVED_PERMISSION_TOKENS = new Set([
   'accept',
   'accepted',
@@ -1393,6 +1612,11 @@ const EXPIRED_PERMISSION_TOKENS = new Set([
   'timeout',
 ]);
 
+// 【補足】権限ブロックの resolved 文字列を 5 分類に丸める。手順:
+//   1. `:` より前を主トークンとして小文字化（例: 'selected:opt-1' → 'selected'）
+//   2. 'selected:<optionId>' の場合は該当選択肢を探し、その raw.kind（無ければ optionId）をトークンにする
+//   3. トークンを上の対応表で分類。どれにも当たらなければ 'resolved' とし lossy=true（情報が失われた）
+// 選択肢が見つからない場合も 'resolved' + lossy。sanitizeBlock() の 'permission' case から呼ばれる。
 export function classifyPermissionResolutionForExport(
   resolved: string,
   options: readonly DaemonUiPermissionOption[],
@@ -1427,6 +1651,7 @@ export function classifyPermissionResolutionForExport(
   if (token === 'resolved') return { value: 'resolved', lossy: false };
   return { value: 'resolved', lossy: true };
 }
+// 【補足】エラー種別はデーモン SDK で定義済みの値（DAEMON_ERROR_KINDS）だけを通し、未知の値は落とす。
 const SAFE_EXPORT_ERROR_KINDS = new Set<string>(DAEMON_ERROR_KINDS);
 
 function safeExportErrorKind(
@@ -1435,6 +1660,8 @@ function safeExportErrorKind(
   return value && SAFE_EXPORT_ERROR_KINDS.has(value) ? value : undefined;
 }
 
+// 【補足】検証側（assertSemanticSafety）で使う、識別子系フィールド名 → 最大長の表。
+// SAFE_IDENTIFIER_LENGTHS は内部識別子、SAFE_PRESENTATION_IDENTIFIER_LENGTHS は画面に表示される名前用。
 const SAFE_IDENTIFIER_LENGTHS = new Map<string, number>([
   ['id', 200],
   ['toolCallId', 200],
@@ -1458,6 +1685,12 @@ const SAFE_PRESENTATION_IDENTIFIER_LENGTHS = new Map<string, number>([
   ['model', 200],
 ]);
 
+// 【補足】JSON Schema では表現しにくい「値の中身」の安全性を検証する（検証側。生成側の安全化と二重化している）。
+//   - 診断コード・メタデータの文字列がラベルとして安全か、日時が ISO 形式か
+//   - projectName が basename 形式（区切り文字を含まない）か、repository が許可形式か
+//   - blocks 以下を再帰的に辿り（visit）、プロパティ名ごとに長さ・パス・URL・作者名などを検査
+// どれかに違反すると ExportTranscriptDocumentError を投げる。生成側にバグがあっても危険な文書を出さないための最終防衛線。
+// `as const` は配列リテラルをタプル + リテラル型として扱わせ、key が 'title' | 'gitBranch' | … 型になる。
 function assertSemanticSafety(value: Record<string, unknown>): void {
   const metadata = value['metadata'] as ExportMetadataPresentationV1;
   const diagnostics = value['diagnostics'] as ExportTranscriptDiagnosticV1[];
@@ -1494,6 +1727,8 @@ function assertSemanticSafety(value: Record<string, unknown>): void {
     throw new ExportTranscriptDocumentError('invalid_metadata');
   }
 
+  // 【補足】visit は値と「その値が入っていたプロパティ名（key）」を受け取る再帰関数。
+  // 配列の要素には親のプロパティ名を引き継ぐので、例えば top: ['a', 'b'] の各要素も key='top' として検査される。
   const visit = (entry: unknown, key?: string): void => {
     if (typeof entry === 'string') {
       const maxLength = key ? SAFE_IDENTIFIER_LENGTHS.get(key) : undefined;
@@ -1555,6 +1790,13 @@ function assertSemanticSafety(value: Record<string, unknown>): void {
   visit(value['blocks']);
 }
 
+// 【補足】文書内部の整合性を検証する:
+//   - ブロック ID の重複がないこと、tool ブロックの parentBlockId が実在するブロックを指すこと
+//   - complete と truncated が同時に true でないこと
+//   - error 診断 / 完全性に関わる警告（rich_render_budget_exceeded は見た目だけの劣化なので除く）/
+//     明示的な内容欠落（結果プレビューなし、TODO の切り詰め）があるのに complete=true になっていないこと
+//   - 内容欠落や切り詰め系の診断（TRUNCATION_DIAGNOSTIC_CODES）があるのに truncated=false になっていないこと
+// つまり「メタデータのフラグが実際の状態と矛盾していない」ことを保証し、閲覧者に誤って完全版と見せない。
 function assertDocumentConsistency(value: Record<string, unknown>): void {
   const metadata = value['metadata'] as ExportMetadataPresentationV1;
   const diagnostics = value['diagnostics'] as ExportTranscriptDiagnosticV1[];
@@ -1624,6 +1866,8 @@ function assertDocumentConsistency(value: Record<string, unknown>): void {
   }
 }
 
+// 【補足】「内容の一部が削られた/置き換えられた」ことを意味する診断コードの一覧。
+// これらが 1 つでもある文書は metadata.truncated が true でなければならない（assertDocumentConsistency で検証）。
 const TRUNCATION_DIAGNOSTIC_CODES = new Set([
   'envelope_budget_exceeded',
   'array_budget_exceeded',
@@ -1652,6 +1896,11 @@ const TRUNCATION_DIAGNOSTIC_CODES = new Set([
   'label_sanitized',
 ]);
 
+// 【補足】文書全体を再帰的に辿り、次の 2 点を検証する:
+//   1. 禁止フィールド名（rawInput / rawOutput / sessionId / sourceRecordIds など、生データや内部 ID を運ぶもの）が
+//      どこにも存在しないこと。例外は cron 用の `meta: { source: 'cron' }`（キー 1 つだけの場合）のみ。
+//   2. 文字列にホームディレクトリパスが残っていないこと（画像データ data / thumbnailUrl は base64 なので対象外）。
+//      パス系フィールド（path, cwd, projectName など）は basename 化済みなので判定を緩める（第 2 引数 false）。
 function assertNoForbiddenFields(value: unknown): void {
   const forbidden = new Set([
     'rawInput',
@@ -1689,6 +1938,7 @@ function assertNoForbiddenFields(value: unknown): void {
     if (!isRecord(entry)) return;
     for (const [key, item] of Object.entries(entry)) {
       // The exporter constructs this one-key tag for replayed cron users.
+      // リプレイされた cron 由来のユーザーメッセージには、エクスポーター自身がこのキー 1 つだけのタグを付ける。
       if (
         key === 'meta' &&
         isRecord(item) &&
@@ -1706,6 +1956,10 @@ function assertNoForbiddenFields(value: unknown): void {
   visit(value);
 }
 
+// 【補足】オブジェクトの深さ・配列長・プロパティ数の上限と、循環参照の有無を検証する。
+// ancestors は「現在辿っている経路上の祖先」の集合。入る時に add、出る時に delete するので、
+// 同じオブジェクトが別の枝で共有されているだけなら循環とはみなさない（経路上に再登場したときだけ循環）。
+// WeakSet はオブジェクトを弱参照で保持する Set（GC を妨げない）。JSON.stringify が循環で失敗する前に検出できる。
 function assertDepthAndArrayBudgets(
   value: unknown,
   depth = 0,
@@ -1743,6 +1997,9 @@ function assertDepthAndArrayBudgets(
   ancestors.delete(value);
 }
 
+// 【補足】文書を HTML に埋め込んだときの実サイズ（JSON 化 → <script> 用エスケープ → UTF-8 バイト数）を返す。
+// エスケープで `<` が `<`（6 文字）になる等サイズが増えるため、エスケープ後で測る。
+// JSON 化できない値（BigInt、循環参照など）は 'invalid_envelope' として扱う。
 function serializedEnvelopeBytes(value: unknown): number {
   try {
     const serialized = JSON.stringify(value);
@@ -1756,6 +2013,13 @@ function serializedEnvelopeBytes(value: unknown): number {
   }
 }
 
+// 【補足】文書全体を辿り、生成側（ExportBudget）と同じ予算を独立に再計算して検証する:
+//   - 各文字列が maxTextBytes 以内、可視テキスト合計が maxVisibleTextBytes 以内
+//   - 画像（{ data, mimeType } オブジェクト、thumbnailUrl、Markdown 内の画像）の種類・サイズ・署名と合計サイズ
+//   - Markdown として表示される文字列は、もう一度 sanitizeMarkdownDocument() にかけて「変化しない」こと
+//     （= 既に無害化済みであること。URL の書き換えが起きたら例外）
+//   - 言語指定付きコードブロックの件数が maxRichRenderTasks 以内
+// path はルートからのプロパティ名の経路で、isMarkdownExportText() がどの文字列を Markdown とみなすか判定するのに使う。
 function assertResourceBudgets(value: unknown): void {
   let visibleTextBytes = 0;
   let totalRasterBytes = 0;
@@ -1866,6 +2130,10 @@ function assertResourceBudgets(value: unknown): void {
   }
 }
 
+// 【補足】ある文字列が「Markdown として描画されるテキスト」かを判定する（生成側で budget.text() を通した項目と一致させる）。
+//   - resultPreview 直下の text / summary（question_answers を除く）
+//   - user / assistant / thought / status / error ブロックの text
+// それ以外（plainText を通した項目）はプレーンテキストとして表示される。`path.at(-2)` は末尾から 2 番目の要素。
 function isMarkdownExportText(
   key: string | undefined,
   parent: Record<string, unknown> | undefined,
@@ -1885,10 +2153,22 @@ function isMarkdownExportText(
   );
 }
 
+// 【補足】リンク先として許可する URL に正規化する。undefined を返したら拒否（リンクを外す）。
+//   - `#…`（ページ内リンク）はそのまま許可
+//   - `/…`（ルート相対パス）はクエリ・フラグメントを落として許可（`//host` 形式やバックスラッシュ入りは拒否）
+//   - それ以外は URL として解析し、http: / https: / mailto: のみ許可（javascript: や file: などは拒否）
+//   - ユーザー名・パスワード（user:pass@）、クエリ（?token=…）、フラグメントは秘密情報を含みうるので除去する
+// 例: `https://user:pw@example.com/a?token=x#y` → `https://example.com/a`
 function normalizeNavigableUrl(value: string): string | undefined {
   if (value.startsWith('#')) return value;
   // WHATWG URL repairs an empty authority by treating the first path segment
   // as a host, which would erase evidence of a local home path.
+  //
+  // 日本語
+  // WHATWG URL パーサーは空のオーソリティ（ホスト部）を、最初のパスセグメントをホストとみなして
+  // 補修してしまう。そうなるとローカルのホームパスが含まれていた痕跡が消えてしまう。
+  // 【補足】例: `http:///home/alice/x` が `http://home/alice/x` と解釈されるのを防ぐため、
+  // `http(s)://` の直後にホスト文字が無いものは先に拒否している。
   const urlInput = value.trim().replace(/[\t\r\n]/g, '');
   if (/^https?:/i.test(urlInput) && !/^https?:\/\/[^/?#\\]/i.test(urlInput)) {
     return undefined;
@@ -1925,6 +2205,8 @@ function normalizeNavigableUrl(value: string): string | undefined {
   }
 }
 
+// 【補足】可視テキストの累計（maxVisibleTextBytes）に算入するプロパティ名の一覧。
+// assertResourceBudgets() で使い、ID 類など画面に出ない文字列は数えない。
 const VISIBLE_EXPORT_TEXT_FIELDS = new Set([
   'text',
   'title',
@@ -1959,6 +2241,10 @@ const VISIBLE_EXPORT_TEXT_FIELDS = new Set([
   'channel',
 ]);
 
+// 【補足】文字列全体が 1 つの URL である項目（web_fetch の url、リポジトリ URL）用の安全化。
+// http(s) のみ許可し、正規化で書き換わったら 'url_sanitized'、拒否なら '[link omitted]' に置換して 'url_rejected'。
+// 拒否の各条件は `throw new Error()` で catch 節にまとめて流している（例外を制御フローとして使う書き方）。
+// onContentLoss?.() はオプショナルなコールバックを「渡されていれば呼ぶ」構文。
 function safeDisplayUrl(
   raw: string,
   diagnostics: DiagnosticCounter,
@@ -2002,6 +2288,20 @@ function safeDisplayUrl(
  * non-navigable scheme (`ssh user:pw@host`) or in a bare flag (`-pSECRET`,
  * `--token=...`) is NOT covered — those need argument-aware redaction, which
  * this projector does not attempt.
+ *
+ * 日本語
+ * コマンドは URL を「埋め込んで」いる可能性のある自由テキストなので、文字列全体が 1 つの URL であることを
+ * 前提とする `safeDisplayUrl` は使えない。埋め込まれた各 http(s) URL を、型付きの `web_fetch` や
+ * リポジトリパスと同じ `normalizeNavigableUrl` で書き換え、ユーザー情報（userinfo）・クエリ・フラグメントを除去する。
+ * これが無いと、`curl https://user:pass@host/f?token=...` のようなコマンドが、認証情報と秘密のクエリの
+ * 両方を共有可能な文書に持ち込んでしまい、「認証情報は決して文書に入れない」という約束に反する。
+ *
+ * バイト予算の適用より「前」に実行する。先に切り詰めると URL がパターンに一致しなくなる可能性があり、
+ * また切り詰め位置は実際に出力されるテキストで測るべきだからである。
+ *
+ * 対象は `normalizeNavigableUrl` と同じく http(s) のみ。ナビゲーション不可のスキーム
+ * （`ssh user:pw@host`）や、素のフラグ（`-pSECRET`、`--token=...`）に含まれる認証情報は対象外。
+ * それらには引数の意味を理解した伏字化が必要だが、このプロジェクター（変換処理）はそこまで行わない。
  */
 function sanitizeEmbeddedUrls(
   raw: string,
@@ -2023,6 +2323,9 @@ function sanitizeEmbeddedUrls(
   });
 }
 
+// 【補足】Git リポジトリ情報（metadata.gitRepo）の安全化。http(s) URL なら safeDisplayUrl で処理し、
+// それ以外（パスや `owner/repo` 形式など）は safePath で末尾の名前だけにして `.git` 拡張子を除く。
+// 200 文字を超える等で安全でなければ '[link omitted]' にする。
 function safeRepository(
   raw: string,
   diagnostics: DiagnosticCounter,
@@ -2044,6 +2347,8 @@ function safeRepository(
   return budget.plainText('[link omitted]');
 }
 
+// 【補足】メタデータの文字列項目用。安全なラベルでなければ項目自体を省き、`<field>_rejected` 診断を付ける
+// （例: 'git_branch_rejected'）。これらのコードは TRUNCATION_DIAGNOSTIC_CODES に登録されている。
 function safeMetadataLabel(
   value: unknown,
   maxLength: number,
@@ -2061,6 +2366,8 @@ function safeMetadataLabel(
   return undefined;
 }
 
+// 【補足】検証側の URL 判定。生成側が出しうる代替文言か、正規化しても変化しない http(s) URL のみ true。
+// 戻り値型 `value is string` は型ガード（true を返したら呼び出し側で value が string 型に絞り込まれる）。
 function isSafeDisplayUrl(value: unknown): value is string {
   if (
     value === '[link omitted]' ||
@@ -2090,6 +2397,12 @@ function isSafeRepository(value: unknown): value is string {
   );
 }
 
+// 【補足】パスを「末尾の名前（basename）」だけに縮める。絶対パスやユーザー名を文書に出さないため。手順:
+//   1. `\` を `/` に統一し、`file://` 接頭辞と末尾の `/` を除去
+//   2. `.` を無視し、`..` で 1 つ上に戻る（ドライブレター `C:` より上には戻らない）
+//   3. `home` / `Users` の直後にユーザー名がある場合: ホーム直下そのものなら '[home]'、それ以外は basename
+//   4. 一般のパスは basename。空やドライブレターだけなら '[path]'
+// 例: `/home/alice/project/src/a.ts` → `a.ts`、`/home/alice` → `[home]`、`C:\` → `[path]`
 function safePath(value: string): string {
   const normalized = value
     .replaceAll('\\', '/')
@@ -2125,6 +2438,7 @@ function safePath(value: string): string {
   return basename && !/^[A-Za-z]:$/.test(basename) ? basename : '[path]';
 }
 
+// 【補足】検証側のパス判定。区切り文字（/ や \）を含まない basename 形式で、ドライブレター単体でないこと。
 function isSafeExportPath(value: unknown): value is string {
   return (
     isSafePresentationLabel(value, 400) &&
@@ -2133,6 +2447,14 @@ function isSafeExportPath(value: unknown): value is string {
   );
 }
 
+// 【補足】以下はホームディレクトリパス検出用の正規表現群。String.raw はエスケープを解釈しない生文字列
+// （`\\` がそのまま 2 文字になる）で、正規表現のソースを読みやすく書くために使う。
+//   - EXPORT_URL_PATTERN: テキスト中の http(s) URL と data:image の base64 URL（URL 内は別扱いにするため）
+//   - HOME_USERNAME_SEGMENT_SOURCE: home/Users の直後のユーザー名部分
+//   - FILE_HOME_PATH: `file:///home/<user>` 形式 / LOCAL_HOME_PATH: `/home/<user>`・`C:\Users\<user>` 形式
+//   - BARE_HOME_ROOT: ユーザー名の無い `/home/` だけの形 / RELATIVE_*: 行頭の `home/<user>`（先頭 / なし）
+// `./` や `//` の混入（`/home/./alice`、`/home//alice`）でもすり抜けないよう、各所で許容している。
+// フラグ g=全件、i=大文字小文字無視、m=複数行モード（^ が各行頭に一致）。
 const EXPORT_URL_PATTERN =
   /\b(?:https?:\/\/[^\s<>"\x60]+|data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+)/gi;
 const HOME_USERNAME_SEGMENT_SOURCE = String.raw`(?:[^/\\\t\r\n<>]+(?=[/\\])|[^/\\\s<>]+)`;
@@ -2149,11 +2471,19 @@ const RELATIVE_HOME_ROOT_PATTERN = new RegExp(RELATIVE_HOME_ROOT_SOURCE, 'gim');
 const ENCODED_CONTENT_OMITTED = '[encoded content omitted]';
 const URL_HOME_PATH_OMITTED = '[link omitted]';
 
+// 【補足】伏字化の結果。text は伏字化後の文字列、omissions は発生した省略の診断コード（例: 'url_home_path_omitted'）。
 interface HomeRedactionResult {
   text: string;
   omissions: string[];
 }
 
+// 【補足】テキスト中のホームディレクトリパスを `[home]` に伏字化する入口。ExportBudget.homeSafeText() から呼ばれる。
+// redactHomePathStructures() の処理:
+//   1. テキストを URL（EXPORT_URL_PATTERN）とそれ以外の部分に分割して順に処理する
+//   2. URL 以外の部分: redactNonHttpHomePathStructures() で `/home/<user>` 等を `[home]` に置換
+//   3. http(s) URL: パスを部分置換すると URL が壊れるので、ホームパスを含む疑いがあれば URL 全体を '[link omitted]' に
+//   4. data:image URL: ホームパス様の文字列を含む場合のみ置換（通常の base64 はそのまま）
+// `matchAll` は g フラグ付き正規表現の全一致をイテレータで返す（match.index で位置が分かる）。
 function redactHomePaths(value: string): HomeRedactionResult {
   return redactHomePathStructures(value);
 }
@@ -2185,6 +2515,12 @@ function redactHomePathStructures(value: string): HomeRedactionResult {
   return { text: result, omissions };
 }
 
+// 【補足】http(s) URL を丸ごと省略すべきかを判定する。true になる例:
+//   - パーセントエンコードを復号できない（多重エンコードで隠している可能性）
+//   - ホスト部（authority）にホームパスが含まれる
+//   - クエリや区切り文字の後ろに `/home/<user>` 等が現れる（hasAmbiguousUrlHomePath、例: `?file=/home/alice/x`）
+//   - ホスト部が空・URL として不正・ホスト部に怪しい記号がある上で、ホームパスを含む
+// 通常の `https://example.com/home/page` のようにパス中の単語 home だけでは省略しない。
 function shouldOmitHttpUrlToken(value: string): boolean {
   const authority = /^https?:\/\/([^/?#]*)/i.exec(value)?.[1];
   if (authority === undefined) return false;
@@ -2206,6 +2542,9 @@ function shouldOmitHttpUrlToken(value: string): boolean {
   );
 }
 
+// 【補足】URL を 1 文字ずつ走査し、区切り文字（? # & , ; | ' \ や対応の取れない `)`）が現れた「後」に
+// `/home/<ユーザー名>` や `/Users/<ユーザー名>` の形があれば true。URL のパス部分ではなく、クエリ値などに
+// 埋め込まれたローカルパスを見つけるための判定。括弧は深さを数え、`(...)` の内側は区切りとみなさない。
 function hasAmbiguousUrlHomePath(value: string): boolean {
   let afterDelimiter = false;
   let parenthesisDepth = 0;
@@ -2242,6 +2581,12 @@ function hasAmbiguousUrlHomePath(value: string): boolean {
   return false;
 }
 
+// 【補足】URL 以外のテキストのホームパス伏字化:
+//   1. 生のホームパスを置換（redactRawHomePathStructures）
+//   2. パーセントエンコードを復号し、復号できなければテキスト全体を '[encoded content omitted]' にする
+//   3. 復号後にホームパスが現れる場合（`%2Fhome%2Falice` 等で隠れていた）、復号後の文字列を伏字化して採用し、
+//      連続した `[home][home]` を 1 つにまとめる
+//   4. `file:///[home]` 等の表記を `file://[home]` に揃える
 function redactNonHttpHomePathStructures(value: string): HomeRedactionResult {
   const rawRedacted = redactRawHomePathStructures(value);
   const decoded = decodePercentText(rawRedacted);
@@ -2266,6 +2611,8 @@ function redactNonHttpHomePathStructures(value: string): HomeRedactionResult {
   };
 }
 
+// 【補足】上で定義した各パターンを順に適用して置換する。置換文字列の `$1` は、RELATIVE_* パターンの
+// 1 番目のキャプチャ（行頭または直前の改行）を残すための参照。
 function redactRawHomePathStructures(value: string): string {
   return value
     .replace(FILE_HOME_PATH_PATTERN, 'file://[home]')
@@ -2275,6 +2622,9 @@ function redactRawHomePathStructures(value: string): string {
     .replace(RELATIVE_HOME_PATH_PATTERN, '$1[home]');
 }
 
+// 【補足】伏字化されずに残ったホームパスがあるかの判定（伏字化と同じ分割規則で URL / 非 URL を見る）。
+// 生成側（homeSafeText）の念押しと、検証側（assertNoForbiddenFields）の両方で使われる。
+// checkPercentEncoding=false のときはパーセントエンコードの復号チェックを省く（basename 化済みのパス系フィールド用）。
 function containsUnredactedHomePath(
   value: string,
   checkPercentEncoding: boolean,
@@ -2312,6 +2662,9 @@ function containsNonHttpHomePath(
   return decoded === undefined || containsRawHomePath(decoded);
 }
 
+// 【補足】パーセントエンコードを最大 3 回まで繰り返し復号する（`%252F` → `%2F` → `/` のような多重エンコード対策）。
+// 3 回復号してもまだ変化する（4 重以上にエンコードされている）場合は、意図的な隠蔽とみなして undefined を返す。
+// 復号するのは印字可能な ASCII（0x20〜0x7E）だけで、制御文字等はエンコードのまま残す。
 function decodePercentText(value: string): string | undefined {
   let decoded = value;
   for (let pass = 0; pass < 3; pass += 1) {
@@ -2331,10 +2684,14 @@ function decodePrintablePercentEscapes(value: string): string {
   });
 }
 
+// 【補足】「伏字化をかけると文字列が変わる」= ホームパスを含む、という判定方法。
 function containsRawHomePath(value: string): boolean {
   return redactRawHomePathStructures(value) !== value;
 }
 
+// 【補足】ラベル用の文字列を作る（生成側）。文字列以外は '[invalid]'、制御文字は除去し、maxLength で切る。
+// `for (const character of value)` はコードポイント単位で回るので、絵文字等のサロゲートペアを途中で切らない
+// （length は UTF-16 単位なので、character.length が 2 になる文字がある）。
 function safeLabel(value: unknown, maxLength: number): string {
   if (typeof value !== 'string') return '[invalid]';
   let safe = '';
@@ -2346,6 +2703,7 @@ function safeLabel(value: unknown, maxLength: number): string {
   return safe;
 }
 
+// 【補足】検証側のラベル判定。isSafeLabel は空文字を不可、isSafePresentationLabel は空文字も可とする点が違う。
 function isSafeLabel(value: unknown, maxLength: number): value is string {
   return (
     typeof value === 'string' &&
@@ -2371,23 +2729,31 @@ function isControlCharacter(value: string): boolean {
   return code <= 31 || code === 127;
 }
 
+// 【補足】網羅性チェック用。引数型 never には「ありえない値」しか渡せないため、switch で全 case を
+// 処理し忘れるとここへの呼び出しがコンパイルエラーになる。実行時に想定外の値が来た場合は例外を投げる。
+// `void value;` は未使用引数の lint 警告を抑えるための式。
 function assertNever(value: never): never {
   void value;
   throw new ExportTranscriptDocumentError('unsupported_value');
 }
 
+// 【補足】数値を 0 以上 Number.MAX_SAFE_INTEGER 以下の整数に丸める。数値でない/NaN/Infinity は 0。
 function safeCount(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value)
     ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(value)))
     : 0;
 }
 
+// 【補足】Date#toISOString() の出力と完全一致する文字列（例: 2026-01-02T03:04:05.000Z）だけを日時として認める。
+// タイムゾーン付きなど別表記の日時は、解析できても不一致になるので拒否される。
 function isIsoDate(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const time = Date.parse(value);
   return Number.isFinite(time) && new Date(time).toISOString() === value;
 }
 
+// 【補足】レンダラーバージョンは固定の版でなければならない。'latest' や semver の範囲指定（~ ^ * > < =）を拒否し、
+// 文書がどのテンプレート版で描画されるべきかを曖昧にしない。
 function isSafeRendererVersion(value: unknown): value is string {
   return (
     isSafeLabel(value, 128) &&
@@ -2396,6 +2762,7 @@ function isSafeRendererVersion(value: unknown): value is string {
   );
 }
 
+// 【補足】「配列でない非 null オブジェクト」かの型ガード（JS では typeof null === 'object'、配列も 'object'）。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -2404,6 +2771,8 @@ function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
 
+// 【補足】base64 文字列を実際にデコードせず、長さから元データのバイト数を計算する（4 文字 → 3 バイト、末尾の = の分を引く）。
+// 形式が不正（使用不可の文字、長さが 4 の倍数でない）なら undefined。
 function decodedBase64Bytes(value: string): number | undefined {
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value) || value.length % 4 !== 0) {
     return undefined;
@@ -2412,6 +2781,9 @@ function decodedBase64Bytes(value: string): number | undefined {
   return (value.length / 4) * 3 - padding;
 }
 
+// 【補足】画像データの先頭バイト（マジックナンバー）が宣言された MIME タイプと一致するかを確認する。
+// MIME を偽装した別形式のデータ（例: image/png と称した HTML）を弾く。先頭 16 文字（12 バイト分）だけを atob で復号する。
+// GIF はアニメーションでないこと（フレームが 1 枚だけ）を isAnimatedGif() で確認する。
 function hasRasterSignature(data: string, mimeType: string): boolean {
   if (mimeType === 'image/gif') return !isAnimatedGif(data);
   const header = atob(data.slice(0, 16));
@@ -2427,6 +2799,11 @@ function hasRasterSignature(data: string, mimeType: string): boolean {
   }
 }
 
+// 【補足】GIF のバイナリ構造を簡易解析して、画像フレームがちょうど 1 枚かを数える。
+// 構造: ヘッダー（GIF87a/GIF89a）→ 論理画面記述子（13 バイト目まで）→ [グローバルカラーテーブル] →
+// ブロック列（0x21 = 拡張ブロック、0x2C = 画像記述子、0x3B = 終端）。
+// 解析できない・壊れている・2 枚以上のフレームがある場合はすべて true（=拒否）を返す安全側の実装。
+// 【推測】アニメーション GIF を拒否するのは、点滅表示等を共有文書に持ち込まないため、あるいはデコード負荷を避けるため。
 function isAnimatedGif(value: string): boolean {
   try {
     const binary = atob(value);
@@ -2474,6 +2851,8 @@ function isAnimatedGif(value: string): boolean {
   }
 }
 
+// 【補足】GIF のデータサブブロック列（先頭 1 バイトがサイズ、サイズ 0 で終端）を読み飛ばし、次の位置を返す。
+// 途中でデータが尽きたら undefined（壊れた GIF）。
 function skipGifSubBlocks(
   binary: string,
   startOffset: number,
@@ -2489,6 +2868,7 @@ function skipGifSubBlocks(
   return undefined;
 }
 
+// 【補足】重大度の比較用の数値（info < warning < error）。DiagnosticCounter.add() で使う。
 function severityRank(value: 'info' | 'warning' | 'error'): number {
   return value === 'error' ? 2 : value === 'warning' ? 1 : 0;
 }

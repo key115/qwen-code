@@ -6,9 +6,27 @@
 
 // Русский перевод для Qwen Code CLI
 // Ключ служит одновременно ключом перевода и текстом по умолчанию
+//
+// 日本語
+// Qwen Code CLI のロシア語訳。
+// キーは翻訳キーであると同時に、既定の表示文言（英語）でもある。
+//
+// 【補足】このファイルの役割: CLI の UI 文言のロシア語辞書（TranslationDict）。
+// キーは英語の原文、値はロシア語訳。`{{name}}` はプレースホルダーで、
+// packages/cli/src/i18n/index.ts の t(key, params) が interpolate() で実引数に置き換える。
+// 読み込みは同ファイルの loadTranslationsAsync() が担い、~/.qwen/locales/ru.js（ユーザー上書き）→
+// ビルド済み dist/locales/ru.js → バンドル内の ./locales/ru.js の順に動的 import() で探す。
+// キーが無い場合は t() が英語のキーをそのまま返す（英語フォールバック）。
+// 【補足】このファイル内のセクション見出しコメントは英語とロシア語が混在している。
 
+// 【補足】ロシア語の複数形規則（1 / 2〜4 / 5 以上などで語尾が変わる）を判定する Intl.PluralRules。
+// Java の ChoiceFormat に近いが、言語ごとの規則（one / few / many 等）を標準 API が持っている。
 const pluralRules = new Intl.PluralRules('ru');
 
+// 【補足】件数に応じて名詞の形を選ぶ関数を返すヘルパー。
+// 戻り値の関数は辞書の値として置かれ、index.ts の t() が `typeof translation === 'function'` を見て
+// params（{ count } を含む）を渡して呼ぶ。返した `{{count}} 名詞` は続く interpolate() で数値に置き換わる。
+// 例: counted('расширение', 'расширения', 'расширений') → count=1 なら「1 расширение」、count=3 なら「3 расширения」。
 function counted(one, few, many) {
   return ({ count }) => {
     const category = pluralRules.select(Number(count));
@@ -863,7 +881,7 @@ export default {
   // Hooks - Disabled Step
   //
   // 日本語
-  // 無効なフックを扱う手順
+  // フックがすべて無効なときに表示する画面（ステップ）
   'Hook Configuration - Disabled': 'Конфигурация хуков - Отключено',
   'All hooks are currently disabled. You have {{count}} that are not running.':
     'Все хуки в данный момент отключены. У вас {{count}} не выполняются.',
@@ -1194,7 +1212,7 @@ export default {
   // Needs translation
   //
   // 日本語
-  // 要翻訳
+  // 翻訳が必要な項目
 
   // ============================================================================
   // Команды - Очистка
@@ -1702,7 +1720,7 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // 読み込み中の表示
+  // 処理待ちの間に表示するフレーズ
   'Waiting for user confirmation...':
     'Ожидание подтверждения от пользователя...',
   // ============================================================================
@@ -1712,7 +1730,7 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // 読み込み中の表示
+  // 処理待ちの間に表示するフレーズ
 
   // ============================================================================
   // Extension Settings Input
@@ -2233,7 +2251,7 @@ export default {
   // === Same-as-English optimization ===
   //
   // 日本語
-  // === 英語と同じ文言の重複を省く ===
+  // === 英語と同じ値（Same-as-English）だった項目の最適化 ===
   ' (not in model registry)': ' (не в реестре моделей)',
   'start server': 'запустить сервер',
   '中国 (China)': 'Китай',

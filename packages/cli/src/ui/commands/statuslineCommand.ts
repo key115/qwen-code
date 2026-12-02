@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/statusline` コマンドの定義。画面下部のステータスライン UI を設定する。
+// - 引数なし: ステータスライン設定ダイアログ（'statusline'）を開く。
+// - 引数あり: その文章を依頼内容として、組み込みサブエージェント "statusline-setup"
+//   （packages/core/src/subagents/builtin-agents.ts で定義）に作業させるプロンプトをモデルへ送信する。
+
 import type {
   OpenDialogActionReturn,
   SlashCommand,
@@ -24,6 +29,7 @@ export const statuslineCommand: SlashCommand = {
     args,
   ): OpenDialogActionReturn | SubmitPromptActionReturn => {
     const prompt = args.trim();
+    // 【補足】空文字列は falsy なので、引数が無い（空白のみを含む）場合はダイアログを開く。
     if (!prompt) {
       return {
         type: 'dialog',
@@ -31,6 +37,8 @@ export const statuslineCommand: SlashCommand = {
       };
     }
 
+    // 【補足】submit_prompt はユーザー入力と同じようにモデルのターンを開始させる。
+    // モデルは Agent ツール（サブエージェント呼び出し）を使って statusline-setup に処理を委譲する想定。
     return {
       type: 'submit_prompt',
       content: [

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen autofix-pr fix-start` / `fix-end`（./fix.ts）の単体テスト。
+// バックグラウンド修正エージェントの「試行マーカー（fix marker）」ファイルの作成・引き取り・放置判定と、
+// マーカーが新鮮な間は他のヘルパー（sync, snapshot, ci-log, push, reply, rerun, schedule, cleanup, prepare）が
+// 作業ツリーや PR に触れずに拒否することを検証する。
+// 実際に git init した一時リポジトリを作り、cwd とセッション ID 環境変数を切り替えて実ファイルで動かす。
+// マーカーの鮮度は utimesSync でファイルの更新時刻（mtime）を過去にずらして再現する。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
@@ -21,6 +27,8 @@ import { dirname, join } from 'node:path';
 
 // A move that fails: the round's snapshot onto the claimed one's path.
 // 周期のスナップショットを引き取り済みの保存先へ移す操作が失敗する場合。
+// 【補足】node:fs を部分モックし、renameSync だけを差し替える。failedMove.to に移動先パスを設定したときだけ
+// EACCES を投げ、それ以外は本物の renameSync を呼ぶ。fix-end の「スナップショットの移動に失敗した」分岐の再現用。
 const failedMove = vi.hoisted(() => ({ to: null as string | null }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -71,6 +79,8 @@ import type { RefusalCode } from './refusal.js';
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
+// 【補足】HEAD は 40 桁の SHA-1 コミットハッシュの代わり。ATTEMPT はセッションが randomBytes(6) から作る
+// 12 桁の小文字 16 進 ID と同じ形式の試行 ID。
 const HEAD = 'a'.repeat(40);
 const ATTEMPT = '0123456789ab';
 
@@ -80,6 +90,8 @@ describe('fix-start and fix-end', () => {
   let savedSession: string | undefined;
   let paths: ReturnType<typeof autofixPrPaths>;
 
+  // 【補足】PR #7 を session-a が監視中（タスク feedc0ffee12）という監視状態ファイルを書くヘルパー。
+  // patch で一部のフィールドだけ上書きし、in-place 監視・終了済み・タスクなし等の状態を作る。
   const write = (patch: Partial<AutofixPrState> = {}) =>
     writeState(paths.statePath, {
       version: 1,
@@ -127,6 +139,9 @@ describe('fix-start and fix-end', () => {
   const round = (snapshot: object = ROUND) =>
     writeFileSync(paths.snapshotPath, JSON.stringify(snapshot));
 
+  // 【補足】各テスト前に一時 git リポジトリを作り、監視状態と「fix アクションの周期スナップショット」を用意する。
+  // realpathSync は macOS の /tmp → /private/tmp のようなシンボリックリンクを解決し、パス比較を安定させるため。
+  // process.chdir とセッション ID 環境変数は afterEach で必ず元に戻す（後続テストへの影響を防ぐ）。
   beforeEach(() => {
     repo = realpathSync(mkdtempSync(join(tmpdir(), 'autofix-fix-')));
     execFileSync('git', ['init', '-q', '-b', 'main', repo]);
@@ -148,6 +163,8 @@ describe('fix-start and fix-end', () => {
     rmSync(repo, { recursive: true, force: true });
   });
 
+  // 【補足】in-place 監視（ユーザー自身のチェックアウトで直接修正する方式）ではバックグラウンド修正を許さず、
+  // no_background_fix で拒否してマーカーも作らないことを確認する。
   it('refuses an in-place watch: no background fix in the checkout', () => {
     write({ inPlace: true, worktreePath: repo, branch: 'main' });
     round();
@@ -157,6 +174,9 @@ describe('fix-start and fix-end', () => {
     expect(existsSync(paths.fixPath)).toBe(false);
   });
 
+  // 【補足】正常系の一連の流れ: fix-start でマーカーを作る → その間は assertNoFixInFlight が fix_in_flight で拒否
+  // → fix-end でスナップショットを fix-snapshot へ移し（引き取り）、マーカーを消す。
+  // 引き取り後は同じ周期からの再開始も、同じ試行の二重の fix-end もできないことを確認する。
   it('opens an attempt on the watch task and head, and claims it once', () => {
     const opened = runFixStart({ pr: 7, attempt: ATTEMPT });
     expect(opened).toMatchObject({
@@ -196,6 +216,8 @@ describe('fix-start and fix-end', () => {
     );
   });
 
+  // 【補足】新鮮なマーカーがある間の 2 つ目の試行は fix_in_flight で拒否。マーカーが古く（放置済み）なっても、
+  // sync による後始末（clearAbandonedFix）が済むまでは開始できないことを確認する。
   it('refuses a second attempt while one is fresh, and while one its session left behind is there', () => {
     runFixStart({ pr: 7, attempt: ATTEMPT });
     expect(() => runFixStart({ pr: 7, attempt: 'ba9876543210' })).toThrow(
@@ -219,6 +241,7 @@ describe('fix-start and fix-end', () => {
     );
   });
 
+  // 【補足】fix-end は自分の試行 ID でしか引き取れず、監視を担当していないタスク ID からの呼び出しも拒否する。
   it('claims only its own attempt, under the task that drives the watch', () => {
     runFixStart({ pr: 7, attempt: ATTEMPT });
     expect(() => runFixEnd({ pr: 7, attempt: 'ba9876543210' })).toThrow(
@@ -234,6 +257,7 @@ describe('fix-start and fix-end', () => {
     expect(runFixEnd({ pr: 7, attempt: ATTEMPT }).attempt).toBe(ATTEMPT);
   });
 
+  // 【補足】別セッションの監視、終了済みの監視、スケジュールされたタスクのない監視では fix-start を拒否する。
   it("refuses another session's watch, an ended one, and one with no task", () => {
     process.env['QWEN_CODE_SESSION_ID'] = 'session-b';
     expect(() => runFixStart({ pr: 7, attempt: ATTEMPT })).toThrow(
@@ -251,6 +275,8 @@ describe('fix-start and fix-end', () => {
     expect(existsSync(paths.fixPath)).toBe(false);
   });
 
+  // 【補足】abandon（起動失敗などで放棄）した場合は、マーカーだけを消し、周期のスナップショットは
+  // その周期が前面で修正するために残す（fix-snapshot へは移さない）。
   it("ends an abandoned attempt keeping its round's snapshot, for the fix the round runs instead", () => {
     runFixStart({ pr: 7, attempt: ATTEMPT });
     runFixEnd({ pr: 7, attempt: ATTEMPT, abandon: true });
@@ -259,6 +285,8 @@ describe('fix-start and fix-end', () => {
     expect(existsSync(fixSnapshotPath(paths, 7))).toBe(false);
   });
 
+  // 【補足】周期のスナップショットが既に無ければ、古い fix-snapshot を誤って引き取らず lostSnapshot: true を返し、
+  // マーカーは古くなるまで残す（次の周期が破棄してやり直す）。
   it("claims nothing whose round's snapshot is gone, saying so, the attempt left to go stale", () => {
     runFixStart({ pr: 7, attempt: ATTEMPT });
     rmSync(paths.snapshotPath);
@@ -275,6 +303,8 @@ describe('fix-start and fix-end', () => {
     );
   });
 
+  // 【補足】スナップショットの移動（renameSync）が EACCES で失敗したら例外を伝え、マーカーとスナップショットを
+  // そのまま残す。移動をマーカー削除より先に行うので、次の周期の sync が後始末できる状態が保たれる。
   it("keeps the attempt when the round's snapshot cannot be moved, for the next round's sync", () => {
     runFixStart({ pr: 7, attempt: ATTEMPT });
     failedMove.to = fixSnapshotPath(paths, 7);
@@ -283,6 +313,7 @@ describe('fix-start and fix-end', () => {
     expect(JSON.parse(readFileSync(paths.snapshotPath, 'utf8'))).toEqual(ROUND);
   });
 
+  // 【補足】移動先に（悪意ある）ディレクトリが置かれていても、それを削除してスナップショットを移せることを確認する。
   it("moves the round's snapshot over whatever is in its place", () => {
     runFixStart({ pr: 7, attempt: ATTEMPT });
     mkdirSync(join(fixSnapshotPath(paths, 7), 'planted'), { recursive: true });
@@ -293,6 +324,11 @@ describe('fix-start and fix-end', () => {
     expect(existsSync(paths.fixPath)).toBe(false);
   });
 
+  // 【補足】fix-start の前提となる周期スナップショットの条件を網羅的に確認する:
+  // action が fix でない・先端 SHA が違う・task が無い（--once の周期）や別タスク・30 分より古い・JSON でない・
+  // ファイルが無い、のいずれでも開始しない。さらに gate カーソルの reportedAt がスナップショットの readAt より
+  // 新しければ（読み取り後に新しいイベントが報告された）前面修正に回すため拒否し、報告歴なし・同時刻以前・
+  // カーソルが読めない場合は開始することを検証する。
   it("starts only from a round's recent snapshot to fix at the watch's head", () => {
     for (const snapshot of [
       { ...ROUND, action: 'wait' },
@@ -374,6 +410,8 @@ describe('fix-start and fix-end', () => {
     expect(runFixStart({ pr: 7, attempt: ATTEMPT }).attempt).toBe(ATTEMPT);
   });
 
+  // 【補足】試行 ID は 12 桁の小文字 16 進のみ受け付ける。空文字・オプション風の文字列・大文字・非 16 進は
+  // fix-start / fix-end の両方で --attempt エラーになる（引数注入や取り違えの防止）。
   it('takes only an id the session makes', () => {
     for (const attempt of ['', '--force', '0123456789AB', 'x'.repeat(12)]) {
       expect(() => runFixStart({ pr: 7, attempt })).toThrow(/--attempt/);
@@ -381,6 +419,8 @@ describe('fix-start and fix-end', () => {
     }
   });
 
+  // 【補足】core（packages/core/src/tools/autofix-pr-grants.ts）側の定数と、CLI 側の鮮度判定定数の整合性テスト。
+  // 両者は別パッケージにあるため、片方だけ変更されて取り決めが崩れるのをこのテストで検出する。
   it('reads a marker as fresh for as long as the session may keep its attempt live', () => {
     // The two halves of the marker's contract: the session (core) refreshes
     // and drops it, these helpers read it.
@@ -399,6 +439,8 @@ describe('fix-start and fix-end', () => {
     expect(FIX_MAX_AGE_MS).toBeGreaterThan(FIX_CLAIM_DEADLINE_MS);
   });
 
+  // 【補足】マーカーの鮮度判定: mtime が FIX_FRESH_MS 以内なら新鮮、超えたら新鮮でない。
+  // startedAt が FIX_MAX_AGE_MS より古い、または開始時刻や mtime が未来（時計のずれを超える）なら新鮮とみなさない。
   it('is fresh only while the session refreshes it and within the time an attempt lives', () => {
     runFixStart({ pr: 7, attempt: ATTEMPT });
     age(FIX_FRESH_MS - 5000);
@@ -425,6 +467,8 @@ describe('fix-start and fix-end', () => {
     expect(fixInFlight(paths)).toBeNull();
   });
 
+  // 【補足】clearAbandonedFix は新鮮なマーカーには触れず、古くなった（放置された）マーカーだけを
+  // 周期のスナップショットと一緒に削除する。壊れた内容のファイルや同名ディレクトリも片付けることを確認する。
   it('removes only a marker its session left behind', () => {
     expect(clearAbandonedFix(paths)).toBeNull();
     const opened = runFixStart({ pr: 7, attempt: ATTEMPT });
@@ -446,6 +490,10 @@ describe('fix-start and fix-end', () => {
     expect(existsSync(paths.fixPath)).toBe(false);
   });
 
+  // 【補足】マーカーが新鮮な間、作業ツリーや PR を変更しうるヘルパーをすべて呼び、どれも同じ
+  // "a fix agent is working in PR #7's worktree" で拒否されることを一括で確認する。
+  // 修正エージェントの作業中に他の処理が作業ツリーを書き換えて競合するのを防ぐ排他制御の検証。
+  // 最後に監視状態とマーカーが消されずに残っていることも確認する。
   it('keeps every helper that acts on the worktree or the PR off while it is fresh', () => {
     runFixStart({ pr: 7, attempt: ATTEMPT });
     const plan = join(dirname(paths.statePath), 'autofix-pr-7-plan.json');

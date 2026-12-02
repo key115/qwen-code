@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: 「メモリ（QWEN.md）」ダイアログの中身。プロジェクト用（ワークスペースの
+// QWEN.md）とグローバル用（~/.qwen/QWEN.md）の 2 つのメモリファイルをタブで切り替え、閲覧・再読み込み・
+// 編集・保存（全文置換）を行う。メモリファイルはエージェントのシステムプロンプトに取り込まれる指示文書。
+// - 呼び出し元: client/App.tsx（`/memory` スラッシュコマンドでダイアログを開く。`/memory add [user|global]` なら
+//   addSignal をインクリメントして編集モードで開かせる）。
+// - デーモンとの通信は daemon-react-sdk の useMemory() フック（一覧取得・ファイル読込・書込）。
+// - 非同期読み込みの競合対策として loadSeqRef / refreshSeqRef の連番で「古い応答を捨てる」設計になっている。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   useMemory,
@@ -7,9 +14,12 @@ import {
 import { useI18n } from '../../i18n';
 import styles from './MemoryMessage.module.css';
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列。
 type MemoryMode = 'view' | 'edit';
 type MemoryScope = 'global' | 'workspace';
 
+// 【補足】addSignal: 値が増えるたびに「追加（編集）モードで開け」という合図になるカウンター。
+// addScope: その際に開くスコープ。onMessage: 状態/エラー通知を親（App のトースト等）へ伝えるコールバック。
 interface MemoryMessageProps {
   workspaceCwd?: string;
   addSignal?: number;
@@ -17,6 +27,7 @@ interface MemoryMessageProps {
   onMessage?: (message: string, type?: 'status' | 'error') => void;
 }
 
+// 【補足】タブ 1 件分の表示情報。file が undefined ならファイル未作成（fallbackPath を表示）。
 interface MemoryEntry {
   scope: MemoryScope;
   title: string;
@@ -60,6 +71,9 @@ export function MemoryMessage({
     workspaceCwd,
   });
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  // 【補足】loadSeqRef: loadContent() を呼ぶたびに増やす連番。非同期読込の完了時に最新の呼び出しか確認する。
+  // refreshSeqRef: 「再読み込み」ボタンや保存のたびに増やす連番。どの操作が完了メッセージを出す権利を
+  // 持つかの判定に使う。どちらも再描画を起こさない useRef（ミュータブルな箱）で持つ。
   const loadSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
   const [selectedScope, setSelectedScope] = useState<MemoryScope>('workspace');
@@ -71,9 +85,13 @@ export function MemoryMessage({
   // False when an existing file's full text is not in hand (read failed
   // or truncated): saving uses mode=replace, which would overwrite
   // whatever the panel could not show.
+  // 既存ファイルの全文が手元に無いとき（読み込み失敗、または切り詰め）は false。保存は mode=replace を
+  // 使うため、パネルが表示できなかった部分まで上書きしてしまうからである。
   const [editable, setEditable] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
   const handledAddSignalRef = useRef(0);
+  // 【補足】再読み込みでファイルのパスが変わった場合、選択中エントリの変化を待ってから useEffect 側で
+  // 読み込むために、refreshSeq を一時的に預けておく場所。
   const pendingRefreshRef = useRef<
     (MemoryEntry & { refreshSeq: number }) | undefined
   >(undefined);
@@ -108,8 +126,18 @@ export function MemoryMessage({
   // empty, so the create path below would offer replace over a file that is
   // really on disk. Keying on the load having succeeded — never on `files`
   // being empty — keeps the legitimate first-memory-file create path working.
+  // 全文置換（replace）には、ファイルの全文と「ファイルが存在するか」を示す一覧の両方が必要。ステータスの
+  // 読み込みが終わっていない間（初回描画時・通信中・失敗後は `status` が undefined）は `files` が空なので、
+  // 下の新規作成の経路が、実際にはディスク上にあるファイルに対して置換を提示してしまう。`files` が空か
+  // どうかではなく「読み込みが成功したか」を条件にすることで、最初のメモリファイルを作る正当な経路は
+  // 引き続き使える。
   const canReplace = editable && status !== undefined;
 
+  // 【補足】エントリの内容を読み込んで表示状態をリセットする中心関数。
+  // - entry.file が無い（未作成）なら空の状態にし、edit 指定ならエディタにフォーカスする。
+  // - あれば readMemoryFile() で読み込み、切り詰め（truncated）なら編集不可の閲覧モードにする。
+  // - refreshSeq が渡され、それが最新の再読み込みと一致する場合だけ「再読み込みしました」等を表示する。
+  // requestAnimationFrame はブラウザの次の描画フレームで実行する API（DOM 反映後にフォーカスするため）。
   const loadContent = useCallback(
     (
       entry: MemoryEntry | undefined,
@@ -160,6 +188,7 @@ export function MemoryMessage({
           setMode('view');
           if (refreshSeq !== undefined && refreshSeq !== refreshSeqRef.current)
             return;
+          // 【補足】グローバルメモリの読み込み失敗は「この接続ではグローバルの読み込み非対応」として扱う【推測】。
           if (entry.scope === 'global') {
             setMessage(t('memory.globalReadUnsupported'));
             return;
@@ -190,6 +219,8 @@ export function MemoryMessage({
     );
     // Only reload when the selected file changes. Mode changes are explicit
     // button actions that call loadContent directly.
+    // 選択中のファイルが変わったときだけ再読み込みする。モード変更はボタン操作で明示的に
+    // loadContent を直接呼ぶため。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedEntry?.file?.path, selectedEntry?.scope]);
 
@@ -197,6 +228,9 @@ export function MemoryMessage({
     if (error) setMessage(error.message);
   }, [error]);
 
+  // 【補足】「再読み込み」ボタン。ファイル一覧を再取得（reloadWithOutcome）し、選択中スコープのファイルを
+  // 読み直す。途中で別の再読み込み・読み込みが始まっていたら結果を捨てる。superseded は、この再取得が
+  // より新しい再取得に追い越されたことを示す。
   const handleRefresh = useCallback(() => {
     if (!selectedEntry) return;
     const refreshSeq = ++refreshSeqRef.current;
@@ -234,6 +268,8 @@ export function MemoryMessage({
     );
   }, [loadContent, onMessage, reloadWithOutcome, selectedEntry, t]);
 
+  // 【補足】親から addSignal が増やされたら（`/memory add`）、指定スコープを選んで編集モードで開く。
+  // 同じ値を二重に処理しないよう handledAddSignalRef で処理済みの値を覚える。
   useEffect(() => {
     if (addSignal <= 0) return;
     if (handledAddSignalRef.current === addSignal) return;
@@ -257,6 +293,7 @@ export function MemoryMessage({
   const handleSave = () => {
     if (!selectedEntry || !canReplace) return;
     // A newer save owns the feedback, even if an older refresh finishes later.
+    // 古い再読み込みが後から終わっても、より新しい保存がフィードバック表示の権利を持つ。
     refreshSeqRef.current++;
     if (!draft.trim()) {
       setMessage(t('memory.contentEmpty'));
@@ -269,9 +306,15 @@ export function MemoryMessage({
     // loaded file's own endings — only when they are uniformly CRLF, so a
     // mixed-ending file is never double-CR'd, and idempotently (`\r?`), so a
     // draft that was never typed into still holds the file's own CRLF.
+    // <textarea> の value API は CRLF を LF に正規化するので、そのままだと 1 行の編集でもファイル中の
+    // すべての改行コードが書き換わってしまう。読み込んだファイル自身の改行コードを復元する — ただし
+    // 一様に CRLF の場合に限る（混在ファイルで CR が二重にならないように）。また冪等に（`\r?`）行うので、
+    // 一度も入力していない下書きでもファイル本来の CRLF が保たれる。
     const restoreCrlf =
       content.includes('\r\n') && !content.replace(/\r\n/g, '').includes('\n');
     const payload = restoreCrlf ? draft.replace(/\r?\n/g, '\r\n') : draft;
+    // 【補足】保存は常に全文置換（mode: 'replace'）。成功したら表示内容を更新して閲覧モードに戻し、
+    // 一覧も再取得する（失敗しても無視）。
     writeMemory({
       scope: selectedEntry.scope,
       mode: 'replace',

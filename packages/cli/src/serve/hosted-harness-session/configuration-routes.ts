@@ -1317,7 +1317,8 @@ export function registerHostedConfigurationRoutes({
   });
 
   // 【補足】MCP 操作のキャンセルと状態取得。どちらも mcpRecovering カウンタを増減させ、
-  // 実行中は他の MCP 変更系ルートを 409 で止める（カウンタなので複数同時に進行しうる）。
+  // 実行中は他の MCP 変更系ルートを 409 で止める。これら 2 ルート自身も mcpRecovering が 0 でなければ
+  // 409 を返すので、互いに並行実行はされない（カウンタは ./session-open.ts の再オープン処理でも増減される）。
   app.post('/session/:id/mcp/operations/:operationId/cancel', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');

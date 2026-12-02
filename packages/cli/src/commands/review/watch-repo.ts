@@ -34,6 +34,17 @@ import {
   setGhHost,
 } from './lib/gh.js';
 
+// 【補足】このファイルの役割: `qwen review watch-repo` サブコマンドの実装。
+// packages/cli/src/commands/review.ts で review コマンドのサブコマンドとして登録される。
+// 処理の流れ: (1) 引数とホストを検証 → (2) カーソル（前回の状態を保存した JSON）を
+// <repoRoot>/.qwen/tmp/review-watch/ 以下から読む → (3) gh CLI で GitHub GraphQL API を呼び
+// オープンな PR を取得 → (4) diffRepoWatch() で差分（イベント）を計算 → (5) カーソルを
+// 原子的に書き込み → (6) イベントがあれば 1 行の JSON を標準出力に出す。
+// 出力が空ならスケジュール済みタスクのゲートは「変化なし」と判断し、セッションを起こさない。
+// 出力サイズの上限は ./lib/gate-budget.ts の GATE_OUTPUT_BUDGET_BYTES（12 KiB）。
+
+// 【補足】GitHub GraphQL のクエリ。最終更新が新しい順に、オープンな PR を最大 $first 件取得する。
+// headRefOid は PR ブランチ先端のコミット SHA で、これが変わると「プッシュされた」と判定する。
 const PRS_QUERY = `query($owner: String!, $name: String!, $first: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -58,6 +69,8 @@ const PRS_QUERY = `query($owner: String!, $name: String!, $first: Int!) {
 
 export const DEFAULT_WATCH_LIMIT = 50;
 
+// 【補足】GraphQL 応答の PR 1 件分の型。author は削除済みアカウント（ghost）だと null になる。
+// `{ login: string; ... } | null` は TypeScript のユニオン型で、Java の @Nullable 参照に近い。
 export interface RepoPr {
   number: number;
   title: string;
@@ -74,6 +87,8 @@ export interface RepoPr {
   };
 }
 
+// 【補足】ディスクに保存する「前回の状態」。`version: 1` はリテラル型で、値 1 以外を代入できない
+// （将来の形式変更を readWatchRepoCursor() で検出するため）。
 export interface WatchRepoCursor {
   version: 1;
   host: string;
@@ -103,6 +118,8 @@ export interface WatchRepoFilters {
   excludeMine: boolean;
 }
 
+// 【補足】標準出力に出すイベント 1 件。type は文字列リテラルのユニオン型（Java の enum に相当）。
+// pr_opened = 新規 PR、pr_pushed = 先端 SHA の変化、pr_ready = ドラフトからレビュー可能への変化。
 export interface WatchRepoEvent {
   type: 'pr_opened' | 'pr_pushed' | 'pr_ready';
   number: number;
@@ -116,12 +133,17 @@ export interface WatchRepoEvent {
   reviewRequested: boolean;
 }
 
+// 【補足】viewer（gh で認証中のユーザー）個人にレビュー依頼が出ているか。
+// チーム宛ての依頼は login を持たない（slug だけ）ので一致しない。
 function requestedFrom(pr: RepoPr, viewer: string): boolean {
   return pr.reviewRequests.nodes.some(
     (node) => node.requestedReviewer?.login === viewer,
   );
 }
 
+// 【補足】PR がすべてのフィルター条件を満たすか（AND 条件）。
+// 各条件は「フィルター未指定なら常に true」という形で書かれている。
+// authors / labels は「いずれかに一致」（OR）で判定する。
 function matches(
   pr: RepoPr,
   viewer: string,
@@ -171,8 +193,13 @@ export function diffRepoWatch(
   filters: WatchRepoFilters,
   listCut: boolean,
 ): { events: WatchRepoEvent[]; deferred: number; cursor: WatchRepoCursor } {
+  // 【補足】純粋関数（ファイルや API に触れない）なので単体テストで直接検証できる。
+  // heads は新しいカーソルの中身を一から組み立てる。`WatchRepoCursor['heads']` は
+  // インデックスアクセス型で、インターフェースのプロパティ型を取り出す TypeScript の構文。
   const events: WatchRepoEvent[] = [];
   const heads: WatchRepoCursor['heads'] = {};
+  // 【補足】一覧が打ち切られた場合だけ、ページ外の既知 PR を最大 prs.length 件持ち越す。
+  // 番号の大きい（新しい）順に残すので、古い PR から順に忘れていく。
   if (listCut) {
     const onPage = new Set(prs.map((pr) => String(pr.number)));
     const carried = Object.keys(cursor.heads)
@@ -184,6 +211,12 @@ export function diffRepoWatch(
   for (const pr of prs) {
     const previous = cursor.heads[String(pr.number)];
     heads[String(pr.number)] = { sha: pr.headRefOid, draft: pr.isDraft };
+    // 【補足】イベント種別の判定。
+    // 1. カーソルに無い PR → 新規（ただし初回実行では記録だけで通知しない）
+    // 2. 先端 SHA が変わった → プッシュ
+    // 3. 前回ドラフトで今回ドラフトでない → レビュー可能になった
+    // フィルターに合わない PR もカーソル（heads）には記録済みなので、後でフィルターを
+    // 変えても過去の変化が再通知されない。
     let type: WatchRepoEvent['type'] | null = null;
     if (!previous) {
       if (cursor.initialized) type = 'pr_opened';
@@ -206,6 +239,10 @@ export function diffRepoWatch(
       reviewRequested: requestedFrom(pr, cursor.viewer),
     });
   }
+  // 【補足】出力予算の適用。先頭から 1 件ずつ増やし、JSON のバイト数が
+  // GATE_OUTPUT_BUDGET_BYTES を超える直前で止める（最低 1 件は必ず出す）。
+  // 計算時の deferred に events.length を入れるのは、実際の値以上の桁数で見積もり、
+  // 本番出力が予算を超えないようにするため【推測】。
   const repo = `${cursor.owner}/${cursor.repo}`;
   let shown = 0;
   while (
@@ -219,6 +256,8 @@ export function diffRepoWatch(
   ) {
     shown++;
   }
+  // 【補足】出せなかったイベントの PR はカーソルを前回の値に戻す（前回が無ければ削除）。
+  // これで次回の実行時にも同じ変化として再検出され、取りこぼしがない。
   for (const event of events.slice(shown)) {
     const previous = cursor.heads[String(event.number)];
     if (previous) heads[String(event.number)] = previous;
@@ -251,6 +290,8 @@ function filterKey(filters: WatchRepoFilters): string | null {
     excludeBots: filters.excludeBots,
     excludeMine: filters.excludeMine,
   };
+  // 【補足】フィルターを正規化（小文字化・重複除去・ソート）してから SHA-256 の先頭 12 桁を
+  // キーにする。指定順や大文字小文字が違うだけの同じフィルターは同じカーソルを共有する。
   const none =
     canonical.authors.length === 0 &&
     canonical.labels.length === 0 &&
@@ -285,6 +326,7 @@ export function watchRepoCursorPath(
   repo: string,
   filters?: WatchRepoFilters,
 ): string {
+  // 【補足】生成されるパスの例: <root>/.qwen/tmp/review-watch/github.com/qwenlm/qwen-code@1a2b3c4d5e6f.json
   const key = filters ? filterKey(filters) : null;
   return join(
     root,
@@ -297,6 +339,8 @@ export function watchRepoCursorPath(
   );
 }
 
+// 【補足】カーソルファイルを読む。無ければ null（初回実行）。未知のバージョンは例外にして、
+// 形式の異なるファイルを誤って解釈しないようにする。壊れた JSON は JSON.parse が例外を投げる。
 export function readWatchRepoCursor(path: string): WatchRepoCursor | null {
   if (!existsSync(path)) return null;
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as WatchRepoCursor;
@@ -314,6 +358,8 @@ export interface WatchRepoArgs extends WatchRepoFilters {
   limit: number;
 }
 
+// 【補足】コマンド本体。同期関数で、gh CLI の呼び出し（./lib/gh.ts の gh()）も同期実行。
+// 引数不正は TypeError、リポジトリ未検出は Error を投げ、yargs 経由でエラー終了になる。
 export function runWatchRepo(args: WatchRepoArgs): void {
   if (!isOwnerRepo(args.repo)) {
     throw new TypeError(`--repo must be <owner>/<repo>, got ${args.repo}`);
@@ -334,6 +380,8 @@ export function runWatchRepo(args: WatchRepoArgs): void {
   const path = watchRepoCursorPath(repoRoot(), host, owner, repo, args);
   const existing = readWatchRepoCursor(path);
 
+  // 【補足】gh の認証を確認したうえで `gh api graphql` を実行する。-f は文字列、-F は型付き
+  // （数値）として変数を渡す gh のオプション。結果は `as` で型を付けるだけで実行時検証はしない。
   ensureAuthenticated();
   const data = JSON.parse(
     gh(
@@ -386,6 +434,7 @@ export function runWatchRepo(args: WatchRepoArgs): void {
     mkdirSync(dirname(path), { recursive: true });
     atomicWriteFileSync(path, `${JSON.stringify(result.cursor, null, 2)}\n`);
   }
+  // 【補足】イベントがあるときだけ 1 行の JSON を出力する。空出力が「起こさない」合図になる。
   if (result.events.length > 0) {
     writeStdoutLine(
       JSON.stringify({
@@ -397,6 +446,8 @@ export function runWatchRepo(args: WatchRepoArgs): void {
   }
 }
 
+// 【補足】yargs の配列オプションは未指定・単一値・配列のいずれにもなり得るので、
+// 空白を除いた空でない文字列の配列にそろえる。
 function stringList(value: unknown): string[] {
   if (value === undefined) return [];
   return (Array.isArray(value) ? value : [value])
@@ -454,6 +505,8 @@ export const watchRepoCommand: CommandModule = {
         default: false,
         describe: 'Skip your own PRs',
       }),
+  // 【補足】yargs はケバブケースのオプション（--review-requested）をキャメルケース
+  // （reviewRequested）でも argv に入れるため、ここではキャメルケースで読んでいる。
   handler: (argv) => {
     runWatchRepo({
       repo: String(argv['repo']),

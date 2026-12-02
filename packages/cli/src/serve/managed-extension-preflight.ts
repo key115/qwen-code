@@ -3,10 +3,19 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: 拡張機能パッケージを有効化する前の「プリフライト（事前点検）」。
+// MCP サーバーの起動コマンド、コマンド型フック、カスタムコマンドのプロンプト内 `!{...}`（シェル実行）について、
+// 実行ファイルが PATH 上に実在し実行可能か、シバン（#!）のインタプリタが存在するか、引数に書かれた
+// スクリプトファイル（.js/.py/.rb/.sh 等）が読めるかを静的に確認する。実際にはコマンドを実行しない。
+// パイプ・置換・eval など実行時にしか決まらないものは検査できないので「動的コマンド」として件数だけ数える。
+// 呼び出し元: managed-context-worker.ts の拡張機能パッケージ準備処理（hydrate 時）。
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { ManagedPackageContributions } from '@qwen-code/qwen-code-core/extension/managed-package.js';
 
+// 【補足】command を実行ファイルの絶対パスに解決する。'/' を含めば cwd 基準の相対/絶対パスとして、
+// 含まなければ environment の PATH（無ければ /usr/bin:/bin）を順に探す。通常ファイルで実行権限（X_OK）が
+// あるものを最初に見つけた時点で返し、見つからなければ例外を投げる。
 async function executable(
   command: string,
   cwd: string,
@@ -24,11 +33,18 @@ async function executable(
       return candidate;
     } catch {
       /* Try the next PATH entry. */
+      // 次の PATH エントリを試す。
     }
   }
   throw new Error(`Extension executable is unavailable: ${command}`);
 }
 
+// 【補足】引数: contributions はパッケージの貢献物（mcpServers / hooks / commands）、root は展開先ディレクトリ、
+// cwd はコマンドの作業ディレクトリ（ワークスペース）、environment は許可リスト済みの環境変数。
+// 戻り値の dynamicCommands は静的に検査できなかったコマンドの数（managed-context-worker.ts では戻り値を
+// 使っておらず、例外が出なければ合格という扱い。件数は managed-extension-preflight.test.ts で検証されている）。
+// 拡張機能から参照される変数 QWEN_EXTENSION_ROOT / CLAUDE_PLUGIN_ROOT / extensionPath に root を設定し、
+// `${VAR}` / `$VAR` 形式の変数を展開してから検査する（未定義の変数は元の文字列のまま残す）。
 export async function preflightManagedExtensionPackage(
   contributions: ManagedPackageContributions,
   root: string,
@@ -48,6 +64,13 @@ export async function preflightManagedExtensionPackage(
         executionEnvironment[braced ?? plain] ?? original,
     );
   let dynamicCommands = 0;
+  // 【補足】check: 実行ファイル + 引数の形のコマンドを検査する。
+  //   1. 実行ファイルを解決し、先頭 512 バイトを読んでシバン（#!）があればインタプリタも解決する
+  //      （`#!/usr/bin/env node` のような env 経由なら、その次のコマンド名も解決する）
+  //   2. 実行ファイル自体が env なら、最初の引数を新たなコマンドとして再帰的に検査する
+  //      （env のオプションや VAR=値 形式なら動的扱い）
+  //   3. -e / --eval / -c（インラインコード実行）があれば動的扱い
+  //   4. それ以外は、スクリプトらしい拡張子の引数がファイルとして存在し読めるかを確認
   const check = async (
     command: string,
     args: readonly string[],
@@ -101,6 +124,11 @@ export async function preflightManagedExtensionPackage(
   };
   const shell = async (command: string, executionEnvironment = env) => {
     // Operators, substitutions and conditional commands need runtime resolution.
+    // 演算子（パイプ・リダイレクト・連結）、コマンド置換、条件付きコマンドは実行時でないと解決できない。
+    // 【補足】shell: シェルのコマンド文字列を検査する。上記の記号を含む、展開できない変数を含む、先頭が
+    // VAR=値（一時的な環境変数代入）、eval のいずれかなら動的扱い。シェル組み込みコマンド（cd, export 等）は
+    // 実行ファイルが不要なので検査を省略する。exec / command の接頭辞は取り除き、残りを check() に渡す。
+    // トークン分割は二重引用符・単一引用符・空白区切りだけの簡易版。
     if (/[|;&><`\n]|\$\(/u.test(command)) {
       dynamicCommands++;
       return;
@@ -165,6 +193,8 @@ export async function preflightManagedExtensionPackage(
     if (tokens.length)
       await check(tokens[0]!, tokens.slice(1), executionEnvironment);
   };
+  // 【補足】検査対象 3 種: stdio 型 MCP サーバーの command + args（レシピの env を合成）、
+  // command 型フックのコマンド文字列（フックの env を合成）、カスタムコマンドのプロンプト中の `!{...}`。
   for (const value of Object.values(contributions.mcpServers)) {
     const recipe = value as {
       command?: string;

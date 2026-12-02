@@ -9,10 +9,10 @@
 // チェックポイント）とワークスペースランタイムの Runtime Broker から得られる証拠だけで回復・決着させる。
 // 主な公開関数と呼び出し元:
 // - recoverHostedRuntimeTurn: 引き継ぎ（takeover）時に駐車中ターンを回復可能か判定し報告を作る
-//   （hosted-harness-session/takeover-routes.ts, session-open.ts から）。
+//   （hosted-harness-session/session-open.ts から）。
 // - settleParkedTurnCancelled / stopParkedRuntimeExecutions: 取り消されたターンのランタイム実行を止めて
 //   cancelled 結果をジャーナルに書く（takeover-routes.ts / wake-recovery.ts 等）。
-// - settleInterruptedTurnRuntime: 中断ターンのランタイム側の後始末（wake-scheduler.ts / wake-recovery.ts）。
+// - settleInterruptedTurnRuntime: 中断ターンのランタイム側の後始末（hosted-harness-session/wake-scheduler.ts から）。
 // - answerCommittedTurnCalls / answerResumedTurnCalls: 未回答の functionCall に functionResponse を補う
 //   （hosted-harness-session/turn-cancellation.ts など）。
 // - isDurableBlockedVerdict: blocked 判定が永続的か（./hosted-recovery-status.ts からも利用）。
@@ -2749,7 +2749,7 @@ async function settleJournalOnlyInterruptedTurn(input: {
  * 決着自身の読み直しも、何も記録せずに同様に拒否する。
  * 【補足】戻り値: { kind: 'ready', broker? }（呼び出し側が終端レコードを書いてよい。broker があれば
  * その後に解放する）または { kind: 'held' }（承認がまだ待ちを所有している）。
- * 呼び出し元: hosted-harness-session/wake-scheduler.ts / wake-recovery.ts など。
+ * 呼び出し元: hosted-harness-session/wake-scheduler.ts。
  */
 export async function settleInterruptedTurnRuntime(input: {
   session: ManagedSession;
@@ -3115,7 +3115,7 @@ export async function settleInterruptedTurnRuntime(input: {
  * throw して呼び出し側の再試行可能な拒否になる。そこで通常の attach をすると、どの決着ルートも対応できない
  * セッションが残ってしまうため（R10-2/R10-1 の再確認）。throw されたエラーは一時的なもので、呼び出し側はそれに
  * 対して通常の再試行可能な拒否を返す。
- * 【補足】呼び出し元: hosted-harness-session/takeover-routes.ts、session-open.ts（引き継ぎ時の読み込み）。
+ * 【補足】呼び出し元: hosted-harness-session/session-open.ts（引き継ぎ時の読み込み、passive の有無で複数箇所）。
  */
 export async function recoverHostedRuntimeTurn(input: {
   session: ManagedSession;

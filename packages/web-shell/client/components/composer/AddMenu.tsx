@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: チャット入力欄（コンポーザー）左下の「＋」ボタンから開く追加メニュー。
+// ファイル添付/アップロード、ワークスペース内ファイル・拡張機能（extensions）・MCP サーバーへの参照（@メンション）挿入、
+// スキルの先頭挿入、/btw、Plan モード切り替え、Workflow モード切り替えなどをまとめて提供する。
+// 呼び出し元: components/ChatEditor.tsx（<AddMenu ... /> を描画し、各コールバックを渡す）。
+// 表示形態は 2 種類:
+//   - デスクトップ: Radix の DropdownMenu（サブメニューで検索 UI を展開）
+//   - モバイル（mobileActions 指定時）: 下から出る Drawer。page 状態で「ルート/ファイル/拡張/MCP/スキル/コマンド」を切り替える
+// 参照候補の検索は hooks/useAtMentionSources.ts のプロバイダー（@ 補完と同じ仕組み）を再利用している。
 import {
   useCallback,
   useEffect,
@@ -80,6 +88,13 @@ import {
 import styles from '../ChatEditor.module.css';
 import menuStyles from './AddMenu.module.css';
 
+// 【補足】主なプロップ:
+// - availabilityKey: ワークスペース/接続先が変わったことを示すキー。変わるとメニューを閉じキャッシュを捨てる
+// - addFileAvailable / uploadAvailable: 「添付（参照として送る）」と「アップロード（ワークスペースへ保存）」の可否
+// - onAddFiles: ファイル選択後に呼ばれる。destination で添付かアップロードかを区別する
+// - getWorkspaceActions: 参照検索に使うワークスペース操作（ファイル一覧・拡張/MCP の状態取得）を返す関数
+// - mobileActions: 指定されるとモバイル用 Drawer 表示になり、コマンド一覧・履歴・シェルモード切替なども出す
+// - commandsOnly: モバイルで「/」ボタンとして使い、最初からコマンド一覧ページを開く
 export interface AddMenuProps {
   disabled?: boolean;
   availabilityKey: string;
@@ -98,6 +113,10 @@ export interface AddMenuProps {
   /**
    * Plan is chosen rarely, so its entry lives here rather than on the toolbar.
    * Omitted when the host has not enabled Plan.
+   *
+   * 日本語
+   * Plan モードはめったに選ばれないので、ツールバーではなくこのメニューに項目を置く。
+   * ホストが Plan を有効にしていない場合は省略される。
    */
   plan?: AddMenuPlanControl;
   workflow?: WorkflowModeControlOptions;
@@ -117,11 +136,12 @@ export interface AddMenuProps {
 
 export interface AddMenuPlanControl {
   checked: boolean;
-  /** Mode controls are busy; the row says so, as no row is disabled silently. */
+  /** Mode controls are busy; the row says so, as no row is disabled silently. （モード切替が処理中であることを示す。黙って無効化される行が無いよう、行にその旨を表示する） */
   disabled?: boolean;
   onToggle: () => void;
 }
 
+// 【補足】モバイル Drawer 内で表示中のページ。文字列リテラルのユニオン型（Java の enum 相当）。
 type MobilePage =
   | 'root'
   | 'files'
@@ -130,10 +150,12 @@ type MobilePage =
   | 'skills'
   | 'commands';
 
+// 【補足】検索入力のデバウンス時間（ミリ秒）。打鍵ごとにワークスペース検索を走らせないための待ち時間。
 const ADD_MENU_SEARCH_DEBOUNCE_MS = 150;
 const ACTION_ROW_CLASS =
   'min-h-[52px] gap-[10px] rounded-[10px] p-[6px] font-normal';
 
+// 【補足】メニュー行の中身（アイコン + ラベル + 説明）を描く表示専用コンポーネント。
 function ActionContent({
   icon,
   label,
@@ -164,6 +186,7 @@ function ActionContent({
 
 function PlanIndicator({ checked }: { checked: boolean }) {
   // Keep the menu row as the only interactive control.
+  // （訳）メニュー行だけを操作可能な要素にする（このトグル風の見た目は aria-hidden の飾りにすぎない）。
   return (
     <span
       className={menuStyles.toggleTrack}
@@ -175,6 +198,9 @@ function PlanIndicator({ checked }: { checked: boolean }) {
   );
 }
 
+// 【補足】参照候補（ファイル/拡張機能/MCP サーバー）を検索して選ぶサブメニュー。
+// provider.search() で候補を取得し、選ぶと createComposerTagForItem() で入力欄用のタグを作って onInsertReference に渡す。
+// ディレクトリを選んだ場合（allowDirectories）は挿入せず、そのパスを検索語にして中へ潜る。
 function SearchableProviderSubmenu({
   provider,
   onInsertReference,
@@ -199,12 +225,19 @@ function SearchableProviderSubmenu({
   const [items, setItems] = useState<readonly AtMentionItem[]>([]);
   const [searched, setSearched] = useState(false);
   const [failed, setFailed] = useState(false);
+  // 【補足】requestRef: 進行中の検索リクエストの連番と中断用 AbortController。
+  // 新しい検索を始めるときは前のリクエストを abort し、連番が一致しない古い結果は捨てる（競合状態の防止）。
   const requestRef = useRef<{ id: number; abort: AbortController | null }>({
     id: 0,
     abort: null,
   });
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  // 【補足】検索 effect。query が変わるたびに:
+  //   1. 前回リクエストを中断し、表示状態をリセット
+  //   2. 検索語があれば 150ms デバウンス、空なら即時（0ms）に provider.search() を実行
+  //   3. 結果が届いた時点で中断済み/古い連番なら無視し、そうでなければ候補を反映
+  // クリーンアップでタイマーを解除するので、デバウンス中の入力変更は前の検索を発射しない。
   useEffect(() => {
     const state = requestRef.current;
     state.abort?.abort();
@@ -225,6 +258,12 @@ function SearchableProviderSubmenu({
             // AtMentionItem, which the WebShellAtProvider interface widens
             // to WebShellAtItem. Drill-in and upload items carry no
             // insertText, which is what makes them non-pickable here.
+            //
+            // 日本語
+            // ここに接続されるのは組み込みプロバイダーだけで、それらは AtMentionItem を返す
+            // （WebShellAtProvider インターフェースはそれを WebShellAtItem に広げている）。
+            // 掘り下げ用やアップロード用の項目は insertText を持たないので、ここでは選択できない。
+            // 【補足】`as` は型アサーション（Java のキャストに近いが実行時チェックは無い）。
             const mentionItems = results as readonly AtMentionItem[];
             setItems(
               mentionItems.filter(
@@ -249,11 +288,13 @@ function SearchableProviderSubmenu({
     return () => clearTimeout(timer);
   }, [allowDirectories, provider, query]);
 
+  // 【補足】アンマウント時に進行中の検索を中断する（クリーンアップ関数だけを返す effect）。
   useEffect(() => () => requestRef.current.abort?.abort(), []);
   useEffect(() => {
     if (autoFocusSearch) inputRef.current?.focus();
   }, [autoFocusSearch]);
 
+  // 【補足】候補の選択。ディレクトリなら「パス/」を検索語にして再検索、それ以外は参照タグを作って挿入する。
   const pick = (item: AtMentionItem) => {
     if (item.kind === 'directory' && item.targetPath) {
       setQuery(`${item.targetPath}/`);
@@ -368,6 +409,12 @@ function SearchableProviderSubmenu({
   );
 }
 
+// 【補足】追加メニュー本体。状態の要点:
+// - open / page: メニューの開閉とモバイルのページ
+// - pendingCloseActionRef: 「メニューが閉じてフォーカスが戻った後に実行する処理」。Radix の onCloseAutoFocus で
+//   実行し、フォーカス復帰と入力欄への挿入がぶつからないようにしている
+// - fileInputRef: 非表示の <input type="file">。pickFiles() でプログラム的に click() してファイル選択を開く
+// - cacheRef: 参照検索結果のキャッシュ。メニューを開くたび、および availabilityKey 変更時に作り直す
 export function AddMenu({
   disabled,
   availabilityKey,
@@ -411,6 +458,9 @@ export function AddMenu({
   const cacheRef = useRef<BuiltinProviderCache>(createBuiltinProviderCache());
   const getCache = useCallback(() => cacheRef.current, []);
 
+  // 【補足】ファイル選択ダイアログのキャンセルを検知する。<input type="file"> の 'cancel' イベント
+  // （比較的新しい DOM イベント）を購読し、親（ChatEditor）にフォーカス復帰などを任せる。
+  // fileInputGeneration が変わると input 要素が作り直されるので、再購読が必要になる。
   useEffect(() => {
     const input = fileInputRef.current;
     if (!input) return;
@@ -422,6 +472,8 @@ export function AddMenu({
     return () => input.removeEventListener('cancel', handleCancel);
   }, [fileInputGeneration, onFilePickerCancel]);
 
+  // 【補足】接続先（ワークスペース等）が切り替わったら、開いているメニューを閉じ、キャッシュ・ページ・
+  // ファイル入力を初期化する。古いワークスペースの検索結果や選択中のファイルが新しい接続先に流れ込むのを防ぐ。
   useEffect(() => {
     if (availabilityKeyRef.current === availabilityKey) return;
     availabilityKeyRef.current = availabilityKey;
@@ -438,6 +490,8 @@ export function AddMenu({
 
   // Availability is recomputed on every open so the menu reflects the
   // current workspace without subscribing to it.
+  // （訳）利用可否はメニューを開くたびに計算し直す。こうすることで、ワークスペースの変化を購読しなくても
+  // 現在のワークスペースの状態がメニューに反映される。
   const availability = useMemo(() => {
     const actions = open ? getWorkspaceActions() : undefined;
     return {
@@ -455,6 +509,8 @@ export function AddMenu({
     availability.mcp ||
     availability.skills;
 
+  // 【補足】参照用のプロバイダー群。@ 補完（hooks/useAtMentionSources.ts）と同じ生成関数を使い、
+  // ラベル/説明は空文字にしてこのメニューの表示に合わせている。ファイル用は最後の true でディレクトリ閲覧を許可する。
   const referenceFileProvider = useMemo(
     () =>
       createFileProvider(
@@ -488,6 +544,12 @@ export function AddMenu({
       // ignores resource-level references, so servers that expose resources
       // are coerced to plain server inserts instead of a dead drill-in
       // (design doc, Constraint #1). Upgrade path: end-to-end resource refs.
+      //
+      // 日本語
+      // ponytail: MCP はサーバー単位で止める。Web Shell のバックエンドはリソース単位の参照を無視するので、
+      // リソースを公開しているサーバーも、使えない掘り下げ項目ではなく単純な「サーバー参照の挿入」に変換する
+      // （設計ドキュメント「制約 #1」）。将来の拡張方針: リソース参照をエンドツーエンドで対応させる。
+      // 【補足】挿入テキストは `@mcp:<サーバー名> `。サーバー名は sanitize と escape を通して @ 参照の構文を壊さないようにする。
       async search(params: Parameters<(typeof base)['search']>[0]) {
         const results = await base.search(params);
         return (results as readonly AtMentionItem[]).map((item) => {
@@ -504,11 +566,13 @@ export function AddMenu({
     };
   }, [getWorkspaceActions, getCache, t]);
 
+  // 【補足】メニューが閉じたら（またはアンマウント時に）スキル一覧の読み込み状態を親へ「閉じた」と通知する。
   useEffect(() => {
     if (!open) onSkillsOpenChange?.(false);
     return () => onSkillsOpenChange?.(false);
   }, [open, onSkillsOpenChange]);
 
+  // 【補足】開くたびにキャッシュ・保留アクション・ページ・コマンド検索語をリセットする。
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
       cacheRef.current = createBuiltinProviderCache();
@@ -520,6 +584,8 @@ export function AddMenu({
     onOpenChange?.(nextOpen);
   };
 
+  // 【補足】ファイルが選ばれたときの処理。value を空にしておくことで、同じファイルを続けて選んでも change が発火する。
+  // 選択中に可否が変わった場合に備え、送り先（attach/upload）の可否を再確認してから onAddFiles を呼ぶ。
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
     const destination = fileDestinationRef.current;
@@ -539,6 +605,7 @@ export function AddMenu({
     fileInputRef.current?.click();
   };
 
+  // 【補足】モバイル用のファイル選択。写真/カメラは accept="image/*"、カメラは capture="environment"（背面カメラ）を付ける。
   const pickMobileFiles = (kind: 'photos' | 'camera' | 'attach' | 'upload') => {
     const input = fileInputRef.current;
     if (!input) return;
@@ -550,6 +617,7 @@ export function AddMenu({
     setOpen(false);
   };
 
+  // 【補足】以下の 3 つは「メニューを閉じてから実行する」ための薄いラッパー。実際の実行は onCloseAutoFocus で行う。
   const insertReference = (tag: WebShellComposerTag) => {
     pendingCloseActionRef.current = () => onInsertReference(tag);
     setOpen(false);
@@ -565,6 +633,9 @@ export function AddMenu({
     setOpen(false);
   };
 
+  // 【補足】モバイルのコマンドページ用の候補計算。まず通常のスラッシュ補完（名前一致）を使い、
+  // 一致が無ければコマンドの説明文に検索語を含むものを候補にする（説明文検索へのフォールバック）。
+  // シェルモード中はスラッシュコマンドを使わないので空配列。
   const matchingCommands = useMemo(() => {
     if (!mobileActions || mobileActions.shellMode) return [];
     const query = commandQuery.trim().replace(/^\/+/, '');
@@ -613,6 +684,11 @@ export function AddMenu({
   };
   const mobileRowClass =
     'h-auto min-h-11 w-full justify-start whitespace-normal text-left';
+
+  // 【補足】描画の分岐: mobileActions があれば Drawer（モバイル）、無ければ DropdownMenu（デスクトップ）。
+  // どちらも onCloseAutoFocus で pendingCloseActionRef の処理を実行し、その場合はフォーカス復帰を
+  // preventDefault して、実行する処理（入力欄への挿入など）側にフォーカス制御を任せる。
+  // 隠し <input type="file"> は key={fileInputGeneration} で、接続先が変わると作り直される。
 
   return (
     <>

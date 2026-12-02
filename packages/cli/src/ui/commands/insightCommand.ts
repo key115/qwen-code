@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド `/insight` の定義。
+// 過去のチャット履歴（<ランタイム基準ディレクトリ>/projects 配下のセッション記録）を
+// packages/cli/src/services/insight/generators/StaticInsightGenerator.ts で分析し、
+// 個人向けのプログラミング傾向レポート（静的 HTML）を生成する。
+// 実行モードごとに結果の返し方が異なる:
+//   - non_interactive（-p 等）: 同期的に生成を待ち、出力パスを 1 つのメッセージで返す
+//   - acp（エディタ連携）: 'stream_messages' で進捗を逐次ストリーミングする
+//     （進捗は packages/core/src/core/insightProtocol.ts の JSON 形式で埋め込み、IDE 側で解析される）
+//   - interactive（TUI）: setPendingItem で進捗バーを更新し、完了後にブラウザで HTML を開く
 import type { CommandContext, SlashCommand } from './types.js';
 import { CommandKind } from './types.js';
 import { MessageType } from '../types.js';
@@ -53,11 +62,13 @@ export const insightCommand: SlashCommand = {
 
       if (context.executionMode === 'non_interactive') {
         // non_interactive: run synchronously and return a single message
+        // 非対話モード: 生成完了まで待ち（同期的に実行し）、結果を 1 つのメッセージで返す。
         try {
           const outputPath = await insightGenerator.generateStaticInsight(
             projectsDir,
             () => {
               // progress callback is no-op in non_interactive mode
+              // 非対話モードでは進捗コールバックは何もしない。
             },
           );
           return {
@@ -78,6 +89,12 @@ export const insightCommand: SlashCommand = {
         }
       }
 
+      // 【補足】ACP モード: 「生産者（バックグラウンドの生成処理）」と「消費者（async generator）」を
+      // 単純なキュー + 待機用 resolve 関数でつなぐ仕組み。
+      //   1. pushMessage() がキュー（pendingMessages）に積み、待機中の消費者がいれば flushResume() で起こす
+      //   2. streamMessages() はキューが空なら Promise で待機し、溜まった分を yield で 1 件ずつ返す
+      //   3. 生成処理が終わったら finally で isComplete=true にし、最後に消費者を起こしてループを終わらせる
+      // Java でいえば BlockingQueue + 終了フラグに近いが、JS はシングルスレッドなので Promise で待機を表現する。
       if (context.executionMode === 'acp') {
         const pendingMessages: Array<{
           messageType: 'info' | 'error';
@@ -103,6 +120,8 @@ export const insightCommand: SlashCommand = {
           flushResume();
         };
 
+        // 【補足】`async function*` は非同期ジェネレーター。呼び出し側は `for await (const m of ...)` で
+        // メッセージを順に受け取る（packages/cli/src/acp-integration/session/Session.ts 等が消費する）。
         const streamMessages = async function* (): AsyncGenerator<
           { messageType: 'info' | 'error'; content: string },
           void,
@@ -124,6 +143,9 @@ export const insightCommand: SlashCommand = {
           }
         };
 
+        // 【補足】`void (async () => {...})()` は即時実行の非同期関数を「待たずに」起動する書き方。
+        // ここで await しないので、action はすぐに stream_messages を返し、生成は裏で進む。
+        // `void` は「戻り値の Promise を意図的に無視する」ことを示し、lint の floating promise 警告を避ける。
         void (async () => {
           try {
             pushMessage({
@@ -158,6 +180,8 @@ export const insightCommand: SlashCommand = {
             });
           } catch (error) {
             const errorText = (error as Error).message;
+            // 【補足】IDE 側の進捗表示を止めるためのプロトコル用エラー通知（info 扱い）と、
+            // 人が読むためのエラーメッセージ（error 扱い）の 2 通を送る。
             pushMessage({
               messageType: 'info',
               content: encodeInsightErrorMessage(errorText),
@@ -181,6 +205,8 @@ export const insightCommand: SlashCommand = {
         };
       }
 
+      // 【補足】以下は interactive（TUI）モード。進捗は「保留中アイテム（pending item）」として
+      // 履歴の末尾に 1 つだけ表示され、更新のたびに差し替えられる（履歴に積み上がらない）。
       const updateProgress = (
         stage: string,
         progress: number,
@@ -235,6 +261,9 @@ export const insightCommand: SlashCommand = {
         Date.now(),
       );
 
+      // 【補足】生成した HTML をブラウザで開く。openBrowserSecurely は file: URL を既定で拒否するため、
+      // allowFile と allowedFilePaths で「今生成したこのファイルだけ」を明示的に許可する（セキュリティ対策）。
+      // 開けなくてもレポート自体は生成済みなので、ログに残すだけで処理は成功扱いにする。
       try {
         await openBrowserSecurely(pathToFileURL(outputPath).href, {
           allowFile: true,

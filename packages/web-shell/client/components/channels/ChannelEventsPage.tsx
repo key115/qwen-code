@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: チャネル（GitHub 等の外部サービス連携）のイベントジャーナル閲覧ページ。
+// - デーモンが記録するチャネルイベント（inbound=受信、outbound=送信、task=タスク、poll=ポーリング）を
+//   新しい順に一覧表示し、ワークスペース・チャネル・種別で絞り込める。
+// - データ取得は daemon-react-sdk の useChannelEvents（イベント）/ useChannels（チャネル設定）フック。
+// - 表示元: App.tsx の activePanel === 'channel-events' のとき。
+// - 行のセッションボタンは window の CustomEvent 'qwen:open-session' を発行し、App.tsx のリスナーが
+//   該当セッションへ遷移させる（components/messages/session-link.ts と同じ経路）。
+// - 外部リンクは isSafeHref で安全な URL（http/https 等）のみリンク化する（XSS 対策）。
 import { useEffect, useMemo, useState, type Ref } from 'react';
 import {
   ActivityIcon,
@@ -49,6 +57,9 @@ interface ChannelEventsPageProps {
   initialFocusRef?: Ref<HTMLHeadingElement>;
 }
 
+// 【補足】`as const` で readonly なリテラル型のタプルにし、`(typeof EVENT_TYPES)[number]` で
+// 'inbound' | 'outbound' | 'task' | 'poll' のユニオン型を導出している（配列から型を作る TS の定番手法）。
+// ALL_CHANNELS は「全チャネル」を表す番兵値（実在のチャネル名と衝突しない文字列）。
 const EVENT_TYPES = ['inbound', 'outbound', 'task', 'poll'] as const;
 type EventTypeFilter = (typeof EVENT_TYPES)[number] | 'all';
 const ALL_CHANNELS = '__all__';
@@ -58,6 +69,11 @@ const ALL_CHANNELS = '__all__';
  * token, so a new adapter outcome degrades to an unreadable-but-safe row
  * rather than a missing translation key. Exported for the catalog
  * completeness test: every entry here needs an EN and a ZH label.
+ *
+ * 日本語
+ * このページがラベル付けの方法を知っている結果（outcome）。それ以外は生のトークンのまま表示されるので、
+ * アダプターに新しい outcome が増えても、翻訳キー欠落ではなく「読みにくいが安全な行」に劣化するだけで済む。
+ * カタログの網羅性テスト用に export している: ここの各項目には英語（EN）と中国語（ZH）のラベルが必要。
  */
 export const KNOWN_OUTCOMES = new Set([
   'accepted',
@@ -81,6 +97,11 @@ export const KNOWN_OUTCOMES = new Set([
  * unchanged); labeling them "Degraded" would read as an ongoing failure, so
  * the reason names the label instead. Module-level like KNOWN_OUTCOMES — it
  * is a constant, not per-render state.
+ *
+ * 日本語
+ * 回復を表すイベントは通信上は `degraded` のまま（outcome の語彙は変えていない）。それを「Degraded」と
+ * 表示すると障害が続いているように読めてしまうので、reason の値によってラベルを決める。
+ * KNOWN_OUTCOMES と同じくモジュールレベルに置くのは、描画ごとの状態ではなく定数だから。
  */
 const RECOVERY_REASONS = new Set([
   'watch_reconcile_recovered',
@@ -99,6 +120,12 @@ export function ChannelEventsPage({
   // The provider's cwd is the daemon-wide primary workspace, so a Channel
   // started in a registered secondary workspace needs its own selection here
   // — the same one the management page offers.
+  //
+  // 日本語
+  // Provider の cwd はデーモン全体のプライマリワークスペースなので、登録済みのセカンダリワークスペースで
+  // 起動したチャネルを見るには、ここで独自に選択できる必要がある（管理ページと同じ選択肢）。
+  // 【補足】ライブ（kind === 'live'）ワークスペースは除外。一覧が空ならプライマリの cwd だけで代替する。
+  // 既定の選択は primary → trusted → 先頭 の順で決まる。
   const registeredWorkspaces = useMemo<DaemonWorkspaceCapability[]>(() => {
     const listed = (workspace.capabilities?.workspaces ?? []).filter(
       (entry) => entry.kind !== 'live',
@@ -128,9 +155,13 @@ export function ChannelEventsPage({
   const [channel, setChannel] = useState<string>(ALL_CHANNELS);
   const [type, setType] = useState<EventTypeFilter>('all');
 
+  // 【補足】ワークスペースを切り替えたらチャネル絞り込みを「全チャネル」に戻す（別ワークスペースに同名チャネルが無いことがあるため）。
   useEffect(() => {
     setChannel(ALL_CHANNELS);
   }, [workspaceCwd]);
+
+  // 【補足】絞り込み条件付きでイベントを取得（最大 200 件）。`...(cond ? {} : { channel })` は
+  // 条件付きでプロパティを含めるスプレッド構文の定番パターン（キー自体を省略できる）。
 
   const { data, loading, error, reload } = useChannelEvents({
     enabled: supportsChannelEvents && Boolean(workspaceCwd),
@@ -145,6 +176,8 @@ export function ChannelEventsPage({
     workspaceCwd,
   });
 
+  // 【補足】チャネル選択肢は「設定済みチャネル」と「イベントに現れたチャネル」の和集合をソートしたもの
+  // （削除済みチャネルの過去イベントも絞り込めるようにするため）。
   const events = useMemo(() => data?.events ?? [], [data?.events]);
   const channelOptions = useMemo(() => {
     const names = new Set(Object.keys(channels));
@@ -162,6 +195,7 @@ export function ChannelEventsPage({
     [language],
   );
 
+  // 【補足】outcome の表示ラベル。回復理由なら「回復」、既知の outcome なら翻訳、それ以外は生の値。
   const outcomeLabel = (outcome: string, reason?: string) =>
     RECOVERY_REASONS.has(reason ?? '')
       ? t('channelEvents.outcome.recovered')
@@ -169,6 +203,10 @@ export function ChannelEventsPage({
         ? t(`channelEvents.outcome.${outcome}`)
         : outcome;
 
+  // 【補足】描画: ヘッダー、機能非対応時の案内、ツールバー（ワークスペース/チャネル/種別フィルタと更新）、
+  // エラー・読み込み中・空表示、イベント一覧。一覧は取得順（古い→新しい）を slice().reverse() で
+  // 新しい順に並べ替える（slice() で複製してから反転するのは元配列を破壊しないため）。
+  // poll イベントでは detail の notifications / streak / sessions / remaining / reserve などを補助表示する。
   return (
     <div className={styles.page}>
       <header className={styles.pageHeader}>
@@ -331,6 +369,8 @@ export function ChannelEventsPage({
                     const at = new Date(event.at);
                     // Same derivation the URL uses: the shared inbound path
                     // journals without `number`, only `thread: 'pr:42'`.
+                    // URL と同じ導出方法を使う: 共有の受信経路は `number` を記録せず、
+                    // `thread: 'pr:42'` だけを記録するため。
                     const number = githubEventNumber(event);
                     const target = event.repository
                       ? `${event.repository}${
@@ -344,6 +384,9 @@ export function ChannelEventsPage({
                       // channel, which the scope-local listing would miss.
                       // The listing stays as the fallback for older daemons
                       // that do not send channelLinkMeta.
+                      // ジャーナルのマージ済みメタデータが正: システム設定が同名のワークスペース
+                      // チャネルを上書きしうるが、スコープ内の一覧ではそれを見落とすため。
+                      // 一覧は channelLinkMeta を送らない古いデーモン向けのフォールバックとして残す。
                       data?.channelLinkMeta?.[event.channel] ??
                         channels[event.channel]?.config,
                     );
@@ -475,6 +518,10 @@ export function ChannelEventsPage({
                                 // journal's own workspace is the fallback
                                 // (correct for the Channel's own reply
                                 // session).
+                                // Markdown 内のセッションリンクやターン通知と同じ遷移経路。
+                                // 古い記録には所有ワークスペースが無いので、ジャーナル自身の
+                                // ワークスペースをフォールバックにする（チャネル自身の返信
+                                // セッションならこれで正しい）。
                                 window.dispatchEvent(
                                   new CustomEvent('qwen:open-session', {
                                     detail: {

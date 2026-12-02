@@ -52,7 +52,8 @@ export function registerRemoteAccessRoutes(
 
   // This is process-global administration, never selected-workspace state.
   // これはプロセス全体の管理機能であり、選択中のワークスペースの状態では決してない。
-  // 【補足】トークン等を含むので Cache-Control: no-store でブラウザ等にキャッシュさせない。
+  // 【補足】接続 URL・アドレス・許可オリジン等の管理状態を返すので、Cache-Control: no-store で
+  // ブラウザ等にキャッシュさせない（トークン本体は status() には含まれず、reveal / reset-token のみが返す）。
   app.get('/remote-access', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!canManage(req)) {

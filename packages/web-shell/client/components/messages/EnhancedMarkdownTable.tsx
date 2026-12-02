@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: Markdown 中の表（<table>）を、表計算ソフト風の「拡張テーブル」として
+// 描画するコンポーネント。主な機能:
+//   - 列ごとの並べ替え（ソート）・値/テキスト/数値フィルター・列の表示切替・列幅変更・列のドラッグ並べ替え
+//   - セル範囲選択（マウス/タッチ/キーボード）と選択範囲の合計・平均などの統計表示、クリップボードへのコピー
+//     （TSV テキスト / Markdown 表）
+//   - 長いセルの全文ダイアログ、表示密度の切替、全画面（展開）表示
+// 主な呼び出し元: ./Markdown.tsx の createComponents()。tableMode === 'advanced' のとき react-markdown の
+// table 要素をこの EnhancedMarkdownTable に置き換える（ErrorBoundary で包み、例外時や上限超過時は
+// PlainMarkdownTable を fallback として表示）。テストは ./EnhancedMarkdownTable.test.tsx。
+// 入力は react-markdown が生成した <thead>/<tbody>/<tr>/<td> の React 要素ツリーで、parseTable() が
+// それを EnhancedTableData（ヘッダー・行・セルの配列）に変換してから、状態（ソート・フィルター等）を適用して描画する。
+// スタイルは ./EnhancedMarkdownTable.module.css（CSS Modules。クラス名がファイル単位でスコープされる）。
 import {
   Children,
   Fragment,
@@ -80,10 +92,14 @@ import {
 import styles from './EnhancedMarkdownTable.module.css';
 import markdownStyles from './Markdown.module.css';
 
+// 【補足】表関連の React 要素（table/thead/tr/td 等）を表す型。children と style だけを参照する。
+// ReactElement<P> はジェネリクスで props の型 P を指定する（Java のジェネリクスと同じ考え方）。
 type TableElement = ReactElement<{
   children?: ReactNode;
   style?: CSSProperties;
 }>;
+// 【補足】カスタムフィルターの演算子。文字列用（含む/等しい/等しくない/前方一致/後方一致）と
+// 数値用（>, >=, <, <=, 範囲）。表示密度は標準/コンパクト/ゆったりの 3 種。
 type TextFilterOperator =
   | 'contains'
   | 'equals'
@@ -93,6 +109,9 @@ type TextFilterOperator =
 type NumberFilterOperator = 'gt' | 'gte' | 'lt' | 'lte' | 'between';
 type TableDensity = 'standard' | 'compact' | 'comfortable';
 
+// 【補足】セル 1 個のデータ。content=元の React ノード（リンク・太字等の装飾を保ったまま描画するため）、
+// text=空白を正規化したプレーンテキスト（ソート・フィルター・統計用）、rawText=正規化前のテキスト
+// （改行を保持。コピーや長文判定に使う）、textAlign=Markdown の列揃え（`:---:` 等）由来の配置。
 export interface EnhancedTableCell {
   key: string;
   content: ReactNode;
@@ -107,12 +126,15 @@ export interface EnhancedTableRow {
   cells: EnhancedTableCell[];
 }
 
+// 【補足】解析済みの表全体。headers は常に columnCount 個（ヘッダー行が無ければ既定の列名を補う）。
 export interface EnhancedTableData {
   headers: EnhancedTableCell[];
   rows: EnhancedTableRow[];
   columnCount: number;
 }
 
+// 【補足】以下は UI 状態の型。SortState=ソート対象列と昇順/降順。
+// SelectionRange=セル範囲選択（anchor=選択開始セル、focus=現在の端のセル。行・列は「表示順」の位置）。
 interface SortState {
   columnIndex: number;
   direction: 'asc' | 'desc';
@@ -125,6 +147,8 @@ interface SelectionRange {
   focusCol: number;
 }
 
+// 【補足】選択範囲の統計（件数・空でない件数・数値件数・合計・平均・最小・最大）と表示形式
+// （数値/パーセント/通貨。通貨記号付き）。
 interface SelectionStatistics {
   selectedCount: number;
   nonEmptyCount: number;
@@ -137,6 +161,8 @@ interface SelectionStatistics {
   currencySymbol?: string;
 }
 
+// 【補足】列フィルター。selectedValues=値の一覧から選んだ値（チェックボックス）、
+// textFilter / numberFilter=カスタム条件。複数指定した場合はすべて満たす行だけ残る（matchesColumnFilter 参照）。
 interface ColumnFilter {
   selectedValues?: string[];
   textFilter?: {
@@ -176,6 +202,8 @@ interface FilterOption {
   count: number;
 }
 
+// 【補足】演算子 → 表示ラベルの i18n キー。`Record<TextFilterOperator, string>` にすることで、
+// ユニオン型の全メンバーにキーが定義されていなければコンパイルエラーになる（漏れ防止）。
 const TEXT_FILTER_LABEL_KEYS: Record<TextFilterOperator, string> = {
   contains: 'markdownTable.filter.text.contains',
   equals: 'markdownTable.filter.text.equals',
@@ -192,9 +220,14 @@ const NUMBER_FILTER_LABEL_KEYS: Record<NumberFilterOperator, string> = {
   between: 'markdownTable.filter.number.between',
 };
 
+// 【補足】拡張テーブルとして扱う上限（行 500・列 50）。これを超える表は性能上の理由から
+// 拡張機能を使わず fallback（通常の表）で描画する（EnhancedMarkdownTable 参照）。
 export const MAX_ENHANCED_TABLE_ROWS = 500;
 export const MAX_ENHANCED_TABLE_COLUMNS = 50;
 // Must stay in sync with --action-column-width in EnhancedMarkdownTable.module.css
+// EnhancedMarkdownTable.module.css の --action-column-width と常に一致させること。
+// 【補足】以下は列幅（px）・キーボードでの列幅変更幅・列ドラッグ用の独自 MIME タイプ・
+// 長文セルと判定する閾値（60 文字超 or 3 行超）・自動スクロールのパラメータなどの定数。
 const ACTION_COLUMN_WIDTH = 40;
 const DEFAULT_COLUMN_WIDTH = 160;
 const COMPACT_COLUMN_WIDTH = 72;
@@ -214,6 +247,8 @@ const AUTO_SCROLL_EDGE = 24;
 const AUTO_SCROLL_MIN_STEP = 4;
 const AUTO_SCROLL_MAX_STEP = 24;
 
+// 【補足】範囲選択のドラッグ中、ポインタがスクロール領域の端（24px 以内）に入ったときの 1 回あたりの
+// スクロール量を計算する。端に近いほど速く（最大 24px）、最低でも 4px 動かす。
 function autoScrollStep(distanceIntoEdge: number): number {
   const ratio = Math.min(
     1,
@@ -229,6 +264,8 @@ function clampColumnWidth(width: number): number {
   return Math.min(MAX_COLUMN_WIDTH, Math.max(MIN_COLUMN_WIDTH, width));
 }
 
+// 【補足】クリック対象がリンク・ボタン・入力欄など操作可能な要素かを判定する。
+// そうした要素の上ではセル範囲選択を開始しない（リンクのクリック等を妨げないため）。
 function isInteractiveSelectionTarget(target: EventTarget | null): boolean {
   return (
     target instanceof Element &&
@@ -245,11 +282,17 @@ function preventMenuTriggerDismiss(
   trigger: HTMLButtonElement | null,
 ) {
   // A closing menu is still mounted when its trigger reopens it.
+  // 閉じかけのメニューは、トリガーで再度開かれる時点でまだマウントされている。
+  // 【補足】そのため「外側クリックで閉じる」処理がトリガーのクリックにも反応してしまう。
+  // イベント経路（composedPath。Shadow DOM 越しでも辿れる）にトリガーが含まれていれば閉じる処理を止める。
   if (trigger && event.detail.originalEvent.composedPath().includes(trigger)) {
     event.preventDefault();
   }
 }
 
+// 【補足】Web Shell は Shadow DOM（ホストページの CSS から隔離された DOM サブツリー）内に
+// 埋め込まれることがある。その場合、以下 2 つの関数で Radix UI のキーボード操作の不具合を補う。
+// handleShadowToolbarMenuKeyDown: メニュー内の ↑↓/Home/End/PageUp/PageDown による項目移動を自前で行う。
 function handleShadowToolbarMenuKeyDown(
   event: ReactKeyboardEvent<HTMLDivElement>,
 ) {
@@ -267,6 +310,8 @@ function handleShadowToolbarMenuKeyDown(
   )
     return;
   // Radix's focus search skips items because document.activeElement stays the host.
+  // Shadow DOM 内では document.activeElement がホスト要素のままなので、Radix のフォーカス探索が
+  // 項目を飛ばしてしまう。そこで Shadow 対応の方法で現在のフォーカス要素を求めて自前で移動する。
   const items = Array.from(
     menu.querySelectorAll<HTMLElement>('[role^="menuitem"]'),
   );
@@ -284,6 +329,8 @@ function handleShadowToolbarMenuKeyDown(
   items[Math.max(0, Math.min(items.length - 1, next))]?.focus();
 }
 
+// 【補足】Shadow DOM 内のダイアログ/パネルで Tab キーのフォーカストラップ（最後の要素から先頭へ、
+// Shift+Tab で先頭から最後へ循環）を自前で実装する。
 function handleShadowDialogTab(event: ReactKeyboardEvent<HTMLDivElement>) {
   const panel = event.currentTarget;
   if (
@@ -296,6 +343,9 @@ function handleShadowDialogTab(event: ReactKeyboardEvent<HTMLDivElement>) {
   )
     return;
   // Radix checks document.activeElement, which is the shadow host.
+  // Radix は document.activeElement を確認するが、Shadow DOM 内ではそれがシャドウホストになってしまう。
+  // 【補足】tabIndex >= 0 かつ無効化されておらず、実際に表示されている（getClientRects が空でない）要素を
+  // Tab 移動対象とみなす。
   const active = getShadowAwareActiveElement(panel);
   if (!active || !panel.contains(active)) return;
   const tabbable = Array.from(
@@ -316,11 +366,15 @@ function handleShadowDialogTab(event: ReactKeyboardEvent<HTMLDivElement>) {
   }
 }
 
+// 【補足】ブラウザ標準のテキスト選択（ドラッグで文字を選択した状態）があるかどうか。
+// ある場合はコピー操作をブラウザ標準に任せる判定などに使う。
 function hasNativeSelection(): boolean {
   const selection = document.getSelection();
   return Boolean(selection && !selection.isCollapsed);
 }
 
+// 【補足】`node is TableElement` は型ガード（type predicate）。true を返したとき、呼び出し側で
+// node の型が TableElement に絞り込まれる（Java の instanceof 後のキャストを関数化したようなもの）。
 function isTagElement(node: ReactNode, tag: string): node is TableElement {
   return isValidElement<{ children?: ReactNode }>(node) && node.type === tag;
 }
@@ -348,6 +402,8 @@ function densityClassName(density: TableDensity): string {
   }
 }
 
+// 【補足】要素から親方向へ辿り、縦スクロール可能（overflow-y が auto/scroll/overlay）な最初の祖先を返す。
+// 範囲選択ドラッグ中の自動スクロール対象を見つけるために使う。
 function findVerticalScrollContainer(
   element: HTMLElement | null,
 ): HTMLElement | null {
@@ -366,6 +422,8 @@ function findVerticalScrollContainer(
   return null;
 }
 
+// 【補足】React ノードを再帰的に辿ってプレーンテキストを取り出す（DOM の textContent に相当）。
+// 画像は alt テキストを使う。boolean/null/undefined は React では描画されないので空文字。
 function getTextContent(node: ReactNode): string {
   if (node === null || node === undefined || typeof node === 'boolean') {
     return '';
@@ -393,6 +451,8 @@ function emptyCell(rowKey: string, columnIndex: number): EnhancedTableCell {
   };
 }
 
+// 【補足】<tr> 要素 1 つを EnhancedTableRow に変換する。子要素のうち <td>/<th> だけをセルとして扱う。
+// Children.toArray は React の children（単一/配列/null など様々な形）を平坦な配列に正規化する。
 function parseRow(rowNode: TableElement, rowKey: string): EnhancedTableRow {
   const cellNodes = Children.toArray(rowNode.props.children).filter(
     (child) => isTagElement(child, 'td') || isTagElement(child, 'th'),
@@ -422,6 +482,8 @@ function parseRows(
     .map((rowNode, rowIndex) => parseRow(rowNode, `${prefix}-${rowIndex}`));
 }
 
+// 【補足】行のセル数を columnCount に揃える（足りない分は空セルで埋める）。
+// Array.from({ length: n }, fn) は長さ n の配列を fn で生成する定番イディオム。
 function normalizeRow(
   row: EnhancedTableRow,
   columnCount: number,
@@ -436,6 +498,13 @@ function normalizeRow(
   };
 }
 
+// 【補足】<table> の子要素（thead/tbody/tfoot/tr）を解析して EnhancedTableData を作る。
+// 手順:
+//   1. thead の行はヘッダー行、tbody と tfoot の行は本体行として集める。
+//   2. table 直下に tr がある場合、先頭行に th があればヘッダー、無ければすべて本体行とする。
+//   3. 最大セル数を列数とし、先頭ヘッダー行の各セルを列見出しにする（無い列は defaultColumnLabel で補う）。
+//   4. 本体行のセル数を列数に揃える。
+// 各行の key（"head-0-1" 等）は位置から決まり、React のリスト描画やセル選択状態の識別に使われる。
 function parseTable(
   children: ReactNode,
   defaultColumnLabel: (columnIndex: number) => string,
@@ -490,6 +559,9 @@ function parseTable(
   };
 }
 
+// 【補足】セル文字列を数値として解釈する。通貨記号（$€£¥₹）・桁区切りカンマ・空白を除去し、
+// 末尾 % はパーセントとして 100 で割った値を返す。数値でなければ null。
+// 例: "$1,234.5" → 1234.5、"12%" → 0.12、"abc" → null
 function parseNumber(value: string): number | null {
   const trimmed = value.trim();
   const isPercent = trimmed.endsWith('%');
@@ -501,6 +573,9 @@ function parseNumber(value: string): number | null {
   return isPercent ? parsed / 100 : parsed;
 }
 
+// 【補足】ソート用の比較関数（負=a が前、正=b が前）。両方数値として解釈できれば数値で比較し、
+// そうでなければ localeCompare（数字部分を数値として扱う numeric、大文字小文字やアクセントを無視する
+// sensitivity: 'base'）で自然順に比較する。例: "item2" < "item10"。
 function compareCellText(a: string, b: string): number {
   const aNumber = parseNumber(a);
   const bNumber = parseNumber(b);
@@ -520,6 +595,8 @@ function getSelectionRowBounds(range: SelectionRange) {
   };
 }
 
+// 【補足】選択範囲に含まれる列の「元の列番号」を、現在の表示順（並べ替え・非表示を反映した
+// visibleColumnIndexes）に沿って返す。anchor/focus の列が非表示になっていれば空配列。
 function getSelectedColumnIndexes(
   range: SelectionRange | null,
   visibleColumnIndexes: number[],
@@ -533,6 +610,9 @@ function getSelectedColumnIndexes(
   return visibleColumnIndexes.slice(minIndex, maxIndex + 1);
 }
 
+// 【補足】CSV/数式インジェクション対策。コピーした値を表計算ソフトに貼り付けたとき、先頭が
+// = + - @ だと数式として実行され得るため、先頭に ' を付けて文字列扱いにする。
+// 判定前にゼロ幅文字やソフトハイフン・BOM と先頭空白を除去し、見えない文字での回避を防ぐ。
 function sanitizeForClipboard(value: string): string {
   const inspectedValue = value
     .replace(/[\u200B-\u200D\u2060\u00AD\uFEFF]/g, '')
@@ -540,6 +620,8 @@ function sanitizeForClipboard(value: string): string {
   return /^[=+\-@]/.test(inspectedValue) ? `'${value}` : value;
 }
 
+// 【補足】TSV（タブ区切り）でコピーするため、セル内の改行・タブを空白に置き換える
+// （区切り文字と衝突すると貼り付け先で行・列がずれる）。
 function cellClipboardText(cell: EnhancedTableCell | undefined): string {
   return (cell?.rawText ?? cell?.text ?? '').replace(/[\r\n\t]+/g, ' ');
 }
@@ -548,6 +630,9 @@ function cellReadableText(cell: EnhancedTableCell): string {
   return cell.rawText || cell.text;
 }
 
+// 【補足】列幅マップ（列番号 → px）を不変（immutable）に更新する。値が変わらなければ同じオブジェクトを
+// 返して再描画を避け、既定幅に戻す場合はキー自体を削除する。React の state は直接書き換えず、
+// 新しいオブジェクトを作って set する必要があるため、スプレッド `{ ...current }` でコピーしている。
 function applyColumnWidth(
   current: Record<number, number>,
   columnIndex: number,
@@ -566,6 +651,8 @@ function applyColumnWidth(
   };
 }
 
+// 【補足】選択範囲のセルを TSV テキスト（列はタブ、行は改行区切り）に変換する（Ctrl/Cmd+C 用）。
+// rows はフィルター・ソート適用後の表示行で、行番号は表示上の位置。
 function getSelectionText(
   range: SelectionRange | null,
   rows: EnhancedTableRow[],
@@ -591,6 +678,7 @@ function getSelectionText(
   return lines.join('\n');
 }
 
+// 【補足】現在表示中の表全体（ヘッダー＋表示行、表示列のみ）を TSV テキストに変換する（「表をコピー」用）。
 function getVisibleTableText(
   headers: EnhancedTableCell[],
   rows: EnhancedTableRow[],
@@ -614,6 +702,9 @@ function getVisibleTableText(
   return lines.join('\n');
 }
 
+// 【補足】Markdown 表のセルとして安全な文字列にする。HTML 特殊文字をエスケープし、
+// Markdown 記法の記号（\ ` * _ [ ] | ~ $）をバックスラッシュでエスケープ、改行は <br> に置換する
+// （`|` が残ると列区切りと誤解釈され、改行が残ると表が壊れるため）。
 function markdownCellText(cell: EnhancedTableCell | undefined): string {
   return (cell?.rawText ?? cell?.text ?? '')
     .replace(/&/g, '&amp;')
@@ -624,6 +715,7 @@ function markdownCellText(cell: EnhancedTableCell | undefined): string {
     .trim();
 }
 
+// 【補足】現在表示中の表を Markdown 表（| a | b | の形式＋区切り行 | --- |）として出力する。
 function getVisibleTableMarkdown(
   headers: EnhancedTableCell[],
   rows: EnhancedTableRow[],
@@ -648,6 +740,11 @@ function getVisibleTableMarkdown(
   ].join('\n');
 }
 
+// 【補足】選択範囲の統計（ステータスバー表示用）を計算する。
+//   - selectedCount: 選択セル数、nonEmptyCount: 空でないセル数、numericCount: 数値として解釈できたセル数
+//   - sum/average/min/max: 数値セルのみで集計
+//   - 表示形式: 数値セルがすべて % 付きなら percent、すべて同じ通貨記号が 1 つだけ付いていれば currency、
+//     それ以外は number。通貨記号が混在（$ と € など）したら currency にしない。
 function getSelectionStatistics(
   range: SelectionRange | null,
   rows: EnhancedTableRow[],
@@ -719,6 +816,8 @@ function getSelectionStatistics(
   };
 }
 
+// 【補足】統計値を言語設定に応じて整形する（Intl.NumberFormat はロケール別の桁区切り等を行う標準 API）。
+// -0 を 0 に正規化して "-0" 表示を避ける。通貨は記号を前に付け、負数なら記号の前に "-" を置く。
 function formatSelectionStatistic(
   value: number,
   statistics: SelectionStatistics,
@@ -742,6 +841,9 @@ function formatSelectionStatistic(
   return normalizedValue < 0 ? `-${formatted}` : formatted;
 }
 
+// 【補足】列の表示順配列 order（元の列番号の並び）で、fromColumn を toColumn の位置へ移動した新しい配列を返す。
+// splice で取り出して挿入する。元の配列は変更しない（React の state 更新のため）。
+// 例: order=[0,1,2,3], from=0, to=2 → [1,2,0,3]
 function moveColumn(order: number[], fromColumn: number, toColumn: number) {
   if (fromColumn === toColumn) return order;
   const fromIndex = order.indexOf(fromColumn);
@@ -758,10 +860,14 @@ function initialColumnOrder(columnCount: number): number[] {
   return Array.from({ length: columnCount }, (_, index) => index);
 }
 
+// 【補足】ドラッグ中のデータが本テーブルの列ドラッグ（独自 MIME タイプ）かを判定する。
+// 他のドラッグ（ファイルやテキスト）をドロップ対象として扱わないため。
 function hasColumnDragData(dataTransfer: DataTransfer): boolean {
   return Array.from(dataTransfer.types).includes(COLUMN_DRAG_MIME);
 }
 
+// 【補足】フィルターが実際に絞り込みを行う状態かどうか。selectedValues は undefined なら「全選択（未指定）」、
+// 配列なら（空配列でも）有効。テキスト/数値条件は値が空白のみなら無効。
 function isFilterActive(filter: ColumnFilter | undefined): boolean {
   if (!filter) return false;
   if (filter.selectedValues !== undefined) return true;
@@ -770,6 +876,8 @@ function isFilterActive(filter: ColumnFilter | undefined): boolean {
   return false;
 }
 
+// 【補足】テキスト条件の判定（大文字小文字を区別しない）。`ColumnFilter['textFilter']` は
+// インデックスアクセス型で、ColumnFilter の textFilter プロパティの型を取り出している。
 function matchesTextFilter(value: string, filter: ColumnFilter['textFilter']) {
   if (!filter?.value.trim()) return true;
   const cellText = value.toLowerCase();
@@ -789,6 +897,8 @@ function matchesTextFilter(value: string, filter: ColumnFilter['textFilter']) {
   }
 }
 
+// 【補足】数値条件の判定。セルか条件値が数値として解釈できなければ不一致（false）。
+// between は 2 つの値の大小を問わず範囲として扱う（両端を含む）。
 function matchesNumberFilter(
   value: string,
   filter: ColumnFilter['numberFilter'],
@@ -832,6 +942,11 @@ function matchesColumnFilter(value: string, filter: ColumnFilter): boolean {
   );
 }
 
+// 【補足】全列のフィルターを AND 条件で適用する。excludeColumnIndex を指定するとその列のフィルターを除外する
+// （フィルターメニューで値の候補一覧を作るとき、「自列以外の条件で絞り込んだ行」から候補を出すため。
+// 表計算ソフトのオートフィルターと同じ挙動）。
+// Object.entries はキーが文字列になるので Number() で列番号に戻している。`as const` はタプル型
+// （[number, ColumnFilter]）として推論させるための指定。
 function applyFilters(
   rows: EnhancedTableRow[],
   filters: Record<number, ColumnFilter>,
@@ -852,6 +967,8 @@ function applyFilters(
   );
 }
 
+// 【補足】指定列で行を並べ替える。元の位置 index を保持し、比較結果が等しい場合は元の順序を維持する
+// （安定ソート。降順でも同値の行の順序が逆転しないようにする）。
 function sortRows(
   rows: EnhancedTableRow[],
   sort: SortState | null,
@@ -870,6 +987,8 @@ function sortRows(
     .map(({ row }) => row);
 }
 
+// 【補足】値フィルター用に、列内の値ごとの出現数を数えて候補一覧を作る（空文字は blankLabel で表示）。
+// Map は Java の HashMap に相当（挿入順を保持する点が異なる）。
 function getColumnOptions(
   rows: EnhancedTableRow[],
   columnIndex: number,
@@ -890,6 +1009,8 @@ function getColumnOptions(
     .sort((a, b) => compareCellText(a.value, b.value));
 }
 
+// 【補足】空でないセルの 70% 以上が数値なら「数値列」とみなす。カスタムフィルターの初期種別
+// （テキスト条件か数値条件か）を決めるのに使う。
 function isMostlyNumericColumn(
   rows: EnhancedTableRow[],
   columnIndex: number,
@@ -905,12 +1026,18 @@ function isMostlyNumericColumn(
   return filledCount > 0 && numericCount / filledCount >= 0.7;
 }
 
+// 【補足】2 つの配列が（順序を問わず）同じ値の集合かを判定する（重複が無い前提）。
 function hasSameValues(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false;
   const aSet = new Set(a);
   return b.every((value) => aSet.has(value));
 }
 
+// 【補足】フィルターメニューで編集した下書きを、保存用の最小の ColumnFilter に正規化する。
+//   - 全候補が選択されている値フィルターは「指定なし」と同じなので保存しない。
+//   - テキスト条件は値が空でなければ保存（前後空白を除去）。
+//   - 数値条件は値が数値として解釈でき、between なら上限値も数値である場合だけ保存。
+//   - 結果として何も有効でなければ undefined（＝その列のフィルター解除）。
 function normalizeFilter(
   filter: ColumnFilter,
   allOptionValues: string[],
@@ -949,6 +1076,11 @@ function normalizeFilter(
   return isFilterActive(next) ? next : undefined;
 }
 
+// 【補足】フィルターメニューの「値で絞り込む」セクション。検索ボックス、「表示中の候補をすべて選択」
+// チェックボックス、候補ごとのチェックボックス（出現数付き）を表示する。候補は最大 500 件まで描画し、
+// それを超える場合は件数上限の注記を出す（DOM が肥大化しないため）。
+// 状態は親の ColumnFilterMenu が持ち、このコンポーネントはコールバックで変更を通知するだけ
+// （React の「状態の持ち上げ（lifting state up）」パターン）。
 function ValueFilterSection({
   columnIndex,
   columnName,
@@ -1044,6 +1176,11 @@ function ValueFilterSection({
   );
 }
 
+// 【補足】フィルターメニューの「カスタム条件」セクション。数値列なら数値演算子（>, >=, <, <=, 範囲）と
+// 値入力（範囲なら 2 つ）、それ以外ならテキスト演算子と値入力を表示する。
+// 演算子の選択は modal={false} のドロップダウン（親の Popover のフォーカス管理を壊さないため）。
+// data-markdown-table-filter-owner は、このドロップダウンがどのフィルターメニューに属するかを示す印で、
+// EnhancedTable の「スクロールでフィルターメニューを閉じる」effect が、自メニュー内のスクロールを除外するのに使う。
 function CustomFilterSection({
   overlayId,
   columnIndex,
@@ -1213,6 +1350,7 @@ function CustomFilterSection({
   );
 }
 
+// 【補足】フィルターメニュー下部のボタン（リセット / キャンセル / 適用）。
 function FilterMenuFooter({
   onClear,
   onClose,
@@ -1240,6 +1378,9 @@ function FilterMenuFooter({
   );
 }
 
+// 【補足】列のフィルターメニュー本体（Popover の中身）。現在のフィルターを初期値として下書き state を持ち、
+// 「適用」を押すまで表へは反映しない。適用時に normalizeFilter で正規化して onApply を呼ぶ。
+// options は「この列以外のフィルターを適用した行」から作った値候補（EnhancedTable 側で計算）。
 function ColumnFilterMenu({
   id,
   columnName,
@@ -1264,6 +1405,8 @@ function ColumnFilterMenu({
     [options],
   );
   const [search, setSearch] = useState('');
+  // 【補足】useState に関数を渡すと初回描画時だけ実行される（遅延初期化）。
+  // 値フィルター未指定なら全候補を選択済みとして始める。
   const [selectedValues, setSelectedValues] = useState<Set<string>>(
     () => new Set(filter?.selectedValues ?? allOptionValues),
   );
@@ -1282,6 +1425,7 @@ function ColumnFilterMenu({
   );
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
+  // 【補足】メニューを開いたら検索ボックスにフォーカスする（依存配列 [] なのでマウント時に 1 回だけ）。
   useEffect(() => {
     searchInputRef.current?.focus();
   }, []);
@@ -1298,6 +1442,8 @@ function ColumnFilterMenu({
     filteredOptions.length > 0 &&
     filteredOptions.every((option) => selectedValues.has(option.value));
 
+  // 【補足】検索で絞り込まれた候補だけをまとめて選択/解除する。Set を直接変更せず新しい Set を作って
+  // set する（同じ参照のままだと React が変更を検知できない）。
   const setFilteredSelection = (selected: boolean) => {
     setSelectedValues((current) => {
       const next = new Set(current);
@@ -1349,6 +1495,8 @@ function ColumnFilterMenu({
     onApply(columnIndex, undefined);
   };
 
+  // 【補足】onCloseAutoFocus: メニューを閉じたとき、すでに別の要素（body 以外）にフォーカスが移っていれば
+  // Radix がトリガーへフォーカスを戻すのを止める（ユーザーがクリックした先のフォーカスを奪わないため）。
   return (
     <PopoverContent
       id={id}
@@ -1412,12 +1560,17 @@ function ColumnFilterMenu({
   );
 }
 
+// 【補足】props: children=react-markdown が渡す <table> の子要素、fallback=拡張表示できない場合の代替描画、
+// toolbarExtra=ツールバーに追加する任意の要素（現状 Markdown.tsx からは渡していない）。
 interface EnhancedMarkdownTableProps {
   children?: ReactNode;
   fallback?: ReactNode;
   toolbarExtra?: ReactNode;
 }
 
+// 【補足】エントリポイント。children を解析し、列が無い場合や行・列数が上限を超える場合は fallback
+// （無ければ素の <table>）を返す。それ以外は EnhancedTable で拡張表示する。
+// 解析結果は useMemo でキャッシュし、children か翻訳関数 t が変わったときだけ再解析する。
 export function EnhancedMarkdownTable({
   children,
   fallback,
@@ -1444,6 +1597,11 @@ export function EnhancedMarkdownTable({
   return <EnhancedTable table={table} toolbarExtra={toolbarExtra} />;
 }
 
+// 【補足】ツールバーの「列のカスタマイズ」ポップオーバー。2 つのセクションがある:
+//   1. 表セクション: 表示順（columnOrder）で列を並べ、チェックで表示/非表示を切り替える。
+//      グリップボタンをドラッグして列の順序を入れ替えられる（HTML5 Drag and Drop API）。
+//   2. 詳細セクション: 行の詳細表示（行展開時に表示される項目一覧）に含める列を選ぶ。
+// 全選択チェックボックスは一部だけ選択されている場合 'indeterminate'（中間状態）を表示する。
 function CustomColumnsPopover({
   headers,
   columnOrder,
@@ -1613,6 +1771,14 @@ function CustomColumnsPopover({
   );
 }
 
+// 【補足】拡張テーブルの本体コンポーネント（このファイルの大部分）。解析済みデータ table を受け取り、
+// ソート・フィルター・列設定・範囲選択・コピー・ダイアログ等の UI 状態をすべてここで管理する。
+// 大まかな構成:
+//   1. state / ref の宣言（下記）
+//   2. 範囲選択ドラッグ・自動スクロール・列幅変更などのイベント処理（useCallback / useEffect）
+//   3. 表示用データの導出（フィルター → ソート → 表示列の順、useMemo）
+//   4. JSX: ツールバー、<table>（ヘッダー・本体）、ステータスバー（選択統計）、各種ダイアログ/メニュー
+// export されているのは、テストや他の描画経路から解析済みデータで直接使えるようにするため【推測】。
 export function EnhancedTable({
   table,
   toolbarExtra,
@@ -1620,10 +1786,23 @@ export function EnhancedTable({
   table: EnhancedTableData;
   toolbarExtra?: ReactNode;
 }) {
+  // 【補足】registerInteractionBlocker: 全画面表示などのモーダル的状態の間、アプリ側の他の操作
+  // （ショートカット等）を抑止するよう登録する関数（../../interactionBlockContext.ts。App.tsx が Provider を提供。
+  // 戻り値は解除関数）。portalRoot: ポータル（Dialog 等）の描画先（../../portalRoot）。
+  // tableId: useId() による一意 ID。フィルターメニュー等の DOM id・aria 属性の生成に使う。
   const { language, t } = useI18n();
   const registerInteractionBlocker = useInteractionBlocker();
   const portalRoot = useWebShellPortalRoot();
   const tableId = useId();
+  // 【補足】主な UI 状態（state。変わると再描画される）:
+  //   fullscreen=全画面表示、sort=ソート、filters=列番号→フィルター、selection=セル範囲選択、
+  //   openFilterMenu=開いているフィルターメニューの列、columnContextMenu=列ヘッダーの右クリックメニュー位置、
+  //   hiddenColumns=非表示列、detailColumns=行詳細に表示する列（初期値は全列）、columnWidths=列幅、
+  //   columnOrder=列の表示順、activeColumn=キーボード操作中などの強調列、freezeFirstColumn=先頭列の固定、
+  //   resizingColumn=列幅ドラッグ中の情報、detailRowKey=詳細を展開中の行、cellDialog=全文表示中のセル、
+  //   longTextExpanded=長文セルを折り返して全表示するか、density=表示密度、
+  //   frozenColumnShadowLeft=固定列の影の位置、isDragging=範囲選択ドラッグ中、
+  //   copiedXxx=「コピーしました」表示中フラグ（一定時間後に戻す）。
   const [fullscreen, setFullscreen] = useState(false);
   const [sort, setSort] = useState<SortState | null>(null);
   const [filters, setFilters] = useState<Record<number, ColumnFilter>>({});
@@ -1658,6 +1837,13 @@ export function EnhancedTable({
   const [copiedVisible, setCopiedVisible] = useState(false);
   const [copiedSelection, setCopiedSelection] = useState(false);
   const [copiedCellDialog, setCopiedCellDialog] = useState(false);
+  // 【補足】ref（useRef）は再描画を起こさずに値を保持する入れ物（Java のインスタンスフィールドに近い）。
+  //   draggingRef=ドラッグ中かを同期的に判定するためのフラグ（state は次の描画まで更新が反映されない）、
+  //   copiedXxxTimerRef / GenRef=「コピーしました」表示を戻すタイマーと世代番号（古い非同期処理の結果を無視）、
+  //   mountedRef=アンマウント済みかの判定、scrollPositionRef=全画面切替時のスクロール位置の引き継ぎ、
+  //   pendingSelectionRef / selectionFrameRef=requestAnimationFrame で範囲選択更新を 1 フレーム 1 回に間引く、
+  //   autoScrollFrameRef / pointerRef=端での自動スクロール、resizeFrameRef / pendingResizeWidthRef=列幅変更の間引き、
+  //   draggingColumnRef=ドラッグ中の列番号。
   const draggingRef = useRef(false);
   const copiedVisibleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
@@ -1679,6 +1865,8 @@ export function EnhancedTable({
   const densityButtonRef = useRef<HTMLButtonElement | null>(null);
   const inlineHeightRef = useRef(0);
   const scrollPositionRef = useRef<{ top: number; left: number } | null>(null);
+  // 【補足】コールバック ref: スクロール領域の DOM 要素が生成/差し替えられたときに React から呼ばれる。
+  // 全画面表示の切替で要素が作り直されても、保存しておいたスクロール位置を復元する。
   const attachScroller = useCallback((node: HTMLDivElement | null) => {
     containerRef.current = node;
     const position = scrollPositionRef.current;
@@ -1707,6 +1895,9 @@ export function EnhancedTable({
   const resizeFrameRef = useRef(0);
   const pendingResizeWidthRef = useRef<number | null>(null);
   const draggingColumnRef = useRef<number | null>(null);
+  // 【補足】表の構造（列数と見出し文字列）を表すキー。ストリーミングで表の中身が更新された際、
+  // 構造が変わったら列設定（順序・幅・フィルター等）をリセットするかどうかの判定に使う（後続の effect 参照）。
+  // '\0'（NUL 文字）は見出しに含まれ得ない区切り文字として使っている。
   const tableStructureKey = useMemo(
     () =>
       `${table.columnCount}\0${table.headers.map((header) => header.text).join('\0')}`,
@@ -1718,6 +1909,8 @@ export function EnhancedTable({
     setOpenFilterMenu(null);
   }, []);
 
+  // 【補足】「コピーしました」表示を即座に解除する。世代番号を進めることで、待機中のタイマーや
+  // 非同期のクリップボード書き込み完了が後から表示を復活させないようにする。
   const resetCopiedVisible = useCallback(() => {
     copiedVisibleGenRef.current += 1;
     if (copiedVisibleTimerRef.current) {
@@ -1740,6 +1933,11 @@ export function EnhancedTable({
   // select-all keystroke falls through to the document and highlights the whole
   // page instead of the one value the dialog exists to show. Scope it to the
   // value box, which is what a read-only input would do.
+  //
+  // 日本語
+  // セル全文ダイアログは、編集不可の自身のコンテナにフォーカスした状態で開く。そのため「全選択」の
+  // キー操作が document まで伝わり、ダイアログが表示すべき 1 つの値ではなくページ全体が選択されてしまう。
+  // 読み取り専用の input と同じように、全選択を値表示ボックスの中だけに限定する。
   const handleCellDialogKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
       handleShadowDialogTab(event);
@@ -1749,6 +1947,12 @@ export function EnhancedTable({
       // through to the unscoped default. Adding Shift or Alt makes it a
       // different chord that the browser or the host page owns, so those are
       // left alone.
+      //
+      // 日本語
+      // Cmd/Ctrl+A のみを対象とする。ブラウザ標準の全選択は物理キーに紐づいているので `code` も照合する。
+      // キリル文字やギリシャ文字の配列では A キーが `key === 'ф'` を返すため、`key` だけで判定すると
+      // このキー操作が範囲を限定しない既定動作に素通りしてしまう。Shift や Alt を加えた場合は
+      // ブラウザやホストページが扱う別のショートカットになるので、それらには手を出さない。
       const selectsAll =
         (event.metaKey || event.ctrlKey) &&
         !event.shiftKey &&
@@ -1767,6 +1971,12 @@ export function EnhancedTable({
       // embedded with `shadowDom: true` (portals). Consuming the keystroke
       // there would clear the old selection and select nothing, so leave that
       // configuration on the browser default.
+      //
+      // 日本語
+      // Selection 仕様に従うブラウザエンジンは、ShadowRoot を起点とする範囲（Range）を無視する。
+      // Web Shell を `shadowDom: true` で埋め込んだ場合（ポータル）、値表示ボックスはまさにそこにある。
+      // その状態でキー操作を消費すると、既存の選択が消えるだけで何も選択されないので、
+      // その構成ではブラウザの既定動作に任せる。
       if (valueNode.getRootNode() !== valueNode.ownerDocument) {
         return;
       }
@@ -1788,6 +1998,9 @@ export function EnhancedTable({
     setCopiedCellDialog(false);
   }, []);
 
+  // 【補足】ドラッグ中に範囲選択の終端（focus）を指定セルまで広げる。pointermove は高頻度で発生するので、
+  // 最新の目標セルだけを pendingSelectionRef に保存し、requestAnimationFrame で 1 フレームに 1 回だけ
+  // setSelection する（再描画回数を抑える間引き/スロットリング）。
   const extendSelection = useCallback(
     (rowIndex: number, columnIndex: number) => {
       if (!draggingRef.current) return;
@@ -1813,6 +2026,11 @@ export function EnhancedTable({
     [],
   );
 
+  // 【補足】画面座標 (clientX, clientY) にある本体セルを探し、その行・列番号（data-row-index /
+  // data-column-index 属性）を返す。ポインタがスクロール領域や表の外にあっても、座標を
+  // 「ヘッダー下〜可視領域内の表本体」の矩形に収めて（clamp）から当たり判定するので、
+  // 表の外までドラッグしても端のセルまで選択を伸ばせる。
+  // Shadow DOM 内では document.elementFromPoint がシャドウホストしか返さないため、ShadowRoot 側で判定する。
   const findCellAtPoint = useCallback(
     (clientX: number, clientY: number) => {
       const scroller = containerRef.current;
@@ -1862,6 +2080,10 @@ export function EnhancedTable({
     [shell],
   );
 
+  // 【補足】範囲選択ドラッグ中の自動スクロール（アニメーションフレームごとに実行）。
+  // ポインタがスクロール領域の上下左右の端 24px に入っていればその方向へスクロールし、
+  // 実際にスクロールできた場合はポインタ下のセルまで選択を広げて次フレームも継続する。
+  // スクロールできなくなったら（端に到達）自然に停止する。
   const runAutoScroll = useCallback(() => {
     autoScrollFrameRef.current = 0;
     if (!draggingRef.current) return;
@@ -1910,6 +2132,7 @@ export function EnhancedTable({
     }
   }, []);
 
+  // 【補足】間引き待ちの範囲選択更新があれば、フレームを待たずに即座に反映する（ドラッグ終了時用）。
   const flushPendingSelection = useCallback(() => {
     if (selectionFrameRef.current) {
       cancelAnimationFrame(selectionFrameRef.current);
@@ -1936,6 +2159,9 @@ export function EnhancedTable({
     setIsDragging(false);
   }, [flushPendingSelection, stopAutoScroll]);
 
+  // 【補足】ドラッグ終了の検知はウィンドウ全体で行う（表の外でマウスを離したり、ウィンドウが
+  // フォーカスを失ったり、タブが非表示になった場合も確実に終了させるため）。クリーンアップで
+  // リスナー解除と保留中のアニメーションフレームの取り消しを行う。
   useEffect(() => {
     const stopDraggingWhenHidden = () => {
       if (document.hidden) stopDragging();
@@ -1954,6 +2180,8 @@ export function EnhancedTable({
     };
   }, [stopAutoScroll, stopDragging]);
 
+  // 【補足】ドラッグ中だけポインタ位置（マウス/タッチ）を追跡し、端に近ければ自動スクロールを開始する。
+  // touchmove の passive: true は「preventDefault しない」宣言で、スクロール性能を落とさないためのもの。
   useEffect(() => {
     if (!isDragging) return;
     const trackMouse = (event: MouseEvent) => {
@@ -1975,6 +2203,9 @@ export function EnhancedTable({
     };
   }, [isDragging, startAutoScroll]);
 
+  // 【補足】表の構造（列数・見出し）が変わったら、列番号に依存するすべての UI 状態を初期化する。
+  // 例: ストリーミング中に LLM が表の列を追加した場合、古い列番号のフィルターや列幅が別の列に
+  // 当たってしまうのを防ぐ。構造が同じ（行の追加・セル内容の更新だけ）なら状態を保持する。
   useEffect(() => {
     if (tableStructureKeyRef.current === tableStructureKey) return;
     tableStructureKeyRef.current = tableStructureKey;
@@ -2010,6 +2241,7 @@ export function EnhancedTable({
     tableStructureKey,
   ]);
 
+  // 【補足】選択範囲が変わったら「選択をコピーしました」表示を消す（別の範囲についての表示と誤解されないため）。
   useEffect(() => {
     resetCopiedSelection();
   }, [resetCopiedSelection, selection]);
@@ -2017,6 +2249,9 @@ export function EnhancedTable({
   useEffect(() => {
     // StrictMode simulates an unmount/remount without re-running useRef's
     // initializer, so restore this before clipboard callbacks can run.
+    // React の StrictMode（開発時）はアンマウント→再マウントを模擬するが、useRef の初期化子は
+    // 再実行しない。そのため、クリップボードのコールバックが走る前にここで true に戻しておく。
+    // 【補足】アンマウント時は false にし、各「コピーしました」タイマーを解除する。
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -2035,6 +2270,11 @@ export function EnhancedTable({
     };
   }, []);
 
+  // 【補足】フィルターメニューが開いている間、ページのスクロールやウィンドウのリサイズで閉じる
+  // （Popover の位置が列ヘッダーからずれるのを避けるため）。ただしメニュー自身やその子のドロップダウン
+  // （data-markdown-table-filter-owner が一致する要素）内のスクロールでは閉じない。
+  // addEventListener の第 3 引数 true はキャプチャフェーズでの登録で、スクロールイベントは
+  // バブリングしないため、任意の要素のスクロールを document で拾うにはこれが必要。
   useEffect(() => {
     if (!openFilterMenu) return;
     const filterOwnerId = `${tableId}-filter-${openFilterMenu.columnIndex}`;
@@ -2061,6 +2301,8 @@ export function EnhancedTable({
     };
   }, [openFilterMenu, tableId]);
 
+  // 【補足】列ヘッダーの右クリックメニューを、メニュー外のクリック・Escape・スクロール・リサイズで閉じる。
+  // composedPath() は Shadow DOM の境界を越えたイベント経路を返すので、埋め込み時でも正しく判定できる。
   useEffect(() => {
     if (!columnContextMenu) return;
     const closeMenu = (event: MouseEvent) => {
@@ -2088,6 +2330,8 @@ export function EnhancedTable({
     };
   }, [columnContextMenu]);
 
+  // 【補足】表の外（かつ列メニューの外）をクリックするか Escape を押したら、列の強調（activeColumn）を解除する。
+  // 他のメニューやダイアログが開いている場合の Escape はそちらを閉じる操作なので無視する。
   useEffect(() => {
     const clearActiveColumnOnOutsideMouseDown = (event: MouseEvent) => {
       const path = event.composedPath();
@@ -2117,6 +2361,8 @@ export function EnhancedTable({
     };
   }, [cellDialog, columnContextMenu, openFilterMenu, shell]);
 
+  // 【補足】表の外をクリックしたらセル範囲選択を解除する。ただしコピーメニュー（data-copy-menu。
+  // ポータルで表の外に描画される）内のクリックは選択を維持する（選択範囲をコピーする操作のため）。
   useEffect(() => {
     if (!selection) return;
     const clearSelectionOnOutsideMouseDown = (event: MouseEvent) => {
@@ -2139,6 +2385,8 @@ export function EnhancedTable({
     };
   }, [selection, shell, stopDragging]);
 
+  // 【補足】表示データの導出パイプライン: 全行 → フィルター（filteredRows）→ ソート（visibleRows）。
+  // 選択範囲の行番号などは visibleRows（表示順）上の位置を指す。
   const filteredRows = useMemo(
     () => applyFilters(table.rows, filters),
     [filters, table.rows],
@@ -2147,6 +2395,7 @@ export function EnhancedTable({
     () => sortRows(filteredRows, sort),
     [filteredRows, sort],
   );
+  // 【補足】フィルター等で表示行が減り、選択範囲が表示行数の外にはみ出したら選択を解除する。
   useEffect(() => {
     setSelection((current) => {
       if (!current) return current;
@@ -2155,6 +2404,7 @@ export function EnhancedTable({
         : null;
     });
   }, [visibleRows.length]);
+  // 【補足】開いているフィルターメニュー用の値候補。その列自身のフィルターを除いた条件で絞った行から作る。
   const openFilterOptions = useMemo(() => {
     if (!openFilterMenu) return [];
     const columnIndex = openFilterMenu.columnIndex;
@@ -2171,6 +2421,8 @@ export function EnhancedTable({
       ),
     [table.headers, table.rows],
   );
+  // 【補足】表示する列の元の列番号を表示順に並べたもの（列順 columnOrder から範囲外と非表示列を除く）。
+  // 以降の描画・選択・コピーはこの配列を基準にする。detailColumnIndexes は行詳細に出す列（元の列順のまま）。
   const orderedVisibleColumnIndexes = useMemo(
     () =>
       columnOrder
@@ -2185,6 +2437,9 @@ export function EnhancedTable({
       ),
     [detailColumns, table.columnCount],
   );
+  // 【補足】先頭列固定が有効なら、表示上の先頭列を固定列にする（CSS の position: sticky で横スクロール時に残す）。
+  // 列幅: 幅を指定した列の合計（fixedVisibleColumnWidth）と、幅未指定（伸縮する）列の数を数える。
+  // すべての列に幅が指定されている場合は、余白を埋める空の「フィラー列」を末尾に追加する（hasFillerColumn）。
   const frozenColumnIndex = freezeFirstColumn
     ? orderedVisibleColumnIndexes[0]
     : undefined;
@@ -2196,16 +2451,22 @@ export function EnhancedTable({
     (index) => columnWidths[index] === undefined,
   ).length;
   const hasFillerColumn = flexibleColumnCount === 0;
+  // 【補足】全文ダイアログで表示中のセル。行 key と列番号で現在の表示行から引き直すので、
+  // ストリーミングでセルの内容が更新されればダイアログの表示も追従する。
   const currentCellDialogCell = useMemo(() => {
     if (!cellDialog) return null;
     const row = visibleRows.find((item) => item.key === cellDialog.rowKey);
     return row?.cells[cellDialog.columnIndex] ?? null;
   }, [cellDialog, visibleRows]);
   const currentCellDialogText = currentCellDialogCell?.text;
+  // 【補足】表示内容（列・行）が変わったら「表をコピーしました」表示を消す。
   useEffect(() => {
     resetCopiedVisible();
   }, [resetCopiedVisible, orderedVisibleColumnIndexes, visibleRows]);
 
+  // 【補足】列幅ドラッグ中の処理。mousemove で「開始時の幅＋移動量」を計算して最小/最大幅に収め、
+  // requestAnimationFrame で 1 フレーム 1 回だけ state に反映する。mouseup・ウィンドウのフォーカス喪失・
+  // タブ非表示で終了し、最後の幅を確定させる。
   useEffect(() => {
     if (!resizingColumn) return;
     const applyPendingResize = () => {
@@ -2251,6 +2512,7 @@ export function EnhancedTable({
     };
   }, [resizingColumn]);
 
+  // 【補足】詳細展開中の行や全文ダイアログのセルが、フィルター等で表示されなくなったら閉じる。
   useEffect(() => {
     if (detailRowKey && !visibleRows.some((row) => row.key === detailRowKey)) {
       setDetailRowKey(null);
@@ -2266,6 +2528,9 @@ export function EnhancedTable({
     }
   }, [cellDialog, detailRowKey, visibleRows]);
 
+  // 【補足】行詳細の開閉でレイアウトが伸縮しても、クリックした行が画面上で同じ位置に見えるよう
+  // スクロール位置を補正する（スクロールアンカリング）。開閉前に記録した行の top と開閉後の top の差分だけ
+  // 縦スクロール容器（無ければウィンドウ）をスクロールする。描画前に補正するため useLayoutEffect を使う。
   useLayoutEffect(() => {
     const anchor = detailToggleAnchorRef.current;
     detailToggleAnchorRef.current = null;
@@ -2279,6 +2544,9 @@ export function EnhancedTable({
     }
   }, [detailRowKey]);
 
+  // 【補足】セル全文ダイアログ表示中・全画面表示中は、アプリ側の操作を抑止する登録を行う。
+  // registerInteractionBlocker() の戻り値（解除関数）をそのままクリーンアップとして返すので、
+  // 状態が解除されたりアンマウントされたりすると自動的に抑止も解除される。
   useEffect(() => {
     if (!cellDialog) return;
     return registerInteractionBlocker();
@@ -2289,6 +2557,8 @@ export function EnhancedTable({
     return registerInteractionBlocker();
   }, [fullscreen, registerInteractionBlocker]);
 
+  // 【補足】ダイアログの対象セルや内容が変わったら「コピーしました」表示を消す。
+  // また、ダイアログを閉じたときは開く前にフォーカスしていた要素へフォーカスを戻す（アクセシビリティ）。
   useEffect(() => {
     if (!cellDialog) return;
     resetCopiedCellDialog();
@@ -2303,6 +2573,9 @@ export function EnhancedTable({
     };
   }, [cellDialog]);
 
+  // 【補足】以下はユーザー操作のハンドラ群。行・列の並びが変わる操作では、選択範囲の位置が別のセルを
+  // 指してしまうため、まず setSelection(null) で選択を解除するのが共通パターン。
+  // setColumnFilter: 列のフィルターを設定（無効なら削除）してメニューを閉じる。
   const setColumnFilter = (
     columnIndex: number,
     nextFilter: ColumnFilter | undefined,
@@ -2320,6 +2593,7 @@ export function EnhancedTable({
     closeFilterMenu();
   };
 
+  // 【補足】ソートの切替: 別の列 → 昇順、同じ列の昇順 → 降順、降順 → ソート解除、の 3 段階で循環する。
   const toggleSort = (columnIndex: number) => {
     setSelection(null);
     setActiveColumn(columnIndex);
@@ -2347,6 +2621,8 @@ export function EnhancedTable({
     setOpenFilterMenu({ columnIndex });
   };
 
+  // 【補足】列の表示/非表示を切り替える。非表示にする列のフィルターとソートは解除する
+  // （見えない列の条件で行が絞り込まれたままになると、利用者が原因に気付けないため）。
   const toggleTableColumn = (columnIndex: number) => {
     setSelection(null);
     setActiveColumn((current) => (current === columnIndex ? null : current));
@@ -2417,6 +2693,8 @@ export function EnhancedTable({
     setColumnContextMenu(null);
   };
 
+  // 【補足】列ヘッダーの右クリックメニュー（「先頭列を固定」）を開く。対象は表示上の先頭列のみ。
+  // メニューが画面外にはみ出さないよう、想定サイズ（幅 220 × 高さ 72）で位置を画面内に収める。
   const openColumnContextMenu = (
     event: ReactMouseEvent<HTMLElement>,
     columnIndex: number,
@@ -2442,6 +2720,8 @@ export function EnhancedTable({
     });
   };
 
+  // 【補足】行詳細（その行の各列の値を縦に並べた表示）を開閉する。開く前に行の画面上の位置を記録し、
+  // 上の useLayoutEffect でスクロール位置を補正する。詳細は同時に 1 行だけ開ける。
   const toggleRowDetail = (rowKey: string, rowElement: HTMLElement | null) => {
     if (detailRowKey !== rowKey && rowElement) {
       detailToggleAnchorRef.current = {
@@ -2458,6 +2738,8 @@ export function EnhancedTable({
     setDetailRowKey((current) => (current === rowKey ? null : rowKey));
   };
 
+  // 【補足】長文セルの全文ダイアログを開く。閉じた後に戻すため、現在のフォーカス要素を記録する
+  // （Shadow DOM 対応の getShadowAwareActiveElement を使用）。
   const openCellDialog = (rowKey: string, columnIndex: number) => {
     const activeElement = getShadowAwareActiveElement(shell);
     cellDialogFocusReturnRef.current =
@@ -2477,6 +2759,10 @@ export function EnhancedTable({
     resetCopiedCellDialog();
   };
 
+  // 【補足】ダイアログのセル値をクリップボードにコピーする（数式インジェクション対策済みの値）。
+  // writeClipboardText は非同期（Promise）。完了時にアンマウント済み、または世代番号が変わっていれば
+  // （その間に別のセルを開いた等）何もしない。成功時は 2 秒間「コピーしました」を表示する。
+  // `void` は Promise を意図的に待たないことを示す（lint の floating promise 警告を避ける）。
   const copyCellDialogValue = () => {
     if (currentCellDialogText == null) return;
     const copyGeneration = copiedCellDialogGenRef.current;
@@ -2496,6 +2782,8 @@ export function EnhancedTable({
       .catch(warnClipboardWriteFailure);
   };
 
+  // 【補足】セルが選択範囲内かの判定を高速にするため、行範囲と列集合を事前計算しておく
+  // （描画時にセルごとに isCellSelected が呼ばれる）。
   const selectionRowBounds = useMemo(
     () => (selection ? getSelectionRowBounds(selection) : null),
     [selection],
@@ -2516,6 +2804,9 @@ export function EnhancedTable({
     );
   };
 
+  // 【補足】幅未指定の列の CSS 幅。「(コンテナ幅 − 操作列幅 − 幅指定列の合計) ÷ 伸縮列数」を
+  // 最小幅以上にする。100cqw は CSS コンテナクエリ単位（コンテナ幅の 100%）。
+  // 例: max(160px, calc((100cqw - 40px - 200px) / 3))
   const flexibleColumnWidth = (
     minWidth: number,
     fixedWidth: number,
@@ -2523,6 +2814,7 @@ export function EnhancedTable({
   ): string =>
     `max(${minWidth}px, calc((100cqw - ${ACTION_COLUMN_WIDTH}px - ${fixedWidth}px) / ${flexibleColumnCount}))`;
 
+  // 【補足】<col> 要素に設定する列幅スタイル。幅指定があればその px、無ければ伸縮幅（コンパクト時は最小幅を小さく）。
   const columnGroupStyle = (columnIndex: number): CSSProperties => {
     const width = columnWidths[columnIndex];
     if (width !== undefined) return { width };
@@ -2537,6 +2829,9 @@ export function EnhancedTable({
     };
   };
 
+  // 【補足】固定列の右端に表示する影（スクロール時に固定列の境界を示す）の位置を計算する。
+  // 列幅や密度の変化に追従するため ResizeObserver（要素サイズの変化を監視する標準 API）で再計算し、
+  // 未対応環境ではウィンドウの resize イベントで代用する。
   useLayoutEffect(() => {
     if (!freezeFirstColumn || frozenColumnIndex === undefined) {
       setFrozenColumnShadowLeft(null);
@@ -2569,6 +2864,8 @@ export function EnhancedTable({
     shell,
   ]);
 
+  // 【補足】列幅変更ハンドルの mousedown で幅変更を開始する。現在幅は state の指定値、無ければ実際の描画幅。
+  // 以後の mousemove/mouseup は resizingColumn を監視する useEffect（上）が処理する。
   const startColumnResize = (
     event: ReactMouseEvent<HTMLButtonElement>,
     columnIndex: number,
@@ -2586,6 +2883,8 @@ export function EnhancedTable({
     });
   };
 
+  // 【補足】キーボードでの列幅変更（アクセシビリティ）。列幅ハンドルにフォーカスして ←/→ で 16px ずつ変更する。
+  // 修飾キー付きの場合は他のショートカットと衝突しないよう何もしない。
   const resizeColumnWithKeyboard = (
     event: ReactKeyboardEvent<HTMLButtonElement>,
     columnIndex: number,
@@ -2615,6 +2914,11 @@ export function EnhancedTable({
     });
   };
 
+  // 【補足】列のドラッグ＆ドロップによる並べ替え（HTML5 Drag and Drop API）。
+  //   startColumnDrag: ドラッグ開始。独自 MIME タイプでデータを載せ、ドラッグ中の列を ref に記録。
+  //   dragOverColumn: 本テーブルの列ドラッグの場合だけ preventDefault して「ドロップ可能」にする
+  //     （dragover で preventDefault しないとブラウザはドロップを許可しない）。
+  //   dropColumn: ドロップ先の列の位置へ移動する（moveColumn）。
   const startColumnDrag = (
     event: ReactDragEvent<HTMLButtonElement>,
     columnIndex: number,
@@ -2659,6 +2963,8 @@ export function EnhancedTable({
     );
   };
 
+  // 【補足】セル範囲選択の開始（マウス/タッチ共通）。開始セルを anchor と focus の両方に設定し、
+  // ドラッグ中フラグを立てて自動スクロールの監視を始める。
   const startSelectionAtCell = (
     rowIndex: number,
     columnIndex: number,
@@ -2680,6 +2986,11 @@ export function EnhancedTable({
     });
   };
 
+  // 【補足】マウスでの範囲選択開始（左ボタンのみ、リンク等の操作可能な要素上では開始しない）。
+  // preventDefault でブラウザ標準のテキスト選択を止め、スクロール領域にフォーカスを移して
+  // キーボード操作（コピー等）を受けられるようにする。data-pointer-focus はポインタ操作由来のフォーカスで
+  // あることを CSS に伝え、フォーカスリング（:focus-visible の outline）を抑える
+  // （EnhancedMarkdownTable.module.css の .scroller[data-pointer-focus]:focus-visible）。
   const startSelection = (
     event: ReactMouseEvent<HTMLTableCellElement>,
     rowIndex: number,
@@ -2699,6 +3010,8 @@ export function EnhancedTable({
     });
   };
 
+  // 【補足】タッチ位置にあるセルを当たり判定で求める（touchmove の target は開始要素のままなので、
+  // 指の現在位置のセルは elementFromPoint で調べる必要がある）。
   const getTouchCell = (
     touch: ReactTouchEvent<HTMLTableCellElement>['touches'][number],
   ) => {
@@ -2735,6 +3048,8 @@ export function EnhancedTable({
     });
   };
 
+  // 【補足】タッチのドラッグで選択を広げる。preventDefault でページのスクロールを止める
+  // （React の touchmove ハンドラで preventDefault が有効になるかはブラウザの passive 設定に依存する点に注意【推測】）。
   const extendTouchSelection = (
     event: ReactTouchEvent<HTMLTableCellElement>,
   ) => {
@@ -2747,6 +3062,10 @@ export function EnhancedTable({
     extendSelection(cell.rowIndex, cell.columnIndex);
   };
 
+  // 【補足】コピー処理群。copySelection=選択範囲を TSV で、copyVisibleTable=表示中の表全体を TSV で、
+  // copyVisibleTableMarkdown=表示中の表全体を Markdown 表でコピーする。いずれも成功時に 2 秒間
+  // 「コピーしました」を表示し、世代番号で古い完了通知を無視する（copyCellDialogValue と同じパターン）。
+  // 失敗時は warnClipboardWriteFailure（../../utils/clipboard）で警告を出す。
   const copySelection = () => {
     const text = getSelectionText(
       selection,
@@ -2810,9 +3129,12 @@ export function EnhancedTable({
     );
   };
 
+  // 【補足】Shadow DOM に埋め込まれている場合、ツールバーのメニュー（コピー/密度）を開いたとき
+  // Radix が最初の項目へフォーカスできないので、次フレームで自前でフォーカスする。
   const focusToolbarMenu = (open: boolean, menu: 'copy' | 'density') => {
     if (!open || !(portalRoot?.getRootNode() instanceof ShadowRoot)) return;
     // Run after portal entry, including reopening during its close animation.
+    // ポータルへの描画後に実行する（閉じるアニメーション中に再度開いた場合も含む）。
     requestAnimationFrame(() => {
       portalRoot
         .querySelector<HTMLElement>(
@@ -2822,6 +3144,9 @@ export function EnhancedTable({
     });
   };
 
+  // 【補足】Ctrl/Cmd+C などのネイティブ copy イベントの処理。ブラウザ標準のテキスト選択があれば
+  // そちらを優先し、無ければセル範囲選択の TSV をクリップボードデータとして設定する
+  // （同期的に setData できるので Clipboard API を使わない）。
   const handleCopy = (event: ClipboardEvent<HTMLDivElement>) => {
     if (hasNativeSelection()) return;
     const text = getSelectionText(
@@ -2834,6 +3159,8 @@ export function EnhancedTable({
     event.clipboardData.setData('text/plain', text);
   };
 
+  // 【補足】ツールバー表示用の導出値: 選択統計、有効なフィルター数、長文セルの有無（「長文を展開」ボタンを
+  // 出すかどうか）、行数の要約（絞り込み時は「表示数 / 全体数」）。
   const selectionStatistics = useMemo(
     () =>
       getSelectionStatistics(
@@ -2863,6 +3190,8 @@ export function EnhancedTable({
           visible: visibleRows.length,
           total: table.rows.length,
         });
+  // 【補足】セル内容の描画。長文セルは折りたたみ表示（CSS で行数制限）にし、title 属性（ホバー時の
+  // ツールチップ）で全文を見られるようにする。cell.content は元の React ノードなのでリンク等も保たれる。
   const renderCellContent = (cell: EnhancedTableCell, expanded: boolean) => {
     const displayText = cellReadableText(cell);
     const isLong = isLongCellText(displayText);
@@ -2878,6 +3207,7 @@ export function EnhancedTable({
     );
   };
 
+  // 【補足】行詳細での値の描画。空の値は「（空）」等のプレースホルダーを表示する。
   const renderDetailValue = (cell: EnhancedTableCell, expanded: boolean) => {
     const isEmpty = cell.text.length === 0;
     const displayText = cellReadableText(cell);
@@ -2896,6 +3226,10 @@ export function EnhancedTable({
     );
   };
 
+  // 【補足】全画面表示の切替。全画面ではテーブルを Dialog 内に描画し直すので、スクロール位置を保存して
+  // 新しいスクロール領域で復元する（attachScroller 参照）。インライン時の高さも記録し、全画面中に
+  // 元の場所に置く同じ高さのプレースホルダー（fullscreenPlaceholder）に使う（メッセージ一覧のレイアウトが
+  // 崩れてスクロール位置が飛ばないようにするため）。開いているメニューは位置がずれるので閉じる。
   const changeFullscreen = (open: boolean) => {
     if (open)
       inlineHeightRef.current = shell?.getBoundingClientRect().height ?? 0;
@@ -2913,6 +3247,27 @@ export function EnhancedTable({
   const fullscreenLabel = t(
     fullscreen ? 'common.exitFullscreen' : 'common.fullscreen',
   );
+  // 【補足】テーブル全体（ツールバー＋表＋各種メニュー）の JSX。インライン表示と全画面ダイアログの
+  // どちらにも同じ tableContent を置く（後述）。
+  //   - ref={setShell}: 外枠の DOM 要素を state に保存（外側クリック判定などで使用）。
+  //   - data-selection-copy-table: ./SelectionCopyMenu.tsx が「表内の操作なので、テキスト選択コピーメニューを
+  //     出さない」と判定するための印。data-selection-copy-ignore は同メニューの対象から除外する印。
+  //   - ツールバー: 全画面ボタン、行数要約、有効フィルター数、選択統計（件数/空でない件数/数値件数と
+  //     「TSV でコピー」ボタン。数値セルがあれば合計/平均/最小/最大も）、表示密度メニュー、列のカスタマイズ、
+  //     長文の展開/折りたたみ（長文セルがある場合のみ）、表示中の表のコピーメニュー（TSV / Markdown）。
+  //     コピー完了は sr-only（視覚的に隠した）role="status" 要素でスクリーンリーダーにも通知する。
+  //   - スクロール領域（.scroller）: tabIndex={0} でフォーカス可能にし、onCopy でセル範囲のコピーを処理。
+  //   - <colgroup>: 先頭の操作列（行詳細ボタン）＋表示列＋必要ならフィラー列の幅を指定する。
+  //   - <thead>: 各列ヘッダーに見出し・フィルターボタン（Popover で ColumnFilterMenu を開く。開いている列だけ
+  //     メニューをマウント）・ソートボタン・列幅変更ハンドル（role="separator" で aria-valuenow に現在幅）を置く。
+  //     aria-sort で現在のソート状態を支援技術に伝え、右クリックで先頭列固定メニューを開く。
+  //   - <tbody>: 行ごとに「行詳細の開閉ボタン」と各セルを描画。セルには data-row-index / data-column-index を付け
+  //     （範囲選択の当たり判定に使用）、mousedown/mouseenter/touch で範囲選択、ダブルクリックで全文ダイアログを開く。
+  //     行詳細を開いた行の直後には、detailColumnIndexes の列を「見出し: 値」で並べた詳細行を colSpan で挿入する。
+  //     Fragment は複数要素（本体行＋詳細行）を余計な DOM を作らずにまとめるための React の仕組み。
+  //   - 表示行が 0 件なら「データなし」または「フィルター結果なし」の空状態を表示。
+  //   - 固定列の影、列ヘッダーの右クリックメニュー（先頭列の固定/解除）、セル全文ダイアログ
+  //     （値の表示・コピー・閉じる。オーバーレイの mousedown で閉じる）。
   const tableContent = (
     <div
       ref={setShell}
@@ -3565,6 +3920,11 @@ export function EnhancedTable({
     </div>
   );
 
+  // 【補足】最終的な描画。全画面でない時は元の位置に tableContent をそのまま表示し、
+  // 全画面の時は元の位置に同じ高さのプレースホルダーを置いて、tableContent を画面全体の DialogContent 内に描画する
+  // （同じ JSX を 2 か所のどちらかに置くので、DOM は作り直されるが state は EnhancedTable 側にあるので保たれる）。
+  // 全画面を開いたらスクロール領域へ、閉じたら全画面ボタンへフォーカスを移す。Escape は列メニューが開いていれば
+  // まずそれを閉じ、全画面は維持する。
   return (
     <Dialog open={fullscreen} onOpenChange={changeFullscreen}>
       {fullscreen ? (

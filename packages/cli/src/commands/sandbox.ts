@@ -14,6 +14,16 @@ import type { CommandModule } from 'yargs';
 import { flushOutput } from '../utils/flush-output.js';
 import { DEFAULT_COMMAND_OPTIONS } from '../config/top-level-options.js';
 
+// 【補足】このファイルの役割: `qwen sandbox [cmd...]` サブコマンドの実装。
+// packages/cli/src/commands/register-top-level-commands.ts から遅延 import で登録される。
+// 3 つの使い方がある:
+//   1. `qwen sandbox`            … ツール実行用サンドボックス（tools.executionSandbox）の実効ポリシーを表示
+//   2. `qwen sandbox --verify`   … 実際に子プロセスを閉じ込めて、書き込み制限や名前空間分離を検証
+//   3. `qwen sandbox -- <cmd>`   … 1 つのコマンドをサンドボックス内で実行（このときレポートは stderr へ）
+// 重いモジュール（設定読み込みやサンドボックス実装）はハンドラー内で動的 import し、
+// 他の qwen コマンドの起動時間に影響しないようにしている。
+
+// 【補足】yargs が解析した引数の型。`'--'` は `--` 以降の引数（populate-- 設定で格納される）。
 interface SandboxArgs {
   cmd?: string[];
   verify?: boolean;
@@ -45,6 +55,9 @@ export const sandboxCommand: CommandModule = {
     );
     const args = argv as unknown as SandboxArgs;
     const command = [...(args.cmd ?? []), ...(args['--'] ?? [])];
+    // 【補足】コマンド実行時は stdout をコマンド自身の出力に譲るため、レポートは stderr に出す。
+    // 中断は AbortController で一元管理する。SIGINT なら終了コード 130、SIGTERM なら 143
+    // （128 + シグナル番号という Unix の慣習）。
     const report = command.length ? writeStderrLine : writeStdoutLine;
     const controller = new AbortController();
     let cancellationExitCode = 130;
@@ -68,6 +81,8 @@ export const sandboxCommand: CommandModule = {
       const settings = (
         isBareMode(args.bare) ? createMinimalSettings() : loadSettings()
       ).merged;
+      // 【補足】tools.executionSandbox が未設定なら、旧来の CLI 全体サンドボックス（SANDBOX 環境変数や
+      // loadSandboxConfig）の情報だけ表示して終わる。コマンド実行や検証が要求されていればエラーにする。
       const selected = validateExecutionSandboxSelection(settings, args);
       if (!selected) {
         const { loadSandboxConfig } = await import(
@@ -104,6 +119,8 @@ export const sandboxCommand: CommandModule = {
         settings.advanced?.runtimeOutputDir,
         process.cwd(),
       );
+      // 【補足】設定からポリシー候補を作り、admitShellSandbox() で受け入れ可否を判定する。
+      // 末尾の `!` は非 null アサーション（TypeScript 固有。null でないと開発者が保証する記法）。
       const candidate = createExecutionSandboxPolicy(selected, process.cwd());
       const admitted = admitShellSandbox(
         {
@@ -116,6 +133,8 @@ export const sandboxCommand: CommandModule = {
         Storage.getRuntimeBaseDir(),
         Storage.getGlobalQwenDir(),
       )!;
+      // 【補足】検証モードでは、ホストの一時ディレクトリに「サンドボックス外のファイル」を置き、
+      // サンドボックス内から書き換えられないことを確かめる。finally で必ず削除する。
       let fixture = '';
       if (args.verify && !command.length) {
         try {
@@ -129,6 +148,8 @@ export const sandboxCommand: CommandModule = {
         }
       }
       try {
+        // 【補足】バックエンド（'bwrap' = bubblewrap か 'landlock'）を実際に試して実効ポリシーを得る
+        // （packages/core/src/sandbox/runtime-shell-policy.ts）。
         const policy = await probeShellSandbox(admitted, controller.signal);
         report(
           `Boundary: tools; backend: ${policy.requestedBackend} → ${policy.effectiveBackend} (${policy.enforcement}${policy.landlockAbi ? `, ABI ${policy.landlockAbi}` : ''})`,
@@ -142,12 +163,17 @@ export const sandboxCommand: CommandModule = {
         report(
           'Backend probe: passed (admission only; full-session viability is not tested).',
         );
+        // 【補足】子プロセスに渡す環境変数から機密値などを除き、値が文字列のものだけに絞る。
+        // `(entry): entry is [string, string]` は型ガード（戻り値が true なら型を絞り込む TS の構文）。
         const env = Object.fromEntries(
           Object.entries(sanitizeChildEnv(process.env)).filter(
             (entry): entry is [string, string] => typeof entry[1] === 'string',
           ),
         );
         if (command.length) {
+          // 【補足】自分の stdout/stderr への書き込みエラー（例: `| head` でパイプが閉じた EPIPE）を
+          // 監視する。最初のエラーを記録して子プロセスを中断し、EPIPE なら終了コード 141
+          // （128 + SIGPIPE）とする。
           let outputError: NodeJS.ErrnoException | undefined;
           const outputControllers = {
             stdout: new AbortController(),
@@ -189,6 +215,8 @@ export const sandboxCommand: CommandModule = {
               {},
               { streamStdout: true, streamRawOutput: true },
             );
+            // 【補足】子プロセスの終了を待ち、出力を書き切ってから終了コードを決める。
+            // 中断されていれば cancellationExitCode、そうでなければ子の終了コードを引き継ぐ。
             const result = await handle.result;
             const output = await Promise.allSettled([
               flushOutput(process.stdout, outputControllers.stdout.signal),
@@ -208,6 +236,10 @@ export const sandboxCommand: CommandModule = {
             process.stderr.removeListener('error', stderrError);
           }
         }
+        // 【補足】ここから --verify の検証。Node.js で小さなプログラムをサンドボックス内で実行し、
+        // (1) ワークスペース内への書き込み (2) ワークスペース外ファイルへの書き込み
+        // (3) PID 名前空間 (4) ネットワーク名前空間 を観測して JSON で返させ、期待値と比べる。
+        // 10 秒のタイムアウトを AbortSignal.any() で中断シグナルと合成している。
         if (!args.verify) return;
         const outside = path.join(fixture, 'host-writable');
         const inside = path.join(
@@ -243,6 +275,10 @@ export const sandboxCommand: CommandModule = {
             result.error ??
             new Error(result.output || 'Verification payload failed.')
           );
+        // 【補足】期待値はバックエンドで異なる。Landlock はアクセス制御なので書き込み拒否は EACCES、
+        // PID 名前空間はホストと共有。それ以外（名前空間ベース）は読み取り専用マウントで EROFS、
+        // PID 名前空間は分離される。ネットワークが closed なら別のネットワーク名前空間になる。
+        // `as const` で配列を読み取り専用タプルとして扱う。
         const observed = JSON.parse(result.output) as Record<string, unknown>;
         const checks = [
           [
@@ -286,6 +322,9 @@ export const sandboxCommand: CommandModule = {
         if (fixture) fs.rmSync(fixture, { recursive: true, force: true });
       }
     } catch (error) {
+      // 【補足】FatalError は独自の終了コードを持つので、それを使う。その他の例外は
+      // 「Sandbox unavailable」として報告し、中断起因なら中断用の終了コードにする。
+      // finally ではシグナルハンドラーを外し、プロセスに残さない。
       const { FatalError } = await import(
         '@qwen-code/qwen-code-core/utils/errors.js'
       );

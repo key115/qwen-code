@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド `/language` の定義。2 種類の「言語」を扱う。
+//   1. UI 言語（`/language ui <id>`）: CLI の画面表示（t() による翻訳）の言語。settings の general.language に保存し、
+//      packages/cli/src/i18n/index.ts の setLanguageAsync() で即時切り替える。
+//   2. LLM 出力言語（`/language output <language>`）: モデルの応答言語。settings の general.outputLanguage に保存し、
+//      ~/.qwen/output-language.md というルールファイルを書き出してシステムプロンプト（userMemory）に取り込ませる
+//      （packages/cli/src/i18n/languageUtils.ts）。
+// 引数なしなら現在の設定を表示する。`/language zh` のような旧書式（直接 UI 言語を指定）も互換のため受け付ける。
+// 登録先: packages/cli/src/services/BuiltinCommandLoader.ts
 import type {
   SlashCommand,
   CommandContext,
@@ -36,6 +44,12 @@ const debugLogger = createDebugLogger('LANGUAGE_COMMAND');
 /**
  * Gets the current LLM output language setting and its display value.
  * Returns an object with both the raw setting and the display language.
+ *
+ * 日本語
+ * 現在の LLM 出力言語の設定値と、その表示用の値を取得する。
+ * 生の設定値（setting）と表示用の言語（resolved）の両方を持つオブジェクトを返す。
+ * 【補足】未設定なら 'auto'（ユーザー入力の言語に合わせる）として扱う。
+ * `||` は空文字列も「未設定」とみなす（`??` だと空文字列は残る）点に注意。
  */
 function getCurrentOutputLanguage(context?: CommandContext): {
   setting: string;
@@ -51,6 +65,11 @@ function getCurrentOutputLanguage(context?: CommandContext): {
 /**
  * Parses user input to find a matching supported UI language.
  * Accepts locale codes (e.g., "zh"), IDs (e.g., "zh-CN"), or full names (e.g., "Chinese").
+ *
+ * 日本語
+ * ユーザー入力を解析し、対応している UI 言語のうち一致するものを探す。
+ * ロケールコード（例: "zh"）、ID（例: "zh-CN"）、正式名（例: "Chinese"）のいずれも受け付ける。
+ * 一致しなければ null を返す。
  */
 function parseUiLanguageArg(input: string): SupportedLanguage | null {
   return resolveSupportedLanguage(input) ?? null;
@@ -58,6 +77,10 @@ function parseUiLanguageArg(input: string): SupportedLanguage | null {
 
 /**
  * Formats a UI language code for display (e.g., "zh" -> "中文 (Chinese) [zh-CN]").
+ *
+ * 日本語
+ * UI 言語コードを表示用に整形する（例: "zh" → "中文 (Chinese) [zh-CN]"）。
+ * 【補足】ネイティブ名と英語名が同じ言語（例: English）は重複を避けて "English [en]" の形にする。
  */
 function formatUiLanguageDisplay(lang: SupportedLanguage): string {
   const option = SUPPORTED_LANGUAGES.find((o) => o.code === lang);
@@ -73,6 +96,15 @@ function formatUiLanguageDisplay(lang: SupportedLanguage): string {
  * Mirrors the scope handling in `modelCommand` so UI-language edits can target
  * workspace or user settings (e.g. from the web-shell settings panel's
  * Workspace/User tab) instead of always writing user scope.
+ *
+ * 日本語
+ * UI 言語の引数文字列から `--project` / `--global` のスコープフラグを解析し、
+ * 決定したスコープと、フラグを取り除いた残りの引数を返す。
+ * `modelCommand` のスコープ処理と同じ方式で、UI 言語の変更を常に user スコープに書くのではなく、
+ * workspace（プロジェクト）または user の設定に向けられるようにする
+ * （例: web-shell 設定パネルの Workspace/User タブからの変更）。
+ * 【補足】正規表現 `(?:^|\s)--project(?:\s|$)` は「単語としての --project」だけに一致させるためのもの
+ * （`--projectX` のような別トークンには一致しない）。両方指定時の矛盾チェックは validateUiScopeFlags() が行う。
  */
 function parseUiScopeFlags(input: string): {
   scope: SettingScope | undefined;
@@ -100,6 +132,14 @@ function parseUiScopeFlags(input: string): {
  * change, returning an error message when the flags are inconsistent or the
  * target scope is not writable. Shared by the `/language ui` action and the
  * nested per-language subcommands so both accept the same scope flags.
+ *
+ * 日本語
+ * UI 言語変更用に解析した `--project` / `--global` スコープフラグを検証する。
+ * フラグが矛盾している場合や、対象スコープに書き込めない場合はエラーメッセージを返す（問題なければ undefined）。
+ * `/language ui` のアクションと、言語ごとのネストしたサブコマンドの両方で共用し、
+ * どちらも同じスコープフラグを受け付けるようにしている。
+ * 【補足】`ReturnType<typeof parseUiScopeFlags>` は「関数の戻り値の型」を取り出す TypeScript のユーティリティ型。
+ * 戻り値の型を別名で定義し直さずに済む。
  */
 function validateUiScopeFlags(
   context: CommandContext,
@@ -116,6 +156,12 @@ function validateUiScopeFlags(
   }
   // Workspace settings are ignored on merge when untrusted, so a
   // --project save would silently not take effect — reject it up front.
+  //
+  // 日本語
+  // 信頼されていないワークスペースでは、設定のマージ時に workspace 設定が無視される。
+  // そのため --project で保存しても黙って反映されないので、最初の時点で拒否する。
+  // 【補足】1 つ目の条件は実行ポリシー（非対話モード等）による書き込み禁止、
+  // 2 つ目の条件はフォルダ信頼（/trust）の状態によるチェック。
   if (
     parsed.scope === SettingScope.Workspace &&
     context.executionPolicy?.allowWorkspaceSettingsWrite === false
@@ -145,6 +191,11 @@ function validateUiScopeFlags(
 /**
  * Sets the UI language and persists it to the given scope (user settings by
  * default).
+ *
+ * 日本語
+ * UI 言語を設定し、指定されたスコープ（既定は user 設定）に永続化する。
+ * 【補足】処理順: 1) settings に保存（失敗したら即エラーを返し、言語は切り替えない）
+ * 2) setLanguageAsync() で翻訳リソースを読み込んで切り替え 3) コマンド一覧を再読み込みして説明文を新言語にする。
  */
 async function setUiLanguage(
   context: CommandContext,
@@ -182,6 +233,7 @@ async function setUiLanguage(
   await setLanguageAsync(lang);
 
   // Reload commands so `t()` lookups in their metadata re-resolve under the new language.
+  // コマンドを再読み込みし、メタデータ内の `t()` 参照が新しい言語で解決し直されるようにする。
   context.ui.reloadCommands();
 
   return {
@@ -201,6 +253,16 @@ async function setUiLanguage(
  * flows back into `userMemory`, and the live chat's system instruction is rebuilt
  * in place. The new language therefore takes effect on the next turn without
  * restarting the session and without losing conversation history.
+ *
+ * 日本語
+ * `/language output` コマンドを処理し、設定とルールファイルの両方を更新する。
+ * 'auto' は設定にそのまま保存され、「ユーザーと同じ言語で応答する」という動的なルールとして書き出される。
+ *
+ * 変更を永続化した後、階層メモリ（hierarchical memory）を再読み込みして `output-language.md` を
+ * `userMemory` に取り込み直し、実行中のチャットのシステム指示（system instruction）をその場で再構築する。
+ * これにより、セッションを再起動せず、会話履歴も失わずに、次のターンから新しい言語が有効になる。
+ * 【補足】ルールファイル（~/.qwen/output-language.md）の書き出しに失敗した場合だけエラーを返す。
+ * settings 保存やセッションへの反映の失敗は警告ログのみで、処理は成功扱いになる。
  */
 async function setOutputLanguage(
   context: CommandContext,
@@ -210,8 +272,10 @@ async function setOutputLanguage(
     const isAuto = isAutoLanguage(language);
     const resolved = resolveOutputLanguageOrPreserveAuto(language);
     // Save 'auto' as-is to settings, or normalize other values
+    // 'auto' は設定にそのまま保存し、それ以外の値は正規化してから保存する。
     const settingValue = isAuto ? OUTPUT_LANGUAGE_AUTO : resolved;
 
+    // 【補足】ルールファイルを書き出し、そのパスをメモリ読み込み対象として config に登録する。
     writeOutputLanguageAndRegisterPath(settingValue, context.services.config);
 
     if (context.services.settings?.setValue) {
@@ -229,6 +293,10 @@ async function setOutputLanguage(
     // Apply the new rule to the running session: refresh hierarchical memory
     // so output-language.md is re-read into userMemory, then rebuild and
     // re-bind the system instruction on the live chat.
+    //
+    // 日本語
+    // 新しいルールを実行中のセッションに適用する: 階層メモリを更新して output-language.md を
+    // userMemory に読み込み直し、その後、実行中のチャットのシステム指示を再構築して付け直す。
     const config = context.services.config;
     if (config) {
       try {
@@ -287,7 +355,11 @@ export const languageCommand: SlashCommand = {
     const trimmedArgs = args.trim();
 
     // Route to subcommands if specified
+    // サブコマンドが指定されていれば、そちらに処理を振り分ける。
+    // 【補足】通常はコマンドルーター（slashCommandProcessor）がサブコマンドへ直接降りるが、
+    // 引数文字列として `ui ...` / `output ...` が渡ってきた経路（非対話モード等）でも動くよう、ここで手動ルーティングする【推測】。
     if (trimmedArgs) {
+      // 【補足】`[firstArg, ...rest]` は配列の分割代入。先頭要素と残りの配列に分ける。
       const [firstArg, ...rest] = trimmedArgs.split(/\s+/);
       const subCommandName = firstArg.toLowerCase();
       const subArgs = rest.join(' ');
@@ -305,12 +377,14 @@ export const languageCommand: SlashCommand = {
       }
 
       // Backward compatibility: direct language code (e.g., /language zh)
+      // 後方互換: 言語コードの直接指定（例: /language zh）も UI 言語の変更として受け付ける。
       const targetLang = parseUiLanguageArg(trimmedArgs);
       if (targetLang) {
         return setUiLanguage(context, targetLang);
       }
 
       // Unknown argument
+      // 不明な引数
       return {
         type: 'message',
         messageType: 'error',
@@ -323,11 +397,14 @@ export const languageCommand: SlashCommand = {
     }
 
     // No arguments: show current status
+    // 引数なし: 現在の状態を表示する。
     const currentUiLang = getCurrentLanguage();
+    // 【補足】オブジェクトの分割代入で、プロパティ名を別の変数名に付け替えて受け取っている（`setting: outputSetting`）。
     const { setting: outputSetting, resolved: outputResolved } =
       getCurrentOutputLanguage(context);
 
     // Format output language display: show auto mode or the fixed language.
+    // 出力言語の表示を整形する: 自動モードか、固定された言語かを表示する。
     const outputLangDisplay = isAutoLanguage(outputSetting)
       ? t('Auto (follow user input)')
       : outputResolved;
@@ -350,6 +427,7 @@ export const languageCommand: SlashCommand = {
 
   subCommands: [
     // /language ui subcommand
+    // /language ui サブコマンド
     {
       name: 'ui',
       get description() {
@@ -407,6 +485,8 @@ export const languageCommand: SlashCommand = {
       },
 
       // Nested subcommands for each supported language (e.g., /language ui zh-CN)
+      // 対応言語ごとのネストしたサブコマンド（例: /language ui zh-CN）。
+      // 【補足】SUPPORTED_LANGUAGES から動的に生成するので、言語を追加すると補完候補にも自動で現れる。
       subCommands: SUPPORTED_LANGUAGES.map(
         (lang): SlashCommand => ({
           name: lang.id,
@@ -422,6 +502,11 @@ export const languageCommand: SlashCommand = {
             // `/language ui <id> --global|--project`, and the command router
             // descends into this nested subcommand — so scope flags must be
             // accepted here exactly like in the `ui` action above.
+            //
+            // 日本語
+            // web-shell の設定パネルは `/language ui <id> --global|--project` で言語を切り替え、
+            // コマンドルーターはこのネストしたサブコマンドまで降りてくる。
+            // そのため、上の `ui` アクションとまったく同じようにスコープフラグをここでも受け付ける必要がある。
             const parsed = parseUiScopeFlags(args.trim());
             const scopeError = validateUiScopeFlags(context, parsed);
             if (scopeError) {
@@ -443,6 +528,9 @@ export const languageCommand: SlashCommand = {
     },
 
     // /language output subcommand
+    // /language output サブコマンド
+    // 【補足】出力言語は任意の文字列（"中文"、"日本語"、"English" 等）を受け付け、正規化は languageUtils 側で行う。
+    // UI 言語と違い、常に user スコープに保存される（--project/--global フラグは無い）。
     {
       name: 'output',
       get description() {

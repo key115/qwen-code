@@ -36,12 +36,14 @@ import { managedToolResponseMediaBytes } from '../acp-integration/managed-tool-m
 // 【補足】このファイルの役割: Managed Runtime の「プロバイダー制御（provider-control）」HTTP ルートで
 // やり取りするリクエスト／レスポンスの型定義と、厳格な検証（パース）関数、レスポンスを通信サイズ上限に
 // 収めるための縮小処理（fit）を提供する。
-// 通信の向き: ブローカー側（packages/cli/src/serve/hosted-workspace-broker.ts）が
-//   POST /internal/managed-runtime/provider/v1/control にリクエストを送り、
+// 通信の向き: ハーネス側（packages/cli/src/serve/hosted-workspace-broker.ts）は Runtime Broker の
+//   /tool-sessions/{runtimeSessionId}/control に操作を送り、【推測】Runtime Broker
+//   （packages/managed-agent-server 配下の Java 実装）がそれを envelope 付きで
+//   ワーカーの POST /internal/managed-runtime/provider/v1/control に中継する。
 // ワーカー側（packages/cli/src/serve/managed-runtime-provider-worker.ts の registerManagedRuntimeProviderRoute()）が
 //   parseManagedRuntimeProviderRequest() で検証 → 実行 → fitManagedRuntimeProviderResult() で縮小 →
 //   parseManagedRuntimeProviderResult() で自己検証してから返す。
-// ブローカー側も受け取った結果を parseManagedRuntimeProviderResult() で再検証する（双方向で同じ検証を共有）。
+// ハーネス側（hosted-workspace-broker.ts）も受け取った結果を parseManagedRuntimeProviderResult() で再検証する（双方向で同じ検証を共有）。
 // 検証は「許可リスト方式」: 想定外のキーや型が 1 つでもあれば ManagedRuntimeProviderProtocolError を投げる。
 
 // 【補足】プロトコル識別子と、インラインメディア（画像等の base64）・メディア付き結果のサイズ上限。
@@ -159,7 +161,7 @@ export interface ManagedRuntimeProviderRequest {
   operation: ManagedRuntimeProviderOperation;
 }
 
-// 【補足】プロトコル違反を表すエラー。status は HTTP ステータス（既定 400、識別子衝突は 409、未対応操作は 501）、
+// 【補足】プロトコル違反を表すエラー。status は HTTP ステータス（既定 400、識別子衝突・プロトコル非互換は 409、未対応操作は 501）、
 // code はレスポンスに載せる機械可読なエラーコード。ワーカー側ルートでこの例外を HTTP エラー応答に変換する。
 export class ManagedRuntimeProviderProtocolError extends Error {
   constructor(
@@ -461,7 +463,7 @@ export function parseManagedRuntimeProviderRequest(
 }
 
 // 【補足】操作 operation に対する結果 value が、その操作として正しい形かを検証する。
-// ワーカー側（返す前の自己検証）とブローカー側（hosted-workspace-broker.ts で受け取った結果の検証）の両方から呼ばれる。
+// ワーカー側（返す前の自己検証）とハーネス側（hosted-workspace-broker.ts で受け取った結果の検証）の両方から呼ばれる。
 // 主な検証内容:
 //   - begin-turn / confirm は null、acquire / release は true のみ
 //   - raw-file-history: 状態の所有者、rewind 結果のファイル一覧と状態の整合性（conflict 時は変更ゼロ）

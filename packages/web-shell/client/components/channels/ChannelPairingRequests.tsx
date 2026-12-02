@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: チャネル（外部チャットサービス連携）の「ペアリング要求」と「承認済み一覧」を管理するパネル。
+// - ペアリング: 未承認のユーザー/グループがボットに話しかけるとデーモンがペアリングコード付きの要求を記録し、
+//   オペレーターがここで承認するとそのユーザー（またはグループ）がボットを使えるようになる（アクセス制御）。
+// - 上段: 保留中の要求一覧（承認ボタン）。下段: 承認済みユーザー/グループ一覧（取り消しボタン + 確認ダイアログ）。
+// - 親: ChannelEditorDialog.tsx。list/approve/revoke 系の関数は props で渡され、デーモンの
+//   ペアリング API（daemon/workspace/hooks/useDaemonChannels.ts 等）を呼ぶ。
+// - staticAllowedUsers は設定ファイル側の固定許可リスト（ここからは取り消せない旨を案内表示する）。
 import { useEffect, useId, useRef, useState } from 'react';
 import {
   AlertCircleIcon,
@@ -57,6 +64,8 @@ export interface ChannelPairingRequestsProps {
   staticAllowedUsers?: readonly string[];
 }
 
+// 【補足】承認対象を表す判別共用体（discriminated union）。`type` フィールドで 'user' か 'group' かを区別する。
+// Java の sealed interface + record の組み合わせに近い。
 type PairingApprovalTarget =
   | { type: 'user'; id: string }
   | { type: 'group'; id: string };
@@ -65,6 +74,8 @@ function senderLabel(request: DaemonChannelPairingRequest): string {
   return request.senderName.trim() || request.senderId;
 }
 
+// 【補足】要求の対象（subject）を返す。subject が無い古い形式の要求は送信者本人（user）を対象とみなす。
+// `'user' as const` はリテラル型 'user' として扱わせる指定（string に広がらないようにする）。
 function requestSubject(request: DaemonChannelPairingRequest) {
   return (
     request.subject ?? {
@@ -75,10 +86,12 @@ function requestSubject(request: DaemonChannelPairingRequest) {
   );
 }
 
+// 【補足】React の key や「取り消し中」判定に使う一意キー（例: `user:123`, `group:abc`）。
 function targetKey(target: PairingApprovalTarget): string {
   return `${target.type}:${target.id}`;
 }
 
+// 【補足】デーモン API エラーの `body.code`（機械可読なエラーコード）を安全に取り出す。
 function errorCode(error: unknown): string | undefined {
   if (!error || typeof error !== 'object') return undefined;
   const body = (error as { body?: unknown }).body;
@@ -87,6 +100,8 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
+// 【補足】表示用のエラーメッセージを決める。HTTP 応答由来のエラー（`status` を持つ）で `body.error` に
+// 文字列があればそれを使い、それ以外（ネットワーク失敗など）は汎用の「利用不可」メッセージにする。
 function pairingErrorDetail(error: unknown, unavailable: string): string {
   if (!error || typeof error !== 'object' || !('status' in error)) {
     return unavailable;
@@ -110,11 +125,16 @@ export function ChannelPairingRequests({
   const { t } = useI18n();
   const headingId = useId();
   const approvalsHeadingId = useId();
+  // 【補足】mounted と currentChannelName は、非同期処理（承認・取り消し）の完了時に「まだ表示中か」
+  // 「同じチャネルのままか」を確認するための ref。途中でチャネルが切り替わった場合、古い結果で
+  // 別チャネルの表示を上書きしないようにする。
   const mounted = useRef(false);
   const currentChannelName = useRef(channelName);
   currentChannelName.current = channelName;
   const [requests, setRequests] = useState<DaemonChannelPairingRequest[]>([]);
   const [loading, setLoading] = useState(true);
+  // 【補足】reloadToken / approvalsReloadToken は値をインクリメントするだけで再取得を起こすためのカウンタ
+  // （useEffect の依存配列に入っているので、値が変わると一覧取得の effect が再実行される）。
   const [reloadToken, setReloadToken] = useState(0);
   const [approvingCode, setApprovingCode] = useState<string>();
   const [error, setError] = useState<string>();
@@ -145,6 +165,8 @@ export function ChannelPairingRequests({
     };
   }, []);
 
+  // 【補足】保留中のペアリング要求一覧を取得する。チャネル変更・再読込時に再実行され、
+  // active フラグで古いリクエストの応答（競合状態）を無視する。
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -174,6 +196,7 @@ export function ChannelPairingRequests({
     };
   }, [channelName, listRequests, reloadToken, t]);
 
+  // 【補足】承認済みユーザー/グループ一覧を取得する。groupIds は古いデーモンでは無い可能性があるので `?? []`。
   useEffect(() => {
     let active = true;
     setApprovalsLoading(true);
@@ -206,6 +229,10 @@ export function ChannelPairingRequests({
     };
   }, [approvalsReloadToken, channelName, listApprovals, t]);
 
+  // 【補足】要求の承認。成功時は最新の要求一覧で置き換え、承認済み一覧を再取得させる。
+  // エラーコード channel_pairing_request_not_found（既に期限切れ・他所で処理済み）の場合は、
+  // 一覧を取り直して画面を実態に合わせたうえでエラーも表示する。
+  // 各 await の後で mounted / チャネル同一性を確認し、状況が変わっていれば何もしない。
   const approve = async (request: DaemonChannelPairingRequest) => {
     if (approvingCode) return;
     const approvalChannel = channelName;
@@ -275,6 +302,9 @@ export function ChannelPairingRequests({
     }
   };
 
+  // 【補足】承認の取り消し。確認ダイアログの「取り消す」から呼ばれる。
+  // channel_pairing_approval_not_found（既に取り消し済み）の場合は一覧を取り直すだけでエラーは出さない
+  // （結果的に目的は達成されているため）。承認時とは扱いが異なる点に注意。
   const revoke = async (target: PairingApprovalTarget) => {
     if (revokingTarget) return;
     const revokeChannel = channelName;
@@ -340,6 +370,9 @@ export function ChannelPairingRequests({
     }
   };
 
+  // 【補足】描画: 保留中要求セクション（件数バッジ・更新ボタン・一覧）、承認済みセクション、
+  // 固定許可リストの案内、取り消し確認用の AlertDialog（revokeTarget がある間だけ開く）。
+  // 承認中・取り消し中は互いのボタンを無効化して同時実行を防ぐ。
   return (
     <section className={styles.panel} aria-labelledby={headingId}>
       <div className={styles.header}>

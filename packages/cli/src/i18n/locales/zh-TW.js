@@ -14,6 +14,17 @@
 // en.js の構造に合わせ、zh.js を OpenCC（s2t）で変換して下訳を作った。
 // その後、台湾で一般的な語彙に合わせて手作業で調整した。
 // このファイルを正本とし、自動生成した出力で上書きしない。
+
+// 【補足】このファイルの役割: CLI の UI 文言の繁体字中国語（台湾）辞書（TranslationDict）。
+// キーは英語の原文、値は繁体字中国語訳。`{{name}}` はプレースホルダーで、
+// packages/cli/src/i18n/index.ts の t(key, params) が実引数に置き換える。
+// 読み込みは同ファイルの loadTranslationsAsync() が担い、~/.qwen/locales/zh-TW.js（ユーザー上書き）→
+// ビルド済み dist/locales/zh-TW.js → バンドル内の ./locales/zh-TW.js の順に動的 import() で探す。
+// キーが無い場合は t() が英語のキーをそのまま返す（英語フォールバック）。
+// 【補足】zh-TW は packages/cli/src/i18n/languages.ts の STRICT_PARITY_CODES に含まれ、
+// en.js と同じキーがそろっていることを scripts/check-i18n.ts が検査する。また
+// packages/cli/src/i18n/mustTranslateKeys.test.ts は、組み込みコマンドの説明文が英語のままでないかを検査する。
+// 新しい英語文言を en.js に追加したら、このファイルにも同じキーを追加する必要がある。
 export default {
   user: '使用者',
   assistant: '助手',
@@ -1585,7 +1596,8 @@ export default {
   // Needs translation
   //
   // 日本語
-  // 要翻訳
+  // 翻訳が必要
+  // 【注意: 実装との差異】直後の項目はすでに繁体字中国語の訳が入っており、古い注記が残っている。
   'Starting a new session, resetting chat, and clearing terminal.':
     '正在開始新會話，重置聊天並清屏。',
   'Starting a new session and clearing.': '正在開始新會話並清屏。',
@@ -2493,7 +2505,8 @@ export default {
   // === Same-as-English optimization ===
   //
   // 日本語
-  // === 英語と同じ文言の重複を省く ===
+  // === 英語と同じ値（Same-as-English）だった項目の最適化 ===
+  // 【推測】以前は値が英語と同じだったキーに、繁体字中国語訳を与え直したまとまり。
   ' (not in model registry)': '（不在模型註冊表中）',
   'start server': '啟動伺服器',
   'No compression needed.': '無需壓縮。',
@@ -2567,6 +2580,9 @@ export default {
   // ============================================================================
   // reload-plugins 命令
   // ============================================================================
+  //
+  // 日本語
+  // reload-plugins コマンド
   '{{count}} extension': '{{count}} 個擴充',
   '{{count}} extensions': '{{count}} 個擴充',
   '{{count}} command': '{{count}} 個指令',

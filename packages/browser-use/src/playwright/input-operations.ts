@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 座標ベースの入力操作（cua.*: Computer Use Agent 方式。
+// スクリーンショット上の x/y を使う）と、DOM スナップショットのノード ID ベースの入力操作
+// （dom_cua.*）を Playwright の mouse / keyboard API で実行する。
+// 呼び出し元: playwright-runtime.ts のコマンドディスパッチ（メソッド名の接頭辞で振り分け）。
+// 引数は schemas.ts で検証済みである前提で、runtime-helpers.ts の numberArg 等で取り出す。
 import { platform } from 'node:os';
 
 import { BrowserRuntimeError } from '../core/errors.js';
@@ -21,6 +26,11 @@ import {
 import type { Args, TabState } from './runtime-state.js';
 import { snapshotRefLocator, snapshotTab } from './snapshot.js';
 
+// 【補足】dom_cua.* コマンドの実行。get_visible_dom はスナップショット（snapshot.ts）を返し、
+// click / double_click は node_id（スナップショットの ref）から Locator を得て操作する。
+// type / keypress は現在のフォーカス位置に入力する（node_id は受け付けない）。
+// click の noWaitAfter: true は「クリック後のナビゲーション完了を待たない」指定。
+// scroll は node_id があればその要素にマウスを乗せてから、ホイールで x/y だけスクロールする。
 export async function executeDomCuaOperation(
   method: SupportedCommand,
   args: Args,
@@ -60,6 +70,10 @@ export async function executeDomCuaOperation(
   }
 }
 
+// 【補足】cua.* コマンドの実行。座標はビューポートの CSS ピクセル。
+// click の button は 1=左, 2=中, 3=右（Playwright の mouse.click で処理）、
+// 4=戻る, 5=進む（Playwright が対応しないため dispatchAuxiliaryClick で CDP を直接使う）。
+// withModifiers は修飾キー（Shift 等）を押したまま操作するためのヘルパー（runtime-helpers.ts）。
 export async function executeCuaOperation(
   method: SupportedCommand,
   args: Args,
@@ -96,6 +110,8 @@ export async function executeCuaOperation(
         } finally {
           // A held button corrupts every later input on the tab; the
           // guarded release must not mask the gesture's own failure.
+          // ボタンを押したままだとそのタブでの以後の入力がすべておかしくなる。ただし保護付きの
+          // ボタン解放（失敗は握りつぶす）が、ドラッグ自体の失敗を覆い隠してはならない。
           await page.mouse.up().catch(() => undefined);
         }
       });
@@ -133,6 +149,11 @@ async function domCuaLocator(tab: TabState, args: Args) {
   return await snapshotRefLocator(tab, stringArg(args, 'node_id'));
 }
 
+// 【補足】マウスの「戻る」(4) /「進む」(5) ボタンのクリックを CDP（Chrome DevTools Protocol）の
+// Input.dispatchMouseEvent で直接送る。buttons はビットマスク（8=back, 16=forward）、
+// modifiers は CDP の修飾キービット（Alt=1, Ctrl=2, Meta=4, Shift=8）。ControlOrMeta は
+// macOS なら Meta、それ以外は Control として扱う。finally で押した修飾キーを逆順に離し、
+// 一時的な CDP セッションを切り離す（失敗しても無視して後片付けを続ける）。
 async function dispatchAuxiliaryClick(
   page: TabState['page'],
   args: Args,
@@ -164,6 +185,8 @@ async function dispatchAuxiliaryClick(
     for (const key of held) await page.keyboard.down(key);
     // The CDP button events bypass Playwright's cursor tracking; a later
     // wheel without a target must land where this click did.
+    // CDP のボタンイベントは Playwright のカーソル位置追跡を経由しない。対象指定のない後続の
+    // ホイール操作がこのクリック位置で起きるよう、先に Playwright 側でもマウスを移動しておく。
     await page.mouse.move(x, y);
     await session.send('Input.dispatchMouseEvent', {
       type: 'mousePressed',

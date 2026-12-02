@@ -1336,7 +1336,7 @@ export function registerHostedCloseRoutes({
     }
   };
 
-  // 【補足】detach はクライアント ID 必須、DELETE はクライアント ID 省略可（allowMissingClientId=true）。
+  // 【補足】detach はクライアント ID 必須（ただし authority 付きなら省略可）、DELETE は常に省略可（allowMissingClientId=true）。
   // `void close(...)` は Promise を待たずに投げっぱなしにする書き方（エラー応答は close 内部で返す）。
   app.post('/session/:id/detach', (req, res) => {
     void close(req, res);

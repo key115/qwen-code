@@ -15,7 +15,7 @@ import {
 // 【補足】このファイルの役割: ハーネスプールに所属する Hosted Harness プロセス 1 台（インスタンス）の状態管理と、
 // 制御プレーン向け内部 API（/internal/hosted-harness/v1/instance, instance:drain, metrics）を提供する。
 // 制御プレーンはこの API でインスタンスの稼働状態を観測し、ドレイン（新規受付停止 → 処理中の仕事が尽きるのを待つ）を指示する。
-// 状態遷移: ACCEPTING（受付中）→ drain 指示 → QUIESCING（処理中の仕事が残っている）→ DRAINED（すべて 0）。
+// 状態遷移: ACCEPTING（受付中）→ drain 指示 → QUIESCING（処理中の仕事が残っている）→ DRAINED（pendingInputs 以外のカウンターがすべて 0）。
 // また、セッション配置情報（placement）の検証関数 parseHostedHarnessPlacement を提供し、
 // packages/cli/src/serve/hosted-harness-session/session-open.ts から使われる。
 
@@ -54,8 +54,9 @@ export function parseHostedHarnessPlacement(
   };
 }
 
-// 【補足】ドレイン完了判定に使う「処理中の仕事」の各カウンター（接続中セッション数・実行中ターン数・
+// 【補足】インスタンスの「処理中の仕事」の各カウンター（接続中セッション数・実行中ターン数・
 // オープン処理中のセッション数・保留入力数・保持中リソース数・未完了の公開（publication）数）。
+// 【補足】snapshot() の DRAINED 判定には pendingInputs は含まれない（報告用の値としてのみ返される）。
 export interface HostedHarnessCounters {
   attachedSessions: number;
   activeTurns: number;
@@ -71,7 +72,8 @@ export interface HostedHarnessCounters {
 //   - onDrain: ドレイン開始時のコールバック（任意）
 //   - suspension: metrics に添える一時停止（suspension）関連の情報を返す関数（任意）
 // コンストラクタ引数に `private readonly` を付けると、それがそのままフィールドになる（TypeScript のパラメータプロパティ）。
-// drainOperation はドレインを指示した操作 ID（undefined なら受付中）、operations は実行中の変更系リクエスト数。
+// drainOperation はドレインを指示した操作 ID（undefined なら受付中）、operations は track ミドルウェア
+// （hosted-harness-session.ts で /session に装着）が数える実行中リクエスト数（GET も含む。inFlightMutations として公開）。
 export class HostedHarnessInstance {
   private drainOperation?: string;
   private operations = 0;
@@ -104,7 +106,7 @@ export class HostedHarnessInstance {
   };
 
   // 【補足】Express ミドルウェア。リクエストごとに操作数を数え、レスポンス送信完了（'finish'）で減らす。
-  // 長時間続くイベントストリーム（/events）と所有権解放（/ownership:release）はドレインを妨げないよう数えない。
+  // 長時間続くイベントストリーム（/events）と所有権解放（/ownership:release）は数えない（【推測】長時間接続や解放処理自体がドレイン完了を妨げないようにするため）。
   track: RequestHandler = (req, res, next) => {
     if (req.path.endsWith('/events') || req.path.endsWith('/ownership:release'))
       return next();
@@ -118,7 +120,8 @@ export class HostedHarnessInstance {
     next();
   };
 
-  // 【補足】現在の状態のスナップショット。受付中なら ACCEPTING、ドレイン中で全カウンターが 0 なら DRAINED、
+  // 【補足】現在の状態のスナップショット。受付中なら ACCEPTING、ドレイン中で pendingInputs 以外の全カウンター
+  // （inFlightMutations を含む）が 0 なら DRAINED、
   // それ以外は QUIESCING。`as const` で format をリテラル型に固定している。
   snapshot() {
     const counters = { ...this.counters(), inFlightMutations: this.operations };

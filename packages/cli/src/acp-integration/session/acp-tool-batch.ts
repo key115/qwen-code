@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ACP セッションでモデルが要求した「ツール呼び出しの 1 バッチ」を実行する。
+// コアの共有エージェントループ（agent-loop.ts の runBatch）と CoreToolScheduler を使い、
+// スケジューラーの状態変化（validating → awaiting_approval → executing → success/error/cancelled）を
+// ACP の `tool_call` / `tool_call_update` 更新に変換し、承認待ちを `session/request_permission` 要求に変換する。
+// 主な呼び出し元: Session.ts の runSharedToolBatchUntracked()（`runAcpToolBatch(this.#toolBatchHost(), ...)`）。
+// Session 側は AcpToolBatchHost インターフェースを実装したオブジェクト（#toolBatchHost()）を渡し、
+// このファイルはセッション本体に直接依存しない（依存を最小限のインターフェースに絞る設計）。
+// 【補足】重要な仕組み:
+//   - ツールは専用の AbortController（tools）で動かすので、権限要求のキャンセルでバッチの残りだけを止められる。
+//   - クライアントへの送信は emissions という Promise チェーンで直列化し、送信順序を保つ。
+//   - キャンセルで期限切れになったバッチでも、完了済みの結果は回収・記録してモデルへ返す。
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   AgentEventEmitter,
@@ -60,15 +71,23 @@ import { SubAgentTracker } from './SubAgentTracker.js';
 import type { SessionContext } from './types.js';
 
 const debugLogger = createDebugLogger('ACP_TOOL_BATCH');
+// 【補足】AsyncLocalStorage は非同期処理の流れに沿って値を引き継ぐ仕組み（Java の ThreadLocal に近いが、
+// await をまたいでも同じ「非同期コンテキスト」なら値が見える）。バッチ終了（closed）後に遅れて送る
+// ツール更新をこのコンテキスト内で実行し、Session.ts の sendUpdate() が `getStore()` で
+// 「遅延送信のツール更新」と判別できるようにする（セッション終了後なら送信を捨てる等）。
 export const deferredToolUpdateContext = new AsyncLocalStorage<true>();
 
-/** A Session Workflow plan an `exit_plan_mode` approval carries. */
+/** A Session Workflow plan an `exit_plan_mode` approval carries. （`exit_plan_mode` の承認が運ぶ Session Workflow のプラン情報） */
+// 【補足】revision はプランの ID と元のツール呼び出し ID、generation は世代番号。承認時点から
+// プランが更新されていないか（古くなっていないか）を host.isTodoPlanApprovalStale() で確認するのに使う。
 export interface TodoPlanApproval {
   revision: { planId: string; sourceCallId: string };
   generation: number;
 }
 
-/** What a tool batch needs of the ACP session. */
+/** What a tool batch needs of the ACP session. （ツールバッチが ACP セッションに求める機能） */
+// 【補足】Session.ts の #toolBatchHost() がこのインターフェースを実装して渡す。
+// テストではモックを渡して、セッション全体を作らずにバッチ処理を検証できる。
 export interface AcpToolBatchHost {
   readonly ctx: SessionContext;
   readonly client: AgentSideConnection;
@@ -80,52 +99,75 @@ export interface AcpToolBatchHost {
    * `send_message_to_thread`, `create_thread`) — trusted by instance identity,
    * so a same-named tool inherits none of it. `speak_to_user` is not in the
    * set: it stays on the permission flow so a user's deny / ask rule applies.
+   *
+   * 日本語
+   * セッションが信頼するライブツールのインスタンス — `capture_screen_context` と 5 つのライブタスク用ツール
+   * （`list_threads`, `read_thread`, `wait_threads`, `send_message_to_thread`, `create_thread`）—
+   * をインスタンスの同一性で判定するので、同じ名前の別ツールはこの信頼を一切引き継がない。
+   * `speak_to_user` はこの集合に含まれない: ユーザーの deny / ask ルールが適用されるよう、権限フローに残す。
+   * 【補足】名前ではなくオブジェクト参照で判定するのは、MCP サーバー等が同名ツールを登録して
+   * 承認を回避するのを防ぐため【推測】。メソッド名の後の `?` は「実装しなくてもよい」任意メソッド。
    */
   isTrustedLiveTool?(tool: unknown): boolean;
   /**
    * The session's read-only response to a request that reached approval:
    * the call is refused with this message; no `session/request_permission`
    * leaves the session. Omit for ordinary sessions.
+   *
+   * 日本語
+   * 承認が必要になった要求に対する、読み取り専用セッションの応答: 呼び出しはこのメッセージで拒否され、
+   * `session/request_permission` はセッションの外へ送られない。通常のセッションでは省略する。
    */
   readonly readOnlyRefusalMessage?: string;
   sendUpdate(update: SessionUpdate): Promise<void>;
-  /** `session/request_permission`, one at a time. */
+  /** `session/request_permission`, one at a time. （`session/request_permission` を 1 件ずつ送る） */
   requestPermission(
     params: RequestPermissionRequest,
     signal: AbortSignal,
   ): Promise<RequestPermissionResponse>;
   readonly permissionPersistencePolicy?: PermissionPersistencePolicy;
   sendModeUpdate(): Promise<void>;
-  /** A tool entered plan mode. */
+  /** A tool entered plan mode. （ツールがプランモードに入った） */
   onPlanModeEntered(): void;
-  /** The plan an `exit_plan_mode` approval would carry now. */
+  /** The plan an `exit_plan_mode` approval would carry now. （今 `exit_plan_mode` を承認した場合に運ばれるプラン） */
   todoPlanApproval(): TodoPlanApproval | undefined;
+  // 【補足】承認時に記録したプランが、その後のプラン更新で古くなったかを判定する。
   isTodoPlanApprovalStale(approval: TodoPlanApproval): boolean;
-  /** A `todo_write` call settled. */
+  /** A `todo_write` call settled. （`todo_write` 呼び出しが確定（完了・失敗・キャンセル）した） */
   onTodoWriteSettled(
     status: 'success' | 'error' | 'cancelled',
     resultDisplay: unknown,
   ): void;
-  /** A `send_message` call to an agent started; returns its settle. */
+  /** A `send_message` call to an agent started; returns its settle. （エージェントへの `send_message` 呼び出しが始まった。完了時に呼ぶ関数を返す） */
   continueRelatedAgent(
     args: Record<string, unknown>,
   ): ((succeeded: boolean) => void) | undefined;
+  // 【補足】権限プロンプト時にターミナルへ送る制御シーケンス（通知音やタイトル変更など【推測】）をクライアントへ中継する。
   sendTerminalSequence(terminalSequence: string): void;
-  /** The session's own refusal of a call, e.g. a Goal tool it cannot own. */
+  /** The session's own refusal of a call, e.g. a Goal tool it cannot own. （セッション独自の呼び出し拒否。例: セッションが所有できない Goal ツール。拒否理由の文字列を返す） */
   refuseToolCall(request: ToolCallRequestInfo): string | undefined;
 }
 
+// 【補足】runAcpToolBatch() の戻り値。parts はモデルへ返す関数応答（functionResponse）の Part 配列。
 export interface AcpToolBatchResult {
   parts: Part[];
   stop?: AgentLoopStopReason;
-  /** The hook reason to show, including when a tool also ended the turn. */
+  /** The hook reason to show, including when a tool also ended the turn. （表示するフックの停止理由。ツールがターンを終わらせた場合も含む） */
   hookStopReason?: string;
-  /** A permission request was cancelled: the turn stops after the batch. */
+  /** A permission request was cancelled: the turn stops after the batch. （権限要求がキャンセルされた: バッチの後でターンを止める） */
   stopAfterPermissionCancel: boolean;
-  /** Every result of the batch, in request order. */
+  /** Every result of the batch, in request order. （バッチの全結果。要求順） */
   results: AgentLoopToolResult[];
 }
 
+// 【補足】ツール呼び出し 1 件（callId 単位）の進行状態。主なフィールド:
+// - lifecycle: テレメトリ用のライフサイクル記録器（todo_write では作らない）。
+// - execution / runtimeSettled: 実行結果のステータス・所要時間と、マネージドランタイムでの実行完了フラグ。
+// - approvalModeAtStart: 開始時の承認モード（プランモードの出入りを検出するため）。
+// - settleRelatedAgent: send_message でエージェントを継続させた場合の完了通知関数。
+// - invocation / cleanupTracker: Agent ツールのサブエージェント追跡（SubAgentTracker）とその解除関数。
+// - readySent: サブエージェントのセッション準備完了通知を送信済みか。
+// - settled: 結果を確定済みか（二重確定防止）。
 interface CallState {
   name: string;
   lifecycle?: ReturnType<typeof createToolLifecycle>;
@@ -138,9 +180,9 @@ interface CallState {
   readySent?: boolean;
   settled?: boolean;
   todoPlanApproval?: TodoPlanApproval;
-  /** The approval changed the approval mode; the client hears before the start. */
+  /** The approval changed the approval mode; the client hears before the start. （承認で承認モードが変わった。クライアントには開始より前に知らせる） */
   modeUpdateBeforeStart?: boolean;
-  /** Why the session cancelled the call, shown on its card. */
+  /** Why the session cancelled the call, shown on its card. （セッションが呼び出しをキャンセルした理由。ツールカードに表示される） */
   cancelMessage?: string;
 }
 
@@ -150,12 +192,25 @@ interface CallState {
  * `CoreToolScheduler` for the whole batch, whose state changes become ACP
  * `tool_call` updates and whose approvals become `session/request_permission`
  * requests.
+ *
+ * 日本語
+ * ACP のプロンプトターンにおけるツールバッチ 1 つを、共有ループのバッチ実行として、それを要求したラウンドの
+ * `runAgentLoop` 呼び出しの中で実行する。バッチ全体で 1 つの `CoreToolScheduler` を使い、その状態変化は
+ * ACP の `tool_call` 更新に、承認待ちは `session/request_permission` 要求になる。
+ * 【補足】処理の流れ:
+ * 1. ツール用 AbortController を作り、ターンの中断シグナルと連動させる。
+ * 2. options.loop.runBatch() にスケジューラー実行器（createSchedulerExecutor）を渡して実行する。
+ *    実行器からのコールバック（onToolCallsUpdate / outputUpdateHandler / started / settle 等）で
+ *    クライアントへの更新と権限要求を行う。
+ * 3. キャンセルで期限切れになった場合は、完了済みの結果だけを集め、出力予算を適用し、記録して返す。
+ * 4. 通常終了なら承認処理と送信キューの完了を待ってから結果を返す。
+ * 5. finally で、未完了の関連エージェント通知とサブエージェント追跡を片付ける。
  */
 export async function runAcpToolBatch(
   host: AcpToolBatchHost,
   options: {
     requests: ToolCallRequestInfo[];
-    /** The loop call of the round that requested `requests`. */
+    /** The loop call of the round that requested `requests`. （`requests` を要求したラウンドのループ呼び出し） */
     loop: Pick<SharedLoopRound, 'runBatch'>;
     signal: AbortSignal;
     duplicates: AgentLoopDuplicateState;
@@ -173,14 +228,21 @@ export async function runAcpToolBatch(
   const { config } = host.ctx;
   const batchCallIds = new Set(options.requests.map(({ callId }) => callId));
   const { signal } = options;
+  // 【補足】managed = ツールを外部のマネージド実行環境（ランタイム）で動かすモードか。その場合は
+  // ランタイム側の実行完了を待つ仕組み（getPendingToolSettlement）を追加で使う。
   const managed = config.getSessionExecutionEngine?.() === 'managed';
   // Tools run under their own signal, so a cancelled permission request can
   // stop the rest of the batch without cancelling the turn.
+  // ツールは専用のシグナルで動くので、権限要求がキャンセルされたとき、ターン自体はキャンセルせずに
+  // バッチの残りだけを止められる。
   const tools = new AbortController();
   const abortTools = () => tools.abort(signal.reason);
   if (signal.aborted) abortTools();
   else signal.addEventListener('abort', abortTools, { once: true });
 
+  // 【補足】closed: バッチが終了（または打ち切り）済みで、通常の更新はもう送らない状態。
+  // drainCompletedUpdates: 終了後でも「完了したツールカード」の更新だけは送り切るモード。
+  // stopBatch(): 権限キャンセル等でバッチの残りのツールを止める（ターンはバッチ後に停止）。
   let stopAfterPermissionCancel = false;
   let closed = false;
   let drainCompletedUpdates = false;
@@ -191,6 +253,10 @@ export async function runAcpToolBatch(
   };
 
   // A completed card can drain after cancellation without delaying the turn.
+  // 完了したカードは、ターンを遅らせることなくキャンセル後に送り切ることができる。
+  // 【補足】emit() は送信タスクを emissions（Promise チェーン）の末尾に繋ぎ、送信順序を保証する。
+  // 失敗してもログに残すだけでチェーンは途切れない。deliverAfterClose=true のタスクは、
+  // バッチ終了後でも drainCompletedUpdates が立っていれば deferredToolUpdateContext 内で送られる。
   let emissions = Promise.resolve();
   const emit = (
     task: () => Promise<unknown> | unknown,
@@ -207,6 +273,10 @@ export async function runAcpToolBatch(
     });
   };
 
+  // 【補足】states: callId → CallState。stateOf() は無ければ作成して返す（todo_write 以外は
+  // テレメトリ用ライフサイクルも作る）。latest: callId → スケジューラーが通知した最新の ToolCall。
+  // runningRuntimeCalls / runtimeSettlement: マネージドランタイムで実行中の呼び出しと、全件完了を待つ Promise。
+  // answered: 承認処理を開始済みの confirmationDetails（WeakSet なので参照が消えれば自動で GC される）。
   const states = new Map<string, CallState>();
   const stateOf = (request: ToolCallRequestInfo): CallState => {
     let state = states.get(request.callId);
@@ -236,8 +306,16 @@ export async function runAcpToolBatch(
   const answered = new WeakSet<ToolCallConfirmationDetails>();
   // The scheduler runs the batch from the last answer's `onConfirm`, so an
   // approval runs beside the updates, not in their queue.
+  // スケジューラーは最後の回答の `onConfirm` からバッチを実行するので、承認処理は更新キューの中ではなく、
+  // その横で（並行して）実行される。
+  // 【補足】承認処理を emissions に直接繋ぐと、承認の中で起きるツール実行の更新がそのキューの後ろで待ち、
+  // デッドロックし得るため、別の集合 approvals で管理する【推測】。
   const approvals = new Set<Promise<void>>();
 
+  // 【補足】Agent ツール（サブエージェント起動）の呼び出しなら、その invocation の eventEmitter に
+  // SubAgentTracker を取り付け、サブエージェント内部のツール呼び出し等を親クライアントへ転送する。
+  // 同じ invocation に二重登録しないよう state.invocation で判定し、invocation が変わったら古い追跡を解除する。
+  // サブエージェント内の権限要求がキャンセルされたら stopBatch() でバッチを止める。
   const trackAgent = (call: ToolCall, state: CallState) => {
     if (
       canonicalToolName(call.request.name) !== ToolNames.AGENT ||
@@ -266,6 +344,7 @@ export async function runAcpToolBatch(
     state.cleanupTracker = () => cleanups.forEach((cleanup) => cleanup());
   };
 
+  // 【補足】キャンセル理由を記録したうえで、スケジューラーへ Cancel の確認結果を返す。
   const cancel = (
     state: CallState,
     details: ToolCallConfirmationDetails,
@@ -275,6 +354,15 @@ export async function runAcpToolBatch(
     return details.onConfirm(ToolConfirmationOutcome.Cancel, { cancelMessage });
   };
 
+  // 【補足】承認待ち（awaiting_approval）になったツール呼び出しの権限要求処理。手順:
+  // 1. 既に中断済み、または対象の確認内容が最新でなければ何もしない。
+  // 2. exit_plan_mode なら現在のプラン情報（todoPlanApproval）を `_meta.qwenTodoApproval` に載せる。
+  // 3. host.requestPermission() でクライアントへ `session/request_permission` を送り、応答を待つ。
+  //    失敗したらバッチを止めてキャンセル（plan 終了の承認なら専用メッセージ）。
+  // 4. 承認中にプランが古くなっていた / ユーザーがキャンセルした場合もバッチを止めてキャンセル。
+  // 5. 「今回だけ許可してデフォルトモードへ切替」なら承認モードを DEFAULT にしてモード更新を送る。
+  // 6. 編集系ツールで「常に許可」なら、開始前にモード更新を送る印を付ける（承認モードが変わるため）。
+  // 7. details.onConfirm() でスケジューラーへ結果（と回答 answers 等のペイロード）を返す。
   const approve = async (call: WaitingToolCall, state: CallState) => {
     const details = call.confirmationDetails;
     const { request, tool, invocation } = call;
@@ -327,12 +415,14 @@ export async function runAcpToolBatch(
       outcome = resolvePermissionOutcome(output, offeredOptions);
     } catch (error) {
       // An aborted batch cancels the call itself.
+      // 中断されたバッチでは、呼び出しのキャンセルはバッチ側が自ら行う。
       if (tools.signal.aborted) return;
       debugLogger.error(
         `Permission request failed for tool ${request.name}:`,
         error,
       );
       // Stopped first, so the calls already approved do not run either.
+      // 先にバッチを止めるので、既に承認済みの呼び出しも実行されない。
       stopBatch();
       await cancel(
         state,
@@ -383,6 +473,9 @@ export async function runAcpToolBatch(
     await details.onConfirm(outcome, payload);
   };
 
+  // 【補足】ツールの実行開始時（スケジューラーの onToolExecutionStarted）の処理: 開始時の承認モードを記録し、
+  // send_message なら関連エージェントの継続を開始し、必要ならモード更新 → ツール開始（in_progress）→
+  // ライフサイクル開始の順でクライアントへ送る。
   const started = (callId: string, startedAt: number) => {
     const call = latest.get(callId);
     if (!call) return;
@@ -413,6 +506,9 @@ export async function runAcpToolBatch(
     }
   };
 
+  // 【補足】マネージドランタイム用: 実行中の呼び出しがすべて完了するまで待つ Promise を返す。
+  // 実行中が無ければ、記録済みのランタイムエラーがあれば reject、無ければ undefined（待つ必要なし）。
+  // markRuntimeCallSettled() は 1 件完了ごとに呼ばれ、最後の 1 件で待機中の Promise を解決する。
   const getPendingToolSettlement = () => {
     if (runningRuntimeCalls.size === 0) {
       return runtimeBatchError && Promise.reject(runtimeBatchError);
@@ -433,6 +529,12 @@ export async function runAcpToolBatch(
     resolveRuntimeSettlement = undefined;
   };
 
+  // 【補足】ツール呼び出しの結果確定処理（1 回だけ）。主な処理:
+  // - 呼び出し元への完了通知（onCallSettled）、関連エージェントの完了通知、サブエージェント追跡の解除。
+  // - todo_write なら host.onTodoWriteSettled()（Todo Stop Guard 等への通知）。
+  // - enter/exit_plan_mode で承認モードが実際に変わったらモード更新を送る。
+  // - ビジョンブリッジの通知があればエージェントメッセージとして送る。
+  // - 実行されなかった呼び出し（拒否・キャンセル等）はエラー更新、実行されたものは結果更新を送る。
   const settle = ({
     request,
     response,
@@ -523,10 +625,17 @@ export async function runAcpToolBatch(
         }),
       'tool result update',
       // A todo result can publish a new plan revision, so it stays turn-scoped.
+      // todo の結果は新しいプランのリビジョンを公開し得るので、ターンの範囲内に留める（バッチ終了後には送らない）。
       !isTodoWrite,
     );
   };
 
+  // 【補足】スケジューラーが呼び出し一覧の状態変化を通知するたびに呼ばれる。状態ごとに:
+  // - validating / scheduled / executing: Agent ツールなら追跡を付ける。シェルの実行中は
+  //   「移動可能なシェル」として onShellMovable で呼び出し元（Session.ts の #trackMovableShell）へ伝える
+  //   （ターン外でもコマンドを動かし続けられるようにする仕組み）。
+  // - awaiting_approval: 同じ確認内容につき 1 回だけ approve() を起動する（失敗したらバッチを止める）。
+  // - success / error / cancelled: settle() で確定する。
   const onToolCallsUpdate = (calls: ToolCall[]) => {
     if (closed && !drainCompletedUpdates) return;
     for (const call of calls) {
@@ -563,6 +672,7 @@ export async function runAcpToolBatch(
                   error,
                 );
                 // A call left awaiting would hold the batch open.
+                // 承認待ちのまま放置された呼び出しがあると、バッチが終わらなくなる。
                 stopBatch();
               });
             approvals.add(approval);
@@ -579,6 +689,9 @@ export async function runAcpToolBatch(
     }
   };
 
+  // 【補足】実行中ツールの途中出力の処理。Agent ツールのサブエージェントセッションが準備完了したら
+  // 1 回だけ通知し、シェルの進捗データ（ハートビート）なら in_progress の更新として送る。
+  // それ以外の途中出力はここでは送らない。これらは順序保証の不要な通知なので emit() を使わず直接送る【推測】。
   const outputUpdateHandler = (callId: string, chunk: ToolResultDisplay) => {
     const state = states.get(callId);
     if (!state || state.settled) return;
@@ -614,6 +727,10 @@ export async function runAcpToolBatch(
       );
   };
 
+  // 【補足】results: 要求オブジェクト → 結果。共有ループの onToolResult で埋まる。
+  // runBatch() には重複判定の状態・ツール用シグナル・スケジューラー実行器・起動前チェック
+  // （beforeToolLaunch: 承認したプランが古くなっていたら起動しない）を渡す。
+  // `...(cond && {...})` は cond が真のときだけプロパティを足す書き方。
   const results = new Map<ToolCallRequestInfo, AgentLoopToolResult>();
   try {
     const batch = await options.loop.runBatch({
@@ -673,9 +790,17 @@ export async function runAcpToolBatch(
     // A batch that settles after an abort still returns its recorded
     // responses. At the deadline the kernel returns without them, and an
     // approval promise may still be running the tool.
+    // 中断後に確定したバッチも、記録済みの応答は返す。期限（deadline）に達した場合、カーネル（共有ループ）は
+    // 応答なしで戻り、承認処理の Promise がまだツールを実行している可能性がある。
     if (batch.stop === 'cancelled' && batch.responses === undefined) {
       // Keep the per-call responses already available at the deadline.
       // The scheduler's final batch hooks and budget can still be pending.
+      // 期限時点で既に得られている呼び出しごとの応答は保持する。
+      // スケジューラーの最終バッチフックや出力予算の適用は、まだ保留中の可能性がある。
+      // 【補足】以降の流れ: (1) 完了状態の呼び出しから結果を組み立てる（同じ callId は 1 回だけ）。
+      // (2) 実行済みの呼び出しは LLM クライアントの recordCompletedToolCall() に記録する（完了したツール名や、
+      //     プロジェクトのスキルファイルが書き換えられたかの追跡に使われる）。
+      // (3) 出力予算を適用し、(4) チャット記録に保存し、(5) 完了カードの送り切りを許可して返す。
       const seen = new Set<string>();
       const completed: AgentLoopToolResult[] = [];
       for (const request of options.requests) {
@@ -697,6 +822,8 @@ export async function runAcpToolBatch(
             };
           } else if (call && state?.runtimeSettled && state.execution) {
             // The Runtime settled, but PostToolUse may still withhold its output.
+            // ランタイムでの実行は完了したが、PostToolUse フックがまだ出力を保留しているかもしれない。
+            // 【補足】そのため出力は使わず、「出力が準備できる前にターンがキャンセルされた」旨のキャンセル応答にする。
             result = {
               request,
               executionRequest: call.request,
@@ -718,6 +845,7 @@ export async function runAcpToolBatch(
         if (result) completed.push(result);
       }
       // Budget the saved results without waiting for output persistence.
+      // 出力の永続化を待たずに、保存した結果に出力予算（ツール出力のバッチ合計上限）を適用する。
       const budgeted = enforceFunctionResponseBudget(
         completed.map(({ request, response, executionRequest }) => ({
           callId: request.callId,
@@ -793,7 +921,7 @@ export async function runAcpToolBatch(
   }
 }
 
-/** The error a response gives the model, for a call that has no `error`. */
+/** The error a response gives the model, for a call that has no `error`. （`error` を持たない呼び出しについて、応答がモデルに伝えるエラー文。functionResponse の error か output を探す） */
 function responseErrorText(parts: readonly Part[]): string {
   for (const { functionResponse } of parts) {
     const response = functionResponse?.response;
@@ -807,7 +935,9 @@ type ToolCallResponseLike = AgentLoopToolResult['response'] & {
   visionBridgeNotice?: string;
 };
 
-/** A replayed or repeated call id is answered without running, as a failure. */
+/** A replayed or repeated call id is answered without running, as a failure. （再生された / 重複した callId の呼び出しは、実行せずに失敗として応答する） */
+// 【補足】todo_write の場合は ToolCallEmitter を通さず（プラン更新を発生させないため【推測】）、
+// failed ステータスの tool_call_update を直接組み立てて送る。
 function emitDuplicate(
   host: AcpToolBatchHost,
   { request, response }: AgentLoopToolResult,

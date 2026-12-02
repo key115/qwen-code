@@ -9,7 +9,8 @@
 //   - executeHostedTurn(): 1 ターンを実行する中核。モデル呼び出し（runHostedHarnessTextTurn）、
 //     ワークスペースツール付きターン（HostedWorkspaceToolTurn）、ワークフロー起動、承認待ち・質問待ちの駐車、
 //     ファイル履歴のコミット、終端レコード（turn_result）の書き込みまでを担う。
-//     呼び出し元: 本ファイルの prompt ルート、takeover-routes.ts、wake-scheduler.ts、../hosted-monitor-wake-turn.ts。
+//     呼び出し元: 本ファイルの prompt ルートと startHostedRecoveredTurn()、wake-scheduler.ts（関数として
+//     ../hosted-monitor-wake-turn.ts へ渡す経路を含む）。takeover-routes.ts は呼ばずに同様の処理を独自に持つ。
 //   - startHostedRecoveredTurn(): セッション再ロード時に、中断されていたターンを再開する（session-open.ts から）。
 //   - registerHostedPromptRoute(): HTTP ルート `POST /session/:id/prompt` を登録する
 //     （packages/cli/src/serve/hosted-harness-session.ts から）。
@@ -810,8 +811,9 @@ export async function executeHostedTurn(
   }
   let turnResult: ChatRecord | undefined;
   let toolTurn: HostedWorkspaceToolTurn | undefined;
-  // 【補足】ここからがターン本体。runTurn() は Hook のアクティベーション（有効化）範囲を、harness.run() は
-  // ハーネスの実行権（チェックポイントの前進）範囲を、それぞれこのターンの間だけ確保する。
+  // 【補足】ここからがターン本体。runTurn() はセッションのモデル枠（model slot）をこのターンの間だけ排他的に
+  // 確保して Hook 用のモデルスコープを渡し、harness.run() は実行可能なチェックポイントを確保したうえで
+  // 中の処理をちょうど 1 回だけ実行する（packages/core/src/managed-runtime/ 参照）。
   // history は「モデルに渡す過去の会話」。ツールプロファイル付きセッションでは、決着済みターンのレコード
   // （と再開中のこのターン自身のレコード）だけに絞り、未応答プロンプトのレコードは除外する。
   const running = new ManagedHookActivationController(session.managed).runTurn(
@@ -1384,7 +1386,7 @@ export async function executeHostedTurn(
 // 呼び出し元: packages/cli/src/serve/hosted-harness-session.ts。引数は分割代入（destructuring）で受ける
 // （Java でいうパラメータオブジェクトのフィールドを個別変数に展開する書き方）。
 // admitPrompt の処理順:
-//   1. セッション状態の前提チェック（復旧専用・終了中・Hook/MCP 処理中なら 409）。
+//   1. セッション状態の前提チェック（クリーンアップ専用のリカバリー状態・終了中・Hook/MCP 処理中なら 409）。
 //   2. body の検証: approvalSelection / modelSelection / workflow_launch ブロック / promptId（UUID）/
 //      payloadDigest（prompt の SHA-256 と一致するか）/ deadlineMs / eventDelivery（ingest モード）/ サイズ上限（413）。
 //   3. 冪等性: 同じ promptId の受付が既にあれば、digest と選択内容が同一なら 202 を再送、違えば 409 conflict。

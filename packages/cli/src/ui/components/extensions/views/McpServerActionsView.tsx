@@ -47,7 +47,8 @@ import type {
 } from '../../mcp/types.js';
 import type { StatusMessage } from '../ExtensionsManagerDialog.js';
 
-// 【補足】デバッグログ用のロガー（タグ EXT_MCP_DETAIL）。デバッグモードでのみ出力される。
+// 【補足】デバッグログ用のロガー（タグ EXT_MCP_DETAIL）。現在のデバッグログセッションのログファイルに書き込み、
+// セッションが無ければ何もしない（core/src/utils/debugLogger.ts の createDebugLogger()）。
 const debugLogger = createDebugLogger('EXT_MCP_DETAIL');
 
 // 【補足】このビュー内の画面状態。detail=サーバー詳細、tools/tool-detail=ツール一覧/詳細、

@@ -187,8 +187,9 @@ export class HostedShellPublisher {
   ) {}
 
   // 【補足】ライフサイクル準備済み（lifecyclePrepared）にする。true の間は Monitor の観測で
-  // 通知入力（モデルを起床させる入力）を作らない。【推測】Session の終了・停止準備中に
-  // 新しい起床を生まないため。
+  // 通知入力（モデルを起床させる入力）を作らない（観測自体はコミットする）。
+  // 呼び出し元: hosted-harness-session/lifecycle-routes.ts（ライフサイクル操作の処理中、
+  // monitorWake を閉じた直後）。【推測】ライフサイクル処理中に新しい起床を生まないため。
   prepareLifecycle(): void {
     this.lifecyclePrepared = true;
   }

@@ -6,11 +6,18 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: configure.ts の `qwen channel configure-weixin [action]` コマンドの端末出力テスト。
+// ログイン処理本体（@qwen-code/channel-weixin/login）とアカウント保存（.../accounts）はモックにし、
+// コマンドが QR コードの URL・進捗（スキャン済み・期限切れ・再発行）を標準エラーへ、結果メッセージを標準出力へ
+// 正しい順序で書くこと、status / clear 動作で秘密情報（token）を表示しないことを検証する。
+// コマンドは packages/cli/src/commands/channel.ts で yargs に登録される。
+
 // The terminal output moved out of `login.ts` into this command, so the
 // command is now the only place that decides what an operator sees. Nothing
 // else in the suite reads its stderr.
 // 端末表示の処理が login.ts からこのコマンドに移り、運用者が見る内容を決めるのはここだけになった。
 // このテスト群の他の箇所は標準エラーを読まない。
+// 【補足】vi.hoisted で作ったモック関数は vi.mock の工場関数より先に用意されるので、下の vi.mock から参照できる。
 const startLogin = vi.hoisted(() => vi.fn());
 const waitForLogin = vi.hoisted(() => vi.fn());
 const loadAccount = vi.hoisted(() => vi.fn());
@@ -28,7 +35,11 @@ vi.mock('@qwen-code/channel-weixin/accounts', () => ({
   DEFAULT_BASE_URL: 'https://ilinkai.weixin.qq.com',
 }));
 
+// 【補足】モック登録後に動的 import する（トップレベル await は ESM で使える）。
 const { configureWeixinCommand } = await import('./configure.js');
+
+// 【補足】yargs の CommandModule.handler は argv 全体の型を要求するため、テストでは action だけを渡せる型に
+// 二段キャストして直接呼び出す（yargs のパース処理は通さない）。
 
 type Handler = (argv: { action?: string }) => Promise<void>;
 const run = (action?: string) =>
@@ -37,6 +48,8 @@ const run = (action?: string) =>
 let stderr: string[];
 let stdout: string[];
 
+// 【補足】各テストの前に標準エラー・標準出力への書き込みを配列に横取りし（実際には端末へ出さない）、
+// モックの呼び出し履歴をリセットする。loadAccount は既定で「未保存（null）」を返す。
 beforeEach(() => {
   stderr = [];
   stdout = [];
@@ -61,6 +74,8 @@ afterEach(() => {
 });
 
 describe('configure-weixin terminal output', () => {
+  // 【補足】ログイン開始時に QR コードの URL と案内文を標準エラーへ出し、接続成功後に
+  // 結果を標準出力へ出してトークンを保存することを検証する。
   it('prints the QR URL and the scan prompt before waiting', async () => {
     startLogin.mockResolvedValue({
       qrcodeId: 'qr-1',
@@ -90,6 +105,7 @@ describe('configure-weixin terminal output', () => {
     );
   });
 
+  // 【補足】サーバーが QR コードの URL を返さない場合は URL 行を出さず、案内文だけを出すことを検証する。
   it('omits the URL lines when the server sends no image content', async () => {
     startLogin.mockResolvedValue({ qrcodeId: 'qr-1' });
     waitForLogin.mockResolvedValue({
@@ -104,6 +120,9 @@ describe('configure-weixin terminal output', () => {
     expect(stdout.join('')).toContain('Connected to WeChat successfully!');
   });
 
+  // 【補足】waitForLogin の onEvent コールバックで届く進捗イベント（scanned → expired → 新しい qrcode）を、
+  // 受け取った順に端末へ表示することを検証する。QR コードが期限切れで再発行された場合に、
+  // 新しい URL が再表示されることが利用者にとって重要。
   it('prints scan, expiry and the replacement QR in order', async () => {
     startLogin.mockResolvedValue({
       qrcodeId: 'qr-1',
@@ -143,6 +162,8 @@ describe('configure-weixin terminal output', () => {
     expect(stdout.join('')).toContain('Connected to WeChat successfully!');
   });
 
+  // 【補足】status は保存日時とユーザー ID を表示するがトークンは表示しないこと、clear は認証情報を削除すること、
+  // どちらもログイン処理（startLogin）を呼ばないことを検証する。
   it('reports status and clears without touching the login helpers', async () => {
     loadAccount.mockReturnValue({
       token: 'tok',

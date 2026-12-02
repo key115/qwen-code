@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./health.ts の createHealthRoutes() が登録する GET /health
+// （デーモンの死活監視エンドポイント）の単体テスト。
+// - 浅いプローブ（クエリなし）は実行時状態を一切見ずに常に 200 { status: 'ok' } を返すこと
+// - 深いプローブ（?deep=1）はワークスペースレジストリを調べ、blocked なエントリがあれば
+//   503 degraded を返すこと
+// を検証する。本番では packages/cli/src/serve/server.ts から createHealthRoutes() が呼ばれる。
+// supertest の request(app) は Express アプリを実際のポートで待ち受けずに HTTP リクエストを
+// 送れるテスト用ライブラリ（Java の MockMvc に近い位置づけ）。
 import express from 'express';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
@@ -14,6 +22,10 @@ import {
 } from '../workspace-registry.js';
 import { createHealthRoutes } from './health.js';
 
+// 【補足】テスト用の最小 WorkspaceRuntime を作る。bridge などは空オブジェクトで済ませ、
+// `as unknown as WorkspaceRuntime` で型チェックを迂回している（TypeScript の二段キャスト。
+// 互換性のない型へ直接 as できないため一度 unknown を経由する。Java の強制キャストに近いが
+// 実行時チェックは一切ない）。本テストでは blocked 判定で早期 return するため bridge の中身は読まれない。
 function makeRuntime(): WorkspaceRuntime {
   return {
     workspaceId: 'ws-primary',
@@ -28,6 +40,10 @@ function makeRuntime(): WorkspaceRuntime {
   } as unknown as WorkspaceRuntime;
 }
 
+// 【補足】health ルートだけを登録した Express アプリを作る。
+// requireAuth: false かつ loopback（127.0.0.1）なので、bearer 認証なしで /health に届く構成。
+// getStreamOccupancy は SSE 等の長寿命ストリーム接続数のスナップショットで、すべて 0 を返すスタブ。
+// getRateLimiter は undefined（レート制限なし）を返す。
 function makeApp(workspaceRegistry: WorkspaceRegistry) {
   const app = express();
   const { register } = createHealthRoutes({
@@ -53,6 +69,9 @@ function makeApp(workspaceRegistry: WorkspaceRegistry) {
 }
 
 describe('createHealthRoutes /health', () => {
+  // 【補足】ワークスペースのランタイム差し替え（beginReplacement）が失敗して blocked 状態になったとき、
+  // 深いプローブは部分的な集計値を返さず 503 degraded（reason: workspace_runtime_blocked）を
+  // 返すことを検証する。監視側（k8s 等）がデーモンの異常を検知できるようにするための挙動。
   it('returns 503 degraded when a workspace entry is blocked', async () => {
     const registry = createSingleWorkspaceRegistry(makeRuntime());
     registry.beginReplacement(registry.primaryEntry, 'policy-2');
@@ -68,6 +87,8 @@ describe('createHealthRoutes /health', () => {
     });
   });
 
+  // 【補足】同じ blocked 状態でも、クエリなしの浅いプローブは実行時状態を参照しないため 200 ok を返す
+  // ことを検証する。高頻度の liveness probe を軽量に保つという設計意図（health.ts のコメント参照）の確認。
   it('returns 200 ok for a shallow probe regardless of entry state', async () => {
     const registry = createSingleWorkspaceRegistry(makeRuntime());
     registry.beginReplacement(registry.primaryEntry, 'policy-2');

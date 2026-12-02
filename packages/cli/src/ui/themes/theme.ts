@@ -4,12 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: テーマ機能の中核となる型とクラスを定義する。
+// - ColorsTheme: テーマの基本配色（背景・前景・アクセント色など 16 前後の色）の型。
+// - CustomTheme: ユーザーが settings（ui.customThemes）や JSON ファイルで定義するカスタムテーマの型。
+// - Theme: 1 つのテーマを表すクラス。コードのシンタックスハイライト用の色（highlight.js のクラス名 → 色）と、
+//   UI 部品用のセマンティックカラー（semantic-tokens.ts の SemanticColors）を保持する。
+// - createCustomTheme() / validateCustomTheme(): カスタムテーマ設定から Theme を作る／検証する。
+// 主な利用元: 各テーマ定義ファイル（qwen-dark.ts など）、theme-manager.ts、
+// ui/utils/CodeColorizer.tsx（getInkColor() でコードを色付け）。
+// 【補足】`import type` は型情報だけを読み込む構文で、コンパイル後の JavaScript からは消える。
+// ここでは React の CSSProperties 型（CSS のスタイル指定）を、テーマのスタイル表の型として流用している。
 import type { CSSProperties } from 'react';
 import type { SemanticColors } from './semantic-tokens.js';
 import { resolveColor } from './color-utils.js';
 
+// 【補足】テーマの種類。'ansi' はターミナルの 16 色パレットに依存するテーマ、'custom' はユーザー定義テーマ。
 export type ThemeType = 'light' | 'dark' | 'ansi' | 'custom';
 
+// 【補足】テーマの基本配色。各テーマファイル（ayu.ts など）はこの型の定数を 1 つ持ち、Theme に渡す。
+// 値は 16 進カラーコード（'#rrggbb' / '#rgb'）か色名（'blue' など）で、color-utils.ts の resolveColor() で解決される。
+// `GradientColors?:` の `?` は省略可能なプロパティ（値は undefined になりうる）を表す。
 export interface ColorsTheme {
   type: ThemeType;
   Background: string;
@@ -22,6 +36,7 @@ export interface ColorsTheme {
   AccentYellow: string;
   AccentRed: string;
   // Dim variants for less intense UI elements
+  // 控えめに見せたい UI 要素用の、彩度・明度を落とした色
   AccentYellowDim: string;
   AccentRedDim: string;
   DiffAdded: string;
@@ -31,6 +46,9 @@ export interface ColorsTheme {
   GradientColors?: string[];
 }
 
+// 【補足】ユーザー定義のカスタムテーマの形式。新しい形式（text / background / border / ui / status の
+// 入れ子構造＝セマンティックカラーと同じ構造）と、旧形式（ColorsTheme と同じ平坦なキー）の両方を受け付ける。
+// 両方指定された場合は新形式が優先される（createCustomTheme() 参照）。
 export interface CustomTheme {
   type: 'custom';
   name: string;
@@ -67,6 +85,7 @@ export interface CustomTheme {
   };
 
   // Legacy properties (all optional)
+  // 旧形式のプロパティ（すべて省略可能）
   Background?: string;
   Foreground?: string;
   LightBlue?: string;
@@ -85,6 +104,9 @@ export interface CustomTheme {
   GradientColors?: string[];
 }
 
+// 【補足】以下の lightTheme / darkTheme / ansiTheme は共通の基本配色。
+// default-light.ts / default.ts のテーマや、semantic-tokens.ts の既定セマンティックカラーの元になる。
+// Foreground が空文字列なのは「ターミナルの既定の文字色を使う」ことを意味する（Ink は空の色指定を無視する）。
 export const lightTheme: ColorsTheme = {
   type: 'light',
   Background: '#FAFAFA',
@@ -144,6 +166,7 @@ export const ansiTheme: ColorsTheme = {
   Gray: 'gray',
 };
 
+// 【補足】1 つのテーマを表すクラス。生成後は変更されない（readonly プロパティと Object.freeze による）。
 export class Theme {
   /**
    * The default foreground color for text when no specific highlight rule applies.
@@ -161,12 +184,20 @@ export class Theme {
    * highlight.js のクラス名（hljs-keyword など）と Ink の色文字列（16 進表記または色名）の対応を保持する。
    */
   protected readonly _colorMap: Readonly<Record<string, string>>;
+  // 【補足】UI 部品（テキスト、枠線、ステータス表示など）の用途別の色。ui/semantic-colors.ts 経由で参照される。
   readonly semanticColors: SemanticColors;
 
   /**
    * Creates a new Theme instance.
-   * @param name The name of the theme.
-   * @param rawMappings The raw CSSProperties mappings from a react-syntax-highlighter theme object.
+   *
+   * 日本語
+   * 新しい Theme インスタンスを作成する。
+   * 【補足】コンストラクタ引数に `readonly name: string` のように修飾子を付けると、同名のプロパティが自動で
+   * 宣言・代入される（TypeScript のパラメータプロパティ。Java ならフィールド宣言と this.name = name に相当）。
+   * semanticColors を省略した場合は、colors（基本配色）から既定の割り当てを作る（`??` は左辺が
+   * null/undefined のときだけ右辺を使う演算子）。
+   * @param name The name of the theme.（テーマの名前）
+   * @param rawMappings The raw CSSProperties mappings from a react-syntax-highlighter theme object.（react-syntax-highlighter のテーマオブジェクト形式の、クラス名 → CSS スタイルの対応表）
    */
   constructor(
     readonly name: string,
@@ -221,8 +252,13 @@ export class Theme {
 
   /**
    * Gets the Ink-compatible color string for a given highlight.js class name.
-   * @param hljsClass The highlight.js class name (e.g., 'hljs-keyword', 'hljs-string').
-   * @returns The corresponding Ink color string (hex or name) if it exists.
+   *
+   * 日本語
+   * highlight.js のクラス名に対応する、Ink で使える色文字列を取得する。
+   * 【補足】ui/utils/CodeColorizer.tsx がコードブロックの各トークンを色付けする際に呼ぶ。
+   * 対応がなければ undefined を返し、呼び出し側は defaultColor にフォールバックする。
+   * @param hljsClass The highlight.js class name (e.g., 'hljs-keyword', 'hljs-string').（highlight.js のクラス名）
+   * @returns The corresponding Ink color string (hex or name) if it exists.（対応する Ink の色文字列。存在する場合のみ）
    */
   getInkColor(hljsClass: string): string | undefined {
     return this._colorMap[hljsClass];
@@ -230,8 +266,12 @@ export class Theme {
 
   /**
    * Resolves a CSS color value (name or hex) into an Ink-compatible color string.
-   * @param colorValue The raw color string (e.g., 'blue', '#ff0000', 'darkkhaki').
-   * @returns An Ink-compatible color string (hex or name), or undefined if not resolvable.
+   *
+   * 日本語
+   * CSS の色値（色名または 16 進表記）を Ink で使える色文字列に変換する。
+   * 【補足】実体は color-utils.ts の resolveColor() への委譲。
+   * @param colorValue The raw color string (e.g., 'blue', '#ff0000', 'darkkhaki').（変換前の色文字列）
+   * @returns An Ink-compatible color string (hex or name), or undefined if not resolvable.（Ink 用の色文字列。解決できなければ undefined）
    */
   private static _resolveColor(colorValue: string): string | undefined {
     return resolveColor(colorValue);
@@ -240,8 +280,15 @@ export class Theme {
   /**
    * Builds the internal map from highlight.js class names to Ink-compatible color strings.
    * This method is protected and primarily intended for use by the constructor.
-   * @param hljsTheme The raw CSSProperties mappings from a react-syntax-highlighter theme object.
-   * @returns An Ink-compatible theme map (Record<string, string>).
+   *
+   * 日本語
+   * highlight.js のクラス名から Ink 用の色文字列への内部対応表を作る。
+   * protected メソッドで、主にコンストラクタから使うことを想定している。
+   * 【補足】例: { 'hljs-keyword': { color: 'darkkhaki', fontWeight: 'bold' }, 'hljs .x': {...} }
+   *   → { 'hljs-keyword': '#bdb76b' }（color 以外は捨て、hljs / hljs- 以外のキーも捨てる）。
+   * `for (const key in obj)` はオブジェクトの列挙可能なキーを順に取り出す構文。
+   * @param hljsTheme The raw CSSProperties mappings from a react-syntax-highlighter theme object.（react-syntax-highlighter のテーマ形式の対応表）
+   * @returns An Ink-compatible theme map (Record<string, string>).（Ink 用の対応表）
    */
   protected _buildColorMap(
     hljsTheme: Record<string, CSSProperties>,
@@ -268,9 +315,17 @@ export class Theme {
         }
         // If color is not resolvable, it's omitted from the map,
         // this enables falling back to the default foreground color.
+        //
+        // 日本語
+        // 色を解決できない場合は対応表に含めない。
+        // これにより、既定の前景色へフォールバックできるようになる。
       }
       // We currently only care about the 'color' property for Ink rendering.
       // Other properties like background, fontStyle, etc., are ignored.
+      //
+      // 日本語
+      // 現状、Ink での描画に必要なのは color プロパティだけである。
+      // background や fontStyle などの他のプロパティは無視する。
     }
     return inkTheme;
   }
@@ -278,8 +333,17 @@ export class Theme {
 
 /**
  * Creates a Theme instance from a custom theme configuration.
- * @param customTheme The custom theme configuration.
- * @returns A new Theme instance.
+ *
+ * 日本語
+ * カスタムテーマの設定から Theme インスタンスを作成する。
+ * 【補足】処理の流れ:
+ *   1. 新形式（text.primary など）→ 旧形式（Foreground など）→ 空文字列、の優先順で ColorsTheme を組み立てる。
+ *   2. その配色から highlight.js 用のスタイル対応表（rawMappings）を生成する。
+ *   3. 新形式の値を優先しつつ、足りない部分を配色から補ってセマンティックカラーを作る。
+ *   4. 以上を渡して Theme を生成する。
+ * 呼び出し元: theme-manager.ts の ThemeManager.loadCustomThemes() / loadThemeFromFile()。
+ * @param customTheme The custom theme configuration.（カスタムテーマの設定）
+ * @returns A new Theme instance.（新しい Theme インスタンス）
  */
 export function createCustomTheme(customTheme: CustomTheme): Theme {
   const colors: ColorsTheme = {
@@ -289,6 +353,7 @@ export function createCustomTheme(customTheme: CustomTheme): Theme {
     LightBlue: customTheme.text?.code ?? customTheme.LightBlue ?? '',
     AccentBlue: customTheme.text?.link ?? customTheme.AccentBlue ?? '',
     AccentPurple: customTheme.text?.accent ?? customTheme.AccentPurple ?? '',
+    // 【補足】AccentCyan にも新形式では text.link を割り当てている（シアン専用の新形式キーは無い）。
     AccentCyan: customTheme.text?.link ?? customTheme.AccentCyan ?? '',
     AccentGreen: customTheme.status?.success ?? customTheme.AccentGreen ?? '',
     AccentYellow: customTheme.status?.warning ?? customTheme.AccentYellow ?? '',
@@ -447,6 +512,8 @@ export function createCustomTheme(customTheme: CustomTheme): Theme {
     },
   };
 
+  // 【補足】Theme コンストラクタの既定割り当てとは異なり、ui.symbol の既定値は Gray（コンストラクタでは AccentCyan）、
+  // ui.comment は Comment（コンストラクタでは Gray）になる。
   const semanticColors: SemanticColors = {
     text: {
       primary: customTheme.text?.primary ?? colors.Foreground,
@@ -491,8 +558,14 @@ export function createCustomTheme(customTheme: CustomTheme): Theme {
 
 /**
  * Validates a custom theme configuration.
- * @param customTheme The custom theme to validate.
- * @returns An object with isValid boolean and error message if invalid.
+ *
+ * 日本語
+ * カスタムテーマの設定を検証する。
+ * 【補足】現状は名前だけを検証し、色の値（isValidColor など）は検証しない。戻り値の型には warning があるが、
+ * この実装では設定されない（呼び出し側の theme-manager.ts は warning があればログに出す）。
+ * `Partial<CustomTheme>` は CustomTheme の全プロパティを省略可能にした型（TypeScript のユーティリティ型）。
+ * @param customTheme The custom theme to validate.（検証するカスタムテーマ）
+ * @returns An object with isValid boolean and error message if invalid.（isValid の真偽値と、無効な場合のエラーメッセージを持つオブジェクト）
  */
 export function validateCustomTheme(customTheme: Partial<CustomTheme>): {
   isValid: boolean;
@@ -517,13 +590,18 @@ export function validateCustomTheme(customTheme: Partial<CustomTheme>): {
 
 /**
  * Checks if a theme name is valid.
- * @param name The theme name to validate.
- * @returns True if the theme name is valid.
+ *
+ * 日本語
+ * テーマ名が有効かどうかを判定する。
+ * @param name The theme name to validate.（検証するテーマ名）
+ * @returns True if the theme name is valid.（有効なら true）
  */
 function isValidThemeName(name: string): boolean {
   // Theme name should be non-empty and not contain invalid characters
   //
   // 日本語
   // テーマ名は空にできず、無効な文字を含んではならない。
+  // 【注意: 実装との差異】コメントは「無効な文字を含まない」ことを求めているが、実装は前後の空白を除いた
+  // 長さが 1〜50 文字であることしか確認しておらず、文字種のチェックはしていない。
   return name.trim().length > 0 && name.trim().length <= 50;
 }

@@ -19,6 +19,13 @@ import { escapeAnsiCtrlCodes } from '../../ui/utils/textUtils.js';
 import { initSessionService } from './common.js';
 import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
 
+// 【補足】このファイルの役割: `qwen sessions list` の実装。カレントディレクトリのプロジェクトに
+// 保存された過去のセッション（会話記録）を新しい順に一覧表示する。
+// packages/cli/src/commands/sessions.ts で `qwen sessions` のサブコマンドとして登録される。
+// データ取得は ./common.ts の initSessionService() が作る SessionService
+// （packages/core/src/services/sessionService.ts）の listSessions() に任せ、
+// ここでは表形式または JSON Lines への整形と、端末出力の無害化を担当する。
+
 /** Fixed column widths for the human-readable table (exported for tests). */
 // 利用者向けの表の固定列幅。
 // テストで使えるようにエクスポートする。
@@ -53,6 +60,10 @@ function formatTime(iso: string): string {
 // まず復帰、改行、タブを除いて行の偽装や列ずれを防ぎ、次に端末を操作する ANSI エスケープを無効化する。
 // 最後に残った C0（0x00–0x08、0x0b、0x0c、0x0e–0x1f）および C1（0x7f–0x9f）制御文字を除き、ベル、後退、カーソル移動などを防ぐ。
 function sanitize(value: string): string {
+  // 【補足】セッションのタイトルや最初のプロンプトはモデルや利用者が書いた任意の文字列なので、
+  // そのまま端末に出すと表示の偽装や端末操作に悪用され得る。厳密には 0x7f は DEL で、
+  // C1 制御文字は 0x80–0x9f だが、正規表現ではどちらもまとめて除いている。
+
   // Strip \r, \n, \t — these either inject fake newlines or misalign columns.
   // 行を偽装したり表の列をずらしたりする復帰、改行、タブを取り除く。
   const stripped = value.replace(/[\r\n\t]/g, '');
@@ -94,6 +105,8 @@ function truncate(str: string, maxLen: number): string {
   const suffix = maxLen > 3 ? '...' : '';
   const target = maxLen - stringWidth(suffix);
 
+  // 【補足】for...of で文字列を回すと UTF-16 のコード単位ではなくコードポイント単位で取り出せる
+  // （サロゲートペアの絵文字などを途中で割らない）。幅の合計が target を超えたら打ち切る。
   let result = '';
   let w = 0;
   for (const char of str) {
@@ -104,6 +117,10 @@ function truncate(str: string, maxLen: number): string {
   return result + suffix;
 }
 
+// 【補足】人間向けの表形式で出力する。PROMPT 列だけは端末幅（process.stdout.columns、
+// パイプ時など不明なら 80）から残りを割り当て、最低 20 列を確保する。
+// TITLE はユーザーが付けた customTitle を優先し、無ければ最初のプロンプトを使う
+// （`!= null` は null と undefined の両方を弾く書き方。空文字列は有効なタイトルとして扱われる）。
 function outputHuman(items: SessionListItem[]): void {
   if (items.length === 0) {
     writeStdoutLine('No sessions found.');
@@ -154,6 +171,8 @@ function outputHuman(items: SessionListItem[]): void {
   }
 }
 
+// 【補足】--json 出力の 1 行分。任意項目は undefined ではなく null にそろえ、
+// JSON 上でキーが消えないようにする（JSON.stringify は undefined のキーを省略するため）。
 function toJsonItem(item: SessionListItem): Record<string, unknown> {
   return {
     sessionId: item.sessionId,
@@ -189,6 +208,9 @@ export async function handleList(argv: ListArgs): Promise<void> {
     return;
   }
 
+  // 【補足】最大 limit 件（既定 20）を取得する。Agent Host や Agent 経由で作られた
+  // セッションは利用者が直接開いたものではないため一覧から除外する。
+  // hasMore はまだ続きがあるかどうかを表す。
   let result: ListSessionsResult;
   try {
     result = await svc.listSessions({
@@ -241,6 +263,8 @@ export const listCommand: CommandModule<unknown, ListArgs> = {
         type: 'number',
         describe: 'Maximum number of sessions to show',
         default: 20,
+        // 【補足】coerce は yargs が値を変換する関数。正の整数以外（0、負数、小数、NaN）は
+        // エラーにせず既定の 20 に置き換える。
         coerce: (v) => (Number.isInteger(v) && v > 0 ? v : 20),
       }),
   handler: async (argv) => {

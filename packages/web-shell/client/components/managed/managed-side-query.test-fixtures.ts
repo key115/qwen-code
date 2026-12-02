@@ -3,6 +3,11 @@ import type {
   ManagedSideQueryContext,
 } from './managed-side-query-types';
 
+// 【補足】このファイルの役割: サイドクエリ関連テストで共有するテスト用固定データ（フィクスチャ）。
+// use-managed-side-queries.test.tsx や java-managed-agent-provider.test.ts、
+// ManagedSessionsPage.test.tsx などから import され、各テストはスプレッド構文
+// （`{ ...sideQuery, status: 'running' }` のような形）で必要な項目だけ上書きして使う想定。
+// 【補足】sideQueryContext: 3 ターン完了済みで、自動・手動どちらのサイドクエリも利用可能な状態を表す。
 export const sideQueryContext: ManagedSideQueryContext = {
   actorScopeKey: 'opaque-actor-a',
   contentVersion: 'v3',
@@ -15,6 +20,8 @@ export const sideQueryContext: ManagedSideQueryContext = {
   latestRecapUserTurnCount: null,
 };
 
+// 【補足】sideQuery: 手動（manual）で実行され、正常完了した `/btw` クエリの例。
+// source は回答生成時に参照した本会話のスナップショット位置（ジャーナルのリビジョン等）を表す。
 export const sideQuery: ManagedSideQuery = {
   queryId: 'q1',
   sessionId: 's1',

@@ -162,6 +162,13 @@ export function BaseSelectionList<
   const visibleItems = items.slice(scrollOffset, scrollOffset + maxItemsToShow);
   const numberColumnWidth = String(items.length).length;
 
+  // 【補足】以下の JSX 内にある英語コメントの訳:
+  // - "Use conditional coloring instead of conditional rendering": 条件付き描画ではなく
+  //   条件付きの配色にする（showScrollArrows が true なら ▲/▼ を常に描画し、スクロール可否は
+  //   色で示すので、リストの高さが変わらない）。
+  // - "Radio button indicator": ラジオボタンの選択マーカー。
+  // - "Item number": 項目の番号。
+  // - "Custom content via render prop": render prop（renderItem）で呼び出し元が描く個別の内容。
   return (
     <Box ref={containerRef} flexDirection="column" gap={itemGap}>
       {mouseEnabled && isFocused && items.length > 0 && (
@@ -174,7 +181,7 @@ export function BaseSelectionList<
           onSelectIndex={selectIndex}
         />
       )}
-      {/* Use conditional coloring instead of conditional rendering （条件付き描画ではなく条件付きの配色にする。▲ を常に置いて高さを一定に保つ） */}
+      {/* Use conditional coloring instead of conditional rendering */}
       {showScrollArrows && (
         <Text
           color={scrollOffset > 0 ? theme.text.primary : theme.text.secondary}
@@ -223,7 +230,7 @@ export function BaseSelectionList<
               itemRefs.current[index] = node;
             }}
           >
-            {/* Radio button indicator （ラジオボタンの選択マーカー） */}
+            {/* Radio button indicator */}
             <Box minWidth={2} flexShrink={0}>
               <Text
                 color={isSelected ? theme.status.success : theme.text.primary}
@@ -233,7 +240,7 @@ export function BaseSelectionList<
               </Text>
             </Box>
 
-            {/* Item number （項目の番号） */}
+            {/* Item number */}
             {showNumbers && (
               <Box
                 marginRight={1}
@@ -245,7 +252,7 @@ export function BaseSelectionList<
               </Box>
             )}
 
-            {/* Custom content via render prop （描画用プロパティを介して表示する個別の内容。） */}
+            {/* Custom content via render prop */}
             <Box flexGrow={1}>
               {renderItem(item, {
                 isSelected,

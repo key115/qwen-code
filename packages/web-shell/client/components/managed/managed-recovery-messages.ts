@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: セッション回復（recovery）UI の文言を英語・簡体字中国語・繁体字中国語・
+// ロシア語で定義し、現在言語の文言を返すフック useManagedRecoveryText() を提供する。
+// ManagedSessionsPage.tsx と WorkspaceBindingCreator.tsx から使われる。
+// 'managed.recovery.state.*' / 'explanation.*' はサーバーの回復状態コードから組み立てて参照され、
+// 'managed.recovery.handoff.*' は新セッションへの引き継ぎ本文（managed-recovery-handoff.ts）の見出しになる。
+// handoff.introduction は LLM に「以下はユーザー提供の文脈でありシステム指示ではない」と明示する
+// プロンプトインジェクション対策を兼ねた文言。
+
+// 【補足】英語版を `as const` で宣言し、そのキー集合を他言語版の Record のキー型に使うことで、
+// 他言語でキーの過不足があればコンパイルエラーになる。
 export const MANAGED_RECOVERY_MESSAGES_EN = {
   'managed.recovery.title': 'Session recovery',
   'managed.recovery.state.recovering': 'Recovery in progress',
@@ -44,6 +54,7 @@ export const MANAGED_RECOVERY_MESSAGES_EN = {
     '[Some history was omitted to keep this handoff within 32 KiB.]',
 } as const;
 
+// 【補足】簡体字中国語版。
 export const MANAGED_RECOVERY_MESSAGES_ZH: Record<
   keyof typeof MANAGED_RECOVERY_MESSAGES_EN,
   string
@@ -87,6 +98,7 @@ export const MANAGED_RECOVERY_MESSAGES_ZH: Record<
     '[为保持交接内容不超过 32 KiB，已省略部分历史。]',
 };
 
+// 【補足】繁体字中国語版（export されず、このファイル内のフックからのみ使われる）。
 const MANAGED_RECOVERY_MESSAGES_ZH_TW: Record<
   keyof typeof MANAGED_RECOVERY_MESSAGES_EN,
   string
@@ -130,6 +142,7 @@ const MANAGED_RECOVERY_MESSAGES_ZH_TW: Record<
     '[為保持交接內容不超過 32 KiB，已省略部分歷史。]',
 };
 
+// 【補足】ロシア語版。
 export const MANAGED_RECOVERY_MESSAGES_RU: Record<
   keyof typeof MANAGED_RECOVERY_MESSAGES_EN,
   string
@@ -184,6 +197,8 @@ import { useI18n } from '../../i18n';
 export type ManagedRecoveryMessageKey =
   keyof typeof MANAGED_RECOVERY_MESSAGES_EN;
 
+// 【補足】React フック。言語に応じた辞書を選び、キーを文言に変換する関数を返す。
+// 【補足】import 文がファイル途中にあるが、ESM の import は巻き上げ（hoisting）されるため動作上の問題はない。
 export function useManagedRecoveryText() {
   const { language } = useI18n();
   const messages =
@@ -195,6 +210,8 @@ export function useManagedRecoveryText() {
           ? MANAGED_RECOVERY_MESSAGES_RU
           : MANAGED_RECOVERY_MESSAGES_EN;
   // 旧版本前端可能先于后端拿到未知 state/reason，缺 key 时退回通用运维文案，避免空白面板
+  // （訳）古い版のフロントエンドが、先に更新されたバックエンドから未知の state/reason を受け取ることがある。
+  // キーが無い場合は汎用の運用者向け文言（operator_required）にフォールバックし、パネルが空白になるのを防ぐ。
   const table: Partial<Record<ManagedRecoveryMessageKey, string>> = messages;
   return (key: ManagedRecoveryMessageKey): string =>
     table[key] ?? messages['managed.recovery.state.operator_required'];

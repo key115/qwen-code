@@ -14,7 +14,7 @@ import type { HostedActionOptions } from './hosted-tool-approval.js';
 // 質問して選択肢や自由記述で回答してもらうツール）の定義・入力検証・回答検証・回答の耐久形式を扱う。
 // 流れ:
 //   1. hosted-workspace-tool-turn.ts がツール一覧に HOSTED_USER_QUESTION_TOOL を広告し、
-//      モデルの呼び出しを hostedQuestions() で検証・正規化して「アクション（Action）」として停靠させる。
+//      モデルの呼び出しを hostedQuestions() で検証・正規化して「アクション（Action）」として登録し回答を待つ。
 //   2. クライアントの回答は hosted-tool-approval.ts で normalizeHostedQuestionAnswers() により検証され、
 //      hostedQuestionDecisionBytes() の正規形バイト列として保存される。
 //   3. Turn 再開時に readHostedQuestionDecision() で保存済み回答を読み、改ざん・不整合が無いか確認する

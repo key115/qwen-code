@@ -47,7 +47,8 @@ export function isSshSessionCommandAllowed(
 
 // 【補足】SSH ワークスペースでは使えないセッション系拡張メソッドの拒否リスト。
 // cwd 変更・ブランチ/フォーク・巻き戻し・メッセージ削除・MCP の実行時追加など、ローカルの
-// ファイルシステムや永続化を前提とする操作が中心。'rewindSession' は旧名（レガシー）のメソッド名【推測】。
+// ファイルシステムや永続化を前提とする操作が中心。'rewindSession' は acpAgent.ts の switch で
+// SERVE_CONTROL_EXT_METHODS.sessionRewind と同じ case に振り分けられる別名（旧名【推測】）なので、こちらも塞いでいる。
 const unsupportedSessionMethods = new Set<string>([
   SERVE_STATUS_EXT_METHODS.sessionMessageGroups,
   SERVE_CONTROL_EXT_METHODS.sessionCd,

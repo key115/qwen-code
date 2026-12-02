@@ -10,6 +10,15 @@ import {
   ManagedChannelClientError,
 } from './managed-channel-client.js';
 
+// 【補足】このファイルの役割: managed-channel-client.ts の HttpManagedChannelControlPlane
+// （マネージドエージェントサーバーの内部 API /internal/managed-channels/v1 を呼ぶ HTTP クライアント）の単体テスト。
+// 実ネットワークは使わず、fetch を差し替えて「送ったリクエスト（URL・メソッド・ヘッダー・本文）」と
+// 「サーバー応答の解釈（成功時の値、不正な形式・エラー時の例外）」を検証する。
+// サーバー側の受け口は packages/managed-agent-server の ManagedChannelAdapterController.java。
+
+// 【補足】テスト用クライアントを作るヘルパー。answers は順に返す応答（status と JSON 本文）のキューで、
+// 使い切った後は 200 / {} を返す。calls には実際に呼ばれた URL と RequestInit を記録する。
+// fetch は依存性注入（コンストラクターの fetch オプション）で差し替えるため、グローバルの fetch はモックしない。
 function client(answers: Array<{ status: number; body: unknown }>) {
   const calls: Array<{ url: string; init: RequestInit }> = [];
   const fetchImpl = vi.fn(
@@ -37,6 +46,12 @@ function client(answers: Array<{ status: number; body: unknown }>) {
 }
 
 describe('HttpManagedChannelControlPlane', () => {
+  // 【補足】一連の正常系（register → submitInbound → claimDeliveries → receipt × 2）を順に呼び、
+  // - チャネル ID がパス用に URL エンコードされること（'mail 1' → 'mail%201'）
+  // - register は PUT で、本文に所有者・ワークスペース・cwd を含み、x-qwen-tenant-id ヘッダーでテナントを伝えること
+  // - 各操作のエンドポイント（/inbound, /deliveries:claim, /deliveries/{id}:receipt）と、応答値の受け渡し
+  // - receipt の本文に渡した値がそのまま（余分なキーなしで）送られること
+  // を検証する。
   it('addresses the trusted adapter surface with the tenant header', async () => {
     const { plane, calls } = client([
       { status: 200, body: {} },
@@ -147,6 +162,9 @@ describe('HttpManagedChannelControlPlane', () => {
     });
   });
 
+  // 【補足】GitHub の PR 監視イベント（CI 失敗など）を注入するとき、モデルに渡すテキストには
+  // リポジトリ・PR 番号・遷移種別・head SHA を含めるが、生の証拠文字列（evidence）はそのまま含めないことを検証する。
+  // 外部由来の文字列をプロンプトに直接入れない（プロンプトインジェクション対策）設計の確認【推測】。
   it('injectPrEvent composes the model-facing prompt, not the raw evidence', async () => {
     const headSha = 'a'.repeat(40);
     const evidence = `CI failed on head ${headSha}. Failed checks: build.`;
@@ -170,6 +188,7 @@ describe('HttpManagedChannelControlPlane', () => {
     expect(body.text).not.toContain(evidence);
   });
 
+  // 【補足】pr-watch:list の正しい応答を、監視対象（PR とセッションのひも付け）の配列としてそのまま返すことを検証する。
   it('returns the listed pr-watch bindings', async () => {
     const { plane } = client([
       {
@@ -198,6 +217,9 @@ describe('HttpManagedChannelControlPlane', () => {
     ]);
   });
 
+  // 【補足】bindings が null・文字列・不正な要素（prNumber が 0、events が配列でない）を含む場合や、
+  // bindings 自体がない場合に、空配列として扱わず例外にすることを検証する。
+  // expect に [本文, 例外か] の組を渡しているのは、失敗時にどの入力で失敗したかをメッセージに出すため。
   it('refuses a malformed pr-watch:list answer instead of reading it as empty', async () => {
     // The adapter prunes every watch the answer omits, so coercing a bad body
     // to `[]` would wipe each persisted baseline, fired ring and pending
@@ -236,6 +258,9 @@ describe('HttpManagedChannelControlPlane', () => {
     );
   });
 
+  // 【補足】2xx 以外の応答（ここでは 409）では、HTTP ステータスとサーバーのエラーコード
+  // （channel_generation_stale = 古い世代の登録からの要求）を持つ ManagedChannelClientError を投げることを検証する。
+  // `.then(成功時, 失敗時)` で例外値を取り出し、型とプロパティを個別に検査している。
   it('surfaces the server error code on a refusal', async () => {
     const { plane } = client([
       {
@@ -254,6 +279,8 @@ describe('HttpManagedChannelControlPlane', () => {
     });
   });
 
+  // 【補足】destinationKey（保留中の配信台帳などを識別するキー）が、テナント・チャネルだけでなく
+  // 所有者・ワークスペース・cwd を含む登録全体から作られることを検証する。
   it('destinationKey binds the full registration identity, not just tenant/channel', () => {
     const base = {
       baseUrl: 'http://127.0.0.1:4181/',

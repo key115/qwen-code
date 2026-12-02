@@ -27,7 +27,8 @@ import {
 } from './managed-mcp-runtime.js';
 
 // 【補足】ルート宣言。managed-context-worker.ts の MANAGED_CONTEXT_WORKER_ROUTES（boot v2
-// ワーカーのルート一覧）に含まれる。MCP 非対応プロファイルでは同じパスに 501 応答が登録される。
+// ワーカーのルート一覧）に含まれる。SSH フォアグラウンド専用プロファイル（sshForegroundOnly）では
+// 同じパスに 501 応答が登録される。
 // definitions/reclaim はスプレッド構文（...）で基本宣言を複製し、key/path/上限だけ上書きしている。
 export const MANAGED_MCP_WORKER_ROUTE = Object.freeze({
   key: 'mcp',
@@ -62,7 +63,8 @@ export function registerManagedMcpRoutes(
   // 【補足】各ルートは同じミドルウェア列を持つ: no-store 付与 → 認可 → JSON パース（上限付き）
   // → 本体 → JSON エラー変換。本体ではキー集合をソートして連結した文字列で比較し、
   // 「必要なキーが過不足なくある」閉じたスキーマを強制している。
-  // ランタイム側の ManagedMcpError は 409（invalid のみ 400）、それ以外は managed_mcp_unavailable。
+  // ランタイム側の例外は 409（メインルートのみ code が managed_mcp_invalid なら 400）。
+  // ManagedMcpError 以外の例外は code を managed_mcp_unavailable にする。
   app.post(
     MANAGED_MCP_DEFINITIONS_WORKER_ROUTE.path,
     managedRuntimeNoStore,

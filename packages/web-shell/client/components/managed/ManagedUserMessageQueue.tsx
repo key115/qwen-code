@@ -7,6 +7,20 @@ import type {
   ManagedUserMessageSnapshot,
 } from './use-managed-user-messages';
 
+// 【補足】このファイルの役割: Managed Session に「待ち行列（キュー）」として溜まっているユーザーメッセージ
+// （エージェントのターン実行中に送信され、まだ処理されていないもの）を一覧表示し、編集・取り下げ・
+// 一時停止からの再開を行う UI。
+// - 呼び出し元: ManagedSessionsPage.tsx（use-managed-user-messages.ts の useManagedUserMessages が返す
+//   snapshot と command を渡す）。
+// - snapshot / command の型は OpenAPI から自動生成された generated/managed-agent-api.ts のスキーマ
+//   （UserMessageSnapshot / UserMessageCommand）に由来する。
+// - 編集・取り下げは expectedRevision を送る楽観的排他制御（optimistic concurrency）で、
+//   サーバー側でメッセージが変わっていれば失敗し、エラーとして表示される。
+
+// 【補足】メッセージの state:
+// - queued: 待機中（編集・取り下げ可能）
+// - claimed: エージェントが取り出し済み（操作不可）
+// - recovery_blocked: 配信結果が不明で回復待ち（取り下げ／破棄のみ可能、これがあると再開ボタンは無効）
 export function ManagedUserMessageQueue({
   snapshot,
   command,
@@ -15,6 +29,7 @@ export function ManagedUserMessageQueue({
   command: (command: ManagedUserMessageCommand) => Promise<void>;
 }) {
   const { t } = useI18n();
+  // 【補足】editing は編集中のメッセージ（ID・編集開始時の revision・編集中テキスト）。undefined なら非編集。
   const [editing, setEditing] = useState<{
     id: string;
     revision: number;
@@ -22,6 +37,8 @@ export function ManagedUserMessageQueue({
   }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // 【補足】コマンド（resume / withdraw / edit）を実行する共通ラッパー。実行中は busy で全ボタンを無効化し、
+  // 成功したら編集状態を解除、失敗したらメッセージを表示する。
   const run = async (operation: ManagedUserMessageCommand) => {
     setBusy(true);
     setError(undefined);
@@ -34,6 +51,10 @@ export function ManagedUserMessageQueue({
       setBusy(false);
     }
   };
+  // 【補足】キューが空で一時停止もしていなければ何も描画しない。
+  // 表示用テキストは input ブロックを連結して作る: テキストブロックは text、添付ファイルブロックは
+  // resource.uri（`managed-input:///<URL エンコードされたファイル名>`）からファイル名を復元して表示する。
+  // 編集保存時はテキストを 1 つの input_text にまとめ、元の添付ファイルは input_file として作り直して末尾に付ける。
   if (!snapshot.messages.length && !snapshot.paused) return null;
   return (
     <section
@@ -146,6 +167,8 @@ export function ManagedUserMessageQueue({
                   size="sm"
                   disabled={busy || !editing.text.trim()}
                   onClick={() => {
+                    // 【補足】flatMap で添付ファイルのブロックだけを input_file に変換する（該当しなければ []）。
+                    // `as const` は 'input_file' を string ではなくリテラル型として扱わせ、ユニオン型に適合させるため。
                     const files: ManagedInputBlock[] = message.input.flatMap(
                       (block) =>
                         block.resource

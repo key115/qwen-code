@@ -12,10 +12,11 @@
 //   結果の Promise を `??=` でキャッシュして 2 回目以降は同じものを使い回す。
 // - core パッケージ全体の評価は重い（起動時間に効く）ため、serve の高速起動経路
 //   （fast path）では静的 import せず、実際に必要になった時点で初めて評価させる。
-// - バンドル後は dist/chunks/core-runtime.js という独立チャンクになる想定で、
-//   scripts/check-serve-fast-path-bundle.js（とそのテスト
-//   scripts/tests/serve-fast-path-bundle-check.test.js）が fast path から静的に
-//   参照されていないことを検査する。
+// - scripts/check-serve-fast-path-bundle.js は esbuild の metafile を使い、
+//   run-qwen-serve.ts など serve の起動前（pre-listen）経路の静的依存に
+//   重いモジュール（ACP ランタイムや shell ツール等）が混入していないかを検査する。
+//   このファイルを動的 import の先に隔離しているのも同じ方針によるもの【推測】
+//   （同スクリプトの禁止リストに core-runtime.ts 自体は明示されていない）。
 // - run-qwen-serve.ts 側は `type CoreRuntime = typeof import('./core-runtime.js')`
 //   で型だけを取り出している（型のみの参照は実行時の読み込みを発生させない）。
 // Java でいえば、重いライブラリへの依存をファサード（facade）クラス 1 つに閉じ込め、

@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド `/init` の定義。
+// プロジェクト直下にコンテキストファイル（既定は QWEN.md。名前は getCurrentMemoryFilename() で決まる）を
+// 空で作成し、その中身を LLM に生成させるプロンプトを送信する（type: 'submit_prompt'）。
+// - 既存ファイルに内容がある場合は 'confirm_action' を返して上書き確認ダイアログを出し、
+//   承認されると packages/cli/src/ui/hooks/slashCommandProcessor.ts が overwriteConfirmed=true で再実行する。
+// - コマンド自体はファイルを書かず、実際の内容は LLM がツール（write_file 等）で書き込む。
+// - 登録先: packages/cli/src/services/BuiltinCommandLoader.ts
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type {
@@ -40,15 +47,21 @@ export const initCommand: SlashCommand = {
     try {
       if (fs.existsSync(contextFilePath)) {
         // If file exists but is empty (or whitespace), continue to initialize
+        // ファイルが存在しても空（または空白のみ）なら、そのまま初期化を続ける。
         let existing = '';
         try {
           existing = fs.readFileSync(contextFilePath, 'utf8');
         } catch {
           // If we fail to read, conservatively proceed to (re)create the file
+          // 読み込みに失敗した場合は、安全側に倒してファイルを（再）作成する処理へ進む。
         }
         if (existing && existing.trim().length > 0) {
           // File exists and has content - ask for confirmation to overwrite
+          // ファイルが存在し内容もある場合は、上書きしてよいかユーザーに確認する。
           if (!context.overwriteConfirmed) {
+            // 【補足】ink と react は動的 import（import()）で必要時にだけ読み込む。
+            // 非対話モード等で UI ライブラリを読み込むコストを避けるため【推測】。
+            // Promise.all で 2 つの import を並行に待ち、分割代入で Text と React（default export）を取り出す。
             const [{ Text }, { default: React }] = await Promise.all([
               import('ink'),
               import('react'),
@@ -66,10 +79,13 @@ export const initCommand: SlashCommand = {
             };
           }
           // User confirmed overwrite, continue with regeneration
+          // ユーザーが上書きを承認したので、再生成を続行する。
         }
       }
 
       // Ensure an empty context file exists before prompting the model to populate it
+      // モデルに中身を書かせる前に、空のコンテキストファイルが存在する状態にしておく。
+      // 【補足】既存内容はここで空に上書きされる（確認済みの場合のみここに到達する）。
       try {
         fs.writeFileSync(contextFilePath, '', 'utf8');
         context.ui.addItem(
@@ -94,6 +110,9 @@ export const initCommand: SlashCommand = {
       };
     }
 
+    // 【補足】'submit_prompt' を返すと、content がユーザー発話として LLM に送信される。
+    // プロンプトは「探索 → 重要ファイルを最大 10 個読む → プロジェクト種別判定 → QWEN.md を書く」という
+    // 手順をモデルに指示している（文字列自体は実行時の値なので変更しない）。
     return {
       type: 'submit_prompt',
       content: `

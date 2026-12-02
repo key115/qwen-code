@@ -51,8 +51,8 @@ import {
 } from '../server/git-ignored.js';
 import { safeBody } from '../server/request-helpers.js';
 
-// 【補足】SSH ワークスペースでは未対応の操作に 501 Not Implemented を返す。他のルートからも使われる
-// 共通ヘルパー（export されている）。
+// 【補足】SSH ワークスペースでは未対応の操作に 501 Not Implemented を返す。export されているが、
+// 現状の呼び出しはこのファイル内（serveSshGit() と registerSshWorkspaceBoundary()）のみ。
 export function rejectSshWorkspaceOperation(
   res: Response,
   error = 'This operation is not supported for SSH workspaces. Use the remote agent or SSH terminal for project commands.',
@@ -285,8 +285,9 @@ async function serveSshGit(
       });
       return;
     }
-    // 【補足】rebase/merge などの進行中やコンフリクトがあるときは差分が不安定なので空応答にする
-    // （bisect は作業ツリーの変更とは無関係なので許可）。
+    // 【補足】bisect 以外の操作（rebase/merge など）が進行中か、コンフリクトがあるときは空応答
+    // （available: false）にする。途中状態の差分を表示しないため、また bisect は作業ツリーの変更を
+    // 伴わないので除外している【推測】。
     if ((operation && operation !== 'bisect') || counts.conflicted > 0) {
       res.json(emptyDiff());
       return;

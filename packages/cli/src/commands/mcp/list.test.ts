@@ -16,6 +16,12 @@ import {
   ExtensionManager,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: `qwen mcp list`（packages/cli/src/commands/mcp/list.ts の listMcpServers()）の
+// ユニットテスト。設定・拡張機能から集めた MCP サーバーを一覧表示し、各サーバーへ実際に接続を試みて
+// Connected / Disconnected / Pending approval / Rejected を表示する処理を検証する。
+// 実サーバーへは接続しないよう、core の createTransport / createMcpClient / ExtensionManager をモックし、
+// 接続成否は mockClient.connect の resolve / reject で切り替える。
+
 const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 
@@ -39,6 +45,9 @@ vi.mock('../../config/mcpApprovals.js', () => ({
 vi.mock('../../config/trustedFolders.js', () => ({
   isWorkspaceTrusted: vi.fn(),
 }));
+// 【補足】core パッケージ全体をモック。runWithTimeout は本物と同等の簡易実装を置き、
+// 偽タイマー（vi.useFakeTimers）でタイムアウト経路をテストできるようにしている。
+// isGatedMcpScope も本物と同じ判定（project / workspace スコープは承認が必要）を再現している。
 vi.mock('@qwen-code/qwen-code-core', () => ({
   createTransport: vi.fn(),
   createMcpClient: vi.fn(),
@@ -78,6 +87,8 @@ const mockedCreateTransport = createTransport as Mock;
 const mockedCreateMcpClient = createMcpClient as Mock;
 const MockedExtensionManager = ExtensionManager as Mock;
 
+// 【補足】テスト内で使うモックの形。TypeScript の interface は構造的型付けなので、
+// 本物のクラスを継承しなくても同じ形のオブジェクトを型付けできる（Java の interface 実装宣言は不要）。
 interface MockClient {
   connect: Mock;
   close: Mock;
@@ -95,6 +106,8 @@ describe('mcp list command', () => {
     getLoadedExtensions: Mock;
   };
 
+  // 【補足】既定状態: 接続用クライアント/トランスポートはモック、拡張機能なし、
+  // ワークスペースは信頼済み、承認状態はすべて approved。各テストで必要な部分だけ上書きする。
   beforeEach(() => {
     vi.resetAllMocks();
     mockWriteStdoutLine.mockClear();
@@ -133,6 +146,8 @@ describe('mcp list command', () => {
     );
   });
 
+  // 【補足】信頼されていないワークスペースでは、その状態が ExtensionManager に伝わること
+  // （未信頼フォルダの拡張機能を無条件に読み込まないためのセキュリティ上の受け渡し）。
   it('passes explicit untrusted workspace state to the extension manager', async () => {
     mockedLoadSettings.mockReturnValue({ merged: { mcpServers: {} } });
     mockedIsWorkspaceTrusted.mockReturnValue({
@@ -149,6 +164,7 @@ describe('mcp list command', () => {
     );
   });
 
+  // 【補足】stdio / sse / http の 3 種類の表示形式と、接続時に 10 秒（10_000ms）のタイムアウトが渡ることを確認する。
   it('should display different server types with connected status', async () => {
     mockedLoadSettings.mockReturnValue({
       merged: {
@@ -199,6 +215,7 @@ describe('mcp list command', () => {
     });
   });
 
+  // 【補足】connect が reject したら例外で一覧全体を止めず、そのサーバーを Disconnected と表示する。
   it('should display disconnected status when connection fails', async () => {
     mockedLoadSettings.mockReturnValue({
       merged: {
@@ -219,6 +236,8 @@ describe('mcp list command', () => {
     );
   });
 
+  // 【補足】偽タイマーで時間を進め、9999ms ではまだ閉じず、10000ms 到達でトランスポートを close し
+  // 「timed out」付きで表示することを確認する。永遠に resolve しない Promise で応答しないサーバーを再現している。
   it('should disconnect when transport startup exceeds the timeout', async () => {
     vi.useFakeTimers();
     try {
@@ -249,6 +268,8 @@ describe('mcp list command', () => {
     }
   });
 
+  // 【補足】接続成功後にタイマーが残っていない（clearTimeout 済み）ことを確認する。
+  // 残るとプロセスが終了できずに CLI がハングする原因になるため。
   it('clears the connection timeout after a successful connection', async () => {
     vi.useFakeTimers();
     try {
@@ -269,6 +290,7 @@ describe('mcp list command', () => {
     }
   });
 
+  // 【補足】有効な拡張機能が提供する MCP サーバーも、設定ファイルのサーバーと一緒に一覧に出ること。
   it('should merge extension servers with config servers', async () => {
     mockedLoadSettings.mockReturnValue({
       merged: {
@@ -302,6 +324,8 @@ describe('mcp list command', () => {
     );
   });
 
+  // 【補足】以下 2 件: 承認が必要なスコープ（project / workspace）のサーバーは、承認されていなければ
+  // 接続（＝任意コマンドの起動）を一切行わず、状態だけを表示する。createTransport が呼ばれないことで確認する。
   it('shows a pending project server without connecting', async () => {
     mockedLoadSettings.mockReturnValue({ merged: { mcpServers: {} } });
     mockedAssembleMcpServers.mockReturnValue({

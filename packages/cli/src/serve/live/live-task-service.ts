@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Live Voice（音声会話）エージェントが使う「タスクツール」群
+// （list_threads / read_thread / wait_threads / send_message_to_thread / create_thread）の実装。
+// 音声エージェントは自分ではコーディング作業をせず、通常の Qwen Code セッション（ここでは
+// 「スレッド」または「タスク」と呼ぶ）を一覧・閲覧・待機・指示・新規作成して作業を委任する。
+// - 呼び出し経路: エージェント子プロセスがツールを呼ぶ → acp-bridge が
+//   setLiveTaskToolRequestHandler で登録されたハンドラーを呼ぶ → packages/cli/src/serve/server.ts の
+//   bindLiveRuntimeHandlers() 経由で LiveTaskService.handle() に届く。
+// - interruptWait() は live-session-coordinator.ts の handleSteering()（interruptTaskWaits 経由）から、
+//   委任の実行中にユーザーが追加の指示を出したとき、wait_threads の待機を打ち切るために呼ばれる。
+// - スレッドはワークスペースランタイム（WorkspaceRuntime）ごとに存在し、プロジェクトに属さない
+//   「projectless（live-conversation）」スレッドは StandaloneSessionService が管理する。
+// 【補足】戻り値は JSON 化されてモデルへ返るツール結果で、スキーマ（schemaVersion やフィールド名）は
+// Codex 風のスレッド/ターン/アイテム表現に合わせている【推測】。
+
 import { randomUUID } from 'node:crypto';
 import {
   partToString,
@@ -53,12 +67,19 @@ import {
   type StandaloneSessionService,
 } from '../conversations/standalone-session-service.js';
 
+// 【補足】ツール引数の既定値・上限。
+// DEFAULT_LIST_LIMIT: list_threads の件数、DEFAULT_READ_TURN_LIMIT: read_thread で返すターン数、
+// DEFAULT_WAIT_TIMEOUT_MS: wait_threads の待機時間（2 分）、MAX_PROMPT_CHARS: 送信プロンプトの最大長、
+// DEFAULT_ITEM_TEXT_CHARS: 1 アイテムあたりのテキスト切り詰め長。
 const DEFAULT_LIST_LIMIT = 20;
 const DEFAULT_READ_TURN_LIMIT = 3;
 const DEFAULT_WAIT_TIMEOUT_MS = 120_000;
 const MAX_PROMPT_CHARS = 100_000;
 const DEFAULT_ITEM_TEXT_CHARS = 4_000;
 
+// 【補足】locateTask() の結果。スレッドが属するランタイム、ブリッジ上のセッション id
+// （大文字小文字を正規化したもの）、ディスクに保存された会話記録、ブリッジのセッション要約をまとめる。
+// `Awaited<ReturnType<...>>` は「関数の戻り値型の Promise を剥がした型」を取り出す型演算。
 interface LocatedTask {
   runtime: WorkspaceRuntime;
   threadId: string;
@@ -67,12 +88,16 @@ interface LocatedTask {
   summary: BridgeSessionSummary;
 }
 
+// 【補足】wait_threads の待機対象 1 件。afterCursor は前回の wait 結果で返したカーソル。
 interface WaitTarget {
   threadId: string;
   hostId?: string;
   afterCursor?: string;
 }
 
+// 【補足】wait_threads のカーソルの中身（base64url エンコードした JSON としてモデルに渡す）。
+// eventEpoch / eventId はブリッジのイベント列上の位置で、これ以降のイベントだけを待つために使う。
+// eventEpoch はセッション再起動などでイベント id が振り直されたことを検出するための世代値【推測】。
 interface WaitCursor {
   threadId: string;
   eventEpoch?: string;
@@ -80,6 +105,8 @@ interface WaitCursor {
   updatedAt?: string;
 }
 
+// 【補足】read_thread で返す 1 ターン（ユーザー発話 1 回とそれに続く応答・ツール実行）。
+// 時刻は epoch 秒、durationMs はミリ秒。
 interface TaskTurn {
   id: string;
   status: 'inProgress' | 'completed' | 'failed';
@@ -90,12 +117,15 @@ interface TaskTurn {
   items: Array<Record<string, unknown>>;
 }
 
+// 【補足】assistant レコードで見つけた関数呼び出し（ツール呼び出し）で、まだ結果と対応付けていないもの。
+// 後続の tool_result レコードとの突き合わせで、コマンド文字列や引数を取り出すのに使う。
 interface PendingFunctionCall {
   id?: string;
   name: string;
   arguments: Record<string, unknown>;
 }
 
+// 【補足】wait の結果で「最後に実行されたツール」を示す軽量な目印。
 interface TaskToolMarker {
   id: string;
   turnId: string;
@@ -104,6 +134,12 @@ interface TaskToolMarker {
   status: 'completed' | 'failed' | 'declined';
 }
 
+// 【補足】LiveTaskService の依存（server.ts で生成時に注入）。
+// - workspaceRegistry: 全ワークスペースランタイムの登録簿（スレッド検索に使う）
+// - ensureConversationRuntime: Live 用会話ランタイムを確保する（呼び出し元の検証に使う）
+// - standaloneSessionService: projectless スレッドの管理。`Pick<T, K>` で必要なメソッドだけに絞り、
+//   `& { dispatchPrompt(...) }` で追加メソッドを交差型として要求している
+// - materializeConversationDirectory: projectless スレッドの作業ディレクトリを実体化する
 export interface LiveTaskServiceOptions {
   workspaceRegistry: WorkspaceRegistry;
   ensureConversationRuntime: () => Promise<WorkspaceRuntime>;
@@ -126,6 +162,7 @@ export interface LiveTaskServiceOptions {
   materializeConversationDirectory: (sessionId: string) => Promise<string>;
 }
 
+// 【補足】ツール引数の文字列検証。空・非文字列・長すぎる場合はエラー（モデルへのエラー応答になる）。
 function boundedString(
   value: unknown,
   label: string,
@@ -138,12 +175,15 @@ function boundedString(
   return value;
 }
 
+// 【補足】hostId はローカル（このデーモン）のみ対応。省略または 'local' 以外はエラー。
 function localHost(hostId: unknown): void {
   if (hostId !== undefined && hostId !== 'local') {
     throw new Error('Only the local WebShell host is available.');
   }
 }
 
+// 【補足】カーソルのエンコード/デコード。モデルには不透明な文字列として渡す。
+// デコードに失敗した、または別スレッドのカーソルだった場合は reset=true で「最初から」扱いにする。
 function encodeCursor(cursor: WaitCursor): string {
   return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
 }
@@ -164,6 +204,7 @@ function decodeCursor(
   }
 }
 
+// 【補足】textOf はレコードの全テキスト、finalTextOf は思考（thought）パートを除いた最終応答テキスト。
 function textOf(record: ChatRecord): string {
   return partToString(record.message?.parts ?? []).trim();
 }
@@ -174,15 +215,19 @@ function finalTextOf(record: ChatRecord): string {
   ).trim();
 }
 
+// 【補足】最大長を超えたら末尾を「…」にして切り詰める（音声モデルのコンテキストを圧迫しないため）。
 function truncate(value: string, max: number): string {
   return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
 }
 
+// 【補足】ISO 形式などの日時文字列を epoch 秒に変換する。不正・未指定なら 0。
 function epochSeconds(value: string | undefined): number {
   const milliseconds = value ? Date.parse(value) : Number.NaN;
   return Number.isFinite(milliseconds) ? Math.floor(milliseconds / 1_000) : 0;
 }
 
+// 【補足】スレッドの状態: 実行中のプロンプトがあれば active、クライアントが接続中なら idle、
+// それ以外（ブリッジにロードされていない）は notLoaded。
 function threadStatus(
   summary: BridgeSessionSummary,
 ): 'active' | 'idle' | 'notLoaded' {
@@ -198,6 +243,7 @@ function turnDuration(
   return Math.max(0, (completedAt - startedAt) * 1_000);
 }
 
+// 【補足】ツール結果が失敗か（error がある、または status='error'）、拒否（ユーザーがキャンセル）か。
 function toolFailed(record: ChatRecord): boolean {
   return (
     record.toolCallResult?.error !== undefined ||
@@ -209,6 +255,8 @@ function toolDeclined(record: ChatRecord): boolean {
   return record.toolCallResult?.status === 'cancelled';
 }
 
+// 【補足】ツール結果の表示データがファイル差分かを判定する型ガード（`value is {...}`）。
+// true を返した分岐では TypeScript が value をその型として扱える（Java の instanceof 後のキャストに近い）。
 function isFileDiff(value: unknown): value is {
   fileName: string;
   fileDiff: string;
@@ -223,6 +271,8 @@ function isFileDiff(value: unknown): value is {
   );
 }
 
+// 【補足】ツール結果を 3 種類に分類する: ファイル変更（fileChange）、シェルコマンド（commandExecution）、
+// その他のツール（dynamicToolCall）。dynamicToolCall には 'declined' 状態が無いため拒否も failed 扱い。
 function toolMarkerKind(
   record: ChatRecord,
   name: string,
@@ -250,6 +300,8 @@ function toolMarkerKind(
   };
 }
 
+// 【補足】functionResponse.response から output（なければ error）を文字列として取り出す。
+// 文字列以外は JSON 化し、循環参照などで失敗したら String() にフォールバックする。
 function toolOutputText(response: unknown): string {
   if (typeof response !== 'object' || response === null) return '';
   const value =
@@ -264,6 +316,8 @@ function toolOutputText(response: unknown): string {
   }
 }
 
+// 【補足】ツール結果に対応する保留中の呼び出しを、id 一致 → 名前一致の順で探して取り出す（配列から削除）。
+// id が無いモデル/記録形式にも対応するため名前で妥協的に対応付ける【推測】。
 function takePendingCall(
   calls: PendingFunctionCall[],
   id: string | undefined,
@@ -275,6 +329,8 @@ function takePendingCall(
   return calls.splice(index, 1)[0];
 }
 
+// 【補足】tool_result レコード 1 件をターン内のアイテム配列に変換する。
+// includeOutputs が false ならコマンド出力・差分・ツール出力を省き、軽量な要約だけを返す。
 function toolItems(
   record: ChatRecord,
   pendingCalls: PendingFunctionCall[],
@@ -352,6 +408,7 @@ function toolItems(
   return items;
 }
 
+// 【補足】最新の（最終テキストを持つ）assistant 応答と、それが属するターン id（直前の user レコードの uuid）を返す。
 function latestAssistant(
   records: readonly ChatRecord[],
 ): { record: ChatRecord; turnId: string } | undefined {
@@ -366,6 +423,7 @@ function latestAssistant(
   return latest;
 }
 
+// 【補足】最新のツール結果を TaskToolMarker として返す（wait の結果で進捗を伝えるため）。
 function latestToolMarker(
   records: readonly ChatRecord[],
 ): TaskToolMarker | undefined {
@@ -391,6 +449,11 @@ function latestToolMarker(
   return latest;
 }
 
+// 【補足】保存済みの会話レコード列をターン配列に組み立てる。
+// 1. user レコードで新しいターンを開始（ユーザーメッセージをアイテムとして追加）
+// 2. assistant レコードから関数呼び出しを pendingCalls に積み、最終テキストを agentMessage として追加
+// 3. tool_result レコードを toolItems() でアイテム化
+// 4. 最後のターンだけ、セッションの現在状態（active / failure）で status と completedAt を上書きする
 function buildTurns(
   records: readonly ChatRecord[],
   includeOutputs: boolean,
@@ -463,6 +526,8 @@ function buildTurns(
   return turns;
 }
 
+// 【補足】ブリッジイベントのうち wait_threads を起こすべきものを判定する。
+// 権限確認要求は needsAttention、ターン完了・エラー・セッション終了は turnCompleted。
 function eventWakeReason(
   event: BridgeEvent,
 ): 'turnCompleted' | 'needsAttention' | undefined {
@@ -477,11 +542,16 @@ function eventWakeReason(
   return undefined;
 }
 
+// 【補足】Live タスクツールのサービス本体。
+// activeWaits: 呼び出し元 Live セッション id → 実行中の wait_threads の中断コントローラー集合。
+// ユーザーが追加の指示を出したとき（steering）に interruptWait() でまとめて中断できるよう保持する。
 export class LiveTaskService {
   private readonly activeWaits = new Map<string, Set<AbortController>>();
 
   constructor(private readonly options: LiveTaskServiceOptions) {}
 
+  // 【補足】projectless スレッド管理サービスを取得する。未構成なら「会話ランタイム利用不可」エラー。
+  // `NonNullable<T>` は T から undefined/null を除いた型。
   private getStandaloneSessionService(): NonNullable<
     LiveTaskServiceOptions['standaloneSessionService']
   > {
@@ -491,12 +561,15 @@ export class LiveTaskService {
     return this.options.standaloneSessionService;
   }
 
+  // 【補足】指定 Live セッションの全 wait を 'user_input' 理由で中断する。waitThreads 側では
+  // タイムアウト以外の中断なので timedOut=false・wake=null の結果を返すことになる。
   interruptWait(callerSessionId: string): void {
     for (const controller of this.activeWaits.get(callerSessionId) ?? []) {
       controller.abort('user_input');
     }
   }
 
+  // 【補足】ツール呼び出しの入口。まず呼び出し元が正当な Live セッションかを確認し、ツール名で振り分ける。
   async handle(
     info: LiveTaskToolRequestInfo,
   ): Promise<Record<string, unknown>> {
@@ -517,10 +590,14 @@ export class LiveTaskService {
     }
   }
 
+  // 【補足】網羅性チェック用。switch で全ケースを処理していれば info.name は never 型になり、
+  // 新しいツール名を追加して case を書き忘れるとコンパイルエラーで気付ける。
   private unreachable(name: never): never {
     throw new Error(`Unsupported Live task tool: ${String(name)}`);
   }
 
+  // 【補足】呼び出し元がトップレベル（親セッションなし）の Live セッションであることを確認する。
+  // 通常のコーディングセッションやサブエージェントがこれらのツールで他スレッドを操作できないようにする権限チェック。
   private async assertLiveCaller(callerSessionId: string): Promise<void> {
     const runtime = await this.options.ensureConversationRuntime();
     const summary = runtime.bridge.getSessionSummary(callerSessionId);
@@ -532,6 +609,9 @@ export class LiveTaskService {
     }
   }
 
+  // 【補足】list_threads: 全ランタイムのスレッドを集めて更新日時の新しい順に並べ、ピン留めスレッドと
+  // 通常スレッド（limit 件、最大 50）に分けて返す。タイトルはユーザー/モデル由来の非信頼データなので、
+  // プロンプトインジェクション対策として untrustedDataNotice を添える。
   private async listThreads(
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -571,6 +651,10 @@ export class LiveTaskService {
     };
   }
 
+  // 【補足】1 ランタイム分のスレッドをページングしながら取得する。ピン留めは件数に数えず、
+  // 通常スレッドが ordinaryLimit 件に達するかページが尽きるまで続ける。
+  // live-conversation ランタイムは StandaloneSessionService、それ以外は通常のセッション一覧 API を使う。
+  // 信頼されていないワークスペースではサイドカー（補助ファイル）の書き込みを禁止する。
   private async listRuntimeThreads(
     runtime: WorkspaceRuntime,
     ordinaryLimit: number,
@@ -618,6 +702,8 @@ export class LiveTaskService {
     return items;
   }
 
+  // 【補足】一覧用のスレッド要約。タイトルは端末制御シーケンスを除去する（表示や音声への混入防止）。
+  // projectless スレッドは projectId を null にする。
   private threadSummary(
     runtime: WorkspaceRuntime,
     session: BridgeSessionSummary,
@@ -639,6 +725,8 @@ export class LiveTaskService {
     };
   }
 
+  // 【補足】read_thread: 指定スレッドのターンを新しい順に turnLimit 件返す。cursor にはターン id を使い、
+  // そのターンの次からページングする。status には実行中か・要対応（権限確認待ち）かを含める。
   private async readThread(
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -714,6 +802,7 @@ export class LiveTaskService {
     };
   }
 
+  // 【補足】cursor（ターン id）を、新しい順のターン配列における次の開始位置に変換する。
   private readCursorOffset(value: unknown, turns: readonly TaskTurn[]): number {
     if (value === undefined) return 0;
     if (typeof value !== 'string') throw new Error('Invalid task cursor.');
@@ -722,6 +811,12 @@ export class LiveTaskService {
     return index + 1;
   }
 
+  // 【補足】wait_threads: 複数スレッドのどれかが「完了」または「要対応」になるまで待つ。処理の流れ:
+  // 1. targets を検証し、各スレッドを並列に locateTask（見つからないものは errors に入れる）
+  // 2. 既に要対応、または実行中でないスレッドがあれば待たずに即 wake を返す
+  // 3. そうでなければ AbortController を作り、タイムアウトと interruptWait() で中断可能にした上で、
+  //    各スレッドのイベント購読（waitForTarget）を Promise.race で競わせ、最初に起きたものを採用
+  // 4. 最後に各スレッドを再取得し、カーソル付きのスナップショット（polls）を返す
   private async waitThreads(
     callerSessionId: string,
     args: Record<string, unknown>,
@@ -795,6 +890,8 @@ export class LiveTaskService {
         }
       : null;
     let timedOut = false;
+    // 【補足】`timer.unref?.()` はこのタイマーだけでプロセス終了を妨げないようにする Node.js の機能。
+    // finally で必ずタイマー解除と 'settled' での中断を行い、残りの購読（for await）を終了させる。
     if (!wake && timeoutMs > 0 && located.length > 0) {
       const controller = new AbortController();
       let waits = this.activeWaits.get(callerSessionId);
@@ -838,6 +935,10 @@ export class LiveTaskService {
     };
   }
 
+  // 【補足】1 スレッドのブリッジイベントを購読し、起床理由となるイベントが来たら返す。
+  // カーソルの eventEpoch が現在と一致すればその eventId 以降から、一致しなければ（古いカーソル）
+  // 現在の最終イベント以降から購読する。`for await` は非同期イテレーターを 1 件ずつ待って処理する構文。
+  // signal で中断されるとループが終わり、signal.reason（'timeout' など）を throw する。
   private async waitForTarget(
     target: WaitTarget,
     task: LocatedTask,
@@ -866,6 +967,11 @@ export class LiveTaskService {
         // getSessionSummary throws when the session left the bridge between
         // the publish and this read; fail open so a delivered wake is not
         // swallowed as a silent neither-woke-nor-timed-out result.
+        // 公開（publish）からこの読み取りまでの間にセッションがブリッジから外れると、
+        // getSessionSummary は例外を投げる。その場合は安全側に開いて（fail open）起床扱いにし、
+        // 届いた起床イベントが「起きてもいないしタイムアウトでもない」無言の結果として握りつぶされないようにする。
+        // 【補足】バックグラウンドターン（backgroundTurn）の完了後もまだプロンプトが実行中なら、
+        // 本来のターンは終わっていないので待機を続ける。
         let stillActive = false;
         try {
           stillActive = task.runtime.bridge.getSessionSummary(
@@ -885,6 +991,9 @@ export class LiveTaskService {
     throw signal.reason;
   }
 
+  // 【補足】wait 結果の 1 スレッド分のスナップショット。新しいカーソルを発行し、前回カーソルと異なれば
+  // changed=true として最新の応答テキストと最新ツールの情報を含める（変化が無ければ省いて軽量化）。
+  // revision はクライアント接続中ならイベント id、そうでなければ更新時刻（epoch 秒）。
   private waitSnapshot(
     target: WaitTarget,
     task: LocatedTask,
@@ -995,6 +1104,7 @@ export class LiveTaskService {
     };
   }
 
+  // 【補足】最新の user レコードの uuid をターン id とする。無ければスレッド id で代用。
   private latestTurnId(task: LocatedTask): string {
     return (
       [...(task.persisted?.conversation.messages ?? [])]
@@ -1003,6 +1113,9 @@ export class LiveTaskService {
     );
   }
 
+  // 【補足】send_message_to_thread: 既存スレッドにプロンプトを送る。セッションがメモリ上に無ければ
+  // ensureResident() で復元してから送る。projectless スレッドは StandaloneSessionService 経由で送信する
+  // （正規化済みのセッション id とランタイムを使って排他制御するため【推測】）。
   private async sendMessage(
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -1032,6 +1145,8 @@ export class LiveTaskService {
     return { threadId };
   }
 
+  // 【補足】create_thread: target.type が 'projectless' なら独立スレッドを、'project' なら指定
+  // ワークスペース（projectId）にスレッドを作り、最初のプロンプトを送る。
   private async createThread(
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -1065,6 +1180,8 @@ export class LiveTaskService {
     throw new Error('Unsupported task target.');
   }
 
+  // 【補足】ワークスペースランタイムに新規セッションを作ってプロンプトを送る。プロンプトが受理
+  // （admitted）される前に失敗したら、作ったばかりのセッションを片付けて（rollbackFreshSession）孤児を残さない。
   private async createInRuntime(
     runtime: WorkspaceRuntime,
     prompt: string,
@@ -1095,6 +1212,12 @@ export class LiveTaskService {
     }
   }
 
+  // 【補足】ブリッジにプロンプトを送る。ターンの完了は待たず、「受理された」時点で返すのが目的。
+  // - sendPrompt はターン完了まで解決しない Promise を返す
+  // - onPromptAdmitted はプロンプトが保留キューの枠を確保した時点で同期的に呼ばれる通知
+  //   （packages/acp-bridge/src/bridgeTypes.ts 参照）。sendPrompt 呼び出し中に受理されれば admitted=true で即座に戻る
+  // - 受理されなかった場合は turn を await し、拒否・エラー（例外）を呼び出し元に伝える
+  // `void turn.catch(...)` は未処理の Promise 拒否（unhandled rejection）警告を防ぐため。
   private async dispatchPrompt(
     bridge: AcpSessionBridge,
     sessionId: string,
@@ -1118,6 +1241,10 @@ export class LiveTaskService {
     if (!admitted) await turn.then(() => undefined);
   }
 
+  // 【補足】スレッドのセッションをブリッジ上に常駐させる。既に存在すれば何もしない。
+  // 無ければ、StandaloneSessionService 管理のスレッド（予約済み sourceType）は resumeForInternalTask() に任せる。
+  // それ以外は保存済みメタデータから resumeSession で復元し、live-conversation ランタイム上のものは
+  // 作業ディレクトリを実体化して cwd をそこへ移す（移動が拒否されたらエラー）。
   private async ensureResident(task: LocatedTask): Promise<void> {
     try {
       task.runtime.bridge.getSessionSummary(task.bridgeSessionId);
@@ -1162,6 +1289,8 @@ export class LiveTaskService {
     }
   }
 
+  // 【補足】作成直後のセッションの後始末。既存セッションに接続しただけ（attached）ならクライアントを外すだけ、
+  // 新規作成ならセッションを終了し、成功したら永続化された記録も削除してセッション一覧の変更を通知する。
   private async rollbackFreshSession(
     runtime: WorkspaceRuntime,
     session: BridgeSession,
@@ -1195,6 +1324,12 @@ export class LiveTaskService {
     }
   }
 
+  // 【補足】スレッド id からそれが属するランタイムと会話記録・要約を特定する。処理の流れ:
+  // 1. id を正規化（大文字小文字など）。正規化で変わる場合は保存済み記録から所属ランタイムを探す
+  // 2. ブリッジ上で実行中のセッション所有者を workspaceRegistry に問い合わせる
+  // 3. 保存先と実行中の所有者が食い違う・複数見つかる場合は「曖昧」としてエラー（誤ったスレッドを操作しないため）
+  // 4. projectless ならスタンドアロンサービスの要約を、それ以外はブリッジの要約を使う。ブリッジに無い
+  //    （未ロード・アーカイブ済み）場合はセッション一覧をページングして要約を探す
   private async locateTask(threadId: string): Promise<LocatedTask> {
     const bridgeSessionId = normalizeSessionIdForLookup(threadId);
     const storedRuntimes =
@@ -1289,6 +1424,9 @@ export class LiveTaskService {
     return { runtime, threadId, bridgeSessionId, persisted, summary };
   }
 
+  // 【補足】全ランタイムを並列に調べ、指定スレッドが保存されているランタイムを返す。
+  // projectless 側の「見つからない・ドレイン中・利用不可」系エラーは「存在しない」とみなし、その他は再 throw。
+  // listAll が無い旧来のレジストリ実装では list() にフォールバックする（`?.()` はメソッドが存在する時だけ呼ぶ）。
   private async findStoredTaskRuntimes(
     threadId: string,
   ): Promise<WorkspaceRuntime[]> {
@@ -1328,6 +1466,7 @@ export class LiveTaskService {
   }
 }
 
+// 【補足】文字列が Live タスクツール名かを判定する型ガード。
 export function isLiveTaskToolName(value: string): value is LiveTaskToolName {
   return LIVE_TASK_TOOL_NAMES.some((name) => name === value);
 }

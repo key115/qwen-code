@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-task-messages.ts の「空の差し替え版（スタブ）」。
+// 読み取り専用のトランスクリプト（`/export html` に埋め込まれる表示用バンドル）では
+// タスク関連の UI 文字列を使わないため、バンドルサイズ削減のために空オブジェクトを置く。
+// vite.lib.config.ts の TRANSCRIPT_STUBS マップに登録されており、transcript ビルド（--mode transcript）時に
+// 本体モジュールの代わりにこのファイルが解決される（コードから直接 import はされない）。
 export const MANAGED_TASK_MESSAGES_EN = {};
 export const MANAGED_TASK_MESSAGES_ZH = {};
 export const MANAGED_TASK_MESSAGES_RU = {};

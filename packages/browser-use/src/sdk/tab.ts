@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SDK の BrowserTab 実装（TabProxy）と、タブ配下の名前空間
+// tab.playwright（PlaywrightProxy）、tab.cua（CUAProxy）、tab.dom_cua（DomCUAProxy）、
+// tab.dev（DevProxy）、およびファイル選択ダイアログ（PlaywrightFileChooser）の実装。
+// どのメソッドも BrowserSdkContext.call() に 'tab.*' / 'playwright.*' / 'cua.*' などのコマンドを
+// 送るだけで、実処理は src/playwright/playwright-runtime.ts の dispatch() と
+// src/playwright/input-operations.ts 等が行う。
+// TabProxy は src/sdk/browser.ts の TabsProxy / BrowserUserProxy から生成される。
 import type { LogEntry, TabInfo } from '../core/primitives.js';
 import type { BrowserSdkContext } from './context.js';
 import {
@@ -42,6 +49,8 @@ import type {
 
 type Args = Record<string, unknown>;
 
+// 【補足】waitForEvent('filechooser') が返すファイル選択ダイアログのハンドル。バックエンド側で
+// 保持しているダイアログを chooserId で識別し、setFiles() でアップロードするファイルを指定する。
 class PlaywrightFileChooser implements BrowserFileChooser {
   declare readonly tabId: string;
   declare readonly chooserId: string;
@@ -84,6 +93,8 @@ class PlaywrightFileChooser implements BrowserFileChooser {
   }
 }
 
+// 【補足】tab.playwright の実装。locator 系メソッドは最初のステップを持つ LocatorProxy を
+// 同期的に作るだけで、通信は発生しない（src/sdk/locator.ts 参照）。
 class PlaywrightProxy implements BrowserPlaywright {
   declare readonly tabId: string;
   declare private readonly context: BrowserSdkContext;
@@ -166,6 +177,9 @@ class PlaywrightProxy implements BrowserPlaywright {
     event: 'filechooser',
     options?: TimeoutOptions,
   ): Promise<BrowserFileChooser>;
+  // 【補足】上の 2 つはオーバーロードのシグネチャ宣言、これが実装本体。TypeScript では
+  // Java と違い実装は 1 つだけで、引数の値（event）を見て処理を分岐する。
+  // filechooser の場合は返ってきた記述子（chooserId, multiple）を PlaywrightFileChooser に包む。
   waitForEvent(
     event: 'download' | 'filechooser',
     options: TimeoutOptions = {},
@@ -202,6 +216,12 @@ class PlaywrightProxy implements BrowserPlaywright {
       ...navigationOptions(options),
     });
   }
+  // 【補足】「action を実行し、それによって起きるナビゲーションを待つ」ための 3 段階プロトコル:
+  //   1. 'playwright.expectNavigation.begin' でバックエンドに待機者（waiter）を先に登録し、waiterId を得る
+  //      （action より前に登録しないと、速いナビゲーションを取りこぼすため）
+  //   2. action() を SDK 側（REPL のプロセス内）で実行し、'...wait' で完了を待つ
+  //   3. どこかで失敗したら '...cancel' で待機者を破棄してから元の例外を投げ直す
+  // Awaited<Result> は Promise を剥がした型（action が Promise<T> を返すなら T）。
   async expectNavigation<Result>(
     action: () => Result | Promise<Result>,
     options: NavigationExpectationOptions = {},
@@ -232,6 +252,7 @@ class PlaywrightProxy implements BrowserPlaywright {
         });
       } catch {
         // Preserve the original failure when waiter cleanup also fails.
+        // 待機者の後片付けも失敗した場合は、元の失敗の方を保持して投げる。
       }
       throw error;
     }
@@ -250,6 +271,12 @@ class PlaywrightProxy implements BrowserPlaywright {
   }
 }
 
+// 【補足】tab.cua の実装。座標ベースの操作をそのまま 'cua.*' コマンドに転送する。
+// `Parameters<BrowserCUA['click']>[0]` は「BrowserCUA.click の第 1 引数の型」を取り出す書き方で、
+// 型定義（types.ts）を二重に書かずに済ませている。
+// 【補足】ここでは `{ tabId, ...options }` の順でスプレッドしているため、options に tabId が
+// 含まれていればそちらが優先される（下の DomCUAProxy は逆順で、tabId が常に優先）。
+// 型上は options に tabId は無いが、実行時の JS からは渡せてしまう点に留意。
 class CUAProxy implements BrowserCUA {
   declare readonly tabId: string;
   declare private readonly context: BrowserSdkContext;
@@ -306,6 +333,10 @@ class CUAProxy implements BrowserCUA {
 
 // DOM CUA keeps its own command identity while the backend delegates each ref
 // action to the matching locator primitive.
+// DOM CUA は独自のコマンド名（dom_cua.*）を保ったまま、バックエンドが各 ref 操作を
+// 対応するロケータの基本操作（クリック等）に委譲する。
+// 【補足】node_id は snapshotRef() で形式検査してから送る。バックエンドでは
+// src/playwright/input-operations.ts が snapshotRefLocator() で Locator に変換する。
 class DomCUAProxy implements BrowserDomCUA {
   declare readonly tabId: string;
   declare private readonly context: BrowserSdkContext;
@@ -358,6 +389,8 @@ class DomCUAProxy implements BrowserDomCUA {
   }
 }
 
+// 【補足】tab.dev の実装。ページのコンソールログ（playwright-session.ts の 'console' イベントで
+// 蓄積されたもの）を、フィルタ・レベル・件数を指定して取得する。
 class DevProxy implements BrowserDev {
   declare readonly tabId: string;
   declare private readonly context: BrowserSdkContext;
@@ -375,6 +408,8 @@ class DevProxy implements BrowserDev {
   }
 }
 
+// 【補足】BrowserTab の実装。id と各名前空間は enumerable（REPL 表示や Object.keys で見える）、
+// context と browserId は非列挙にしている。
 export class TabProxy implements BrowserTab {
   declare readonly browserId: string;
   declare readonly id: string;
@@ -438,6 +473,10 @@ export class TabProxy implements BrowserTab {
       ...options,
     });
   }
+  // 【補足】開いている JS ダイアログ（alert/confirm/prompt/beforeunload）を取得する。無ければ undefined。
+  // 種類に応じて accept の有無・引数が違うオブジェクトを作り、Object.freeze で凍結して返す。
+  // dismiss/accept は dialogId を閉じ込めたクロージャで、'tab.dialog.dismiss' / 'tab.dialog.accept' を送る。
+  // `info == null` は null と undefined の両方に一致する（== の意図的な使用）。
   async getJsDialog(): Promise<BrowserDialog | undefined> {
     const info = await this.context.call<{
       dialogId: string;

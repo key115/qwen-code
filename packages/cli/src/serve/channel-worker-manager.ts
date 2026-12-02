@@ -709,7 +709,7 @@ export function createChannelWorkerManager(
       }
       return enqueue(stopSelectionNow);
     },
-    // 【補足】確定済みの選択で全ワーカーを強制的に再起動する（設定ファイル変更の反映用）。
+    // 【補足】確定済みの選択で全ワーカーを強制的に再起動する（【推測】設定ファイル変更の反映用）。
     // 戻り値はプライマリ（なければ先頭）のワーカーのスナップショット。
     reload() {
       if (draining) {
@@ -820,7 +820,7 @@ export function createChannelWorkerManager(
     primarySnapshot: () => group?.primarySnapshot() ?? { ...DISABLED_SNAPSHOT },
     snapshots: () => group?.snapshots() ?? [],
     committedChannelNames,
-    // 【補足】Webhook 投入とメッセージ配信はレーンを通さず即座にグループへ転送する（高頻度で、構成変更と直列化する必要がないため）。
+    // 【補足】Webhook 投入とメッセージ配信はレーンを通さず即座にグループへ転送する（【推測】高頻度で、構成変更と直列化する必要がないため）。
     // `as ReturnType<...>` は型アサーションで、reject 済み Promise の型をメソッドの戻り値型に合わせているだけ。
     enqueueWebhookTask(task) {
       if (!group || draining) {
@@ -961,7 +961,7 @@ export function createChannelWorkerManager(
         commit(undefined, []);
       });
     },
-    // 【補足】同期的な強制終了（プロセス終了ハンドラ用）。レーンを待たずに子プロセスを kill し、
+    // 【補足】同期的な強制終了（run-qwen-serve.ts で drain 中に 2 回目のシグナルを受けた時など）。レーンを待たずに子プロセスを kill し、
     // hardKilled により進行中の操作も以後の await 後に中断させる。
     killAllSync() {
       draining = true;

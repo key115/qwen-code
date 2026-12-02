@@ -53,7 +53,7 @@ export interface ChannelWorkerGroupReconcileResult {
 // 【補足】reconcile 失敗を表す例外。ロールバックの成否を呼び出し元（channel-worker-manager.ts）へ伝える:
 //   rolledBack     … 変更前の状態へ戻せたか（false なら一部のワーカーが停止したまま等の中途半端な状態）
 //   rollbackError  … ロールバック中に起きた最初のエラー
-//   stopFailed     … 旧ワーカーの停止段階で失敗したか
+//   stopFailed     … 旧ワーカーの停止段階で失敗したか（グループ停止中に reconcile が呼ばれた場合も true）
 //   startupFailures / startupFailuresTruncated … 新ワーカー起動時の各チャネルの接続失敗の詳細
 // startupFailures は配列要素をコピーして保持し、呼び出し元の配列変更の影響を受けないようにしている。
 export class ChannelWorkerReconcileError extends Error {
@@ -261,8 +261,8 @@ export function createChannelWorkerGroup(
     primary: entry.primary,
   });
   // 【補足】1 つのワークスペース用にエントリ（と supervisor）を作る。ワークスペースが登録済みかつ
-  // 信頼済み（trusted）でなければ例外。信頼されていないワークスペースで子プロセスを起動すると、
-  // そのワークスペースの設定やコードを無条件に実行することになるため。
+  // 信頼済み（trusted）でなければ例外（code: 'untrusted_workspace'）。【推測】信頼されていない
+  // ワークスペースで子プロセスを起動すると、そのワークスペースの設定を無条件に適用することになるため。
   // ここでは supervisor を作るだけで、子プロセスの起動（supervisor.start()）は呼び出し側が行う。
   const createEntry = (
     group: ChannelWorkspaceGroup,
@@ -654,7 +654,8 @@ export function createChannelWorkerGroup(
     //      健全（running）で選択が同じで force でなければ変更なし。
     //   4. 残った目標から新エントリを作成（pending として登録）。
     //   5. 影響ありの旧ワーカーを停止 → 失敗したら停止済みのものを再起動してエラー。
-    //   6. 新ワーカーを順に起動 → 失敗・停止・drain 検出時は、起動済みの新ワーカーを止め、旧ワーカーを再起動してエラー。
+    //   6. 新ワーカーを順に起動 → 失敗・停止・drain 検出時は、起動済みの新ワーカーを止め、旧ワーカーを再起動してエラー
+    //      （ただし新ワーカーの停止に失敗した場合や、グループ停止中の場合は旧ワーカーを再起動せず rolledBack: false）。
     //   7. 成功したら entries と groupsByWorkspace を新構成で確定する。
     // onRollingBack はロールバック開始を上位へ知らせるコールバック（状態表示を 'rolling_back' にするため）。
     reconcile(targetGroups, reconcileOptions) {
@@ -839,8 +840,9 @@ export function createChannelWorkerGroup(
         )
       );
     },
-    // 【補足】同期的に全子プロセス（作成中のものも含む）を kill する。プロセス終了ハンドラなど、
-    // 非同期処理を待てない場面から呼ばれる。
+    // 【補足】同期的に全子プロセス（作成中のものも含む）を kill する。run-qwen-serve.ts の
+    // drain 中に 2 回目のシグナルを受けて強制終了する場面など、非同期処理を待てない場面から
+    // （channel-worker-manager.ts の killAllSync() 経由で）呼ばれる。
     killAllSync() {
       stopping = true;
       groupStarted = false;

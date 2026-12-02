@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: modalityDefaults.ts の 3 関数の単体テスト。
+//   - defaultModalities(): モデル名から既定の入力モダリティ（画像 / PDF / 音声 / 動画）を返す。
+//     ベンダーごと（Gemini / OpenAI / Claude / Qwen / DeepSeek / GLM / MiniMax / Kimi / Doubao /
+//     オープンウェイト）に、代表的なモデル ID の判定結果を表形式で固定する。
+//   - isQwenFamilyWireModel(): qwen ファミリー（+ coder-model）判定。
+//   - isTieredEffortWireModel(): 段階型 reasoning_effort を送るモデルかの判定。
+// defaultModalities の結果は models/modelRegistry.ts 等でモデルの既定能力として使われ、誤ると
+// 未対応メディアを API に送ってエラーになったり、対応しているのに画像を渡せなかったりする。
+// ここでは本物のバンドル済み models.dev カタログを使う（モック版は modalityDefaults.catalog.test.ts）。
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -16,15 +25,20 @@ import {
 } from './modalityDefaults.js';
 import type { InputModalities } from './contentGenerator.js';
 
+// 【補足】Check はモデル ID を受け取ってアサーションを行う関数型。下の equals / has は、
+// 期待値を先に受け取って Check を返す高階関数（カリー化）で、表形式のテストケースを簡潔に書くためのもの。
 type Check = (model: string) => void;
 
-/** The model's modalities equal `expected` exactly (one assertion). */
+/** The model's modalities equal `expected` exactly (one assertion). （モデルのモダリティが `expected` と完全一致すること（アサーション 1 回）） */
 const equals =
   (expected: InputModalities): Check =>
   (model) =>
     expect(defaultModalities(model)).toEqual(expected);
 
-/** One assertion per listed modality; `undefined` means absent. */
+/** One assertion per listed modality; `undefined` means absent. （列挙したモダリティごとに 1 回ずつアサーションする。`undefined` は「無いこと」を意味する） */
+// 【補足】`{ [K in keyof InputModalities]: true | undefined }` はマップ型（mapped type）で、
+// InputModalities の各キー（image / pdf / audio / video）について true か undefined を指定できる型を作る。
+// equals と違い、列挙しなかったキーは検査しない（部分一致）。
 const has =
   (spec: { [K in keyof InputModalities]: true | undefined }): Check =>
   (model) => {
@@ -34,6 +48,7 @@ const has =
     }
   };
 
+// 【補足】よく使う期待値のプリセット。ONLY_IMAGE_VIDEO は pdf / audio が無いことまで確認する。
 const FULL = equals({ image: true, pdf: true, audio: true, video: true });
 const TEXT_ONLY = equals({});
 const IMAGE_VIDEO = equals({ image: true, video: true });
@@ -47,10 +62,12 @@ const ONLY_IMAGE_VIDEO = has({
   audio: undefined,
 });
 
+// 【補足】ラベル付きタプル型。[テスト名ラベル, 検査関数, モデル ID（省略時はラベルをそのまま使う）]。
 type Case = [label: string, check: Check, model?: string];
 
 /** One case per row, titled `${prefix} ${label}`; the model id defaults to
- * the label. */
+ * the label.
+ * （1 行につき 1 ケース、テスト名は `${prefix} ${label}`。モデル ID の既定値はラベル。） */
 const casesFor = (prefix: string, rows: Case[]) =>
   it.each(rows)(`${prefix} %s`, (label, check, model) => check(model ?? label));
 
@@ -58,6 +75,11 @@ const casesFor = (prefix: string, rows: Case[]) =>
 // pinned to an empty dir so a host's refreshed cache cannot replace the
 // bundle, and deleting the kill-switch opts back out of the test-setup's
 // regex-only default.
+// 本物のバンドル済みカタログ（本番の既定）に対して実行する。ホスト環境で更新されたキャッシュが
+// バンドルを置き換えないよう QWEN_HOME を空のディレクトリに固定し、キルスイッチ（環境変数）を
+// 削除することで、テストセットアップの「正規表現のみ」という既定から抜け出す。
+// 【補足】beforeAll で環境変数を差し替えて invalidateModelCatalog() でカタログのキャッシュを捨て、
+// afterAll で元の値に戻す（他のテストファイルへ影響を残さないため）。
 let tempDir: string;
 let previousHome: string | undefined;
 let previousSwitch: string | undefined;
@@ -87,6 +109,7 @@ afterAll(() => {
 });
 
 describe('defaultModalities', () => {
+  // 【補足】`:batch` のような未知のルート接尾辞付き ID からは推測しない（テキストのみ）。
   it('does not infer modalities for an unrecognized batch route', () => {
     expect(defaultModalities('google/gemini-2.5-flash:batch')).toEqual({});
   });
@@ -148,10 +171,12 @@ describe('defaultModalities', () => {
       ['qwen3.5-plus', ONLY_IMAGE_VIDEO],
       ['qwen3.7-plus', ONLY_IMAGE_VIDEO],
       // [Regression] issue-10194 — qwen3.8-flash/plus were classified as text-only
+      // [回帰テスト] issue-10194 — qwen3.8-flash/plus がテキストのみと誤判定されていた
       ['qwen3.8-flash', IMAGE_VIDEO],
       ['qwen3.8-plus', IMAGE_VIDEO],
       ['qwen3.6-35b variants', ONLY_IMAGE_VIDEO, 'qwen3.6-35b-a3b-nvfp4'],
       // PDF stays endpoint-gated by the lookupModelCatalog correction.
+      // PDF は lookupModelCatalog の補正によりエンドポイント依存のまま（ここでは付かない）。
       ['qwen3.8-max', IMAGE_VIDEO],
       [
         'qwen3.8-max-preview (provider-prefixed)',
@@ -186,6 +211,7 @@ describe('defaultModalities', () => {
       ['deepseek-chat', TEXT_ONLY],
       ['deepseek-reasoner', TEXT_ONLY],
       // (QwenLM/qwen-code#10270)
+      // （QwenLM/qwen-code#10270 に関連するケース）
       ['non-vision deepseek-v4-flash', TEXT_ONLY, 'deepseek-v4-flash'],
       ['deepseek-v4.1-flash', TEXT_ONLY],
       ['deepseek-v4-pro', TEXT_ONLY],
@@ -204,6 +230,7 @@ describe('defaultModalities', () => {
     casesFor('returns image for', [
       ['glm-4.5v', IMAGE_NO_PDF],
       // (QwenLM/qwen-code#10270)
+      // （QwenLM/qwen-code#10270 に関連するケース）
       ['glm-4.6v', IMAGE_NO_PDF],
       ['glm-5v-turbo', IMAGE_NO_PDF],
       ['glm-5.3-flash', IMAGE_NO_PDF],
@@ -252,6 +279,9 @@ describe('defaultModalities', () => {
         // also reaches the catalog entry volcengine publishes for
         // `doubao-seed-2-0-pro`, so it carries that entry's video too instead
         // of the family row's image-only answer.
+        // #4876 ではここで画像対応を求めていた。#13209 以降、ドット区切りの表記も volcengine が
+        // `doubao-seed-2-0-pro` 向けに公開しているカタログエントリに到達するので、ファミリー行の
+        // 「画像のみ」の答えではなく、そのエントリの動画対応も持つ。
         'doubao-seed-2.0-pro (issue #4876)',
         IMAGE_VIDEO,
         'doubao-seed-2.0-pro',
@@ -319,6 +349,8 @@ describe('defaultModalities', () => {
     });
   });
 
+  // 【補足】正規化（プロバイダー接頭辞の除去）と、戻り値が毎回新しいオブジェクトであること
+  // （呼び出し側が結果を書き換えても共有の定数が汚染されない）を確認する。
   describe('normalization', () => {
     it('normalizes provider prefixes', () => {
       expect(defaultModalities('openai/gpt-4o')).toEqual(
@@ -335,6 +367,7 @@ describe('defaultModalities', () => {
   });
 });
 
+// 【補足】qwen ファミリー判定。思考無効化 / tool-choice のゲートや DashScope の effort マッピングで使われる。
 describe('isQwenFamilyWireModel', () => {
   it('matches qwen* ids case-insensitively', () => {
     expect(isQwenFamilyWireModel('qwen3.8-max')).toBe(true);
@@ -354,6 +387,8 @@ describe('isQwenFamilyWireModel', () => {
   });
 });
 
+// 【補足】段階型 reasoning_effort を送るモデルの判定。qwen3.8-max 系・招待制 latest-series・qwen4 系が対象で、
+// 先頭一致なので 'company-qwen4' のように途中に含むだけの ID は対象外。
 describe('isTieredEffortWireModel', () => {
   it('matches the qwen3.8-max family including snapshots and aliases', () => {
     expect(isTieredEffortWireModel('qwen3.8-max')).toBe(true);
@@ -383,6 +418,8 @@ describe('isTieredEffortWireModel', () => {
     expect(isTieredEffortWireModel(undefined)).toBe(false);
   });
 
+  // 【補足】第 2 引数（モデル設定の reasoning 能力）があれば名前の接頭辞より優先される:
+  // toggleOnly なら接頭辞が一致しても false、reasoning_effort で無効化する段階型設定なら true。
   it('keeps a configured toggle-only protocol ahead of the new prefixes', () => {
     expect(
       isTieredEffortWireModel('qwen-latest-series-invite-202610-m6', {

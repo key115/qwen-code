@@ -12,7 +12,7 @@
 //   claim 処理）から呼ばれる。
 // - readHostedInput(): 永続化済みイベントログから input.accepted を探し、
 //   リソースストアに保存された元入力を読み直して parseHostedInput() にかける
-//   （hosted-harness-session/turn.ts から呼ばれる）。
+//   （hosted-harness-session/turn.ts、wake-recovery.ts から呼ばれる）。
 // 不正な入力はすべて例外にする「許可リスト方式」の検証で、外部から届くデータを信用しない設計。
 import type { Part } from '@google/genai';
 import type { ManagedSession } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-assembly.js';

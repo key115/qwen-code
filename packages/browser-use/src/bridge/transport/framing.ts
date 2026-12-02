@@ -6,6 +6,13 @@
 
 import { MAX_BRIDGE_FRAME_BYTES } from '../protocol.js';
 
+// 【補足】このファイルの役割: ブリッジのフレーム形式の符号化・復号。
+// 形式は「4 バイトのリトルエンディアン長さ + UTF-8 JSON 本体」で、Chrome Native Messaging の
+// stdin/stdout と同じ形式。そのため Host↔拡張（stdio）と SDK↔Host（ソケット）の両方で共用される。
+// 利用者: native-host/index.ts、native-host/native-messaging-output.ts、chrome-extension-transport.ts。
+
+// 【補足】値を JSON にして長さヘッダーを付けた Buffer を返す。上限超過は例外。
+// Buffer.allocUnsafe は 0 埋めしない高速な確保（直後に全 4 バイトを書くので安全）。
 export function encodeFrame(value: unknown): Buffer {
   const payload = Buffer.from(JSON.stringify(value), 'utf8');
   if (payload.byteLength > MAX_BRIDGE_FRAME_BYTES) {
@@ -16,6 +23,10 @@ export function encodeFrame(value: unknown): Buffer {
   return Buffer.concat([header, payload]);
 }
 
+// 【補足】ストリーム（TCP/ソケット/パイプ）はメッセージ境界を保証せず、1 回の data イベントに
+// フレームの一部や複数フレームが混在しうる。FrameDecoder は受信バイトを溜め、完全なフレームが
+// 揃った分だけ JSON として取り出す。push() は 0 個以上のメッセージを返し、残りは次回に持ち越す。
+// 宣言長が上限を超えたら例外（呼び出し側は接続を破棄する）。
 export class FrameDecoder {
   private buffered: Buffer = Buffer.alloc(0);
 

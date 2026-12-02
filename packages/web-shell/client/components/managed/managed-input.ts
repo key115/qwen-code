@@ -1,7 +1,15 @@
+// 【補足】このファイルの役割: チャット入力欄のテキスト・添付ファイル・画像を、マネージドエージェント API の
+// 入力ブロック配列（ManagedInputBlock[]: input_text / input_file / input_image）へ変換・検証・復元する。
+// - encodeManagedInput(): 送信時に呼ばれる（use-managed-chat-controller.ts, ManagedSessionsPage.tsx）。
+// - isManagedInput(): 保存済みの未送信入力（pending）を復元する前の検証（ManagedSessionsPage.tsx）。
+// - restoreManagedAttachments(): 送信失敗時などに添付をエディタへ戻す。
+// 添付はテキストファイル（UTF-8）と PNG/JPEG/GIF/WebP 画像のみで、合計 8 MiB 以内に制限する。
 import type { PromptFile, PromptImage } from '../../adapters/promptTypes';
 import type { ManagedInputBlock } from './managed-agent-provider';
 import type { EditorHandle } from '../../hooks/useComposerCore';
 
+// 【補足】エンコード後の入力全体の上限（8 MiB）。TEXT_EXTENSIONS / TEXT_MIMES は、MIME が
+// application/octet-stream 等でも「テキストとして受け付けてよい」拡張子・MIME の許可リスト。
 const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 const TEXT_EXTENSIONS = new Set([
   'txt',
@@ -46,6 +54,10 @@ const TEXT_MIMES = new Set([
   'image/svg+xml',
 ]);
 
+// 【補足】入力ブロックを、エージェントへ転送される際の内部表現（resource / image / text）に変換する。
+// isManagedInput() のサイズ上限チェックで「実際に転送される JSON のバイト数」を見積もるためだけに使う。
+// ファイル名は URI 用にエンコードし、encodeURIComponent が残す !'()~ も %XX へ変換している。
+// 【推測】サーバー側（Java）の変換結果とバイト数を一致させるため。
 function privateBlock(block: ManagedInputBlock) {
   if (block.type === 'input_file')
     return {
@@ -66,6 +78,13 @@ function privateBlock(block: ManagedInputBlock) {
   return { type: 'text', text: block.text };
 }
 
+// 【補足】入力ブロック配列の厳格な型ガード。ブロック種別ごとに検証する:
+// - text / input_text: キーは type と text の 2 つだけ、text は空でない文字列。
+// - input_file: キーは 4 つ、ファイル名は 255 文字以内で `/` `\\` 制御文字や `.` `..` を含まない、
+//   MIME はテキスト系（または octet-stream で拡張子がテキスト系）、本文は空でなく NUL を含まない。
+// - input_image: キーは 3 つ、Base64 が正規形（atob→btoa で一致）で、先頭バイト（マジックナンバー）が
+//   宣言された MIME（PNG/JPEG/GIF/WebP）と一致すること。
+// 最後に、添付がある場合は転送表現の合計バイト数が上限以内かを確認する。atob 等の例外は false 扱い。
 export function isManagedInput(value: unknown): value is ManagedInputBlock[] {
   if (!Array.isArray(value) || value.length > 100) return false;
   try {
@@ -140,6 +159,12 @@ export function isManagedInput(value: unknown): value is ManagedInputBlock[] {
   }
 }
 
+// 【補足】入力欄の内容をブロック配列へ変換する非同期関数。
+// 1. テキストがあれば input_text を先頭に置く。
+// 2. ファイルは text が無ければ Blob を厳格な UTF-8 デコード（fatal: true）で読み、失敗したら
+//    「バイナリは非対応」のエラーにする。MIME はパラメータ（;charset=...）を除いて小文字化。
+// 3. 画像は image/jpg を image/jpeg に正規化し、4 形式以外は拒否。
+// 4. 最後に isManagedInput() で全体を検証し、通らなければ利用者向けのエラーを投げる。
 export async function encodeManagedInput(
   text: string,
   images: readonly PromptImage[] = [],
@@ -197,6 +222,7 @@ export async function encodeManagedInput(
   return blocks;
 }
 
+// 【補足】ブロック配列からテキスト部分だけを改行で連結して取り出す（表示や再編集用）。
 export function managedInputText(input: readonly ManagedInputBlock[]): string {
   return input
     .flatMap((block) =>
@@ -205,6 +231,8 @@ export function managedInputText(input: readonly ManagedInputBlock[]): string {
     .join('\n');
 }
 
+// 【補足】入力ブロック中の画像・ファイルをエディタの添付として復元する。
+// エディタが無い、復元すべき添付が無い、または既に添付がある（ユーザーが別の添付を付けた）場合は何もしない。
 export function restoreManagedAttachments(
   editor: EditorHandle | null,
   input?: readonly ManagedInputBlock[],

@@ -89,8 +89,9 @@ export function SessionPreview(props: SessionPreviewProps) {
   // (no description). Users can press Enter to resume for full fidelity.
   // プレビューでは config に `null` を渡すため、tool_group（ツール呼び出し）項目は
   // ツール名だけの簡易表示（説明なし）になる。完全な表示が必要なら Enter で再開すればよい。
-  // 【補足】null を渡すのは、単体起動のピッカー（StandaloneSessionPicker）が loadCliConfig より前に
-  // 動くため Config（ツールレジストリ）がまだ存在しないから。useMemo は data が変わったときだけ再計算する。
+  // 【補足】【推測】null を渡すのは、単体起動のピッカー（StandaloneSessionPicker）が loadCliConfig より前に
+  // 動き Config（ツールレジストリ）がまだ存在しない場合とも共通に扱うためと思われる（`/resume` ダイアログ内でも
+  // 常に null を渡している）。useMemo は data が変わったときだけ再計算する。
   const items = useMemo(() => {
     if (!data) return [];
     return buildResumedHistoryItems(data, null);
@@ -212,13 +213,15 @@ export function SessionPreview(props: SessionPreviewProps) {
     );
   }
 
+  // 【補足】読み込み中・エラー時の描画。JSX 内の英語コメントの訳:
+  // Header = ヘッダー、Body = 本文（エラーまたは読み込み中の表示）、Footer = フッター
   return (
     <Box flexDirection="column" width={boxWidth}>
-      {/* Header （ヘッダー） */}
+      {/* Header */}
       {header}
       {topSeparator}
 
-      {/* Body （本文: エラーまたは読み込み中の表示） */}
+      {/* Body */}
       {error ? (
         <Box paddingY={1} justifyContent="center">
           <Text color={theme.status.error}>{error}</Text>
@@ -231,7 +234,7 @@ export function SessionPreview(props: SessionPreviewProps) {
         </Box>
       )}
 
-      {/* Footer （フッター） */}
+      {/* Footer */}
       {footerSeparator}
       {meta}
       {footer}

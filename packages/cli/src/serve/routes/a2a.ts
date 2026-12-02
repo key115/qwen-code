@@ -181,7 +181,9 @@ function defaultSessionPort(runtime: WorkspaceRuntime): A2ASessionPort {
 // 2. Authorization: Bearer と各ヘッダーを読み、対象ワークスペースのランタイムを解決する。
 // 3. ワークスペースの信頼（trust）確認 → 連携有効確認 → グラント（checkA2AGrant）照合。
 // 4. 認証成功後は呼び出し元 ID 単位でもレート制限し、req.a2aUser に AuthenticatedA2AUser を設定する。
-// 認証に失敗しても 401 は返さず next() する（a2aUser 未設定のまま SDK に渡り、RPC 側で拒否される）。
+// ヘッダー不足・グラント不一致などの認証失敗では 401 を返さず next() する（a2aUser 未設定のまま SDK に渡り、
+// RPC 側で拒否される）。ただし未信頼ワークスペースは requireTrustedWorkspaceRuntime が、グラントストアの
+// 読み取り失敗は 500 で、ここで直接応答する。
 function authenticateA2A(
   registry: WorkspaceRegistry,
   rateLimiter: Pick<RateLimiterInstance, 'checkRate'> | undefined,
@@ -773,10 +775,11 @@ function requestHandler(): A2ARequestHandler {
 }
 
 // 【補足】A2A のルートを Express アプリに登録する。
-// - GET /.well-known/... : 公開 Agent Card（A2A-Version ヘッダー付き）。
+// - GET /.well-known/agent-card.json : 公開 Agent Card（A2A-Version ヘッダー付き）。
 // - /a2a/v1 : 認証ミドルウェア → Content-Type の正規化（A2A 専用 MIME を application/json として扱わせる）
 //   → SDK の jsonRpcHandler。
-// rateLimiter / isEnabledFor / sessionPortFor は server.ts から注入され、テストでは差し替えられる。
+// rateLimiter / isEnabledFor は server.ts から注入される。sessionPortFor は server.ts では省略され
+// （既定の defaultSessionPort）、テストで差し替えられる。
 export function registerA2ATransportRoutes(
   app: Application,
   workspaceRegistry: WorkspaceRegistry,

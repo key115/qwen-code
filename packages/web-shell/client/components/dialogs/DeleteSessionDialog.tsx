@@ -14,12 +14,23 @@ import { sessionBlocksDelete } from '../../session-catalog/session-live-work';
 import { useDaemonAvailability } from '../../daemon/availability-context.js';
 import { isDaemonUnavailableError } from '../../daemon/availability.js';
 
+// 【補足】このファイルの役割: セッション削除ダイアログ（/delete 相当）の中身。
+// デーモン（daemon）から取得したセッション一覧を検索・複数選択し、選択したものを削除する。
+// App.tsx から DialogShell の子として描画される。一覧取得と削除 API は hooks/useScopedSessions.ts、
+// 「削除してよいか」の判定は session-catalog/session-live-work.ts の sessionBlocksDelete() に委ねる。
+// 【補足】実行中の作業があるセッションは削除不可（チェックできない）とし、その理由をヒント欄に表示する。
+
 interface DeleteSessionDialogProps {
   /**
    * `attachedSessionId` is the session this client was attached to when the
    * delete was confirmed. The daemon publishes the terminal `session_closed`
    * frame before it answers the delete request, so by the time this fires the
    * caller can no longer read the attachment off the connection (#12619).
+   *
+   * 日本語
+   * `attachedSessionId` は削除を確定した時点でこのクライアントがアタッチしていたセッション。
+   * デーモンは削除リクエストへ応答する前に終端の `session_closed` フレームを送出するため、
+   * このコールバックが呼ばれる頃には呼び出し側はもう接続からアタッチ先を読み取れない（#12619）。
    */
   onDeleted: (
     sessionIds: string[],
@@ -66,6 +77,8 @@ export function DeleteSessionDialog({
   // `selectedIdx` is the keyboard/hover cursor (roving highlight, -1 = none —
   // see ResumeDialog for the rationale); `selectedIds` is the multi-select set
   // marked for deletion (shown by the [x] checkbox).
+  // `selectedIdx` はキーボード/ホバーのカーソル（ローヴィングハイライト、-1 = なし。理由は ResumeDialog を参照）。
+  // `selectedIds` は削除対象としてマークされた複数選択の集合（[x] チェックボックスで表示）。
   const [selectedIdx, setSelectedIdx] = useState(-1);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const { filterValue: filterQuery, inputProps } = useFilterInput(() => {
@@ -74,21 +87,29 @@ export function DeleteSessionDialog({
   });
   // One owner per slot: `message` mirrors the load error, `outcome` holds what
   // a delete reported. Sharing them let error recovery wipe a delete failure.
+  // 1 つの状態には持ち主を 1 つだけ: `message` は読み込みエラーを反映し、`outcome` は削除が報告した結果を持つ。
+  // 共有していた頃は、エラー回復時に削除失敗のメッセージまで消えてしまっていた。
   const [message, setMessage] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<string | null>(null);
   // An id, not rendered text and not a remembered reason: the refusal is about
   // a row's live state, so it has to expire with that state, and the reason has
   // to be re-read from the row instead of frozen at click time.
+  // 描画済みテキストでも記憶した理由でもなく ID を持つ: 拒否は行のライブ状態に関するものなので、
+  // その状態とともに失効すべきで、理由もクリック時点で固定せず行から毎回読み直す必要がある。
   const [refusalId, setRefusalId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Mirror the load error rather than latch it: the list refetches every
   // second, so one failed poll must not mute the hint for the dialog's life.
+  // 読み込みエラーはラッチせず反映する: 一覧は毎秒再取得されるので、1 回のポーリング失敗で
+  // ダイアログが開いている間ずっとヒントが固まってはいけない。
   useEffect(() => {
     setMessage(sessionsError ? sessionsError.message : null);
   }, [sessionsError]);
 
+  // 【補足】検索語で絞り込んだ一覧。'qwen-live' ソースのセッションは削除対象外なので常に除外する。
+  // 表示名・セッション ID・Git 情報（ブランチ等、sessionMatchesGitQuery）のいずれかに部分一致すれば残す。
   const filtered = useMemo(
     () =>
       sessions.filter((session) => {
@@ -109,6 +130,10 @@ export function DeleteSessionDialog({
   // once nothing is running. Background work blocks any row, attached or not:
   // the delete route has no idle guard, so confirming would kill work the
   // sidebar row advertises and already refuses to delete.
+  // 現在のセッションも削除可能（issue #12619）だが、クライアントがアタッチ中のセッションを削除すると
+  // そのランタイムが破棄されるため、何も実行中でないときにだけ候補にする。バックグラウンド作業は
+  // アタッチ有無にかかわらずどの行もブロックする: 削除ルートにはアイドル確認がないため、確定すると
+  // サイドバーの行が表示していて（サイドバー側では削除を拒否している）作業を止めてしまうからだ。
   const blocksDelete = useCallback(
     (session: DaemonSessionSummary) =>
       sessionBlocksDelete(session, session.sessionId === currentSessionId),
@@ -124,11 +149,16 @@ export function DeleteSessionDialog({
         // refusal cannot resurface once they clear; a delete outcome outranks
         // it in the hint and is only cleared by the next confirm, which drops
         // the refusal too.
+        // この状態では削除ボタンが無効なので、行にチェックが付かない理由を伝えられるのはこのクリックだけ。
+        // 削除実行中や読み込みエラーがヒントを占めている間は拒否表示をセットしない（それらが消えたあとに
+        // 拒否が再浮上しないように）。削除結果はヒント上で拒否より優先され、次の確定でのみ消え、
+        // そのとき拒否も一緒に消える。
         if (!deleting && !message) setRefusalId(session.sessionId);
         return;
       }
       // A refusal is not an error: clearing it leaves any load or delete error
       // sharing the hint untouched.
+      // 拒否はエラーではない: これを消しても、ヒントを共有する読み込み/削除エラーには触れない。
       setRefusalId(null);
       const sessionId = session.sessionId;
       setSelectedIds((prev) => {
@@ -149,6 +179,9 @@ export function DeleteSessionDialog({
     // Drop rows that filtered out AND rows that turned busy since they were
     // ticked. A blocked row cannot be unchecked by hand, so leaving it in the
     // set would show a checked, counted row that the request silently omits.
+    // 絞り込みで外れた行と、チェック後にビジーになった行を選択から外す。ブロック中の行は手動で
+    // チェックを外せないため、集合に残すと「チェック済みで件数にも数えられるのに、リクエストからは
+    // 黙って除外される」行が表示されてしまう。
     const keep = new Set(
       filtered.filter((s) => !blocksDelete(s)).map((s) => s.sessionId),
     );
@@ -161,12 +194,16 @@ export function DeleteSessionDialog({
   // Expire the refusal with the condition that produced it: once the row
   // leaves the list or stops being blocked, the hint must stop asserting it
   // and let the selection count through again.
+  // 拒否はそれを生んだ条件とともに失効させる: 行が一覧から消えるかブロックされなくなったら、
+  // ヒントはその主張をやめ、再び選択件数を表示させる。
   useEffect(() => {
     if (!refusalId) return;
     const row = filtered.find((s) => s.sessionId === refusalId);
     if (!row || !blocksDelete(row)) setRefusalId(null);
   }, [blocksDelete, filtered, refusalId]);
 
+  // 【補足】一覧が縮んだときにカーソルを範囲内へ戻し、カーソル行が見えるようスクロールし、
+  // 初回マウント時は検索欄にフォーカスする。
   useEffect(() => {
     if (selectedIdx >= filtered.length && filtered.length > 0) {
       setSelectedIdx(filtered.length - 1);
@@ -186,6 +223,8 @@ export function DeleteSessionDialog({
 
   // Enter toggles the cursor row's checkbox; the actual (destructive) delete
   // still requires pressing the danger button — mirroring the click behaviour.
+  // Enter はカーソル行のチェックボックスを切り替えるだけ。実際の（破壊的な）削除には
+  // 危険（danger）ボタンを押す必要がある — クリック時の挙動と同じにしている。
   const { keyboardMode } = useListboxKeyboard({
     itemCount: filtered.length,
     activeIndex: selectedIdx,
@@ -199,6 +238,8 @@ export function DeleteSessionDialog({
   // Re-evaluated at confirm time, not only on click: a row ticked while idle
   // can start background work afterwards, and `toggleSelection` refuses to
   // uncheck a blocked row, so the checked set alone cannot be trusted.
+  // クリック時だけでなく確定時にも再評価する: アイドル中にチェックした行が後からバックグラウンド作業を
+  // 始めることがあり、`toggleSelection` はブロック中の行のチェック解除を拒むので、チェック集合だけでは信用できない。
   const deletableSelectedIds = useMemo(
     () =>
       filtered
@@ -207,15 +248,23 @@ export function DeleteSessionDialog({
     [blocksDelete, filtered, selectedIds],
   );
 
+  // 【補足】削除ボタン押下時の処理。複数選択があれば deleteSessions() で一括削除し、
+  // 結果を「一部失敗」「全件失敗」「削除 0 件」「成功」に分けて扱う（一部失敗は onError に渡して閉じる）。
+  // 選択がなければカーソル行 1 件を deleteSession() で削除する。どちらも Promise の then/catch で
+  // 非同期に結果を処理し、デーモン接続不可エラーは利用者向けメッセージに置き換える。
   const handleDelete = useCallback(() => {
     if (deleting) return;
     // Confirming supersedes both: the hint now belongs to this delete's
     // progress and outcome, not an older row's rule or an earlier result.
+    // 確定は両方を上書きする: ヒントは以後この削除の進捗と結果のためのもので、
+    // 以前の行の制約や前回の結果のためのものではない。
     setRefusalId(null);
     setOutcome(null);
     // Captured before the request: the daemon's terminal `session_closed`
     // frame clears `connection.sessionId` before the delete resolves, so this
     // is the last point where the attachment is still readable (#12619).
+    // リクエスト前に取得しておく: デーモンの終端 `session_closed` フレームは削除の完了前に
+    // `connection.sessionId` をクリアするため、ここがアタッチ先を読める最後の時点（#12619）。
     const attachedSessionId = currentSessionId;
 
     if (selectedIds.size > 0) {
@@ -224,6 +273,7 @@ export function DeleteSessionDialog({
       setDeleting(true);
       deleteSessions(idsToDelete)
         .then((res) => {
+          // 【補足】既に存在しなかった（notFound）ものも「消えた」とみなして成功件数に含める。
           const succeeded = res.removed.length + res.notFound.length;
           const failed = res.errors.length;
 
@@ -278,6 +328,7 @@ export function DeleteSessionDialog({
     if (!session) return;
     // Unreachable from the button, which is disabled with an empty selection;
     // kept as a guard. The reason is reported by toggleSelection instead.
+    // 選択が空ならボタンは無効なのでここには到達しないが、ガードとして残す。理由の表示は toggleSelection が担う。
     if (blocksDelete(session)) return;
     setDeleting(true);
     deleteSession(session.sessionId)
@@ -320,12 +371,16 @@ export function DeleteSessionDialog({
     : undefined;
   // Re-checked here as well as in the expiry effect: that effect runs after
   // paint, so without this the hint could assert a rule the row no longer meets.
+  // 失効用の effect に加えてここでも再確認する: effect は描画後に走るため、これがないと
+  // 行がもう満たしていない制約をヒントが表示してしまう可能性がある。
   const refusalText =
     refusedRow && blocksDelete(refusedRow)
       ? refusedRow.sessionId === currentSessionId
         ? t('delete.cannotCurrent')
         : t('sidebar.deleteRunningDisabled')
       : null;
+  // 【補足】以下の JSX では、検索欄のヒントに「接続障害 > 削除結果 > 読み込みエラー > 拒否理由 >
+  // 進捗/件数」の優先順で 1 つだけ表示する（|| の連鎖で最初の真値が選ばれる）。
   const hasSelection = selectedIds.size > 0;
   const canDelete = !deleting && !loading && deletableSelectedIds.length > 0;
 

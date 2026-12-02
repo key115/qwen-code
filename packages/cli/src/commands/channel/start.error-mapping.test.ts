@@ -6,6 +6,15 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: start.ts の `qwen channel start <name>` で、PID ファイル（service.pid）の
+// 書き込み（writeServiceInfoOrExit）が失敗したときのエラー表示を検証する。
+// 既知の失敗（ロック保持中・プロセス識別情報の読み取り不可・並行起動・検証不能な記録）は
+// 「Error: 理由」の 1 行だけを出して終了コード 1 にし、未知の I/O 失敗はそのまま呼び出し元へ投げ直すことが仕様。
+// start.ts が依存するモジュール（コア、チャネル基盤、設定、PID ファイル等）はすべてモックにし、
+// チャネル起動の流れを PID ファイル書き込みまで進めてから失敗させる。
+
+// 【補足】以下は vi.mock の工場関数から参照するモック関数群。vi.mock はファイル先頭へ巻き上げ（hoist）られるため、
+// 通常の const では初期化前参照になる。vi.hoisted で包むと同じく先頭で評価され、参照できる。
 const mockSetGlobalDispatcher = vi.hoisted(() => vi.fn());
 const mockEnvHttpProxyAgent = vi.hoisted(() =>
   vi.fn((opts: { httpProxy: string; httpsProxy: string }) => ({
@@ -99,6 +108,9 @@ const mockSessionRouter = vi.hoisted(() =>
   })),
 );
 
+// 【補足】HTTP プロキシ設定（undici のグローバルディスパッチャー）、コア、設定読み込み、拡張機能、PID ファイル、
+// チャネル設定解析、プラグインレジストリ、チャネル基盤（AcpBridge・SessionRouter・定期実行ループ）を
+// すべて上のモック関数に差し替える。実際のネットワーク接続やエージェントプロセスの起動は行わない。
 vi.mock('undici', () => ({
   EnvHttpProxyAgent: mockEnvHttpProxyAgent,
   setGlobalDispatcher: mockSetGlobalDispatcher,
@@ -155,8 +167,11 @@ vi.mock('@qwen-code/channel-base', () => ({
 
 import { startCommand } from './start.js';
 
+// 【補足】handler の第 1 引数の型を取り出す。NonNullable で「undefined の可能性」を外し、
+// Parameters<関数型>[0] で最初の引数の型を得る（Java にはない型レベルの演算）。
 type StartCommandArgs = Parameters<NonNullable<typeof startCommand.handler>>[0];
 
+// 【補足】yargs のパースを通さず handler を直接呼ぶヘルパー。
 const invokeStartHandler = async (
   args: Partial<StartCommandArgs>,
 ): Promise<void> => {
@@ -167,6 +182,7 @@ const invokeStartHandler = async (
   await handler({ _: [], $0: 'qwen', ...args } as StartCommandArgs);
 };
 
+// 【補足】parseChannelConfig が返す解析済み設定と、createChannel が返す偽チャネルの固定値。
 const mockParsedChannelConfig = {
   cwd: '/tmp/qwen-channel-test',
   model: 'qwen-test-model',
@@ -218,6 +234,10 @@ const startWithPidfileFailure = async (
     throw failure;
   });
 
+  // 【補足】process.stdout/stderr.write と console.error を横取りして配列に貯める。
+  // process.exit は「process.exit: <コード>」という例外に置き換え、終了をテスト内で観測できるようにする
+  // （本当に終了するとテストランナーが止まり、exit 後の処理も続いてしまう）。
+  // finally で必ず元に戻し、他のテストへ影響させない。
   const stderrChunks: string[] = [];
   const stdoutChunks: string[] = [];
   const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(((
@@ -289,6 +309,8 @@ const expectSingleOperatorLine = (
   expect(linesOf(observed.stdout)).toEqual([]);
 };
 
+// 【補足】各テスト前にモックの履歴を消し、チャネル起動が PID ファイル書き込みまで正常に進むよう
+// 既定の戻り値を設定する。プロキシ・定期実行（cron）関係の環境変数も消して、実行環境の影響を排除する。
 beforeEach(() => {
   vi.clearAllMocks();
   mockBridgeStart.mockResolvedValue(undefined);
@@ -323,6 +345,8 @@ afterEach(() => {
 });
 
 describe('writeServiceInfoOrExit error mapping', () => {
+  // 【補足】PID ファイルのロックが他プロセスに保持されている（ELOCKED）場合、ロックファイル名と
+  // 自動回収までの時間を含むメッセージがそのまま 1 行で表示されることを検証する。
   it('maps a held pidfile lock to one line naming the lock and its stale recovery', async () => {
     // Mirrors pidfile-lock.ts: `code: 'ELOCKED'` plus a message that already
     // states the automatic stale-lock recovery window.
@@ -339,6 +363,8 @@ describe('writeServiceInfoOrExit error mapping', () => {
     expect(reported[0]).toContain('recovers automatically after');
   });
 
+  // 【補足】プロセス開始トークン（PID 再利用で別プロセスと取り違えないための識別情報）を読めず
+  // PID ファイル書き込みを拒否した場合も、エラーコード無しのメッセージを判別して 1 行で表示することを検証する。
   it('maps the process start token refusal to one line carrying the reason', async () => {
     // pidfile.ts throws this code-less, from a module-private helper, so a
     // `code`-based predicate structurally cannot catch it.
@@ -351,6 +377,7 @@ describe('writeServiceInfoOrExit error mapping', () => {
     expectSingleOperatorLine(await startWithPidfileFailure(failure), reason);
   });
 
+  // 【補足】PID 名前空間（コンテナ等で PID 番号の空間が分かれる仕組み）の ID を読めない場合も同様に 1 行で表示することを検証する。
   it('maps the PID namespace id refusal to one line carrying the reason', async () => {
     const reason =
       'Unable to read the PID namespace id; refusing to write an unreclaimable Channel pidfile.';
@@ -360,6 +387,8 @@ describe('writeServiceInfoOrExit error mapping', () => {
     expectSingleOperatorLine(await startWithPidfileFailure(failure), reason);
   });
 
+  // 【補足】回帰防止: 既存の対応（PID ファイルが既に存在 = 並行起動）が、
+  // 「qwen channel status で確認せよ」という定型文のまま変わっていないことを検証する。
   it('keeps the concurrent-start (EEXIST) mapping unchanged', async () => {
     const failure = new Error('EEXIST') as NodeJS.ErrnoException;
     failure.code = 'EEXIST';
@@ -374,6 +403,8 @@ describe('writeServiceInfoOrExit error mapping', () => {
     expect(linesOf(observed.stdout)).toEqual([]);
   });
 
+  // 【補足】回帰防止: この端末で検証できない PID ファイル記録（code: channel_service_conflict）の場合、
+  // そのメッセージ（復旧手順を含む）を 1 行で表示する既存の対応が変わっていないことを検証する。
   it('keeps the unverifiable-pidfile mapping unchanged', async () => {
     const reason =
       'Channel service pidfile /home/u/.qwen/channels/service.pid holds a record this machine cannot verify.';
@@ -384,6 +415,8 @@ describe('writeServiceInfoOrExit error mapping', () => {
     expectSingleOperatorLine(await startWithPidfileFailure(failure), reason);
   });
 
+  // 【補足】対象外のエラー（例: ディスク容量不足 ENOSPC）は握りつぶさず、同じエラーオブジェクトが
+  // そのまま投げ直され、運用者向けの行も出ないことを検証する。
   it('does not swallow an unrelated pidfile write failure', async () => {
     // The widening must stay a widening: an unmapped I/O failure still has to
     // reach the caller as-is instead of being disguised as an operator line.

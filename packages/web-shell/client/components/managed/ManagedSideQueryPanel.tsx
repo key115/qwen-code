@@ -15,6 +15,19 @@ import { Markdown } from '../messages/Markdown';
 import { isManagedSideQueryActive } from './managed-side-query-types';
 import type { useManagedSideQueries } from './use-managed-side-queries';
 
+// 【補足】このファイルの役割: マネージドセッション（Java 製 managed-agent-server 側で動くセッション）に対する
+// 「サイドクエリ（side query）」のダイアログ UI。サイドクエリには 2 種類ある。
+//   - btw: 本筋のタスクを止めずに投げる「ついでの質問（By The Way）」
+//   - recap: これまでの会話の要約（セッション回顧）を生成する
+// 状態管理・サーバー通信はすべて ./use-managed-side-queries.ts の useManagedSideQueries() フックが担い、
+// このコンポーネントはその戻り値（sideQueries）を受け取って表示とボタン操作だけを行う。
+// 呼び出し元: ./ManagedSessionsPage.tsx がセッション画面の一部としてレンダリングする。
+// 回答はアカウント単位で非公開に保存され、メインタスクの実行には影響しない（下の 'private' メッセージ参照）。
+
+// 【補足】UI 文言の辞書。各キーの値はタプル [英語, 簡体字中国語, 繁体字中国語, ロシア語] の順。
+// `as const` でリテラル型として固定し、`satisfies` で「4 要素の文字列タプルを値に持つ Record」という
+// 形を満たすかだけをコンパイル時に検査する（Java の型宣言と違い、推論された具体的な型は失われない）。
+// これにより keyof typeof messages が 'btw' | 'recap' | ... のユニオン型になり、t() の引数を型安全にできる。
 const messages = {
   btw: ['BTW', 'BTW 追问', 'BTW 追問', 'BTW'],
   recap: ['Session recap', '会话回顾', '會話回顧', 'Обзор сессии'],
@@ -109,6 +122,11 @@ const messages = {
   ],
 } as const satisfies Record<string, readonly [string, string, string, string]>;
 
+// 【補足】サイドクエリダイアログ本体。
+// - sideQueries: useManagedSideQueries() の戻り値。ReturnType<typeof fn> で「関数の戻り値の型」を
+//   そのまま取り出している（専用 interface を定義せずに済む TypeScript のユーティリティ型）。
+//   sideQueries.open が現在開いている種類（'btw' / 'recap' / undefined）で、undefined ならダイアログは閉じる。
+// - interactive: 操作可能か（閲覧専用セッションや接続不能時は false）。false のとき送信・停止などを無効化する。
 export function ManagedSideQueryPanel({
   sideQueries,
   interactive,
@@ -117,6 +135,8 @@ export function ManagedSideQueryPanel({
   interactive: boolean;
 }) {
   const { language } = useI18n();
+  // 【補足】現在の UI 言語に応じてタプルの添字を選ぶ簡易翻訳関数。
+  // 対応外の言語（日本語含む）は添字 0 の英語にフォールバックする。
   const t = (key: keyof typeof messages) =>
     messages[key][
       language === 'zh-TW'
@@ -129,12 +149,23 @@ export function ManagedSideQueryPanel({
     ];
   const kind = sideQueries.open;
   const [question, setQuestion] = useState('');
+  // 【補足】identity はフックが provider/clientId/sessionId 等から作るオブジェクト。
+  // セッションが切り替わると別オブジェクトになるので、そのタイミングで入力中の質問をクリアする
+  // （別セッションに前の質問が残って誤送信されるのを防ぐ）。
   useEffect(() => setQuestion(''), [sideQueries.identity]);
+  // 【補足】表示中の種類（btw / recap）のクエリだけに絞り込む。
   const queries = sideQueries.queries.filter((query) => query.kind === kind);
+  // 【補足】active: 同種のクエリが preparing / running 中か。
+  // pending: 送信意図（intent）を sessionStorage に記録済みだが、サーバーの受理がまだ確認できていない種類。
   const active = queries.some(isManagedSideQueryActive);
   const pending = kind !== undefined && sideQueries.pending.includes(kind);
+  // 【補足】新規生成できる条件: 種類が開いていて、このセッションで生成可能（サーバー機能・設定が有効）、
+  // 実行中・確認待ちのものが無く、かつ操作可能であること。同種の多重実行を UI 側でも防ぐ。
   const canGenerate =
     !!kind && sideQueries.available(kind) && !active && !pending && interactive;
+  // 【補足】フォーム送信処理。btw は入力した質問文を、recap は trigger: 'manual'（手動実行）を送る。
+  // create() は受理されたかを返す Promise。btw が受理されたときだけ入力欄を空にする
+  // （失敗時は入力を残して再送できるようにするため）。
   const submit = async () => {
     if (!canGenerate || !kind) return;
     const accepted = await sideQueries.create(
@@ -144,6 +175,17 @@ export function ManagedSideQueryPanel({
     );
     if (accepted && kind === 'btw') setQuestion('');
   };
+  // 【補足】描画内容の概要（JSX 内にはコメントを書けないためここで説明する）:
+  //   1. Dialog は kind があるときだけ開き、閉じる操作で sideQueries.close() を呼ぶ。
+  //   2. nextCursor があれば「過去の回答」ボタンでページング読み込み（loadMore）。
+  //   3. 各クエリを article として表示: 質問文、状態バッジ、要約元の範囲（完了済みユーザーターン数と
+  //      メッセージ境界の連番）、Markdown の回答本文、不完全（truncated/partial/filtered）表示、エラーコード。
+  //   4. 実行中なら「停止」（cancel）、完了以外（失敗・停止・中断）なら同じ内容で「再試行」ボタン。
+  //   5. error が 'storage_unavailable' なら「ブラウザストレージ不可で未送信」を表示。
+  //   6. pending かつ実行中でない場合は「元の送信を確認」ボタンを出す。ネットワーク断などで受理が
+  //      不明なとき、保存済みの同じ冪等キー（idempotency key）で再確認し二重実行を避けるため。
+  //   7. recap の場合は「5 分離席したら自動で回顧」チェックボックス（既定オフ）。
+  //   8. 生成不可なら「利用不可」の文言、可能なら btw 用の質問入力欄（最大 4096 文字）と送信ボタン。
   return (
     <Dialog
       open={!!kind}

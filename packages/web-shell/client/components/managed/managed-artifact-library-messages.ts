@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 成果物ライブラリ画面（ManagedArtifactLibraryPage.tsx）の UI 文言を
+// 英語・中国語・ロシア語で定義する i18n 辞書。client/i18n.tsx が各言語の辞書へスプレッドで合成する。
+// トランスクリプト用ビルドでは vite.lib.config.ts により
+// managed-artifact-library-messages.transcript-stub.ts（空オブジェクト）へ差し替えられる。
+// キーは 'managed.artifactLibrary.*' で、3 言語でキー集合を揃える必要がある。
 export const ARTIFACT_LIBRARY_MESSAGES_EN: Record<string, string> = {
   'managed.artifactLibrary.title': 'Artifact library',
   'managed.artifactLibrary.description':

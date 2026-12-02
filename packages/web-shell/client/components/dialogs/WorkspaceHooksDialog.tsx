@@ -19,6 +19,19 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Spinner } from '../ui/spinner';
 
+// 【補足】このファイルの役割: ワークスペース（作業ディレクトリ）に設定されたフック（hooks）の一覧と、
+// プロジェクトフックの承認待ち状態を表示・承認/拒否するダイアログの中身。
+// 呼び出し元は packages/web-shell/client/App.tsx（DialogShell の中に配置）。
+// データ取得・承認は SDK の DaemonClient（packages/sdk-typescript/src/daemon/DaemonClient.ts）の
+// workspaceHooks()（GET /workspace/hooks）と approveWorkspaceHooks()（POST /workspace/hooks/approve）を使う。
+// 【補足】フックとは、ツール実行前後などのイベントで外部コマンド・URL・プロンプトを自動実行する仕組み。
+// リポジトリ由来のフックは任意コードを実行し得るため、ユーザーが明示的に承認するまで保留される（セキュリティ上の理由）。
+
+// 【補足】フック設定の種類（コマンド / URL / プロンプト）に応じて、一覧に表示する 1 行の文字列を選ぶ。
+// DaemonHookConfig は種類ごとに形の違うユニオン型なので、`'command' in config` のような
+// in 演算子による絞り込み（narrowing）と typeof チェックで安全に値を取り出す。
+// どれにも当たらなければ name → description → type の順に代替表示する。
+
 function describeHookConfig(config: DaemonHookConfig): string {
   if ('command' in config && typeof config.command === 'string') {
     return config.command;
@@ -47,6 +60,9 @@ export function WorkspaceHooksDialog({
   const [error, setError] = useState<string | null>(null);
   const [decisionBusy, setDecisionBusy] = useState(false);
   const [decisionError, setDecisionError] = useState(false);
+  // 【補足】リクエスト世代番号。load() のたびに 1 増やし、await 後に自分が最新かを確認する。
+  // 古いリクエストの応答が遅れて届いても状態を上書きしない（レースコンディション対策）。
+  // useRef は値を変えても再描画を起こさない、描画をまたいで保持される変数（Java のフィールドに近い）。
   const requestIdRef = useRef(0);
 
   const load = useCallback(async () => {
@@ -72,10 +88,17 @@ export function WorkspaceHooksDialog({
     }
   }, [workspace.client, workspaceCwd]);
 
+  // 【補足】初回表示時、ワークスペースが変わったとき、そして設定が変更された通知
+  // （useWorkspaceEventSignals の settingsVersion が増える）を受けたときに再取得する。
+  // `void` は Promise を意図的に待たない（fire-and-forget）ことを明示する書き方。
   useEffect(() => {
     void load();
   }, [load, signals?.settingsVersion]);
 
+  // 【補足】承認/拒否の送信。pendingApprovalHash（ユーザーが見た保留ブロックのハッシュ）を一緒に送り、
+  // 表示後にフック内容が変わっていた場合はデーモン側で承認されないようにする。
+  // 成功・失敗にかかわらず finally で最新状態を再取得してから busy を解除する。
+  // 失敗時はメッセージ文字列でなくフラグだけ立て、定型の「失敗しました」文言を表示する。
   const decide = useCallback(
     async (decision: 'approve' | 'reject') => {
       if (decisionBusy) return;
@@ -101,6 +124,7 @@ export function WorkspaceHooksDialog({
     ],
   );
 
+  // 【補足】まだ一度もデータが無い初回読み込み中だけスピナーを出す。再取得中は既存の一覧を表示し続ける。
   if (loading && !status) {
     return (
       <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
@@ -118,6 +142,9 @@ export function WorkspaceHooksDialog({
     );
   }
 
+  // 【補足】一覧に出すフックと、承認待ちフックの表示用テキスト行（デーモン側でサニタイズ済み）。
+  // 以下の JSX: 先頭にワークスペースパスと「フック無効」バッジ、承認待ちがあれば承認パネル、
+  // 最後にフックごとのカード（イベント名・matcher・設定元・有効/無効理由・設定内容）を並べる。
   const hooks = status?.hooks ?? [];
   const pendingLines = status?.pendingApprovalHooks ?? [];
 

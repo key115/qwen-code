@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ManagedRuntimeFileHistory（managed-runtime-file-history.ts）の単体テストと、
+// それを ManagedToolExecutor（managed-runtime-tool-executor.ts）の raw-file-history 操作
+// （bind / prepare / snapshot / rewind）経由で使う結合テスト。
+// ファイル履歴は「プロンプトごとの変更前バックアップ」と「各ファイルの指紋（内容ダイジェスト + パーミッション）」
+// を持ち、prepare → execute（実際の書き込み）→ rewind（巻き戻し）の順に使われる。主な検証観点:
+//   1. 複数バッチ・コールド復元（state をシリアライズして新インスタンスで復元）後も正しく巻き戻せる
+//   2. 履歴の管理外での変更（外部編集・モード変更・削除・シンボリックリンク化など）を conflict として検出し、
+//      他のファイルにも手を付けない
+//   3. バックアップ失敗・検証失敗・一時的な stat 失敗の後でも状態が汚れず、再試行できる
+//   4. シンボリックリンク・パストラバーサル（../）・他オーナーの state を拒否する
+//   5. ツール実行器との結線（書き込みツールの経路、unknown 状態、Hooks との共存）
+// 呼び出し側の関連ファイル: hosted-file-history-protocol.ts（state のパース・検証）、
+// managed-runtime-tool-routes.ts（HTTP ルート登録）。
 import { randomUUID } from 'node:crypto';
 import express from 'express';
 import supertest from 'supertest';
@@ -32,10 +45,17 @@ import { parseHostedFileHistoryState } from './hosted-file-history-protocol.js';
 import { registerManagedRuntimeToolRoutes } from './managed-runtime-tool-routes.js';
 import type { ManagedHookRuntime } from './managed-hook-runtime.js';
 
+// 【補足】node:fs/promises を「中身は本物のまま」モジュールモック化する。ESM の名前空間オブジェクトは
+// 通常書き換え不可で vi.spyOn できないため、こうして差し替え可能なコピーにしておき、
+// 後のテストで copyFile / stat / lstat だけを個別に spy できるようにしている。
 vi.mock('node:fs/promises', async (original) => ({
   ...(await original<typeof import('node:fs/promises')>()),
 }));
 
+// 【補足】各テスト共通の状態: root は一時ディレクトリ、workspace はその下の作業ディレクトリ、
+// owner は履歴の所有セッション ID、history はテスト対象インスタンス。
+// Storage.getGlobalQwenDir をモックし、バックアップ保存先（file-history）を一時ディレクトリ配下に向ける
+// （実ユーザーの ~/.qwen を汚さないため）。
 let root: string;
 let workspace: string;
 let owner: string;
@@ -55,6 +75,10 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+// 【補足】同じプロンプト内で prepare を 2 回（2 バッチ）行っても、スナップショットは 1 件のままで
+// 最初のバックアップ（'before'）が保持されること、state をパースして新しいインスタンスに渡す
+// 「コールド復元」後に rewind すると既存ファイルは元の内容に、新規ファイルは削除されることを検証する。
+// 2 回目の rewind は変更が無いので filesChanged が空（冪等）。
 it('restores overwritten files and removes new files after multiple batches and cold binding', async () => {
   const existing = path.join(workspace, 'existing');
   const created = path.join(workspace, 'new');
@@ -81,6 +105,8 @@ it('restores overwritten files and removes new files after multiple batches and 
   expect((await restored.rewind('prompt')).filesChanged).toEqual([]);
 });
 
+// 【補足】前のプロンプト（'prompt'）まで巻き戻しても、後続プロンプト（'next-prompt'）のスナップショットと
+// 追跡パスは state から消えないことを検証する。巻き戻し後、新規ファイルの指紋は null（存在しない）になる。
 it('retains later snapshots and tracked paths when rewinding an earlier prompt', async () => {
   const existing = path.join(workspace, 'existing');
   const created = path.join(workspace, 'new');
@@ -106,6 +132,8 @@ it('retains later snapshots and tracked paths when rewinding an earlier prompt',
   await expect(readFile(created)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+// 【補足】追跡中の 1 ファイル（b）が外部で書き換えられていたら、rewind は conflict: true を返し、
+// 変更されていない a も含めて一切ファイルを戻さない（部分的な巻き戻しでユーザーの変更を壊さない）ことを検証する。
 it('refuses external changes before undo without modifying another file', async () => {
   await writeFile(path.join(workspace, 'a'), 'old a');
   await writeFile(path.join(workspace, 'b'), 'old b');
@@ -125,6 +153,9 @@ it('refuses external changes before undo without modifying another file', async 
   expect(await readFile(path.join(workspace, 'b'), 'utf8')).toBe('external');
 });
 
+// 【補足】不完全な UTF-8 バイト列（0xF0 0x9F 0x92）は文字列にデコードすると置換文字 U+FFFD になる。
+// 書き込み後の内容も U+FFFD なので「テキストとしては同じ」だが、指紋はバイト単位なので変更として扱われ、
+// 巻き戻しで元のバイト列が正確に復元されることを検証する。
 it('restores exact bytes even when different contents decode to the same UTF-8 text', async () => {
   const file = path.join(workspace, 'a');
   const original = Buffer.from([0xf0, 0x9f, 0x92]);
@@ -139,6 +170,9 @@ it('restores exact bytes even when different contents decode to the same UTF-8 t
   expect(await readFile(file)).toEqual(original);
 });
 
+// 【補足】同じプロンプトの続きで prepare する際、外部編集を「新しい基準」として取り込まず
+// 'outside tracked mutations' で拒否し、記録済みの指紋（files）も変えないことを検証する。
+// その後の rewind も conflict になり、外部編集の内容はそのまま残る。
 it.each(['prompt'])(
   'refuses to absorb an external edit when preparing %s',
   async (promptId) => {
@@ -160,6 +194,15 @@ it.each(['prompt'])(
   },
 );
 
+// 【補足】外部での変更（内容 / パーミッション / 削除。Windows はモード検証が無意味なので除外）は、
+// その時点では rewind の conflict になるが、「新しいプロンプト」の prepare でバックアップされれば
+// 受け入れられる（同一プロンプトの続きとは違い、新プロンプトは現在の状態を新しい基準として記録する）。
+// 流れ:
+//   1. 'prompt' で a を 'tracked' に変更 → 外部変更 → rewind('prompt') は conflict
+//   2. state から作り直したインスタンスで 'next-prompt' を prepare（外部変更を含む現状をバックアップ）。
+//      このとき最初のスナップショットは変化しない
+//   3. 'next-prompt' を巻き戻すと外部変更後の状態（内容・モード・削除）に戻る
+//   4. さらに 'prompt' まで巻き戻すと最初の 'before' に戻る
 const posix = process.platform !== 'win32';
 it.each(posix ? ['content', 'mode', 'delete'] : ['content', 'delete'])(
   'accepts %s drift only after a new prompt backs it up',
@@ -195,6 +238,14 @@ it.each(posix ? ['content', 'mode', 'delete'] : ['content', 'delete'])(
   },
 );
 
+// 【補足】prepare 中（checkpoint 直後）にファイルが書き換わって検証に失敗した場合、
+// 同一プロンプト・新プロンプトのどちらでも履歴全体が失敗前の状態に戻ることを検証する。
+// checkpoint を mockImplementationOnce で「本物を呼んだ後にファイルを書き換える」処理に差し替え、
+// 競合をわざと起こしている。その後:
+//   - 準備に失敗した 'b' の execute は 'no prepared backup' で拒否される
+//   - ファイルを元に戻せば、同じ promptId で別パス 'c' の prepare を再試行でき、
+//     スナップショット数は同一プロンプトなら 1、新プロンプトなら 2 になる
+//   - 最終的に 'prompt' まで巻き戻すと a は 'before'、c は削除される
 it.each(['prompt', 'next-prompt'])(
   'restores the complete history after a mixed-path verification failure in %s',
   async (promptId) => {
@@ -239,6 +290,9 @@ it.each(['prompt', 'next-prompt'])(
   },
 );
 
+// 【補足】copyFile を 1 回だけ 'disk full' で失敗させ、[a, b] の prepare が 'backup failed' で失敗しても
+// state は元のままで、未準備の a は execute できないことを検証する。その後、範囲を狭めた [b] だけで
+// 同じプロンプトを再試行でき、state には b だけが残り、巻き戻しも正しく動く。
 it('retries a narrower batch after a partial backup failure without retaining unprepared paths', async () => {
   const file = path.join(workspace, 'b');
   await writeFile(file, 'before');
@@ -269,6 +323,8 @@ it('retries a narrower batch after a partial backup failure without retaining un
   expect(await readFile(file, 'utf8')).toBe('before');
 });
 
+// 【補足】外部変更（drift）を新プロンプトで取り込もうとしても、検証失敗（準備中の書き換え）や
+// バックアップ失敗（copyFile が常に失敗）が起きた場合は取り込まれず、記録済みの指紋は変わらないことを検証する。
 it('does not accept drift if any backup or verification fails', async () => {
   const file = path.join(workspace, 'a');
   await writeFile(file, 'before');
@@ -292,6 +348,9 @@ it('does not accept drift if any backup or verification fails', async () => {
   expect(history.state().files).toEqual(expected);
 });
 
+// 【補足】checkpoint 後にバックアップの stat が EACCES で失敗し続ける状況を作り、prepare と ready() が
+// 同じエラーで失敗しても state は変わらないことを検証する。stat を復旧させると ready() が成功し、
+// 同じ 'next-prompt' の prepare を再試行できる（拒否されたプロンプトが「使用済み」扱いにならない）。
 it('keeps refused preparation retryable after backup access recovers', async () => {
   const file = path.join(workspace, 'a');
   await writeFile(file, 'before');
@@ -323,6 +382,11 @@ it('keeps refused preparation retryable after backup access recovers', async () 
   expect(await readFile(file, 'utf8')).toBe('before');
 });
 
+// 【補足】2 つの失敗系を検証する:
+//   1. trackEdit が何もしない（バックアップが作られない）と prepare は 'backup failed' で失敗し、ファイルも変わらない
+//   2. 保存済みのバックアップディレクトリ（storage/file-history）を消すと、execute（変更処理は呼ばれない）・
+//      prepare・rewind・保存 state からの新インスタンスの ready() のすべてが 'backup is unavailable' で失敗する
+//      （戻せない状態で変更や巻き戻しを進めないため）
 it('requires successful backups and refuses missing persisted backups', async () => {
   await writeFile(path.join(workspace, 'a'), 'before');
   const track = vi
@@ -359,6 +423,8 @@ it('requires successful backups and refuses missing persisted backups', async ()
   ).rejects.toThrow('backup is unavailable');
 });
 
+// 【補足】変更処理が書き込み後に例外を投げても、execute の finally で新しい指紋が記録されるため、
+// 後の rewind で conflict にならず、途中まで書かれたファイル（新規作成）が削除されることを検証する。
 it('captures file changes even when an operation throws', async () => {
   await history.prepare('prompt', ['a']);
   await expect(
@@ -381,6 +447,9 @@ it('captures file changes even when an operation throws', async () => {
   });
 });
 
+// 【補足】Object.prototype のプロパティ名と同じファイル名（'__proto__' など）でも、通常のファイルとして
+// バックアップ・JSON 往復・コールド復元・巻き戻しができることを検証する。
+// 実装側は Object.create(null) と Object.hasOwn で、プロトタイプ汚染や誤判定を防いでいる。
 it.each([
   'constructor',
   '__proto__',
@@ -411,6 +480,9 @@ it.each([
   expect(await readFile(absolute, 'utf8')).toBe('original');
 });
 
+// 【補足】stat が一時的に EMFILE（ファイルディスクリプタ枯渇）で 1 回失敗して ready() が失敗しても、
+// state は変わらず、次の ready() は成功して以降の execute / rewind が通常どおり動くことを検証する
+// （一時的障害で履歴が永久に使えなくならないこと）。
 it('keeps backup validation retryable after a transient stat failure', async () => {
   const file = path.join(workspace, 'a');
   await writeFile(file, 'before');
@@ -432,6 +504,8 @@ it('keeps backup validation retryable after a transient stat failure', async () 
   expect(await readFile(file, 'utf8')).toBe('before');
 });
 
+// 【補足】追跡中ファイル a が、シンボリックリンク・ディレクトリに置き換わった場合や、lstat が EACCES で
+// 読めない場合のいずれも、rewind は例外ではなく conflict: true を返し、もう一方の b にも手を付けないことを検証する。
 it.each(['symlink', 'directory', 'read error'])(
   'reports %s drift as an undo conflict without touching other files',
   async (drift) => {
@@ -465,6 +539,12 @@ it.each(['symlink', 'directory', 'read error'])(
   },
 );
 
+// 【補足】セキュリティ上の拒否を一括で検証する:
+//   - ワークスペース外を指すシンボリックリンクの prepare（'ordinary Workspace' でないため拒否）
+//   - '../outside' のようなパストラバーサル
+//   - 別オーナー（別セッション ID）としての state パース
+//   - prepare していないファイルへの execute
+// いずれの後もワークスペース外のファイル（decoy）は変更されていない。
 it('rejects symlinks, traversal, foreign owners and mutation without preparation', async () => {
   await writeFile(path.join(root, 'outside'), 'decoy');
   await symlink(path.join(root, 'outside'), path.join(workspace, 'link'));
@@ -481,6 +561,9 @@ it('rejects symlinks, traversal, foreign owners and mutation without preparation
   expect(await readFile(path.join(root, 'outside'), 'utf8')).toBe('decoy');
 });
 
+// 【補足】ツール実行器経由の write_file で、相対パス '../escape' はセッションの作業ディレクトリ外として
+// エラー結果になりファイルも作られないこと、ワークスペース内の相対パス 'inside' は成功することを検証する。
+// reference はツール呼び出しの識別情報（セッション・プロンプト・呼び出し ID・引数ダイジェスト）。
 it('rejects a relative file path that resolves outside the workspace', async () => {
   const runtime = randomUUID();
   const tools = createManagedToolSet(workspace, runtime);
@@ -515,6 +598,8 @@ it('rejects a relative file path that resolves outside the workspace', async () 
   expect(await readFile(path.join(workspace, 'inside'), 'utf8')).toBe('x');
 });
 
+// 【補足】read_file でも、'../secret'（トラバーサル）やワークスペース外を指すシンボリックリンク 'link' は
+// 拒否され、ワークスペース内の通常ファイルは読めることを検証する。
 it('rejects a relative read path that escapes the workspace, by traversal or link', async () => {
   const runtime = randomUUID();
   const tools = createManagedToolSet(workspace, runtime);
@@ -530,6 +615,8 @@ it('rejects a relative read path that escapes the workspace, by traversal or lin
   await symlink(path.join(root, 'secret'), path.join(workspace, 'link'));
   // Reads never pass through file history, so the executor's containment
   // check is their only guard.
+  // 読み取りはファイル履歴を一切通らないので、実行器側の「ワークスペース内に収まっているか」の
+  // チェックが唯一の防御になる。
   for (const filePath of ['../secret', 'link']) {
     expect(
       await executor.execute(
@@ -555,6 +642,13 @@ it('rejects a relative read path that escapes the workspace, by traversal or lin
   ).toMatchObject({ executionStatus: 'success' });
 });
 
+// 【補足】非同期 Hooks が保留（hold）を持っている間の振る舞いを検証する。hasHolds() が true を返す
+// ManagedHookRuntime のスタブを実行器に渡し:
+//   - bind / prepare / snapshot は Hooks の保留中でも受け付けられる
+//   - セッションのクローズ（closeSessionAdmission）は 'unfinished work' で拒否される
+//   - rewind（undo）は 'idle' でないとして拒否される（Hook の処理中にファイルを巻き戻さないため）
+// hasHolds を false にすると rewind とクローズが通る。
+// `as unknown as ManagedHookRuntime` は必要なメソッドだけ持つオブジェクトを型変換で押し通すテスト用の書き方。
 it('admits history preparation beside async Hooks while retaining their close and undo hold', async () => {
   const runtime = 'hooks-activation-original';
   const holds = vi.fn(() => true);
@@ -564,6 +658,8 @@ it('admits history preparation beside async Hooks while retaining their close an
     undefined,
     { hasHolds: holds } as unknown as ManagedHookRuntime,
   );
+  // 【補足】control(): 実行器の controlFileHistory を owner / runtime 固定で呼ぶ短縮ヘルパー。
+  // `Parameters<typeof f>[2]` は関数 f の第 3 引数の型を取り出す TypeScript のユーティリティ型。
   const control = (
     operation: Parameters<typeof executor.controlFileHistory>[2],
   ) => executor.controlFileHistory(owner, runtime, operation);
@@ -596,6 +692,9 @@ it('admits history preparation beside async Hooks while retaining their close an
   executor.closeSessionAdmission(runtime);
 });
 
+// 【補足】モデルがシェル風にエスケープしたパス（'notes\ file.txt'）で write_file を呼んだ場合、
+// 実際に書き込まれた（ツールが解釈した）パス 'notes file.txt' が履歴に記録され、そのパスで巻き戻せることを
+// 検証する。Windows では '\' がパス区切りなので対象外（skipIf）。
 it.skipIf(process.platform === 'win32')(
   'records and rewinds the path consumed by an escaped write',
   async () => {
@@ -647,6 +746,17 @@ it.skipIf(process.platform === 'win32')(
   },
 );
 
+// 【補足】実際の write_file ツールと実行器を結線した上での総合シナリオ。順に:
+//   1. 履歴を bind した runtime は provider セッションとして claim できない（'conflicts'）
+//   2. 同じ reference での再実行は結果を再利用し（冪等）、snapshot は変わらない
+//   3. 引数不正（content 欠落）は error で settled になり、snapshot は変わらない
+//   4. ツールが書き込み後に例外を投げても error で settled、書き込み内容は記録される（snapshot が変わる）
+//   5. rewind を undoGate（手動で解決する Promise）で止めている間は、セッションはアクティブ扱いで
+//      クローズや snapshot が拒否される。ゲートを開けると巻き戻しが完了し、新規ファイルが消える
+//   6. 準備後に外部で書かれたファイルへの write は 'changed after backup preparation' で拒否
+//   7. 書き込み後に履歴の記録が失敗すると結果が不明（unknown）になり ManagedMcpToolUnknownError が投げられる。
+//      HTTP ルート（v2/execute）で同じ呼び出しを再送しても state: 'unknown' が返り、
+//      unknown が残る間は snapshot が 'idle Runtime Session' でないとして拒否される
 it('wires history to the real raw executor and preserves its original invocation', async () => {
   const runtime = randomUUID();
   const tools = createManagedToolSet(workspace, runtime);
@@ -710,6 +820,8 @@ it('wires history to the real raw executor and preserves its original invocation
   expect(
     await control({ kind: 'raw-file-history', action: 'snapshot' }),
   ).not.toEqual(saved);
+  // 【補足】`let finishUndo!:` の `!` は「代入前に使わないことを保証する」明確な代入アサーション。
+  // Promise のコンストラクタ内で resolve を外へ取り出し、テストから任意のタイミングで解決できるゲートにする。
   let finishUndo!: () => void;
   const undoGate = new Promise<void>((resolve) => {
     finishUndo = resolve;
@@ -768,6 +880,7 @@ it('wires history to the real raw executor and preserves its original invocation
   await expect(
     executor.execute(unknown, 'write_file', input),
   ).rejects.toBeInstanceOf(ManagedMcpToolUnknownError);
+  // 【補足】express アプリに実行器のルートを登録し、supertest で HTTP 経由の再送（replay）を行う。
   const app = express();
   registerManagedRuntimeToolRoutes(
     app,

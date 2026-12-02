@@ -4,8 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: チャネルイベント画面（./ChannelEventsPage.tsx）用の UI 文言（i18n メッセージ）を
+// 英語・中国語（簡体字）・ロシア語の 3 言語分まとめた辞書。
+// - EN は ../../i18n.tsx、ZH は ../../i18n-zh-cn.ts、RU は ../../i18n-ru-remainder.ts で各言語の辞書に取り込まれる。
+// - キーは 'channelEvents.xxx' 形式で、3 言語とも同じキー集合を持つのが前提（欠けたキーは i18n.tsx の
+//   `messages[key] ?? EN[key] ?? key` により英語、さらにキー文字列そのものにフォールバックする）。
+// - import パスの `.js` 拡張子は ESM の慣習（TS ソースでも出力後のファイル名で書く）。
 import { ruPlural } from '../../utils/plural.js';
 
+// 【補足】メッセージは固定文字列か、変数（vars）を受け取って文字列を返す関数のどちらか（ユニオン型）。
+// 件数などを埋め込む文言は関数にし、英語の複数形 s やロシア語の複数形（ruPlural）をここで処理する。
 type ChannelEventsMessage =
   | string
   | ((vars?: Record<string, string | number>) => string);
@@ -56,6 +64,8 @@ export const CHANNEL_EVENTS_MESSAGES_EN: Record<string, ChannelEventsMessage> =
     // The streak counts binding scans, not polls: a gone-session retry
     // refreshes the bindings again inside the same poll, so one poll can
     // advance it more than once.
+    // この連続回数（streak）はポーリング回数ではなくバインディングのスキャン回数を数える: 消えたセッションの
+    // 再試行で同じポーリング内でもう一度バインディングを再読込するため、1 回のポーリングで複数回進むことがある。
     'channelEvents.streak': (v) =>
       `${v?.count ?? 0} consecutive binding scan${v?.count === 1 ? '' : 's'}`,
     'channelEvents.sessions': (v) =>
@@ -63,6 +73,10 @@ export const CHANNEL_EVENTS_MESSAGES_EN: Record<string, ChannelEventsMessage> =
     // Both numbers, not just the reason: 199/200 is a near-boundary trip on a
     // shared token while 12/200 means mentions are about to starve, and the
     // reserve confirms what is actually in force after an operator edits it.
+    // 理由だけでなく両方の数値を出す: 199/200 なら共有トークンで境界付近に触れただけだが、12/200 ならメンション
+    // 処理が枯渇しかけている。また予備枠（reserve）の値は、運用者が編集した後に実際に有効な値を確認するのに役立つ。
+    // 【補足】budget は GitHub REST API のレート制限の残量。packages/channels/github/src/GithubAdapter.ts では
+    // 残量が reserve 以下になるとコメント監視の処理をスキップし、人間のメンションへの応答用に予算を残す。
     'channelEvents.budget': (v) =>
       `budget ${v?.remaining ?? 0} remaining, reserve ${v?.reserve ?? 0}`,
     'channelEvents.openTarget': (v) => `Open ${v?.target ?? ''} on GitHub`,

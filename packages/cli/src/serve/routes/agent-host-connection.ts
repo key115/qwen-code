@@ -102,11 +102,11 @@ function disconnectRefusal(
   }
   if (code === 'ECORRUPT') {
     // With why forgetting failed (a read-only directory, a mount), which is
+    // what stands in the way of the next try.
     //
     // 日本語
     // 忘れる（削除する）処理がなぜ失敗したか（読み取り専用ディレクトリ、マウントなど）も添える。
     // それが次の試行を妨げている原因だからである。
-    // what stands in the way of the next try.
     return `Could not read the saved Agent Host connections, so nothing was stopped: ${lookup.error.message}. Fix or remove that file, then retry. Forgetting the connection failed with: ${reason}`;
   }
   return `Could not read the saved Agent Host connections, so nothing was stopped: ${lookup.error.message}`;

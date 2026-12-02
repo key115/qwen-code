@@ -14,6 +14,12 @@ import {
 } from './sources.js';
 import yargs from 'yargs';
 
+// 【補足】このファイルの役割: sources.ts（`qwen extensions sources add|remove|list|update`）のテスト。
+// マーケットプレイス（複数の拡張機能を列挙したカタログ）の登録元を管理するコマンドで、
+// 各ハンドラーが ExtensionManager の addSource / removeSource / getSources / loadSource / markSourceUpdated を
+// 正しく呼び、結果を標準出力・標準エラーに出すかを確認する。ExtensionManager は getExtensionManager() のモックで差し替える。
+
+// 【補足】vi.mock() のファクトリから参照するモックを vi.hoisted() で先に用意する。
 const mockAddSource = vi.hoisted(() => vi.fn());
 const mockRemoveSource = vi.hoisted(() => vi.fn());
 const mockGetSources = vi.hoisted(() => vi.fn());
@@ -22,6 +28,7 @@ const mockMarkSourceUpdated = vi.hoisted(() => vi.fn());
 const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 
+// 【補足】getExtensionManager() がマーケットプレイス管理用メソッドだけを持つ偽オブジェクトを返すようにする。
 vi.mock('./utils.js', () => ({
   getExtensionManager: vi.fn().mockResolvedValue({
     addSource: mockAddSource,
@@ -62,12 +69,14 @@ describe('extensions sources command', () => {
     expect(() => parse('sources update my-marketplace')).not.toThrow();
   });
 
+  // 【補足】sources はサブコマンド必須（demandCommand）なので、単独では yargs の検証エラーになる。
   it('should fail without a subcommand', () => {
     const parser = yargs([]).command(sourcesCommand).fail(false).locale('en');
     expect(() => parser.parse('sources')).toThrow();
   });
 });
 
+// 【補足】以下は各ハンドラーの直接テスト。失敗時は process.exit(1) を呼ぶので、そのケースでは process.exit をスパイで無害化する。
 describe('handleSourcesAdd', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -118,6 +127,7 @@ describe('handleSourcesRemove', () => {
     );
   });
 
+  // 【補足】removeSource() が false（該当なし）を返した場合は「見つからない」エラーで終了コード 1。
   it('errors when the marketplace is unknown', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')
@@ -149,6 +159,7 @@ describe('handleSourcesList', () => {
     );
   });
 
+  // 【補足】一覧は 1 回の writeStdoutLine 呼び出しにまとめて出力されるので、最初の呼び出しの第 1 引数を取り出して内容を確認する。
   it('lists configured sources with source and type', async () => {
     mockGetSources.mockReturnValue([
       {
@@ -179,6 +190,8 @@ describe('handleSourcesUpdate', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】update は登録済みソースを名前で探し、その取得元（owner/repo 等）から再取得（loadSource）して、
+  // 更新日時を記録（markSourceUpdated）し、含まれるプラグイン数を表示する。
   it('re-fetches the marketplace and reports the plugin count', async () => {
     mockGetSources.mockReturnValue([
       { name: 'market-a', source: 'owner/repo', type: 'github' },
@@ -213,6 +226,7 @@ describe('handleSourcesUpdate', () => {
     processSpy.mockRestore();
   });
 
+  // 【補足】取得結果が null（ネットワーク障害や不正な形式など）の場合はエラー終了し、更新日時は記録しない（sources.ts の handleSourcesUpdate() は markSourceUpdated より前に return する。この点自体はテストで検証していない）。
   it('errors when the marketplace cannot be loaded', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')

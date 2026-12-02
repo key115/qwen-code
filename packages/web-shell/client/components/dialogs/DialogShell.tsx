@@ -23,8 +23,19 @@ import {
 } from '../ui/dialog';
 import styles from './DialogShell.module.css';
 
+// 【補足】このファイルの役割: Web Shell のすべてのダイアログが共通で使う外枠（シェル）コンポーネント。
+// shadcn/Radix の Dialog をラップし、タイトル・サブタイトル・全画面切替・閉じるボタン・サイズ指定、
+// 背景クリックで閉じる判定、Escape キー処理（IME 変換中の Escape を保護）、フォーカス移動と復元を担う。
+// GitDialog.tsx / GitLogDialog.tsx などが直接使うほか、App.tsx が DeleteSessionDialog.tsx などの中身を
+// DialogShell で包んで表示する。hooks/useListboxKeyboard.ts は isTopDialogShellId() で「最前面のダイアログか」を判定する。
+// 【補足】ダイアログが入れ子で開く場合に備え、モジュール内の shellStack で開いている順序を管理している。
+
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実行時は単なる文字列として扱われる。
 type DialogSize = 'sm' | 'md' | 'lg' | 'xl' | 'auto';
 
+// 【補足】DialogShell の props。dismissible=false だと Escape・背景クリック・閉じるボタンで閉じられない。
+// modal=false は非モーダル表示（背後の画面も操作可能）で、modalRestoreFocusRef は
+// 非モーダル→モーダルに戻ったときにフォーカスを戻す先の要素を指す。
 interface DialogShellProps {
   title: string;
   subtitle?: string;
@@ -54,9 +65,20 @@ const sizeClass: Record<DialogSize, string> = {
   // below `sm:` a bare `min(100%,560px)` floor outranks that ceiling, so the
   // panel rendered flush to both screen edges on a phone while every fixed
   // size kept its gutter.
+  //
+  // 日本語
+  // 固定段階の幅ではなく内容に合わせて幅を決める。実際の固有幅を持つ中身向け
+  // — たとえばプラン DAG は 240px 固定のレーンを並べるため、固定幅パネルだと画面に余裕があっても
+  // 横スクロールになってしまう。`w-max` は tailwind-merge により DialogContent の基本クラス `w-full` に勝つ。
+  // 下限は小さなグラフで狭いパネルに潰れるのを防ぎ、上限は大きなグラフがワイドモニター全幅に広がるのを防ぐ。
+  // 下限には基本の上限（`max-w-[calc(100%-2rem)]`）が確保するのと同じ 2rem の余白を使う。twMerge は
+  // 両方のクラスを残すため、`sm:` 未満では素の `min(100%,560px)` 下限がその上限より優先され、
+  // スマートフォンではパネルが画面の左右端にぴったり付いてしまっていた（固定サイズは余白を保っていたのに）。
   auto: 'w-max min-w-[min(calc(100%-2rem),560px)] sm:max-w-[min(calc(100vw-2rem),1120px)]',
 };
 
+// 【補足】フォーカス可能な要素を拾う CSS セレクター。ダイアログを開いたときの初期フォーカス先や、
+// 閉じたあとに残ったダイアログへフォーカスを戻す先を探すのに使う。
 const FOCUSABLE_SELECTOR = [
   'a[href]:not([hidden])',
   'button:not([disabled]):not([hidden])',
@@ -73,10 +95,14 @@ function getFocusable(container: HTMLElement | null): HTMLElement[] {
   );
 }
 
+// 【補足】開いている DialogShell の識別子を開いた順に積むスタック（モジュールスコープの共有状態）。
+// 末尾が最前面のダイアログ。識別子は中身のない {} オブジェクトで、参照の同一性だけで比較する。
 const shellStack: object[] = [];
 
 export const DialogShellIdContext = createContext<object | null>(null);
 
+// 【補足】渡された識別子が最前面のダイアログか判定する。null（DialogShell の外）は常に true 扱い。
+// hooks/useListboxKeyboard.ts から呼ばれ、背後のダイアログがキー操作に反応しないようにする。
 export function isTopDialogShellId(shellId: object | null): boolean {
   if (shellId === null) return true;
   return shellStack[shellStack.length - 1] === shellId;
@@ -101,6 +127,8 @@ export function DialogShell({
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const scrollPositionRef = useRef({ top: 0, left: 0 });
   const restoreModalFocusRef = useRef(false);
+  // 【補足】コールバック ref。本文の DOM 要素が差し替わる（全画面切替などで再マウントされる）際に、
+  // 旧要素のスクロール位置を保存して新要素へ復元する。
   const setBodyRef = useCallback((node: HTMLDivElement | null) => {
     if (bodyRef.current) {
       scrollPositionRef.current = {
@@ -114,18 +142,26 @@ export function DialogShell({
       node.scrollLeft = scrollPositionRef.current.left;
     }
   }, []);
+  // 【補足】最新の onClose を ref に保持し、古いクロージャーを呼んでしまうのを防ぐ。
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  // 【補足】開く直前にフォーカスしていた要素を初回レンダー時に一度だけ記録する（useState の遅延初期化）。
+  // 全ダイアログが閉じたときにここへフォーカスを戻す。
   const [previouslyFocused] = useState<HTMLElement | null>(() =>
     typeof document !== 'undefined'
       ? (document.activeElement as HTMLElement | null)
       : null,
   );
+  // 【補足】背景（オーバーレイ）上で押下と解放の両方が起きたときだけ閉じるためのフラグ。
+  // ダイアログ内でドラッグ選択を始めて背景で離した場合に誤って閉じないようにする。
   const backdropPressStartedRef = useRef(false);
   const backdropPressEndedRef = useRef(false);
   const shellIdRef = useRef<object | null>(null);
   if (shellIdRef.current === null) shellIdRef.current = {};
 
+  // 【補足】マウント時に shellStack へ登録し、IME 用の Escape 保護リスナーを付ける。
+  // アンマウント時（クリーンアップ）にスタックから外し、最後のダイアログなら元の要素へ、
+  // まだ他のダイアログが残っていれば最前面パネル内の要素へフォーカスを戻す。
   useEffect(() => {
     const shellId = shellIdRef.current!;
     shellStack.push(shellId);
@@ -140,6 +176,12 @@ export function DialogShell({
       // Radix handles Escape on document capture and otherwise prevents the
       // native IME cancellation. Mask it only for Radix, then restore it before
       // the event continues to the focused input.
+      //
+      // 日本語
+      // Radix は document のキャプチャフェーズで Escape を処理し、そのままだとネイティブの IME 変換取り消しを
+      // 妨げてしまう。Radix に対してだけ key を偽装し、イベントがフォーカス中の入力欄へ届く前に元に戻す。
+      // 【補足】keyCode 229 は IME 変換中のキー入力を表す。window のキャプチャ → document のキャプチャの順に
+      // 伝播するため、window で key を 'Process' に上書きし、document の once リスナーで上書きを削除する。
       Object.defineProperty(event, 'key', {
         configurable: true,
         value: 'Process',
@@ -194,6 +236,10 @@ export function DialogShell({
     if (shouldClose && dismissible) onClose();
   };
 
+  // 【補足】ライト/ダークテーマに応じた CSS Modules のクラスを選ぶ。
+  // 以下の JSX では onEscapeKeyDown で IME 変換中や最前面でない場合は閉じず、
+  // onOpenAutoFocus で初期フォーカス先（非モーダル時はパネル自身、モーダル復帰時は modalRestoreFocusRef、
+  // 通常は閉じるボタン以外の最初のフォーカス可能要素）を決めている。
   const themeClass =
     theme === WebShellThemeId.Light ? styles.themeLight : styles.themeDark;
 

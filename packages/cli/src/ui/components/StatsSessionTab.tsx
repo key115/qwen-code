@@ -75,9 +75,11 @@ export const SessionTab: React.FC = () => {
   // 値の開始位置をそろえている。
   const labelWidth = 28;
 
+  // 【補足】JSX 内の既存コメントの訳: Session ID = セッション ID、Interaction Summary = 対話サマリー、
+  // Performance = パフォーマンス、Token Summary = トークン集計、Models = モデル一覧。
   return (
     <Box flexDirection="column">
-      {/* Session ID （セッション ID） */}
+      {/* Session ID */}
       <Box>
         <Box width={labelWidth}>
           <Text color={theme.text.secondary}>{t('Session ID:')}</Text>
@@ -85,7 +87,7 @@ export const SessionTab: React.FC = () => {
         <Text color={theme.text.primary}>{stats.sessionId}</Text>
       </Box>
 
-      {/* Interaction Summary （対話サマリー: ツール呼び出し・成功率・ユーザー同意率・コード変更） */}
+      {/* Interaction Summary */}
       <Box flexDirection="column" marginTop={1}>
         <Text bold color={theme.text.primary}>
           {t('Interaction Summary')}
@@ -139,7 +141,7 @@ export const SessionTab: React.FC = () => {
         )}
       </Box>
 
-      {/* Performance （パフォーマンス: 経過時間・エージェント稼働時間とその内訳） */}
+      {/* Performance */}
       <Box flexDirection="column" marginTop={1}>
         <Text bold color={theme.text.primary}>
           {t('Performance')}
@@ -254,7 +256,7 @@ export const SessionTab: React.FC = () => {
         </Box>
       )}
 
-      {/* Token Summary （トークン集計） */}
+      {/* Token Summary */}
       <Box flexDirection="column" marginTop={1}>
         <Text bold color={theme.text.primary}>
           {t('Tokens')}
@@ -287,7 +289,7 @@ export const SessionTab: React.FC = () => {
         )}
       </Box>
 
-      {/* Models （モデル別のリクエスト数・入出力トークン） */}
+      {/* Models */}
       {Object.keys(metrics.models).length > 0 && (
         <Box flexDirection="column" marginTop={1}>
           <Text bold color={theme.text.primary}>

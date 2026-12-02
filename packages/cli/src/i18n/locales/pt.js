@@ -17,6 +17,7 @@
 // キーが無い場合は t() が英語のキーをそのまま返す（英語フォールバック）。
 // 値が英語のままのエントリ（例: 'Generated UI'、' (not in model registry)'）は未翻訳で、英語表示と同じになる。
 // 言語コード 'pt' は packages/cli/src/i18n/languages.ts の SupportedLanguage に定義されている。
+
 // 【補足】`export default { ... }` は ESM のデフォルトエクスポート。Java の static な Map 定数に近いが、
 // キーは識別子として有効なら引用符を省略できる（例: `user:`）。
 
@@ -888,7 +889,7 @@ export default {
   // Hooks - Disabled Step
   //
   // 日本語
-  // 無効なフックを扱う手順
+  // フックが無効化されているときの画面（ステップ）
   'Hook Configuration - Disabled': 'Configuração de Hook - Desativado',
   'All hooks are currently disabled. You have {{count}} that are not running.':
     'Todos os hooks estão desativados. Você tem {{count}} que não estão em execução.',
@@ -1182,7 +1183,7 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // セッション要約のコマンド
+  // 要約（summary）のコマンド
   'Generate a project summary and save it to .qwen/PROJECT_SUMMARY.md':
     'Gerar um resumo do projeto e salvá-lo em .qwen/PROJECT_SUMMARY.md',
   'No chat client available to generate summary.':
@@ -1219,6 +1220,7 @@ export default {
   //
   // 日本語
   // モデルのコマンド
+  // 【注意: 原文との差異】下の訳には英語キーにある「[model-id] を指定すると即座に切り替える」の部分が含まれていない。
   'Switch the model for this session (--fast for suggestion model, [model-id] to switch immediately).':
     'Trocar o modelo para esta sessão (--fast para modelo de sugestões)',
   'Set a lighter model for prompt suggestions and speculative execution':
@@ -1231,7 +1233,7 @@ export default {
   // Needs translation
   //
   // 日本語
-  // 要翻訳
+  // 翻訳が必要（値はまだ英語のまま）
   ' (not in model registry)': ' (not in model registry)',
 
   // ============================================================================
@@ -1883,7 +1885,7 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // 読み込み中の表示
+  // 読み込み中に表示するフレーズ
   'Waiting for user confirmation...': 'Aguardando confirmação do usuário...',
 
   // ============================================================================
@@ -2323,7 +2325,8 @@ export default {
   // === Same-as-English optimization ===
   //
   // 日本語
-  // === 英語と同じ文言の重複を省く ===
+  // === 英語と同じ値（Same-as-English）だった項目の最適化 ===
+  // 【推測】以前は値が英語と同じだったキーに、ポルトガル語訳を与え直したまとまり。
   '(workspace)': '(espaço de trabalho)',
   'Ref:': 'Referência:',
   Runtime: 'Tempo de execução',
@@ -2359,6 +2362,7 @@ export default {
   //
   // 日本語
   // 統計ダッシュボードのキーボード案内（翻訳対象外）
+  // 【補足】`\xB7` は中黒「·」、`←→` は矢印「←→」のエスケープ表記。キーと値が同一なので表示は英語のまま。
   'tab \xB7 esc': 'tab \xB7 esc',
   'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc':
     'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc',

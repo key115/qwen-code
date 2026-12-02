@@ -72,11 +72,14 @@ export const EfficiencyTab: React.FC<{
 
   // 【補足】delta は前期間（同じ長さの直前期間）との差分。比較できる前期間データがなければ null。
   // `data.delta?.cacheRate != null` はオプショナルチェーンで、delta が null でも例外にならず undefined を返す。
-  // キャッシュ率・成功率は上昇（▲ ▲）が良い変化なので緑、平均レイテンシは低下（▼ ▼）が良い変化なので
-  // 比較条件が逆（<= 0 で緑）になっている点に注意。'—' は値が無いときのダッシュ（—）。
+  // キャッシュ率・成功率は上昇（▲）が良い変化なので緑、平均レイテンシは低下（▼）が良い変化なので
+  // 比較条件が逆（<= 0 で緑）になっている点に注意。'—' は値が無いときに表示する。
+  // JSX 内の既存コメントの訳: Performance Cards Row = 性能指標カードの行、
+  // Tool Leaderboard = ツールランキング、Model Comparison Table = モデル比較表、
+  // Code Impact = コードへの影響（追加・削除行数）。
   return (
     <Box flexDirection="column">
-      {/* Performance Cards Row （性能指標カードの行） */}
+      {/* Performance Cards Row */}
       <Box flexDirection="row" marginBottom={1}>
         <Box
           width={cardWidth}
@@ -156,7 +159,7 @@ export const EfficiencyTab: React.FC<{
         </Box>
       </Box>
 
-      {/* Tool Leaderboard （ツールランキング: 呼び出し回数・合計時間・成功率） */}
+      {/* Tool Leaderboard */}
       {data.toolLeaderboard.length > 0 && (
         <Box flexDirection="column" marginBottom={1}>
           <Text bold color={theme.text.primary}>
@@ -212,7 +215,7 @@ export const EfficiencyTab: React.FC<{
         </Box>
       )}
 
-      {/* Model Comparison Table （モデル比較表: リクエスト数・入出力トークン・思考トークン・キャッシュ率・レイテンシ） */}
+      {/* Model Comparison Table */}
       {modelEntries.length > 0 && (
         <Box flexDirection="column" marginBottom={1}>
           <Text bold color={theme.text.primary}>
@@ -287,7 +290,7 @@ export const EfficiencyTab: React.FC<{
         </Box>
       )}
 
-      {/* Code Impact （コードへの影響: 追加行数 / 削除行数 / 差し引き） */}
+      {/* Code Impact */}
       {(data.report.files.linesAdded > 0 ||
         data.report.files.linesRemoved > 0) && (
         <Box>

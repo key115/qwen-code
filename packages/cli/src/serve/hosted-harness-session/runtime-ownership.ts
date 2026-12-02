@@ -495,7 +495,7 @@ export function createHostedRuntimeOwnership(
   // 返却規律を保つ（記録済みの追補事項）。フラグは解放が確認されてから初めてクリアされるので、
   // 失敗した返却は未返済のまま残り、次の終端ルートが再試行する。
   // 【補足】`void promise.then(...)` は結果を待たずに投げっぱなし（fire-and-forget）にする書き方。
-  // 呼び出し元: ./turn.ts、./takeover-routes.ts（ターン決着後の返却）。
+  // 呼び出し元: ./turn.ts、./takeover-routes.ts（ターン決着後やキャンセル経路での返却）。
   const releaseRecoveredRuntime = (session: HostedSession): void => {
     const lease = session.runtimeLeaseHeld;
     if (lease === undefined || !brokerOptions) return;
@@ -630,7 +630,8 @@ export function createHostedRuntimeOwnership(
   // 行うと — drain がセッションを nil にし、enable はそれを作り直さない — その掃除を実行するものが
   // 何も残らず、delete は何も解放しないまま 204 を返してしまう（R7-1）。リカバリー無しでも再現できる:
   // hooks をインストールし、1 つ発火させ、その後 hook の無いリビジョンを apply する。
-  // 【補足】戻り値 true は「停止を証明できなかった owner がある」。呼び出し元は ./lifecycle-routes.ts の delete。
+  // 【補足】戻り値 true は「停止を証明できなかった owner がある」。呼び出し元は ./lifecycle-routes.ts の
+  // DELETE（registerHostedCloseRoutes）と v2 ライフサイクルの settle_resources フェーズ。
   const releaseOrphanedConfigOwners = async (
     session: HostedSession,
   ): Promise<boolean> => {

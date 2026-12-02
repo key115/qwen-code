@@ -3,6 +3,12 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: managed-workspace-files.ts の readWorkspaceFiles()（SSH ランタイム上の
+// マネージドワークスペースで、小さなテキストファイルの読み取り 'read' とファイル名検索/一覧 'query' を
+// 安全に行う関数。managed-runtime-bootstrap.ts 等から使われる）の単体テスト。
+// パストラバーサル、シンボリックリンク、ルートの同一性（デバイス番号/inode）不一致、特殊ファイル、
+// 非対応コンテンツ（空・不正 UTF-8・NUL 含み・24 KiB 超）をすべて拒否し、結果件数やサイズに上限が
+// あることを検証する。
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +21,8 @@ import {
 describe('Managed Workspace file snapshots', () => {
   let root: string;
   let identity: { device: string; inode: string };
+  // 【補足】一時ディレクトリをワークスペースルートにし、その実パスと（dev, ino）を同一性として記録する。
+  // stat の bigint: true は 64bit の inode 番号を精度を落とさず BigInt で得るための指定。
   beforeEach(async () => {
     root = await fs.realpath(
       await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-reference-unit-')),
@@ -25,6 +33,7 @@ describe('Managed Workspace file snapshots', () => {
   afterEach(async () => {
     await fs.rm(root, { recursive: true, force: true });
   });
+  // 【補足】readWorkspaceFiles をプロトコル v1 のリクエストで呼ぶヘルパー（cwd は既定でルート）。
   const request = (
     operation: string,
     fields: Record<string, unknown> = {},
@@ -37,6 +46,9 @@ describe('Managed Workspace file snapshots', () => {
       identity,
     );
 
+  // 【補足】query（引数なし）でディレクトリ一覧、query: 'same.ts' で再帰的なファイル名検索ができること、
+  // read は cwd 相対でパスを解決し、BOM や CRLF を含む UTF-8 テキストをそのまま返し、バイト長と
+  // SHA-256 も返すことを検証。
   it('browses directories, searches paths and preserves exact UTF-8 including BOM', async () => {
     await fs.mkdir(path.join(root, 'folder with spaces'));
     const text = '\uFEFF你好\r\n  exact\n';
@@ -68,6 +80,8 @@ describe('Managed Workspace file snapshots', () => {
     expect(read['sha256']).toMatch(/^[a-f0-9]{64}$/);
   });
 
+  // 【補足】親ディレクトリへの脱出、絶対パス、途中の ..、連続スラッシュ、バックスラッシュ、.git 配下、
+  // 内部管理ファイル（.qwen-managed-storage.json）、NUL 文字を含むパスはすべて拒否される。
   it.each([
     '../secret',
     '/etc/passwd',
@@ -81,6 +95,11 @@ describe('Managed Workspace file snapshots', () => {
     await expect(request('read', { path: relative })).rejects.toThrow();
   });
 
+  // 【補足】セッション専用 worktree（.qwen-managed-worktrees/owned）のスコープ証明（scope）の検証:
+  //   - スコープなしでは内部ディレクトリ配下の cwd を拒否、スコープありなら読める
+  //   - スコープありでも ../、.git、他の worktree へのパスは拒否
+  //   - worktreeId が一致しないスコープは拒否
+  //   - worktree ルートを rename で差し替えると（inode が変わり）ssh_runtime_file_changed で拒否
   it('permits only the internally resolved Session base and still blocks private relative paths', async () => {
     const cwd = '.qwen-managed-worktrees/owned/src';
     const target = path.join(root, '.qwen-managed-worktrees/owned');
@@ -126,6 +145,8 @@ describe('Managed Workspace file snapshots', () => {
     });
   });
 
+  // 【補足】シンボリックリンクのファイル、リンクを経由した祖先ディレクトリ、ディレクトリ自身（'.'）の
+  // 読み取りを拒否し、ルートの同一性（inode）が記録と異なれば query も拒否することを検証。
   it('refuses symlink files, symlink ancestors, wrong root identity and special files', async () => {
     await fs.writeFile(path.join(root, 'real'), 'text');
     await fs.symlink(path.join(root, 'real'), path.join(root, 'link'));
@@ -137,6 +158,8 @@ describe('Managed Workspace file snapshots', () => {
     await expect(request('query')).rejects.toThrow();
   });
 
+  // 【補足】非対応コンテンツ: 空ファイル、不正な UTF-8（0xff）、NUL を含むバイナリ風データ、
+  // 24 KiB（24576 バイト）を 1 バイト超えるファイルは読み取りを拒否する。`%#` はケース番号。
   it.each([
     Buffer.alloc(0),
     Buffer.from([0xff]),
@@ -147,6 +170,9 @@ describe('Managed Workspace file snapshots', () => {
     await expect(request('read', { path: 'input' })).rejects.toThrow();
   });
 
+  // 【補足】上限の検証: 60 ファイルあっても一覧は 50 件で打ち切られ truncated: true になること、
+  // 制御文字だらけで JSON エスケープ後に応答上限を超えるファイルは 'unavailable' で拒否されること。
+  // 最後に readdir で、読み取り操作がワークスペースにファイルを作ったり消したりしていないことも確認する。
   it('bounds both directory results and escaped snapshot bytes', async () => {
     await Promise.all(
       Array.from({ length: 60 }, (_, n) =>

@@ -122,7 +122,7 @@ export function validSourcePath(value: string): boolean {
       // Keep in lockstep with the rollout reference discovery regex below:
       // a name outside this class is admitted but never discovered.
       // 下にある rollout 参照の検出用正規表現と常に揃えておくこと。
-      // この文字クラス外の名前は受け入れはされても、参照として検出されることはない。
+      // （両者がずれると）検出側の文字クラス外の名前は、ここで受け入れられても参照として検出されなくなる。
       /^rollout_summaries\/[\w.-]+\.md$/.test(value))
   );
 }
@@ -357,7 +357,7 @@ export function previewSource(input: unknown): ImportPreview {
     }
     const tree = parser.parse(file.content);
     // 【補足】トップレベルの見出しノードだけを取り出す（リスト内等の入れ子見出しは対象外）。
-    // preface はその見出しから次の見出しの直前までの本文。`!`（非 null アサーション）は
+    // preface はその見出し行から次の見出しの直前までのテキスト（見出し行自体を含む）。`!`（非 null アサーション）は
     // 「パーサーが位置情報を必ず付ける」前提で undefined の可能性を型から外している。
     const headings = tree.children
       .filter((node) => node.type === 'heading')

@@ -19,6 +19,13 @@
 // GitHub は 1 件でもそのファイルのどのハンクにもない行を指すと、Create Review 全体を 422 で拒否する。
 // 行の数え間違い 1 件で全 Critical の投稿に失敗し、その後の復旧では位置を特定できない Suggestion が PR から消えていた。
 // エージェントには読めるコードを引用してもらい、その行番号は差分から算出する。
+//
+// 【補足】このファイルの役割: `qwen review resolve-anchors` サブコマンドの実装。
+// 入力 JSON（[{id, path, anchor, line?}]）を検証し、./lib/anchors.ts の resolveAnchors() で
+// 差分ファイル（fetch-pr / capture-local / plan-diff が出力した diffPath）と照合して、
+// resolved / unmatched / stats を持つ JSON レポートを --out に書き出す。概要は stderr に出す。
+// packages/cli/src/commands/review.ts で `.command(resolveAnchorsCommand)` として登録される。
+// 入力は通常 `qwen review findings --to-anchors` （findings.ts）が書き出し、結果はスキルの Step 7 で指摘と ID で結び付け直される。
 
 import type { CommandModule } from 'yargs';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -30,6 +37,7 @@ import {
   type AnchorResult,
 } from './lib/anchors.js';
 
+// 【補足】yargs が解析したコマンドライン引数（--diff, --input, --out）。いずれも必須のファイルパス。
 interface ResolveAnchorsArgs {
   diff: string;
   input: string;
@@ -39,6 +47,9 @@ interface ResolveAnchorsArgs {
 /** Every request carries an id, a path and a snippet; the rest is optional. */
 // 各リクエストに必須なのは ID、パス、コード片。
 // ほかの項目は任意。
+// 【補足】JSON.parse 直後の unknown 型の値を検証して AnchorRequest[] に絞り込む。
+// TypeScript の型は実行時に存在しない（Java のようにキャストで ClassCastException は起きない）ため、
+// 外部入力は手作業で 1 項目ずつ検査する必要がある。不正なら位置とフィールド名入りの Error を投げる。
 export function validateRequests(raw: unknown): AnchorRequest[] {
   if (!Array.isArray(raw)) {
     throw new Error('Input must be a JSON array of findings.');
@@ -76,6 +87,8 @@ export function validateRequests(raw: unknown): AnchorRequest[] {
     ) {
       throw new Error(`Finding "${o['id']}" has an invalid "line".`);
     }
+    // 【補足】`...(cond ? {line} : {})` は条件付きでプロパティを含めるスプレッド構文の定石。
+    // line が無いときはキー自体を作らない（undefined 値のキーを残さない）。
     return {
       id: o['id'] as string,
       path: o['path'] as string,
@@ -108,6 +121,12 @@ export function validateRequests(raw: unknown): AnchorRequest[] {
   return requests;
 }
 
+// 【補足】コマンド本体。処理の流れ:
+//   1. 差分ファイルと指摘 JSON を読み込む（失敗時は原因別のメッセージで Error）
+//   2. validateRequests() で入力を検証し、resolveAnchors() で各コード片を差分の行に対応付ける
+//   3. resolved / unmatched / stats（補正・曖昧・緩い一致・部分一致の件数）を JSON で --out に書く
+//   4. 人間向けの要約と、補正・曖昧・未一致の詳細を stderr に出す
+// 例外は yargs の handler からそのまま伝播し、上位で CLI エラーとして扱われる。
 function runResolveAnchors(args: ResolveAnchorsArgs): void {
   let diffText: string;
   try {
@@ -217,6 +236,8 @@ function runResolveAnchors(args: ResolveAnchorsArgs): void {
   }
 }
 
+// 【補足】yargs の CommandModule 定義。command / describe / builder（オプション定義）/ handler の
+// 4 つを持つオブジェクトで、review.ts のサブコマンド一覧に登録される。
 export const resolveAnchorsCommand: CommandModule = {
   command: 'resolve-anchors',
   describe:

@@ -500,7 +500,7 @@ function sanitizeDenialPath(
   // Mirror containsUnsafeExternalToolGuardControlCharacter: control
   // characters would convert a clean denial into an invalid guard result.
   // containsUnsafeExternalToolGuardControlCharacter と同じ基準。制御文字が残ると、正常な拒否が
-  // 不正なガード結果になってしまう（ログ偽装や表示崩れ防止のため検証側で弾かれる）。
+  // 不正なガード結果になってしまう（検証側で弾かれる。ログ偽装や表示崩れの防止が目的と思われる【推測】）。
   const stripped = [...value]
     .filter((character) => {
       const code = character.charCodeAt(0);
@@ -2027,7 +2027,8 @@ function analyzeRun(
 
 // 【補足】git コマンドラインの解析結果。cwdTargets は `-C` の値、gitDirTargets は `--git-dir` の値、
 // workTreeTargets は `--work-tree` の値、subcommand は最初の非オプション語（reset 等）。
-// unresolved は値が動的で解決不能、dangerousConfig はコマンド実行系の `-c` 設定キーを含む、
+// unresolved は値が欠けている・動的などで解決不能、dangerousConfig はコマンド実行系の `-c` 設定キー
+// （または `!` で始まる設定値）を含む、
 // hasDisqualifyingFlag は `--output` 等の読み取り専用を崩すフラグを含むことを表す。
 interface GitInvocation {
   readonly cwdTargets: GuardToken[];
@@ -2064,8 +2065,10 @@ function readGitInvocation(tokens: GuardToken[]): GitInvocation {
       dangerousConfig = true;
     }
   };
-  // 【補足】移動先を記録する。戻り値 false はオプション解析を打ち切る合図（値が欠けている等）。
-  // `!` で始まる設定値（上の recordConfigAssignment）は git のエイリアスでシェルコマンドを意味する。
+  // 【補足】移動先を記録する。戻り値 false はオプション解析を打ち切る合図（値が欠けている、空値が
+  // 許されない等）。値が動的なら unresolved を立てたうえで true（解析は続行）を返す。
+  // なお上の recordConfigAssignment() は、危険なキーに加えて `!` で始まる値（git エイリアスでは
+  // シェルコマンド実行を意味する）も dangerousConfig として扱う。
   const pushRelocation = (
     kind: 'cwd' | 'git-dir' | 'work-tree',
     value: GuardToken | undefined,
@@ -2213,7 +2216,8 @@ function readGitInvocation(tokens: GuardToken[]): GitInvocation {
  * ファイルはリンクされたワークツリーのチェックアウトを指す）。正規化（canonicalization）は basename の
  * 処理より「前」に行うので、`.git` という名前のシンボリックリンクも実体に解決される。間接参照を解決
  * できない場合は例外を投げる。
- * 【補足】戻り値はリポジトリの作業ツリーのルート（`.git` の親ディレクトリ）。間接参照は最大 3 段まで辿る。
+ * 【補足】戻り値は、`.git` ディレクトリまたはワークツリー管理ディレクトリに行き着いた場合はその作業ツリーの
+ * ルート、それ以外（ベアリポジトリ等）は解決後のディレクトリ自体。gitfile の間接参照は最大 3 段まで辿る。
  */
 async function resolveGitDirRepository(
   canonicalGitDir: string,
@@ -3421,7 +3425,8 @@ async function evaluateCommandWithCwd(
             // shell somewhere the daemon cannot resolve statically.
             // `popd`、引数無しの `cd`（$HOME へ）、ディレクトリスタックの回転は、デーモンが静的に解決できない
             // 場所へシェルを移動させる。
-            // 【補足】trackedCwd = undefined は「現在地不明」を表し、以後の git は拒否側に倒れる。
+            // 【補足】trackedCwd = undefined は「現在地不明」を表し、以後の git は（絶対パスの `-C` で
+            // 境界内を指す場合などを除き）evaluateGitInvocation() で拒否側に倒れる。
             trackedCwd = undefined;
             break;
           }

@@ -11,6 +11,20 @@ import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+// 【補足】このファイルの役割: packages/cli/src/serve/routes/a2ui-action.ts のテスト。
+// - 前半（describe 'POST /session/:id/a2ui-action'）: registerA2uiActionRoutes() が登録するルートを express +
+//   supertest で叩き、入力検証・UI 用 MCP サーバーの探索順序・信頼/世代（generation）チェック・エラー秘匿を検証する。
+//   実際の MCP 呼び出し（callAction）は makeApp() で偽関数に差し替える。
+// - 後半（describe 'helpers'）: 公開ヘルパー（extractA2uiActionResult / usableServerConfig / buildTransport /
+//   callA2uiAction / findFromSettingsFile）を単体で検証する。MCP SDK は下の vi.mock で偽クラスに置き換える。
+// 本番での登録元は packages/cli/src/serve/server.ts の registerA2uiActionRoutes() 呼び出し。
+
+// 【補足】MCP SDK（@modelcontextprotocol/sdk）のクライアント・トランスポートを置き換える偽クラス群と、
+// それらが生成されたインスタンスや挙動を記録・制御する共有状態（state）を作る。
+// vi.hoisted() は vi.mock() のファクトリーより先に評価されるよう巻き上げられるため、ファクトリー内から参照できる
+// （通常の const だと vi.mock の巻き上げより後に初期化され参照エラーになる）。
+// - connectError を設定すると Client.connect() が失敗する
+// - toolResult は Client.callTool() が返す MCP ツール結果
 const sdkMocks = vi.hoisted(() => {
   const state = {
     stdioTransports: [] as unknown[],
@@ -56,6 +70,8 @@ const sdkMocks = vi.hoisted(() => {
   };
 });
 
+// 【補足】テスト対象モジュールが import する MCP SDK の 3 モジュールを偽物に差し替える。
+// stdio 側の DEFAULT_INHERITED_ENV_VARS も、子プロセスへ引き継ぐ環境変数の既定リストとして最小限（HOME, PATH）を与える。
 vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
   Client: sdkMocks.MockClient,
 }));
@@ -80,6 +96,12 @@ import {
   type McpServerConfigLike,
 } from './a2ui-action.js';
 
+// 【補足】A2UI アクションルートだけを登録した express アプリを作るヘルパー。
+// - servers / serversError: デーモンが知っている MCP サーバー一覧（getMcpServers）とその取得失敗の模擬
+// - isWorkspaceTrusted / captureGenerationAssertion: 信頼判定と「ランタイム世代が閉じていないか」の確認関数（任意）
+// - callAction: 実際の MCP 呼び出しの代わり。省略時は渡された設定（configs）と引数（calls）を記録して固定値を返す
+// mutate（認証などのミドルウェア）は素通し、safeBody は JSON ボディをそのまま返す簡易版にしている。
+// `...(cond ? { key } : {})` はオブジェクトのスプレッド構文で、条件が真のときだけプロパティを付け足す書き方。
 function makeApp(opts: {
   servers?: McpServerCell[];
   serversError?: boolean;
@@ -121,6 +143,7 @@ function makeApp(opts: {
   return { app, calls, configs };
 }
 
+// 【補足】名前に "a2ui" を含み接続済み（connected）の stdio 型サーバー。探索で最優先に選ばれる典型例。
 const STDIO_SERVER: McpServerCell = {
   name: 'a2ui-ui',
   mcpStatus: 'connected',
@@ -128,6 +151,7 @@ const STDIO_SERVER: McpServerCell = {
 };
 
 describe('POST /session/:id/a2ui-action', () => {
+  // 【補足】アクション名（name）が無い・空白のみの場合は 400 で弾く（トリム後に空かどうかを判定）。
   it('rejects a missing or empty name with 400', async () => {
     const { app } = makeApp({ servers: [STDIO_SERVER] });
     await request(app).post('/session/s1/a2ui-action').send({}).expect(400);
@@ -137,6 +161,7 @@ describe('POST /session/:id/a2ui-action', () => {
       .expect(400);
   });
 
+  // 【補足】名前に "a2ui" を含むサーバーが一つも無ければ、中継先が無いので 503 を返す。
   it('returns 503 when no a2ui server is discoverable anywhere', async () => {
     const { app } = makeApp({
       servers: [{ name: 'github', config: { command: 'x' } }],
@@ -148,6 +173,8 @@ describe('POST /session/:id/a2ui-action', () => {
     expect(res.body.error).toMatch(/no a2ui MCP server/);
   });
 
+  // 【補足】未信頼ワークスペースではサーバー探索も呼び出しもせず 403 untrusted_workspace を返す。
+  // ワークスペース設定由来の MCP サーバー（任意コマンドの実行を伴う）を勝手に起動しないためのセキュリティ検査。
   it('does not discover or invoke workspace MCP servers when untrusted', async () => {
     const callAction = vi.fn(async () => ({ commands: [], fallback: '' }));
     const { app } = makeApp({
@@ -165,6 +192,8 @@ describe('POST /session/:id/a2ui-action', () => {
     expect(callAction).not.toHaveBeenCalled();
   });
 
+  // 【補足】未信頼かつランタイム世代も閉じている場合、信頼チェックが先に評価され 403 が優先されることを検証する
+  // （エラーの優先順位を固定するためのテスト）。
   it('returns 403 (not 503) when untrusted even if the generation is also closed', async () => {
     const callAction = vi.fn(async () => ({ commands: [], fallback: '' }));
     const { app } = makeApp({
@@ -187,6 +216,9 @@ describe('POST /session/:id/a2ui-action', () => {
     expect(callAction).not.toHaveBeenCalled();
   });
 
+  // 【補足】captureGenerationAssertion() が返すアサーション関数は、1 回目（探索前）は通り、2 回目（探索後）に
+  // workspace_generation_closed を投げるよう細工している。探索中にワークスペースのランタイムが入れ替わった/閉じた場合、
+  // 古い設定で MCP を呼ばずに 503 workspace_runtime_unavailable を返すことを確認する。
   it('returns 503 when the runtime generation closes during discovery', async () => {
     let open = true;
     const callAction = vi.fn(async () => ({ commands: [], fallback: '' }));
@@ -212,6 +244,8 @@ describe('POST /session/:id/a2ui-action', () => {
     expect(callAction).not.toHaveBeenCalled();
   });
 
+  // 【補足】正常系: name はトリムされ（' submit ' → 'submit'）、surfaceId / context と共に action ツールへ渡され、
+  // ツールの戻り値（継続コマンド commands と代替テキスト fallback）がそのまま HTTP 200 で返る。
   it('proxies to the action tool and returns its continuation', async () => {
     const { app, calls } = makeApp({ servers: [STDIO_SERVER] });
     const res = await request(app)
@@ -227,6 +261,7 @@ describe('POST /session/:id/a2ui-action', () => {
     ]);
   });
 
+  // 【補足】context はプレーンオブジェクトのみ許可。配列などは転送せず落とす（undefined になる）ことを検証する。
   it('strips a non-object/array context instead of forwarding it', async () => {
     const { app, calls } = makeApp({ servers: [STDIO_SERVER] });
     await request(app)
@@ -236,6 +271,7 @@ describe('POST /session/:id/a2ui-action', () => {
     expect(calls[0].context).toBeUndefined();
   });
 
+  // 【補足】一覧上は先に並んでいても切断中（disconnected）のサーバーより、接続済みサーバーを優先して選ぶ。
   it('prefers a connected server over a merely-listed one', async () => {
     const disconnected: McpServerCell = {
       name: 'a2ui-old',
@@ -250,6 +286,7 @@ describe('POST /session/:id/a2ui-action', () => {
     expect(configs[0]).toEqual(STDIO_SERVER.config);
   });
 
+  // 【補足】接続済みでも設定が使えない（httpUrl が URL として不正）サーバーは飛ばし、後ろの有効なサーバーを使う。
   it('skips unusable runtime configs and uses a later valid server', async () => {
     const badConnected: McpServerCell = {
       name: 'a2ui-bad',
@@ -272,6 +309,8 @@ describe('POST /session/:id/a2ui-action', () => {
     expect(configs[0]).toEqual(goodListed.config);
   });
 
+  // 【補足】command と不正な httpUrl が混在する設定は、stdio として使えそうでも「使えない」と判定して飛ばす
+  // （httpUrl が指定されていればそちらが優先されるため、壊れた httpUrl を黙って無視しない）。
   it('skips mixed runtime configs with invalid httpUrl before stdio fallback', async () => {
     const badMixed: McpServerCell = {
       name: 'a2ui-bad-mixed',
@@ -294,6 +333,8 @@ describe('POST /session/:id/a2ui-action', () => {
     expect(configs[0]).toEqual(goodListed.config);
   });
 
+  // 【補足】デーモンの MCP 状態取得が失敗したとき、ワークスペースの .qwen/settings.json の mcpServers から
+  // "a2ui" を含むサーバーを探すフォールバックを検証する。一時ディレクトリに実ファイルを書いて試し、finally で削除する。
   it('falls back to workspace settings when daemon status is unavailable', async () => {
     const ws = await fsp.mkdtemp(path.join(os.tmpdir(), 'a2ui-action-test-'));
     await fsp.mkdir(path.join(ws, '.qwen'), { recursive: true });
@@ -315,6 +356,7 @@ describe('POST /session/:id/a2ui-action', () => {
     }
   });
 
+  // 【補足】フォールバック時も、使えない設定（command が空）は飛ばして有効な設定（httpUrl）を選ぶ。
   it('skips unusable workspace settings configs during fallback', async () => {
     const ws = await fsp.mkdtemp(path.join(os.tmpdir(), 'a2ui-action-test-'));
     await fsp.mkdir(path.join(ws, '.qwen'), { recursive: true });
@@ -339,6 +381,8 @@ describe('POST /session/:id/a2ui-action', () => {
     }
   });
 
+  // 【補足】MCP 呼び出しが失敗した場合は汎用の 502 メッセージだけを返し、内部のパスなど（/secret/path）を
+  // レスポンスに漏らさないことを検証する。stderr への詳細ログはテスト出力を汚さないよう spyOn で握りつぶしている。
   it('maps proxy failures to a generic 502 without leaking details', async () => {
     const errSpy = vi
       .spyOn(process.stderr, 'write')
@@ -359,6 +403,8 @@ describe('POST /session/:id/a2ui-action', () => {
   });
 });
 
+// 【補足】a2ui-action.ts のヘルパー関数の単体テスト。beforeEach で MCP SDK 偽クラスの共有状態をリセットし、
+// テスト間で生成インスタンスの記録や接続エラー設定が持ち越されないようにしている。
 describe('helpers', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -370,6 +416,8 @@ describe('helpers', () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
+  // 【補足】MCP ツール結果の content から、mimeType=application/a2ui+json の最初のリソースだけをコマンド配列として採用し
+  // （2 つ目は無視）、text 型パーツは連結して fallback（A2UI を描画できないクライアント向けの代替テキスト）にする。
   it('extracts the first A2UI resource and accumulates text fallback', () => {
     const result = extractA2uiActionResult({
       content: [
@@ -408,6 +456,8 @@ describe('helpers', () => {
     });
   });
 
+  // 【補足】JSON として壊れている・配列でないリソースは無視され commands は null になる。
+  // 一方、空配列 [] は「コマンド無し」という有効な応答として [] のまま保持される（null と区別する）。
   it('keeps empty arrays and ignores invalid or non-array resources', () => {
     expect(
       extractA2uiActionResult({
@@ -445,6 +495,7 @@ describe('helpers', () => {
     ).toEqual({ commands: [], fallback: '' });
   });
 
+  // 【補足】ツール結果が isError: true の場合は例外を投げる。text があればその内容を、無ければ 'unknown error' を含める。
   it('throws MCP tool errors with text details when present', () => {
     expect(() =>
       extractA2uiActionResult({
@@ -461,6 +512,8 @@ describe('helpers', () => {
     );
   });
 
+  // 【補足】使える設定の判定表: 空白でない command（stdio）、または http/https の正しい httpUrl（Streamable HTTP）。
+  // 不正 URL・ftp スキーム・command と壊れた httpUrl の混在・空オブジェクト・undefined はすべて false。
   it('usableServerConfig accepts stdio or streamable-http shapes only', () => {
     expect(usableServerConfig({ command: 'node' })).toBe(true);
     expect(usableServerConfig({ command: '' })).toBe(false);
@@ -476,6 +529,7 @@ describe('helpers', () => {
     expect(usableServerConfig(undefined)).toBe(false);
   });
 
+  // 【補足】httpUrl 設定からは Streamable HTTP トランスポートが作られ、stdio トランスポートは作られない。
   it('buildTransport creates streamable HTTP transports', () => {
     buildTransport({ httpUrl: 'https://example.com/mcp' });
 
@@ -484,6 +538,11 @@ describe('helpers', () => {
     expect(sdkMocks.state.stdioTransports).toHaveLength(0);
   });
 
+  // 【補足】stdio の MCP サーバー（子プロセス）に渡す環境変数の組み立てを検証する:
+  // - ランタイム環境（runtimeEnv）を土台にし、サーバー設定の env で上書きする（A2UI_TOKEN は 'secret' が勝つ）
+  // - BASH_FUNC_* や値が "() {" で始まるシェル関数定義は除去する（Shellshock 系の注入対策）
+  // - デーモン自身の認証トークン QWEN_SERVER_TOKEN は、設定で明示されても子プロセスに渡さない（秘密の漏洩防止）
+  // env 未指定の 2 回目の呼び出しでも、ランタイム環境は引き継がれつつ QWEN_SERVER_TOKEN は除かれることを確認する。
   it('buildTransport uses the scrubbed runtime env for stdio transports', () => {
     const runtimeEnv = {
       HOME: '/runtime/home',
@@ -540,6 +599,8 @@ describe('helpers', () => {
     expect(withoutEnv.options.env?.['QWEN_SERVER_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】使い捨てクライアントの一連の流れ: connect（タイムアウト 15 秒）→ 'action' ツール呼び出し（同じく 15 秒）→
+  // トランスポートとクライアントを両方 1 回ずつ close。ツール結果に A2UI リソースが無いので commands は null。
   it('callA2uiAction connects, calls the action tool, and closes resources', async () => {
     const result = await callA2uiAction({ command: 'node' }, { name: 'tap' });
 
@@ -562,6 +623,8 @@ describe('helpers', () => {
     expect(client.close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】接続に失敗しても（例外が呼び出し元に伝わりつつ）トランスポートとクライアントは必ず close される
+  // （finally 相当の後始末で子プロセスやソケットのリークを防ぐ）。ツールは呼ばれない。
   it('callA2uiAction closes resources when connect fails', async () => {
     sdkMocks.state.connectError = new Error('connect failed');
 
@@ -579,6 +642,7 @@ describe('helpers', () => {
     expect(client.close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】settings.json が存在しない、または JSON として解析できない場合は例外ではなく null を返す。
   it('findFromSettingsFile returns null for a missing or unparseable file', async () => {
     expect(await findFromSettingsFile('/definitely-missing-dir')).toBeNull();
     const ws = await fsp.mkdtemp(path.join(os.tmpdir(), 'a2ui-action-test-'));

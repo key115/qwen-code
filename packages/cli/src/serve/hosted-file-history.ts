@@ -196,7 +196,8 @@ export interface HostedFileHistorySettlement {
  * 引っかかった条件が名前として返る。
  * 【補足】「きれいに決着できる」とは、チェックポイントが results_ready フェーズにあり、会話履歴上で
  * 対象アシスタントメッセージの後ろに tool_result だけが並び、全ツール呼び出し ID に過不足なく結果がそろっている状態。
- * 呼び出し元: packages/cli/src/serve/hosted-harness-session/turn-cancellation.ts。
+ * 呼び出し元: packages/cli/src/serve/hosted-harness-session/turn-cancellation.ts、session-open.ts（コールドロード時）、
+ * packages/cli/src/serve/hosted-workspace-tool-turn.ts。
  */
 export async function canSettleHostedFileHistory(
   session: ManagedSession,
@@ -318,7 +319,7 @@ export async function commitHostedFileHistory(
  * 決着済みターンの後でマーカーが残っているのを見つけた後続ルートは、これを再度実行する。
  * 【補足】保存済みの pendingTurn が引数 promptId と一致する場合のみ、pendingTurn / pendingUndo を null にして
  * コミットする（undoReceipts は commitHostedFileHistory 側で引き継がれる）。一致しなければ何もしない（冪等）。
- * 呼び出し元: hosted-harness-session/takeover-routes.ts、runtime-ownership.ts。 */
+ * 呼び出し元: hosted-harness-session/ 配下の takeover-routes.ts、runtime-ownership.ts、session-open.ts、turn.ts。 */
 export async function dropPendingHostedFileHistoryTurn(
   session: ManagedSession,
   promptId: string,

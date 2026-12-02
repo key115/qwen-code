@@ -4,11 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/cli/src/commands/batch.ts の resolveEndpoint() のうち、
+// settings.batch（Batch API 専用のモデル選択）を使う経路を検証するテスト。
+// resolveEndpoint() は `qwen batch` コマンドや対話セッション中の自動回収
+// （startup/startup-prefetch.ts → batch-auto-collect.ts）から呼ばれ、Batch API に送る
+// API キー・ベース URL・モデル・生成設定を決める。ここでは「通常チャット用の設定や
+// 環境変数（OPENAI_API_KEY 等）が Batch 用の経路に混入しないこと」を中心に確認する。
 import { describe, expect, it } from 'vitest';
 import { AuthType } from '@qwen-code/qwen-code-core/core/contentGenerator.js';
 import type { Settings } from '../config/settings.js';
 import { resolveEndpoint } from './batch.js';
 
+// 【補足】テスト用の共通フィクスチャ。provider は modelProviders に登録する Batch 用モデル、
+// settings は通常チャット用（chat-model / Anthropic 認証）と Batch 用（batch.model）を併せ持つ設定、
+// env は Batch 用キー（BATCH_KEY）と、混入してはいけない通常の OpenAI 系環境変数を含む。
 const provider = {
   id: 'batch-model',
   baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
@@ -39,6 +48,10 @@ const env = {
 };
 
 describe('independent Batch model', () => {
+  // 【補足】batch.model で選んだプロバイダーの値（BATCH_KEY の API キー・baseUrl・ID・generationConfig）
+  // だけで解決されること。通常チャット設定の reasoningEffort が reasoning として混入しないこと、
+  // 渡した settings を書き換えない（structuredClone で取ったコピーと等しい）こと、
+  // 通常チャットのモデル名を変えても結果が変わらないことも確認する。
   it('resolves the registered route without chat or environment defaults leaking in', () => {
     const before = structuredClone(settings);
     const endpoint = resolveEndpoint(env, { settings });
@@ -57,6 +70,8 @@ describe('independent Batch model', () => {
     ).toEqual(endpoint);
   });
 
+  // 【補足】modelProviders のキーが 'openai' 以外（独自名 bailian）でも、providerProtocol で
+  // OpenAI 互換プロトコルと宣言していれば Batch 用の候補として見つかること。
   it('supports custom provider IDs through providerProtocol', () => {
     expect(
       resolveEndpoint(env, {
@@ -69,6 +84,9 @@ describe('independent Batch model', () => {
     ).toBe('batch-secret');
   });
 
+  // 【補足】batch.model に一致するエントリが 0 件・2 件以上なら「exactly one」エラーになること。
+  // 同じ ID が複数ある場合は batch.baseUrl を併記すれば 1 件に絞れ、そのエントリの envKey
+  // （SECOND_KEY）の値が API キーとして使われることを確認する。
   it('rejects missing or ambiguous routes and permits an exact baseUrl selection', () => {
     expect(() =>
       resolveEndpoint(env, {
@@ -110,12 +128,18 @@ describe('independent Batch model', () => {
     });
   });
 
+  // 【補足】選んだプロバイダーの envKey が未設定なら、OPENAI_API_KEY 等の通常の認証情報に
+  // フォールバックせずエラーにすること（明示選択した経路に別の認証情報が紛れ込むのを防ぐ）。
   it('does not fall back to ordinary credentials when the selected key is missing', () => {
     expect(() =>
       resolveEndpoint({ ...env, BATCH_KEY: undefined }, { settings }),
     ).toThrow(/envKey/);
   });
 
+  // 【補足】次の 3 ケースを拒否すること:
+  //   1. batch.authType が 'openai' 以外（Batch API は OpenAI 互換のみ）
+  //   2. batch.authType だけ指定して batch.model が無い
+  //   3. 選んだモデルが wireApi: 'responses'（Responses API には Batch が無いため chat-completions が必要）
   it('rejects unsupported protocols and incomplete explicit selections', () => {
     expect(() =>
       resolveEndpoint(env, {

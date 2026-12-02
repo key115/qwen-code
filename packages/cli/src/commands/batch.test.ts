@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen batch`（DashScope の Batch API を使う非同期一括実行）の
+// 周辺処理を検証するテスト。対象は次の 4 つ:
+//   - batch.ts の resolveEndpoint(): 認証方式とプロトコル（chat-completions か）の検証、既定 URL の補完
+//   - batch.ts の prepareEndpoint(): Config を作らない経路でのプロキシ設定の適用
+//   - batch-client.ts: 完了期限の検証、一覧のページング、ダウンロードの原子性、API キー送信先の制限
+//   - batch.ts の listWorkflowCommand: `batch list` の EPIPE 対策
+// settings 読み込み・モデル設定解決・プロキシ・標準入出力ヘルパーはモックに差し替えている。
+// settings.batch を使う経路は batch-model.test.ts 側で検証している。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,6 +30,9 @@ import {
   resolveEndpoint,
 } from './batch.js';
 
+// 【補足】vi.mock() のファクトリから参照するモックは vi.hoisted() で作る必要がある
+// （vi.mock は import より先に巻き上げ実行されるため）。
+// mockResolve は resolveCliGenerationConfig（モデル・API キー・URL の解決結果）を差し替えるもの。
 const mockLoadSettings = vi.hoisted(() => vi.fn());
 const mockGetAuthTypeFromEnv = vi.hoisted(() =>
   vi.fn((): AuthType | undefined => undefined),
@@ -43,9 +54,11 @@ vi.mock('../utils/stdioHelpers.js', () => ({
   writeStdoutLine: vi.fn(),
 }));
 
+// 【補足】batch-client の各関数に渡す解決済みエンドポイント（BatchEndpoint）のダミー。
 const ep = { apiKey: 'k', baseUrl: 'https://x/v1', model: 'qwen-plus' };
 
 describe('resolveEndpoint', () => {
+  // 【補足】Qwen OAuth など API キー方式以外の認証では Batch API を使えないため拒否すること。
   it('rejects non-openai auth types', () => {
     mockLoadSettings.mockReturnValue({
       merged: { security: { auth: { selectedType: AuthType.QWEN_OAUTH } } },
@@ -53,6 +66,8 @@ describe('resolveEndpoint', () => {
     expect(() => resolveEndpoint({})).toThrow(/auth type "openai"/);
   });
 
+  // 【補足】解決後の baseUrl が空なら DashScope の OpenAI 互換 URL を既定値として使い、
+  // 末尾のスラッシュは除去すること（後で `/batches` などを連結するため二重スラッシュを避ける）。
   it('falls back to the DashScope base URL and strips trailing slashes', () => {
     mockLoadSettings.mockReturnValue({
       merged: { security: { auth: { selectedType: AuthType.USE_OPENAI } } },
@@ -97,6 +112,9 @@ describe('resolveEndpoint', () => {
     );
   });
 
+  // 【補足】settings に認証方式が無く、環境変数（OPENAI_WIRE_API=responses 等）から
+  // openai-responses と推定された場合も、プロトコル不一致のエラー文で拒否されること。
+  // mockReturnValueOnce は次の 1 回の呼び出しだけ戻り値を差し替える。
   it('reports the wire-protocol refusal when env infers USE_OPENAI_RESPONSES', () => {
     mockLoadSettings.mockReturnValue({ merged: {} });
     mockGetAuthTypeFromEnv.mockReturnValueOnce(AuthType.USE_OPENAI_RESPONSES);
@@ -117,6 +135,7 @@ describe('resolveEndpoint', () => {
     );
   });
 
+  // 【補足】設定解決時の警告は標準エラーに出すこと（標準出力は結果用で、パイプ先を汚さないため）。
   it('surfaces resolver warnings on stderr, not stdout', () => {
     mockLoadSettings.mockReturnValue({
       merged: { security: { auth: { selectedType: AuthType.USE_OPENAI } } },
@@ -136,6 +155,7 @@ describe('resolveEndpoint', () => {
 });
 
 describe('prepareEndpoint', () => {
+  // 【補足】settings.proxy が resolveProxy() に渡され、その後エンドポイントが解決されること。
   it('installs the proxy dispatcher from settings before resolving', async () => {
     // This command path never builds a Config, so without this the global
     // fetch ignores HTTPS_PROXY/settings.proxy and dials out directly.
@@ -160,6 +180,7 @@ describe('prepareEndpoint', () => {
     expect(resolved.apiKey).toBe('k');
   });
 
+  // 【補足】--proxy フラグの値が第 1 引数（最優先）、settings.proxy が第 2 引数として渡ること。
   it('ranks the --proxy flag above settings, as the rest of the CLI does', async () => {
     // `--proxy` is a top-level global option and the highest-priority proxy
     // source everywhere else; dropping it here would send every upload,
@@ -191,6 +212,8 @@ describe('batch-client', () => {
   let dir: string;
   const fetchMock = vi.fn();
 
+  // 【補足】各テストで一時ディレクトリを作り、グローバルの fetch を vi.stubGlobal でモックに置き換える。
+  // afterEach で元に戻し、一時ディレクトリを削除する。
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-batch-'));
     vi.stubGlobal('fetch', fetchMock);
@@ -201,6 +224,7 @@ describe('batch-client', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  // 【補足】完了期限（completion window）は 24h〜14d の範囲で「数値＋h/d」の形式のみ受け付けること。
   it('refuses a completion window the provider does not offer', () => {
     expect(() => assertValidWindow('12h')).toThrow('between 24h and 14d');
     expect(() => assertValidWindow('15d')).toThrow('between 24h and 14d');
@@ -211,6 +235,8 @@ describe('batch-client', () => {
     expect(() => assertValidWindow('14d')).not.toThrow();
   });
 
+  // 【補足】一覧 API が has_more: true を返す間、直前ページ最後の ID を after に指定して
+  // 次ページを取得し、全ページを連結して返すこと（カーソル方式のページング）。
   it('pages through the batch list with the last id as the cursor', async () => {
     fetchMock
       .mockResolvedValueOnce(
@@ -232,6 +258,9 @@ describe('batch-client', () => {
     ]);
   });
 
+  // 【補足】ダウンロード中にストリームがエラーで途切れた場合、保存先ファイルも一時ファイル
+  // （.part）も残さないこと。downloadRemoteFile は .part に書いてから rename する方式で、
+  // 中途半端な結果ファイルを「完了済み」と誤認させないための検証。
   it('leaves nothing under the final name when a download is cut short', async () => {
     // A truncated body written straight to the target looks complete: its
     // last line is still valid JSON, so a short paid result reads as whole.
@@ -256,6 +285,7 @@ describe('batch-client', () => {
     expect(fs.existsSync(`${target}.part`)).toBe(false);
   });
 
+  // 【補足】`../` を含む ID によるパストラバーサルを拒否し、fetch 自体を呼ばないこと（セキュリティ）。
   it('refuses an id that would move a status query off /batches', async () => {
     // Ids come from a task ledger or a provider response and sit in the URL
     // next to the API key; `../../x` would otherwise reach GET /x with it.
@@ -267,6 +297,9 @@ describe('batch-client', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】batchRequest() の許可ルート（batch-client.ts の BATCH_ROUTE 正規表現）の検証。
+  // 前半: 許可外の形（パストラバーサル、余分な階層、/models）は送信前に拒否。
+  // 後半: このクライアントが実際に使う 6 種類の正規の形はすべて送信されること。
   it('never sends the API key outside the Batch API paths', async () => {
     for (const route of [
       '/batches/../../escaped/cancel',
@@ -299,6 +332,8 @@ describe('batch list command', () => {
   let home: string;
   let savedHome: string | undefined;
 
+  // 【補足】QWEN_BATCH_HOME（タスク台帳の保存先）を一時ディレクトリに向け、実ユーザーの
+  // 記録に触れないようにする。afterEach で元の環境変数を復元する。
   beforeEach(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-list-'));
     savedHome = process.env['QWEN_BATCH_HOME'];
@@ -312,6 +347,8 @@ describe('batch list command', () => {
     fs.rmSync(home, { recursive: true, force: true });
   });
 
+  // 【補足】`batch list` のハンドラーが ignoreBrokenPipe()（EPIPE を無視するエラーリスナーの登録）を
+  // ちょうど 1 回呼ぶこと。handler は yargs の型では引数ありだが、ここでは引数なしで直接呼んでいる。
   it('installs the broken-pipe guard before the listing is written', async () => {
     // An unreadable record makes `batch list` write to stderr for the first
     // time, so `batch list 2>&1 | head -1` used to exit 1 on a listing that

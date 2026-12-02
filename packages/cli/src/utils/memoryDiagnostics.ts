@@ -4,13 +4,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/doctor memory` コマンド向けのメモリ診断機能をまとめたもの。
+// - getMemoryDiagnostics(): プロセス・V8 ヒープ・アクティブハンドル数などのスナップショットを収集
+// - collectMemoryPressureSamples(): 一定間隔で process.memoryUsage() を複数回サンプリング
+// - writeMemoryHeapSnapshot(): V8 ヒープスナップショット（.heapsnapshot）を安全にディスクへ書き出す
+// - formatMemoryDiagnostics()/formatMemoryPressureSamples(): 人間向けのテキストレポートに整形
+// 主な呼び出し元: packages/cli/src/ui/commands/doctorCommand.ts。
+// core 側の packages/core/src/utils/memoryDiagnostics.ts（自動ダンプ用）とは別実装なので混同しないこと。
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as v8 from 'node:v8';
 
 export const HIGH_HEAP_PRESSURE_THRESHOLD = 0.85;
+// 【補足】ヒープ使用量 / ヒープ上限（heap_size_limit）がこの割合（85%）以上なら「ヒープ逼迫」と判定する。
 
+// 【補足】getMemoryDiagnostics() が返す診断データの型。v8.heapStatistics が取れなかった場合は
+// unavailable: true になる。activeHandles/activeRequests はタイマー・ソケットなどイベントループを
+// 生かし続けているリソースの数（リーク検出の手がかり）。
 export interface MemoryDiagnostics {
   generatedAt: string;
   process: {
@@ -51,6 +62,8 @@ function countProcessInternals(
   // 利用できないか安定しない場合は、/doctor を失敗させず `unavailable` と表示する。
   // Node.js 22 では非推奨（DEP0175）なので、
   // /doctor で明示的に要求されたメモリ診断に限って使う。
+  // 【補足】`as unknown as Record<...>` は二段階の型アサーション（キャスト）。process の型定義には
+  // 内部メソッドが無いため、一度 unknown を経由して任意のキーで参照できる型として扱う。
   const getter = (process as unknown as Record<string, unknown>)[name];
   if (typeof getter !== 'function') {
     return { count: 0, unavailable: true };
@@ -71,6 +84,8 @@ function countProcessInternals(
   }
 }
 
+// 【補足】現在のプロセスのメモリ状態を収集する。V8 の統計 API が例外を投げても診断全体は失敗させず、
+// 取れなかった項目は undefined/空配列として返す（/doctor を落とさないための防御）。
 export function getMemoryDiagnostics(): MemoryDiagnostics {
   let heapStatistics: Record<string, number> | undefined;
   let heapSpaces: Array<Record<string, number | string>> = [];
@@ -112,6 +127,10 @@ export function getMemoryDiagnostics(): MemoryDiagnostics {
   };
 }
 
+// 【補足】writeMemoryHeapSnapshot() のオプション。writeSnapshot/estimateSnapshotBytes/getAvailableBytes/now は
+// 主にテストで差し替えるための依存性注入（DI）ポイント。
+// minFreeBytesAfterSnapshot: 書き出し後に最低限残すべき空き容量、maxSnapshots: 保持する最大ファイル数、
+// rateLimitMs: 同じディレクトリへ連続で書き出す際の最小間隔。
 export interface WriteMemoryHeapSnapshotOptions {
   outputDir?: string;
   now?: Date;
@@ -133,6 +152,8 @@ export interface MemoryPressureSample {
   arrayBuffers: number;
 }
 
+// 【補足】collectMemoryPressureSamples() のオプション。signal は中断シグナル（AbortSignal）で、
+// 中断されるとサンプリングを途中で打ち切る。now/memoryUsage/wait はテスト用の差し替えポイント。
 export interface CollectMemoryPressureSamplesOptions {
   sampleCount?: number;
   intervalMs?: number;
@@ -186,6 +207,8 @@ function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// 【補足】出力ディレクトリ内の qwen-code-heap-*.heapsnapshot を新しい順（mtime → ファイル名中のタイムスタンプ →
+// ファイル名の順で比較）に並べ、maxSnapshots 件を超える古いものを削除する。
 function cleanupOldHeapSnapshots(
   outputDir: string,
   maxSnapshots: number,
@@ -238,12 +261,17 @@ function extractHeapSnapshotTimestamp(filePath: string): string {
   );
 }
 
+// 【補足】ディレクトリ（絶対パス）ごとの最終書き出し時刻（ms）。モジュールスコープの変数なので、
+// プロセス内で共有される状態になる（Java の static フィールドに相当）。テストでは
+// clearHeapSnapshotRateLimit() でリセットする。
 const lastHeapSnapshotWriteByDir = new Map<string, number>();
 
 export function clearHeapSnapshotRateLimit(): void {
   lastHeapSnapshotWriteByDir.clear();
 }
 
+// 【補足】同じディレクトリへの前回書き出しから rateLimitMs 経っていなければ、待ち秒数を含むエラーを投げる。
+// ヒープスナップショットは重い処理（プロセスが一時停止し、巨大ファイルを書く）なので連打を防ぐ。
 function enforceHeapSnapshotRateLimit(
   outputDir: string,
   now: Date,
@@ -266,6 +294,14 @@ function recordHeapSnapshotWrite(outputDir: string, now: Date): void {
   lastHeapSnapshotWriteByDir.set(path.resolve(outputDir), now.getTime());
 }
 
+// 【補足】V8 ヒープスナップショットをファイルに書き出し、そのパスを返す。手順:
+// 1. 出力ディレクトリを 0o700（所有者のみ）で作成。スナップショットにはメモリ上の機密情報（API キー等）が含まれ得るため
+// 2. レート制限を確認
+// 3. 推定サイズと空き容量を比べ、書き出し後の空きが minFreeBytesAfterSnapshot 未満になるなら中止
+// 4. v8.writeHeapSnapshot で書き出し（失敗時は途中のファイルを削除して例外を再送出）
+// 5. ファイルを 0o600 にし、書き出し時刻を記録、古いスナップショットを整理
+// 引数は分割代入（destructuring）＋デフォルト値で受け取り、`estimateSnapshotBytes: estimateSnapshotBytesOption = ...`
+// は「プロパティ名を別のローカル変数名に付け替える」構文（同名の関数との衝突を避けるため）。
 export function writeMemoryHeapSnapshot({
   outputDir = defaultHeapSnapshotDir(),
   now = new Date(),
@@ -351,6 +387,8 @@ function normalizeSampleCount(sampleCount: number): number {
   return Math.max(1, Math.floor(sampleCount));
 }
 
+// 【補足】intervalMs 間隔で sampleCount 回メモリ使用量を記録する非同期関数。最後のサンプルの後は待たない。
+// 各ループの前後で signal?.aborted を確認し、中断されたらそれまでのサンプルを返す。
 export async function collectMemoryPressureSamples({
   sampleCount = 3,
   intervalMs = 1000,
@@ -431,6 +469,13 @@ interface MemoryInsights {
   recommendations: string[];
 }
 
+// 【補足】診断データからヒューリスティックに「警告シグナル」と「推奨対応」を導く。判定基準:
+// - V8 統計が取れない
+// - ヒープ逼迫（heapUsed / heap_size_limit >= 85%）
+// - ヒープ外メモリが大きい（RSS とヒープ合計の差が 256MiB 以上かつ RSS がヒープ合計の 2 倍以上、
+//   または external + arrayBuffers が 256MiB 以上かつ RSS の 30% 以上）
+// - アクティブハンドルが 1000 以上（タイマー・ソケット・ファイル監視の溜まりすぎ）
+// いずれかに該当すれば status は 'warn'。
 function buildMemoryInsights(diagnostics: MemoryDiagnostics): MemoryInsights {
   const heapPressure = getHeapPressure(diagnostics);
   const heapIsHigh = isHighHeapPressure(diagnostics);
@@ -498,6 +543,7 @@ function buildMemoryInsights(diagnostics: MemoryDiagnostics): MemoryInsights {
   };
 }
 
+// 【補足】ヒープ逼迫度（heapUsed / heap_size_limit、0〜1 の比率）を返す。上限が取れなければ undefined。
 export function getHeapPressure(
   diagnostics: MemoryDiagnostics,
 ): number | undefined {
@@ -515,6 +561,8 @@ export function isHighHeapPressure(diagnostics: MemoryDiagnostics): boolean {
   );
 }
 
+// 【補足】サンプル列を表示用テキストにする。2 件以上あれば最初と最後の差分（増加量）も表示する。
+// samples.at(-1) は配列の末尾要素を取る（負のインデックスは末尾から数える）。
 export function formatMemoryPressureSamples(
   samples: MemoryPressureSample[],
 ): string {
@@ -544,6 +592,8 @@ export function formatMemoryPressureSamples(
   ].join('\n');
 }
 
+// 【補足】`/doctor memory` で表示するレポート全文を組み立てる。プロセス情報・メモリ使用量・V8 ヒープ・
+// ランタイム内部・評価（buildMemoryInsights の結果）の順に並べる。
 export function formatMemoryDiagnostics(
   diagnostics: MemoryDiagnostics,
 ): string {

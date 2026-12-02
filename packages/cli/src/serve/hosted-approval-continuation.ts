@@ -6,12 +6,12 @@
 
 // 【補足】このファイルの役割: Hosted ハーネスの「承認継続（approval continuation）」計画
 // （`hosted-approval-continuation/1`）を耐久ストアから読み戻し、元の Turn と矛盾しないかを徹底的に
-// 検証する。承認待ちや ask_user_question 待ちで止まった Turn を、プロセス停止・停靠（park）の後に
-// 別のハーネスが冷恢復（cold recovery）で「同じツールバッチを 1 回だけ」実行し直すための土台。
+// 検証する。承認待ちや ask_user_question 待ちで止まった Turn を、プロセス停止・パーク（park）の後に
+// 別のハーネスがコールドリカバリ（cold recovery）で「同じツールバッチを 1 回だけ」実行し直すための土台。
 // 保存側（計画の作成）は ./hosted-workspace-tool-turn.ts などで、ここは読み取り・検証専用。
 // 主な呼び出し元:
-//   - ./hosted-harness-session/session-open.ts（takeover ロード時の恢復分岐）
-//   - ./hosted-harness-session/session-suspension.ts（停靠可否の判定）
+//   - ./hosted-harness-session/session-open.ts（takeover ロード時の回復分岐）
+//   - ./hosted-harness-session/session-suspension.ts（パーク可否の判定）
 //   - ./hosted-harness-session/wake-scheduler.ts、./hosted-plan-mode.ts
 // 設計: docs/design/2026-10-09-hosted-g3-step3-recovery.md、2026-11-21-managed-action-parking.md。
 // 検証が厳格（キー数の完全一致、ダイジェスト照合、ID 重複の禁止など）なのは、改ざん・取り違えた計画で
@@ -66,7 +66,7 @@ import { isHostedWorkspacePublicShellProfile } from './hosted-workspace-profiles
  * #17260: 保存された継続は、このセッションがもう採用していない公開子エージェント（public-child）構成の下で
  * 捕捉されたものである（shell 構成から移行した後の `hosted-workspace-shell/*` の子プロファイル）。
  * この不一致は一時的な障害ではなくジャーナルの恒久的な性質なので、ロードルートは再試行可能な拒否ではなく
- * 型付きの終端的な辞退（terminal decline）を返し、コーディネーターは古い恢復を 1 回で諦める。
+ * 型付きの終端的な辞退（terminal decline）を返し、コーディネーターは古い回復を 1 回で諦める。
  *
  * 【補足】session-open.ts は instanceof でこのエラーを判別し、再試行させない応答に変換する。
  */
@@ -221,7 +221,7 @@ function validHookResults(value: unknown): boolean {
 }
 
 // 【補足】継続計画を読み込み、元の Turn・ジャーナル・保存済みリソースとの整合性を全面的に検証する。
-// どこかで矛盾すれば Error（または HostedPublicChildRecoveryProfileChanged）を投げ、恢復を中止させる。
+// どこかで矛盾すれば Error（または HostedPublicChildRecoveryProfileChanged）を投げ、回復を中止させる。
 // 主な検証の流れ:
 //   1. 参照の kind/schemaVersion と、リソース自体のセッションキー（parseHostedRecoveryResource）を確認。
 //   2. 計画のトップレベル: キー数、promptId、stage、定義/ルートスナップショット参照、round、calls、
@@ -617,16 +617,17 @@ export async function readHostedApprovalContinuation(
   return { plan, parts, inputs };
 }
 
-// 【補足】Turn（promptId）の現在のジャーナル状態から、恢復に使うべき継続計画を探して読み込む。
-// 恢復対象でなければ undefined を返す。手順:
+// 【補足】Turn（promptId）の現在のジャーナル状態から、回復に使うべき継続計画を探して読み込む。
+// 回復対象でなければ undefined を返す。手順:
 //   1. ハーネス実行の認可が runnable で、チェックポイントのフェーズが before_model / await_action /
 //      model_output_committed のいずれかであること。
 //   2. 投影（project）したトランスクリプトから、この Turn の最新アシスタントメッセージを取り、
 //      functionCall を含み、かつ未回答（tool_result が無い）の呼び出しが残っていること。
-//   3. そのメッセージのコミット位置より後で、hosted.batch.planned イベント（バッチ計画）があればその planRef を使う。
-//   4. 無ければ、後ろから action.changed（tool_call, requested）を走査し、この Turn の呼び出しに対する
-//      承認 Action の continuationRef を使う（1 つでも continuationRef の無い承認があれば恢復不可）。
-//      `??=` は「未設定なら代入」なので、後ろから見て最初に見つかった（＝最新の）参照が採用される。
+//   3. そのメッセージのコミット位置より後の hosted.batch.planned イベント（バッチ計画）を探す。
+//   4. 同じ範囲を後ろから走査し、この Turn の呼び出しに対する承認 Action（action.changed の tool_call,
+//      requested）の continuationRef を集める。1 つでも continuationRef の無い承認があれば（バッチ計画の
+//      有無にかかわらず）回復不可で undefined。`??=` は「未設定なら代入」なので、後ろから見て最初に
+//      見つかった（＝最新の）参照が残る。バッチ計画があればその planRef を、無ければこの参照を使う。
 //   5. 見つかった参照を readHostedApprovalContinuation() で厳密に検証して返す。
 export async function findHostedApprovalContinuation(
   session: ManagedSession,

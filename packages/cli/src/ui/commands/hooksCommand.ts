@@ -30,6 +30,16 @@ import {
 } from '../../config/hook-approvals.js';
 import { appEvents, AppEvent } from '../../utils/events.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/hooks` の定義。フック（hook: ツール実行前後や
+// セッション開始時などのイベントで、ユーザーが設定したシェルコマンドや HTTP 呼び出しを自動実行する仕組み）を管理する。
+// - 対話モード: 設定ファイルを読み直してフックを再読み込みしてから、管理ダイアログ（'hooks'）を開く。
+// - 非対話 / ACP: 内部の listCommand で、設定済みのフックをイベント・マッチャーごとにテキスト一覧で返す。
+// フックの実行基盤はコアの HookSystem（packages/core/src/hooks/）。プロジェクト（.qwen/settings.json）の
+// フックは任意のコマンドを実行できるため、信頼済みフォルダーかつユーザーが承認した場合だけ読み込まれる
+// （packages/cli/src/config/hook-approvals.ts）。
+// 【補足】listCommand は subCommands に登録されておらず、`/hooks list` というサブコマンドは存在しない
+// （非対話時の action から直接呼ばれるだけ）。
+
 const debugLogger = createDebugLogger('HOOKS_COMMAND');
 
 /**
@@ -38,6 +48,17 @@ const debugLogger = createDebugLogger('HOOKS_COMMAND');
  * resolved exactly as at startup (bare and safe mode load none; project hooks
  * only in a trusted folder). Session hooks registered by skills, the SDK or
  * `/goal` live outside the registry and are unaffected.
+ *
+ * 日本語
+ * 設定ファイルを読み直してフックレジストリを再読み込みする。これにより、起動後に追加・変更・削除された
+ * フックが再起動なしで実行される。フックの項目は起動時とまったく同じ方法で解決する（bare モードと
+ * 安全モードでは何も読み込まず、プロジェクトのフックは信頼済みフォルダーでのみ読み込む）。スキル、SDK、
+ * `/goal` が登録したセッションフックはレジストリの外にあるので影響を受けない。
+ * 【補足】戻り値: システム設定だけ読み直せなかった場合は Error を「返す」（他の変更は適用済み）。
+ * ユーザー/ワークスペース設定が読めなかった場合は Error を「投げる」（何も変更しない）。
+ * 手順: ① ユーザー・ワークスペース設定を原子的に再読込 → ② システム設定を別途再読込 →
+ * ③ resolveHookSettingsForConfig() でフック設定を解決して Config に反映 → ④ プロジェクトフックの承認状態を適用 →
+ * ⑤ hookSystem.reload() でレジストリを作り直す → ⑥ 承認待ちになったら UI へイベント通知。
  */
 async function reloadHooksFromSettings(
   config: Config,
@@ -49,6 +70,9 @@ async function reloadHooksFromSettings(
   }
   // Keep the startup settings paths after --worktree changes cwd, and never
   // run startup corruption recovery while refreshing an active session.
+  // --worktree で cwd が変わった後も起動時の設定ファイルのパスを使い続け、実行中のセッションを
+  // 再読み込みする際に、起動時の破損復旧処理を決して走らせない。
+  // 【補足】reloadScopesFromDiskAtomically() は指定スコープをすべて読めた場合だけ反映し、false を返したら何も変えない。
   if (
     !settings.reloadScopesFromDiskAtomically([
       SettingScope.User,
@@ -62,6 +86,8 @@ async function reloadHooksFromSettings(
   // The system files are reloaded on their own: a user usually cannot repair
   // an administrator's file, so a broken one must not block the user's own
   // edits. On failure their previous snapshot stays in effect.
+  // システム設定ファイルは別に再読み込みする。ユーザーは通常、管理者のファイルを修復できないので、
+  // 壊れたシステム設定がユーザー自身の編集の反映を妨げてはならない。失敗した場合は以前のスナップショットが有効のまま残る。
   const systemScopes = [SettingScope.System, SettingScope.SystemDefaults];
   const systemReloaded = settings.reloadScopesFromDiskAtomically(systemScopes);
   config.setHooksFromSettings(
@@ -74,12 +100,15 @@ async function reloadHooksFromSettings(
       },
       config.getBareMode() || config.isSafeMode(),
       // Keep the confirmation hook while an MCP allow-list hides the server.
+      // MCP の許可リストがサーバーを隠している間も、確認用のフックを維持する。
       config.getTopTierMcpServers()?.['external-context'],
     ),
   );
   // An edited project hooks block has a new hash and so no approval: keep it
   // out of the registry and let the approval dialog ask again. Keyed like
   // startup, by the project the settings came from, not the live cwd.
+  // 編集されたプロジェクトのフック設定はハッシュが変わるので承認が無い状態になる。レジストリには入れず、
+  // 承認ダイアログで改めて確認させる。キーは起動時と同じく、現在の cwd ではなく設定の取得元プロジェクトにする。
   const state = config.isProjectHooksApprovalGated()
     ? applyProjectHooksApproval(config, getProjectHooksForApproval(settings))
     : undefined;
@@ -100,6 +129,9 @@ async function reloadHooksFromSettings(
 
 /**
  * Format hook source for display
+ *
+ * 日本語
+ * フックの取得元（source）を表示用の文字列に変換する。
  */
 function formatHookSource(source: string): string {
   switch (source) {
@@ -118,6 +150,14 @@ function formatHookSource(source: string): string {
   }
 }
 
+// 【補足】フック一覧をテキストで返すコマンド。出力形式（マークダウン風）:
+//   **Configured Hooks (N total)**
+//   ### <イベント名>
+//   #### Matcher: <マッチャー>        ← マッチャー対応イベントのみ
+//   - **<フック名>** [<取得元>]
+// 集計対象は 3 種類: ① レジストリに登録された設定ファイル由来のフック、② セッションフック
+// （スキルや /goal が一時的に登録）、③ 承認・信頼の条件で読み込みを保留されたプロジェクトフック
+// （「無効（理由）」として表示）。
 const listCommand: SlashCommand = {
   name: 'list',
   get description() {
@@ -161,6 +201,11 @@ const listCommand: SlashCommand = {
     // The registry omits blocks the approval/trust gates withhold; the
     // listing accessor still has them, so a non-interactive `/hooks` shows
     // what is configured but not loaded instead of claiming none exist.
+    // レジストリには、承認/信頼のゲートが保留した設定ブロックが含まれない。一覧用のアクセサーには残っているので、
+    // 非対話の `/hooks` は「何も無い」と主張する代わりに、設定済みだが読み込まれていないものを表示する。
+    // 【補足】保留理由: 承認による保留なら 'rejected'（拒否済み）または 'not approved'（未承認）、
+    // そうでなければ 'folder not trusted'（未信頼フォルダー）。withheldCount は reduce で
+    // 「イベントごとの定義配列 → 各定義の hooks 配列」の 2 段階で件数を合計している。
     const withheldApproval = config.getWithheldProjectHooks?.();
     const withheldTrust = config.getTrustWithheldProjectHooks?.();
     const withheld = withheldApproval ?? withheldTrust;
@@ -209,6 +254,8 @@ const listCommand: SlashCommand = {
       source: string;
     }
 
+    // 【補足】イベント名 → マッチャー → フック配列 の 2 段の Map でグループ化する。
+    // Map は挿入順を保つので、出力の順序は最初に登場した順になる。
     const hooksByEvent = new Map<string, Map<string, FlattenedHook[]>>();
 
     const addHook = (
@@ -216,6 +263,7 @@ const listCommand: SlashCommand = {
       matcher: string,
       hook: FlattenedHook,
     ): void => {
+      // 【補足】マッチャー非対応のイベントでは、指定があっても '*' にまとめる。
       const matcherKey = supportsMatchers(eventName as HookEventName)
         ? matcher
         : '*';
@@ -232,6 +280,8 @@ const listCommand: SlashCommand = {
       bucket.push(hook);
     };
 
+    // 【補足】表示名の決定順: name → command（command 型）→ url（http 型）→ 'unnamed'。
+    // `||` を連鎖させて最初の truthy な値を採用している。
     const extractName = (config: {
       type: string;
       command?: string;
@@ -276,6 +326,8 @@ const listCommand: SlashCommand = {
       for (const [eventName, defs] of Object.entries(withheld)) {
         // Same filter as the registry path: non-event keys (e.g.
         // notifications) are configuration, not hooks to render.
+        // レジストリ経路と同じフィルター: イベント以外のキー（例: notifications）は設定であり、
+        // 描画するフックではない。
         if (!eventNames.has(eventName) || !Array.isArray(defs)) continue;
         for (const def of defs) {
           if (!Array.isArray(def?.hooks)) continue;
@@ -328,6 +380,8 @@ const listCommand: SlashCommand = {
   },
 };
 
+// 【補足】`/hooks` 本体。対話モードでは再読み込みの警告・エラーを履歴に表示したうえでダイアログを開く
+// （再読み込みに失敗してもダイアログは開く）。canRunDuringStreaming: true なので応答中でも実行できる。
 export const hooksCommand: SlashCommand = {
   name: 'hooks',
   get description() {
@@ -359,6 +413,7 @@ export const hooksCommand: SlashCommand = {
           if (systemReloadError) throw systemReloadError;
         } catch (error) {
           // The menu still opens on the hooks loaded so far.
+          // メニューは、それまでに読み込まれたフックで引き続き開く。
           debugLogger.warn(`Failed to reload hooks for /hooks: ${error}`);
           context.ui.addItem(
             {
@@ -377,6 +432,7 @@ export const hooksCommand: SlashCommand = {
       };
     }
 
+    // 【補足】listCommand.action は必ず値を返すが、型上は undefined もあり得るので空メッセージで補う。
     const result = await listCommand.action?.(context, args);
     return result ?? { type: 'message', messageType: 'info', content: '' };
   },

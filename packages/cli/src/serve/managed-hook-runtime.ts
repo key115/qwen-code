@@ -44,6 +44,20 @@ import type { ManagedSessionKey } from '@qwen-code/qwen-code-core/managed-runtim
 import type { ManagedExtensionProcessOwners } from './managed-extension-process.js';
 import { executeManagedExtensionCommandHook } from './managed-extension-hook.js';
 
+// 【補足】このファイルの役割: マネージドワーカー上でフック（hook: ツール実行前後などのイベントで
+// 走るユーザー定義処理）を実行するランタイム。管理側（Harness）から HTTP 経由で届く制御要求
+// （hook-catalog / hook-execute / hook-status / hook-cancel）を受け、マニフェストに定義された
+// command / http / function 型のフックを core の HookRunner で実行し、結果を「操作ビュー」として返す。
+// - 実行は非同期で、hook-execute は即座に 'running' を返し、結果は hook-status で後から取得する。
+// - 結果が確定できない場合（子プロセスが残った等）は 'outcome_unknown' として正直に報告する。
+// - prompt 型フックは LLM 呼び出しが必要なためワーカーでは実行せず、Harness 側に任せる。
+// 主な呼び出し元: packages/cli/src/serve/managed-context-worker.ts（new ManagedHookRuntime(...)、
+// loadManagedHookManifest()）、managed-hook-routes.ts（control() を HTTP から呼ぶ）、
+// managed-extension-manifests.ts（resolvePinnedCatalog()）。
+
+// 【補足】マニフェスト内のフック定義 1 件。プロトコル上の記述子（ManagedHookDescriptor）から
+// config/handler/plannerKey を除き（Omit<...> は Java にない「型からプロパティを除いた型」を作る構文）、
+// 実行に必要な完全な設定と function 型用のモジュールパス・エクスポート名を持たせたもの。
 export interface ManagedHookDefinition
   extends Omit<ManagedHookDescriptor, 'config' | 'handler' | 'plannerKey'> {
   readonly config:
@@ -63,6 +77,8 @@ export interface ManagedHookDefinition
   };
 }
 
+// 【補足】フックマニフェスト全体。カタログ（catalogId + revision + digest で固定（pin）される定義の束）を
+// テナント・ワークスペース単位で複数持つ。
 export interface ManagedHookManifest {
   readonly version: 1;
   readonly catalogs: ReadonlyArray<
@@ -74,6 +90,9 @@ export interface ManagedHookManifest {
   >;
 }
 
+// 【補足】エラーコード（'managed_hook_*'）を持つ例外。managed-hook-routes.ts がこの code を
+// そのまま HTTP 応答に載せる。ManagedHookImportAbortedError はモジュール読み込み待ちが中断された
+// ことを内部で区別するための専用例外。
 export class ManagedHookError extends Error {
   constructor(readonly code: string) {
     super(code);
@@ -92,6 +111,16 @@ class ManagedHookImportAbortedError extends Error {}
 // fences both as outcome_unknown) instead of 'managed_hook_handler_unavailable'
 // or a definite cancellation, which would certify an outcome for code that may
 // still be running.
+//
+// 日本語
+// モジュールの評価（ESM の import 時に走るトップレベルコード）は HookRunner が中断シグナルを強制するより前に
+// 実行されるので、制限時間と操作のシグナルとで競争（race）させる。トップレベル await で固まったモジュールが
+// 受け入れ枠（admission slot）を占有し続けたり、close() を永久に終わらせなくしたりしてはならない。
+// ESM の評価自体はキャンセルできないため、タイムアウトや中断は「待つのをやめる」だけで評価は走り続ける。
+// そのため、タイムアウト時は 'managed_hook_module_evaluation_timeout'、評価の途中で中断が来た場合は
+// 'managed_hook_module_evaluation_abandoned' を報告する（ホストはどちらも outcome_unknown として囲い込む）。
+// 'managed_hook_handler_unavailable' や確定したキャンセルを報告すると、まだ動いているかもしれないコードの
+// 結果を確定扱いしてしまうからである。
 function importHookModule(
   modulePath: string,
   timeoutMs: number,
@@ -121,6 +150,9 @@ function importHookModule(
     // Convert before arming the hold: pathToFileURL throws synchronously on
     // paths that pass manifest validation (Windows UNC shapes), and only the
     // derived promise's handlers clear moduleEvaluationPending.
+    // 保持フラグ（hold）を立てる前に URL へ変換する。pathToFileURL はマニフェスト検証を通過したパスでも
+    // 同期的に例外を投げることがあり（Windows の UNC 形式など）、moduleEvaluationPending を解除するのは
+    // 派生 Promise のハンドラーだけだからである（先に立てると解除されずに残ってしまう）。
     let href: string;
     try {
       href = pathToFileURL(modulePath).href;
@@ -158,12 +190,16 @@ function importHookModule(
           // The caller's catch maps every import failure to the same code,
           // so the module's own rejection reason is never read; the terminal
           // .catch below covers a throw inside this handler.
+          // 呼び出し側の catch はあらゆる import 失敗を同じコードに変換するので、モジュール自身の reject 理由は
+          // 読まれない。このハンドラー内で例外が出た場合は、下の終端 .catch が受け止める。
           finish(new ManagedHookError('managed_hook_handler_unavailable'));
         },
       )
       // Terminal handler for the derived promise: a throw inside either
       // settle handler must settle the operation, never escape as an
       // unhandled rejection.
+      // 派生 Promise の終端ハンドラー。どちらの確定ハンドラー内で例外が出ても操作を確定させ、
+      // 未処理の reject（unhandled rejection）として外へ漏らさない。
       .catch(() => {
         entry.moduleEvaluationPending = false;
         settleAbandoned(entry, {
@@ -189,6 +225,15 @@ const FENCED_EVALUATION_CODES: ReadonlySet<string> = new Set([
  * cancel or a merely slow cold import leaves the Session fenced for the
  * worker's lifetime. Publishing happens only after `moduleEvaluationPending`
  * clears, so no receipt is certified while top-level code is still running.
+ *
+ * 日本語
+ * どちらの評価フェンス（abandoned / timeout）も終端状態ではない。評価が確実に終わったら受領結果を再公開し、
+ * Harness が記録を照合できるようにする。モジュールが読み込めたならコールバックは一度も実行されていないことが
+ * 証明される（放棄された評価ならキャンセル、予算超過ならタイムアウトの結果）。読み込みに失敗したなら本当に
+ * 利用不可である。この遷移が無いと、キャンセルや単に遅いだけのコールドな import によって、セッションが
+ * ワーカーの生存期間中ずっと囲い込まれたままになる。公開は `moduleEvaluationPending` が解除された後にのみ
+ * 行うので、トップレベルのコードがまだ動いている間に受領結果が確定扱いされることはない。
+ * 【補足】entry.view のエラーコードが上記 2 つのフェンスのときだけ view を差し替え、それ以外は何もしない。
  */
 function settleAbandoned(
   entry: Operation,
@@ -198,6 +243,9 @@ function settleAbandoned(
   entry.view = { operationId: entry.view.operationId, ...view };
 }
 
+// 【補足】定数: identifier は ID 類の許可書式、MAX_OPERATIONS は保持する操作記録の上限、
+// MAX_BYTES は応答（カタログ・結果）の最大サイズ、FUNCTION_SETTLEMENT_GRACE_MS は function 型フックが
+// タイムアウト/キャンセルされた後に本当に終わるのを待つ猶予。
 const identifier = /^[a-zA-Z0-9:_.-]{1,512}$/u;
 const MAX_OPERATIONS = 4096;
 const MAX_BYTES = 60 * 1024;
@@ -205,7 +253,13 @@ const FUNCTION_SETTLEMENT_GRACE_MS = 1000;
 // The manifest timeout is declared for the callback; cold-but-healthy module
 // evaluation needs its own floor so it is not judged by a budget written for
 // a different phase.
+// マニフェストのタイムアウトはコールバック用に宣言されたもの。コールドだが正常なモジュール評価には
+// 独自の下限が必要で、別のフェーズ向けに書かれた予算で判断されないようにする。
 const MODULE_EVALUATION_MIN_TIMEOUT_MS = 500;
+// 【補足】以下は入力検証用の小さなヘルパー群:
+// object: プレーンオブジェクトか / closed: 許可外のキーが無いか / text: ID 書式の文字列か（型ガード）/
+// positive: 正の安全な整数か / pin: カタログ pin の形式検証 / scope: セッションキーを 1 本の文字列に /
+// fingerprint: JSON の SHA-256 / quotaExceeded: 同時実行上限超過時に返す確定ビュー。
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new ManagedHookError('managed_hook_invalid');
@@ -252,6 +306,13 @@ function quotaExceeded(operationId: string): ManagedHookOperationView {
   };
 }
 
+// 【補足】制御要求を kind ごとに厳格検証する（許可外キーがあれば拒否）。
+// - hook-status / hook-cancel: 対象の targetOperationId が必要。
+// - hook-catalog: カタログ pin が必要。
+// - hook-execute: pin・hookId・input・grant が必要。input の session_id がセッションキーと一致し、
+//   cwd / transcript_path / timestamp が文字列、hook_event_name が既知のイベントであること。
+//   grant（実行許可）の形式不正は 'managed_hook_grant_invalid'。
+// 戻り値は structuredClone した複製（呼び出し元のオブジェクトを後から変更されても影響を受けない）。
 export function parseManagedHookControl(value: unknown): ManagedHookControl {
   const control = object(value);
   const key = object(control['sessionKey']);
@@ -308,6 +369,8 @@ export function parseManagedHookControl(value: unknown): ManagedHookControl {
   return structuredClone(control) as unknown as ManagedHookControl;
 }
 
+// 【補足】マニフェストファイル（最大 1 MiB の JSON）を同期的に読み込んで検証する。パス未指定なら空。
+// 呼び出し元: managed-context-worker.ts（ワーカー起動時）。
 export function loadManagedHookManifest(path?: string): ManagedHookManifest {
   if (!path) return { version: 1, catalogs: [] };
   try {
@@ -319,6 +382,13 @@ export function loadManagedHookManifest(path?: string): ManagedHookManifest {
   }
 }
 
+// 【補足】マニフェストの詳細検証。主なルール:
+// - カタログ: (tenant, workspace, catalogId, revision) の重複禁止、フックは 128 件まで。
+// - フック: hookId の重複禁止、source/owner/agentScope の整合（Session 由来は owner 必須、
+//   agentScope は Session 由来かつ agentId がある場合のみ）、タイムアウトは 600 秒以下。
+// - config.type ごとに許可キーを限定: command（bash/powershell）、http（http/https のみ、URL に認証情報不可）、
+//   prompt、function（handler に絶対パスの modulePath と exportName、timeout 必須）。
+// - handler は function 型のみ、async 実行は command 型のみ、env/headers に NUL 文字不可。
 function parseManifest(value: unknown): ManagedHookManifest {
   const manifest = object(value);
   closed(manifest, ['version', 'catalogs']);
@@ -532,6 +602,10 @@ function parseManifest(value: unknown): ManagedHookManifest {
   return structuredClone(manifest) as unknown as ManagedHookManifest;
 }
 
+// 【補足】1 回のフック実行操作の記録。キーは `${tenant}\0${workspace}\0${session}\0${operationId}`。
+// - fingerprint: 要求内容（grant を除く）のハッシュ。同じ operationId の再送が同一内容か照合する（冪等性）。
+// - view: 外部に返す現在の状態（running / settled / outcome_unknown）。
+// - controller: キャンセル用の AbortController。done: 実行完了を表す Promise（close() で待つ）。
 interface Operation {
   runtimeSessionId: string;
   fingerprint: string;
@@ -544,9 +618,23 @@ interface Operation {
   // effects. A never-settling evaluation keeps the hold forever: the slot and
   // close() stay freed, but workspace release remains fenced — the deliberate
   // honest-hold trade-off over restoring the availability wedge.
+  //
+  // 日本語
+  // モジュールのトップレベルコードが放棄された待機より長く生き延びた場合、操作が確定した後もこのフラグは
+  // 立ったままにし、保持（hold）の集計が未完了の副作用を反映するようにする。永遠に終わらない評価は保持を
+  // 永遠に続ける。受け入れ枠と close() は解放されたままだが、ワークスペースの解放は囲い込まれ続ける。
+  // これは可用性の詰まり（wedge）を復活させるより、正直な保持を選んだ意図的なトレードオフである。
   moduleEvaluationPending?: boolean;
 }
 
+// 【補足】フックランタイム本体。主な状態:
+// - manifest: ワーカー起動時の基本マニフェスト。sessionManifests: 拡張機能由来のセッション別マニフェスト。
+// - operations: 実行操作の記録。gates: 実行許可（grant）の期限・範囲を判定するゲート。
+// - shutdown: ワーカー終了時に HTTP フックの要求を止めるための AbortController。
+// - closing / admissionSealed: 終了中・新規受け入れ封印中なら新しい操作を拒否する。
+// - pendingStarts: control() 処理中の件数（drain 判定に使う）。
+// コンストラクター引数の sessionDirectory はランタイムセッション ID から作業ディレクトリ（cwd）を引く関数、
+// extensionProcesses があれば command 型フックを拡張機能プロセス管理下で実行する。
 export class ManagedHookRuntime {
   private readonly manifest: ManagedHookManifest;
   private readonly sessionManifests = new Map<string, ManagedHookManifest>();
@@ -573,6 +661,8 @@ export class ManagedHookRuntime {
     this.manifest = parseManifest(manifest);
   }
 
+  // 【補足】pin に完全一致するカタログを基本・セッション別の全マニフェストから探して複製を返す。
+  // 戻り値型 `ManagedHookManifest['catalogs'][number]` は「catalogs 配列の要素型」を取り出す型演算。
   resolvePinnedCatalog(
     pin: ManagedHookCatalogPin,
   ): ManagedHookManifest['catalogs'][number] {
@@ -592,6 +682,9 @@ export class ManagedHookRuntime {
     return structuredClone(found);
   }
 
+  // 【補足】拡張機能の有効化時に、そのセッション専用のフックマニフェストを差し替える。
+  // 実行中の操作があるセッションでは不可、テナント/ワークスペースが異なるカタログも不可。
+  // 呼び出し元: managed-context-worker.ts（拡張機能の install 時）。
   installSessionManifest(
     runtimeSessionId: string,
     manifest: ManagedHookManifest,
@@ -610,6 +703,8 @@ export class ManagedHookRuntime {
     this.sessionManifests.set(runtimeSessionId, parsed);
   }
 
+  // 【補足】sealAdmission: 退役時に新規操作の受け入れを止める（managed-runtime-tool-executor.ts から呼ばれる）。
+  // getDrainInspection: 退役前の drain 判定用に、活動の有無と未完了件数を返す。
   sealAdmission(): void {
     this.admissionSealed = true;
   }
@@ -633,6 +728,8 @@ export class ManagedHookRuntime {
       throw new ManagedHookError('managed_hook_closed');
   }
 
+  // 【補足】HTTP から呼ばれる入口（managed-hook-routes.ts）。処理中の件数を pendingStarts で数え、
+  // 例外でも finally で必ず減らす。
   async control(
     runtimeSessionId: string,
     value: unknown,
@@ -649,6 +746,16 @@ export class ManagedHookRuntime {
     runtimeSessionId: string,
     value: unknown,
   ): Promise<ManagedHookOperationView> {
+    // 【補足】制御要求の処理手順:
+    // 1. 検証し、テナント/ワークスペースがこのワーカーと一致するか確認。
+    // 2. status/cancel: 既存操作を探し（他のランタイムセッションのものは見せない）、cancel なら abort して現状を返す。
+    // 3. 対象カタログを pin で特定。同じ operationId の既存操作があれば内容一致を確認して現状を返す（冪等）。
+    // 4. 受け入れ可否とセッションディレクトリを確認（await の前後で再確認: 待機中に終了が始まり得るため）。
+    // 5. hook-catalog: 有効なフックの記述子一覧を返す（60 KiB 上限）。
+    // 6. hook-execute: 定義の存在・イベント一致・信頼/有効・所有者を確認し、prompt 型は Harness に差し戻す。
+    //    grant の範囲・ドメイン・操作 ID・ワークスペース世代を確認し、記録上限超過ならブロック結果を返す
+    //    （PermissionRequest なら deny 扱い）。grant をゲートに登録して現時点で許可されるか確認し、
+    //    同時実行上限なら quotaExceeded、そうでなければ execute() を非同期で開始して 'running' を返す。
     const control = parseManagedHookControl(value);
     if (
       control.sessionKey.tenantId !== this.workspace.tenantId ||
@@ -801,6 +908,14 @@ export class ManagedHookRuntime {
     return structuredClone(entry.view);
   }
 
+  // 【補足】カタログ内の定義から、Harness に公開する記述子（descriptor）の一覧を作る。
+  // core の HookRegistry に一旦登録して、通常 CLI と同じ順序付け・重複排除のルールで並べ直すのが狙い。
+  // - 無効・非信頼の定義は除外。function 型はダミーのコールバックで登録（ここでは実行しない）。
+  // - source ごと（System/User/Project/Extensions）にイベント別にまとめ、Session 由来はエージェント用と
+  //   セッション用に分ける。
+  // - 公開時は実行用の詳細（コマンド文字列・URL・モジュールパス等）を除き、type と name、
+  //   handler の ID/リビジョンだけを出す（prompt 型は Harness が実行するため設定全体を出す）。
+  //   レジストリ経由のものには重複排除用の plannerKey を付ける。
   private async descriptors(
     definitions: readonly ManagedHookDefinition[],
   ): Promise<ManagedHookDescriptor[]> {
@@ -919,6 +1034,9 @@ export class ManagedHookRuntime {
     ];
   }
 
+  // 【補足】以下 3 つは「まだ終わっていない（または評価中モジュールが残る）操作があるか」の判定。
+  // 全体 / 論理セッション ID 単位 / ランタイムセッション ID 単位の違い。拡張機能の構成変更や
+  // ワーカー退役の前に、フックが動いていないことを確認するために使われる。
   hasUnsettledExtensionOperations(): boolean {
     return (
       this.pendingStarts > 0 ||
@@ -948,6 +1066,7 @@ export class ManagedHookRuntime {
     );
   }
 
+  // 【補足】終了処理。新規受け入れを止め、全操作を abort し、各操作の done（実行完了）を待つ。
   async close(): Promise<void> {
     this.closing = true;
     this.shutdown.abort();
@@ -961,6 +1080,19 @@ export class ManagedHookRuntime {
     control: ManagedHookExecute,
     directory: string,
   ): Promise<void> {
+    // 【補足】フック 1 件を実際に実行し、entry.view を最終状態に更新する（戻り値ではなく view で結果を伝える）。
+    // 1. function 型: モジュールを動的 import し、エクスポートの handlerRevision と callback を確認して
+    //    コールバックを包む（実行直前にも受け入れ可否を確認し、完了を functionCompletion で追跡）。
+    //    command 型: async 指定を無効化して同期実行にする。
+    // 2. 実行直前に、grant がまだ有効か・セッションディレクトリが変わっていないか・キャンセル済みでないかを再確認。
+    // 3. dispatched = true にしてから実行（これ以降の失敗は「実行したかもしれない」ので outcome_unknown 扱い）。
+    //    command 型 + 拡張機能プロセス管理あり → executeManagedExtensionCommandHook（managed-extension-hook.ts）。
+    //    それ以外 → HookRunner.executeHook。command 型は最小限の環境変数（PATH, HOME=作業ディレクトリ等）と
+    //    cgroup でプロセスツリーの終了まで待つ。http 型は終了用シグナルで要求を追跡する。
+    // 4. 結果が確実か判定: command はプロセスツリーが残っていない、function はコールバックが猶予内に終わった、
+    //    http は要求状態が確定している。不確実なら outcome_unknown、確実なら settle()。
+    // 5. 例外時: 実行前の grant 期限切れ・実行前の一般エラーは非ブロッキングエラーとして確定、
+    //    それ以外は dispatched かどうかで outcome_unknown / settled のエラーにする。
     let dispatched = false;
     let functionCompletion: Promise<boolean> | undefined;
     try {
@@ -992,6 +1124,9 @@ export class ManagedHookRuntime {
             // evaluating is not completion evidence: fence it the way the
             // evaluation timeout does. The outer catch publishes an error-only
             // receipt and done still resolves, so close() does not wedge.
+            // モジュールのトップレベルコードがまだ評価中に届いた中断は、完了の証拠にならない。評価タイムアウトと
+            // 同じように囲い込む。外側の catch がエラーのみの受領結果を公開し、done はそれでも resolve するので、
+            // close() が詰まることはない。
             if (entry.moduleEvaluationPending)
               throw new ManagedHookError(
                 'managed_hook_module_evaluation_abandoned',
@@ -1139,6 +1274,8 @@ export class ManagedHookRuntime {
                   ? {
                       trackHttpRequest: true,
                       // Preserve the response as completion proof after user cancel.
+                      // ユーザーがキャンセルした後も、応答を完了の証拠として保持する
+                      // （操作の signal ではなくワーカー終了用の signal を渡すのはそのため）。
                       httpRequestSignal: this.shutdown.signal,
                     }
                   : undefined,
@@ -1234,6 +1371,8 @@ export class ManagedHookRuntime {
     }
   }
 
+  // 【補足】HookRunner の結果を確定ビューに変換する。エラーの詳細は内部情報なので固定文言に置き換え、
+  // 全体が 60 KiB を超える場合は出力を捨ててサイズ超過エラーにする。
   private settle(entry: Operation, result: HookExecutionResult) {
     const view: ManagedHookOperationView = {
       operationId: entry.view.operationId,

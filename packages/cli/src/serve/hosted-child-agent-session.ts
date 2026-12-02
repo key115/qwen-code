@@ -217,8 +217,8 @@ function sha256(bytes: Buffer): string {
  * 起動受け付けの判定結果。ツール Turn はこれを自身のエラーに変換する。呼び出し側は先に
  * エンベロープをエンコードし（そこでの上限超過は `byte_limit`）、そのバイト長をここに渡す。
  *
- * 【補足】core の admitChildLaunch への薄いラッパー。ネストの深さは常に 1
- * （子からさらに子を起動しない）として判定する。同一スコープ内の同時実行数・
+ * 【補足】core の admitChildLaunch への薄いラッパー。ネストの深さは常に depth: 1
+ * として判定する（【推測】このホストが起動するのは親セッション直下の子だけのため）。同一スコープ内の同時実行数・
  * 起動回数・エンベロープサイズ・ワークスペース種別の対応可否などを検査する。
  */
 export function childLaunchAdmission(params: {
@@ -691,7 +691,8 @@ export class HostedChildAgentSession {
       : undefined;
   }
 
-  // 【補足】起動元プロンプトがキャンセル済みの全ての子に停止要求を出す。
+  // 【補足】起動元プロンプトがキャンセル済みの子（公開起動された実行中の child_agent）すべてに
+  // 停止要求を出す（cancelSourcePrompt を promptId 指定なしで呼ぶ）。
   async stopCancelledSources(): Promise<void> {
     await this.cancelSourcePrompt();
   }
@@ -1781,8 +1782,9 @@ export class HostedChildAgentSession {
     // 拒否せざるを得ない終端リビジョンを作らない。読み取り・ガード・保存・コミットはすべて
     // 1 本の書き込みチェーンに並ぶので、競合する確定処理が半端にコミットされたチェーンを
     // 走査することはない。）
-    // 【補足】inWrites ではなく this.writes を直接使うのは、戻り値（resultRef）を返しつつ
-    // チェーン側では成功・失敗のどちらでも undefined に変換して後続を止めないため。
+    // 【補足】this.writes を直接つないでいるが、やっていることは inWrites と同じ:
+    // 戻り値（resultRef）は呼び出し元へ返し、チェーン側では成功・失敗のどちらも
+    // undefined に変換して後続の書き込みを止めない。
     const write = this.writes.then(async () => {
       const existing = this.store.authority.extensionRecord(
         'child_run',

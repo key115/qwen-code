@@ -31,8 +31,10 @@ export async function createLocalMemoryImportService(): Promise<MemoryImportServ
   // 引数オブジェクトを手組みし、`as unknown as CliArgs` で型を強制している（TypeScript の二段キャスト。
   // 互換性のない型同士は一度 unknown を経由しないとキャストできない）。
   // sessionId は毎回新しい UUID、chatRecording: false でこの実行は会話履歴に残さない。
-  // 位置引数の undefined / false は loadCliConfig の任意パラメーター（拡張機能・hook 設定等）で、
-  // 最後の { lspDisabled: true } が LSP（Language Server Protocol）起動の抑止オプション。
+  // 位置引数の undefined は順に overrideExtensions / disabledSkillNamesProvider / sessionMcpServers /
+  // settingsWatcher、false は throwOnSessionIdConflict（いずれも loadCliConfig の任意パラメーター）。
+  // hook 設定だけは getSeparatedHookSettings() で出所別に渡す。最後の { lspDisabled: true } は
+  // hostPolicy 引数で、LSP（Language Server Protocol）起動を抑止する。
   const config = await loadCliConfig(
     settings.merged,
     {

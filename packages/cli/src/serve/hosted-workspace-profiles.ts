@@ -161,7 +161,8 @@ export function isHostedWorkspaceExternalProfile(profile: unknown): boolean {
  * ルートはこれを使うので、新しい版の受け入れは 1 箇所で済む。廃止済みの shell/2 は拒否されたまま。
  * 【注意: 実装との差異】説明には「shell/1 と shell/3」とあるが、実装は shell/4
  * （HOSTED_WORKSPACE_SHELL_PROFILE_V4）も受け付ける。shell/4 追加時にコメントが更新されなかったと思われる。
- * 【補足】WorkspaceToolProfiles は Java 側（managed-agent-server）のクラス【推測】。
+ * 【補足】WorkspaceToolProfiles は Java 側のクラス（packages/managed-agent-server/contracts/src/main/java/
+ * com/alibaba/qwen/code/managedagent/contracts/workspace/WorkspaceToolProfiles.java）。
  */
 export function isHostedWorkspacePublicShellProfile(
   profile: unknown,
@@ -244,7 +245,7 @@ export function isHostedWorkspaceReadProfile(profile: unknown): boolean {
  * `captureBytes` だけで、files レーンはこれを拒否し、Shell レーンは必須とする。その必須チェックは
  * 予約（reservation）を行う箇所で行われる。
  * 【補足】戻り値 true は「外部レーンでは許されないオプションが含まれている」という意味。
- * 判定内容: keys のいずれかが指定されている／childWorkspaces・childSnapshots が true／
+ * 判定内容: keys のいずれかが指定されている（external-shell 以外では captureBytes も keys に加わる）／childWorkspaces・childSnapshots が true／
  * publicChildAgentsVersion が 0 以外／planMode が true／approvalSelection.planMode が true。
  * 呼び出し元: hosted-harness-session/session-open.ts、workspace-recovery-session.ts。
  * `value?.[key]` はオプショナルチェーンで、value が null/undefined なら undefined を返す。

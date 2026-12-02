@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: サイドバー/ナビゲーションに並ぶマネージドセッション 1 行の表示。
+// - 呼び出し元: ManagedWorkspaceNavigation.tsx と ManagedSessionsPage.tsx。
+// - ローカルセッション用サイドバー（../sidebar/WebShellSidebar.module.css）と同じスタイルと
+//   ツールチップ（SessionDetailsTooltip）を流用し、見た目を揃えている。
+// - 実行中（isManagedSessionRunning）なら状態ドットとローディング表示を出す。
+// - actions（操作メニュー、通常は ManagedSessionActions）を右端に置ける。
 import type { CSSProperties, ReactNode } from 'react';
 import { useI18n } from '../../i18n';
 import { formatDateTime } from '../../utils/formatDateTime';
@@ -26,9 +32,18 @@ export function ManagedSessionNavigationRow({
   const { t } = useI18n();
   const running = isManagedSessionRunning(session.phase);
   const label = session.title || session.sessionId;
+  // 【補足】folder: ツールチップに出す「ワークスペース名 / 相対ディレクトリ」。cwdRelative が
+  // '.'（ワークスペース直下）なら相対部分を省く。ワークスペース未割り当てなら代替文言。
+  // ステータス表示は、ライフサイクルが active 以外（closed/archived 等）ならそれを優先し、
+  // active ならフェーズ（実行段階）を表示する。
   const folder = session.workspace
     ? `${workspaceLabel || session.workspace.workspaceId}${session.workspace.cwdRelative === '.' ? '' : ` / ${session.workspace.cwdRelative}`}`
     : t('sidebar.noWorkspace');
+  // 【補足】行全体は div に role="button" を付けたもので、Enter/Space キーでも選択できるようにしている
+  // （アクセシビリティ対応）。マウスオーバー/フォーカス時に measureSessionTitleScroll で長いタイトルの
+  // スクロールアニメーション距離を測り直す。actions 領域ではクリック/キー入力の伝播
+  // （stopPropagation）を止め、メニュー操作で行の選択が発火しないようにしている。
+  // CSS カスタムプロパティ '--session-actions-width' は CSSProperties 型に無いので as でキャストしている。
   return (
     <SessionDetailsTooltip
       session={{ sessionId: session.sessionId, workspaceCwd: folder }}

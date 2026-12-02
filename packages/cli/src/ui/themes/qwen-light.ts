@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 組み込みテーマ「Qwen Light」（明るい背景向け）の定義。
+// テーマ設定が 'auto' でターミナル背景が明るいと判定された場合に選ばれる（theme-manager.ts の resolveAutoTheme）。
+// /theme ダイアログの一覧では Qwen Dark と並んで先頭に表示される（ThemeManager.getAvailableThemes）。
 import { type ColorsTheme, Theme } from './theme.js';
 import { lightSemanticColors } from './semantic-tokens.js';
 
+// 【補足】UI の基本配色（ColorsTheme 型）。主にシンタックスハイライトと Theme.colors に使われる。
 const qwenLightColors: ColorsTheme = {
   type: 'light',
   Background: '#f8f9fa',
@@ -27,6 +31,8 @@ const qwenLightColors: ColorsTheme = {
   GradientColors: ['#399ee6', '#86b300'],
 };
 
+// 【補足】第 5 引数に共通の lightSemanticColors（theme.ts の lightTheme 由来）を渡している。
+// そのため UI 部品の色（エラー、リンク、枠線など）は上の qwenLightColors ではなく lightTheme の値になる。
 export const QwenLight: Theme = new Theme(
   'Qwen Light',
   'light',

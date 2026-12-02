@@ -62,7 +62,7 @@ import {
   type ExtendedSystemInfo,
 } from '../systemInfo.js';
 
-// 【補足】このファイルの役割: `/settings`（および `/config`）で開く設定ダイアログ。
+// 【補足】このファイルの役割: `/settings` で開く設定ダイアログ（`/config` は別物で、引数でキーを指定して読み書きするテキスト版）。
 // 上部にタブバー（Settings / Status / Stats）を持ち、
 //   - Settings タブ: 設定項目の一覧・検索・値の切り替え/編集と、保存先スコープ（User / Workspace）の選択
 //   - Status タブ: `/status` と同じシステム情報（AboutBox）
@@ -274,7 +274,7 @@ export function SettingsDialog({
     // while the feature stayed at its merged value, leaving a dead entry in
     // the repo's .qwen/settings.json. They stay listed under the scopes that
     // do honor them.
-    // Workspace 限定で使えない設定（workspace-restricted）はマージ前に取り除かれるため、
+    // Workspace スコープでは指定できない設定（workspace-restricted）はマージ前に取り除かれるため、
     // Workspace スコープで選べるようにすると罠になる: ダイアログは生のスコープ別ファイルから描画するので、
     // ここで切り替えると書き込んだ値が表示され続ける一方、機能自体はマージ後の値のままとなり、
     // リポジトリの .qwen/settings.json に効かない項目が残ってしまう。こうした設定は、それを
@@ -355,7 +355,6 @@ export function SettingsDialog({
             }
 
             // Special handling for approval mode to apply to current session
-            // 承認モード（approval mode）は現在のセッションにも適用するため特別扱いする
             // 承認モード（approval mode）は現在のセッションにも適用するため特別扱いする
             if (
               key === 'tools.approvalMode' &&
@@ -686,7 +685,8 @@ export function SettingsDialog({
 
       // Update output language rule file immediately (no restart needed for LLM effect)
       // 出力言語のルールファイルは即座に更新する（LLM への効果に再起動は不要）
-      // 【補足】出力言語はシステムプロンプトに差し込まれるルールファイルとして書き出される（../../i18n/languageUtils.ts）。
+      // 【補足】出力言語はルールファイル（output-language.md）として書き出され、コンテキストファイルとして
+      // モデルへの指示に読み込まれる（../../i18n/languageUtils.ts、core の Config.getExtensionContextFilePaths()）。
       if (key === 'general.outputLanguage' && typeof parsed === 'string') {
         writeOutputLanguageAndRegisterPath(parsed, config);
       }
@@ -1360,6 +1360,9 @@ export function SettingsDialog({
     { isActive: true },
   );
 
+  // 【補足】JSX 末尾付近の英語コメント（Status / Stats tabs surface their own hints...）の訳:
+  // Status / Stats タブは独自の操作ヒントを出し（タブバーにも「↑ to switch tabs」が出る）、
+  // 下部のフッターが必要なのは Settings タブだけ。
   return (
     <Box
       borderStyle="round"
@@ -1628,9 +1631,7 @@ export function SettingsDialog({
         </Box>
       )}
       {/* Status / Stats tabs surface their own hints (and the tab bar shows
-          "↑ to switch tabs"), so only the Settings tab needs this footer.
-          （Status / Stats タブは独自の操作ヒントを出し（タブバーにも「↑ to switch tabs」が出る）、
-          このフッターが必要なのは Settings タブだけ。） */}
+          "↑ to switch tabs"), so only the Settings tab needs this footer. */}
       {activeTab === 'settings' && (
         <Box marginTop={activeDescription && mode === 'settings' ? 0 : 1}>
           <Text color={theme.text.secondary} wrap="truncate">

@@ -3,6 +3,15 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: managed-shell-publisher.ts の ManagedShellPublisherRegistry（Shell ツールの
+// 出力を外部の「Shell パブリッシャー」へ HTTP RPC で中継・確定するレジストリ）のテスト。
+// 主な観点:
+//   1. publisher 登録ルートの書き手世代（writerGeneration）によるフェンス（古い書き手の拒否）
+//   2. publisher が消えた（接続拒否）とき、「キャンセル済みかつプロセスグループが確実に停止した」と
+//      証明できる場合に限り、出力不明（producer_lost）のキャンセル結果として確定させること
+//   3. 証明条件が 1 つでも欠けた場合や、publisher が生きていて HTTP エラーで拒否した場合は
+//      例外にして確定させない（誤った「停止済み」報告を防ぐ fail-closed 設計）
+// Windows ではプロセスグループの概念が異なるため、多くのテストが skipIf でスキップされる。
 import { execFileSync } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -26,16 +35,23 @@ import {
   ManagedShellPublisherRegistry,
 } from './managed-shell-publisher.js';
 
+// 【補足】各テストで使うリソース。afterEach で必ず後始末する（プロセスグループの強制終了、
+// executor・HTTP サーバーのクローズ、モック復元、一時ディレクトリ削除）。
 let directory: string | undefined;
 let executor: ManagedToolExecutor | undefined;
 let publisher: Server | undefined;
 let worker: Server | undefined;
 let pgid: number | undefined;
+// 【補足】HTTP サーバーを閉じるヘルパー。closeAllConnections() で keep-alive 接続も切ってから
+// close() の完了コールバックを Promise 化して待つ。テスト内で「publisher 喪失」を再現するのにも使う。
 async function close(server: Server | undefined): Promise<void> {
   if (!server?.listening) return;
   server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
+// 【補足】プロセスグループが生存しているかを調べる。process.kill(-pgid, 0) は負の PID で
+// グループ全体を対象にし、シグナル 0 は実際には何も送らず存在確認だけを行う（POSIX の慣習）。
+// ESRCH（該当プロセスなし）なら消滅、それ以外のエラーは再送出。
 function groupAlive(group: number): boolean {
   try {
     process.kill(-group, 0);
@@ -59,6 +75,14 @@ afterEach(async () => {
   pgid = undefined;
 });
 
+// 【補足】テスト用の環境一式を組み立てるフィクスチャ:
+//   1. 偽の publisher（Express アプリ）を起動。prepare には要求どおりの identity を、finalize には
+//      finalized 引数（指定時）を、それ以外には accepted: true を返す。refusal 指定時は該当
+//      operation に指定ステータスで拒否応答を返す
+//   2. ワーカー側の Express アプリに ManagedShellPublisherRegistry.register() で内部ルートを設置
+//      （第 3 引数はセッション 'runtime-a' のみ有効とする判定関数）
+//   3. ワーカーの publisher 登録ルートへ POST して偽 publisher を runtime-a に登録
+// 戻り値の prepares()/refusals() はクロージャで呼び出し回数を参照するための関数。
 async function registryFixture(
   finalized?: ToolResultEnvelope,
   refusal?: { operation: 'finalize' | 'accept'; status: number },
@@ -137,6 +161,13 @@ async function registryFixture(
   await installed.body?.cancel();
   return { registry, prepares: () => prepares, refusals: () => refusals };
 }
+// 【補足】観測モード無しでも、publisher の置き換えが書き手世代でフェンスされることを検証する。
+// expectInstall(トークン, 世代, 期待ステータス) の流れ:
+//   - 世代なしで a を登録 → 200。世代なしで別の b → 409（記述子が異なる）
+//   - 世代 0 → 400（不正値）。世代 1 で a → 200、世代 2 で b → 200、同じ世代 2 の再送 → 200
+//   - 古い世代 1 や世代なしの a → 409
+//   - detachSession も古い世代（1）や世代なしでは false、最新世代 2 なら true
+//   - detach 後も最高水位は残るため世代なし登録は 409、より新しい世代 3 なら 200
 it('fences Shell publisher replacement even without Runtime observation', async () => {
   const registry = new ManagedShellPublisherRegistry();
   const workerApp = express();
@@ -198,6 +229,14 @@ it('fences Shell publisher replacement even without Runtime observation', async 
   await expectInstall('a', undefined, 409);
   await expectInstall('a', 3, 200);
 });
+// 【補足】実プロセスを使った end-to-end 寄りのテスト:
+//   1. 子プロセスを 1 つ spawn して待機し続ける Node プログラムを run_shell_command で実行
+//      （once.txt に 1 回だけ追記し、親子の PID を pids.json に書く）
+//   2. pids.json が出るまで待ち、ps コマンドでプロセスグループ ID（pgid）を取得
+//   3. publisher を閉じて喪失させた状態で cancelV3() し、プロセスグループ全体が消えるのを待つ
+//   4. 結果が cancelled + capture.captureReason 'producer_lost'（出力不明・配信ブロック）で確定し、
+//      statusV3 でも同じ値、prepare は 1 回だけ（再実行されない）ことを検証
+// Storage.getGlobalQwenDir をモックしてグローバル設定ディレクトリを一時ディレクトリに隔離している。
 it.skipIf(process.platform === 'win32')(
   'settles a physically stopped foreground Shell when its original publisher is lost',
   async () => {
@@ -243,6 +282,8 @@ it.skipIf(process.platform === 'win32')(
         capturePolicy: 'complete_required',
       },
     });
+    // 【補足】PID フィクスチャが書かれる前に実行が確定してしまった場合（コマンド失敗など）を検出して
+    // 原因を分かりやすく報告するための変数。`void` は Promise を意図的に待たないことを示す。
     let earlyView: unknown;
     void pending.then((view) => {
       earlyView = view;
@@ -299,6 +340,8 @@ it.skipIf(process.platform === 'win32')(
   },
 );
 
+// 【補足】以下のテストは実プロセスを使わず、registry.prepare() で得たシンク（sink）に開始 PID と
+// 物理的なプロセス結果を直接与えて、証明条件の各要素を個別に検証する。captureRequest はその共通入力。
 const captureRequest: LocalShellCaptureRequest = {
   reference: {
     sessionId: 'runtime-a',
@@ -315,6 +358,8 @@ const captureRequest: LocalShellCaptureRequest = {
     capturePolicy: 'complete_required',
   },
 };
+// 【補足】physicalResult() は「シグナル 15（SIGTERM）で中断（aborted）された child_process 実行」という、
+// 停止証明の条件をすべて満たす物理結果を返す。各テストはここから 1 項目だけ崩して挙動を確かめる。
 const recordedPid = 424242;
 function physicalResult(): ShellExecutionResult {
   return {
@@ -329,6 +374,9 @@ function physicalResult(): ShellExecutionResult {
     executionMethod: 'child_process',
   };
 }
+// 【補足】process.kill をスパイし、recordedPid のグループに対する生存確認（kill(-pid, 0)）だけを
+// 制御された結果に差し替える: 'gone' は ESRCH（消滅）、'alive' は成功（生存）、'denied' は EPERM
+// （権限なしで判定不能）。それ以外の呼び出しは本物の process.kill に委譲する。
 function groupProbe(outcome: 'gone' | 'alive' | 'denied') {
   const original = process.kill.bind(process);
   return vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
@@ -340,6 +388,10 @@ function groupProbe(outcome: 'gone' | 'alive' | 'denied') {
   });
 }
 
+// 【補足】publisher 喪失時に「停止済みキャンセル」と証明してはいけないケースの網羅テスト。
+// 物理結果なし / 中断されていない / バックグラウンド昇格済み / PID 不一致 / PID 不明で child_process 以外
+// （none・node-pty・lydell-node-pty）/ 開始 PID が 0・1・NaN / グループ生存 / 生存確認が権限不足 /
+// そもそも成功ステータス、のいずれでも finalize は例外で失敗しなければならない。
 it
   .skipIf(process.platform === 'win32')
   .each([
@@ -391,6 +443,10 @@ it
   ).rejects.toThrow();
 });
 
+// 【補足】証明が成立して producer_lost の結果が作られた場合、registry.accept() が受け付けるのは
+// finalize が返した「そのオブジェクト自身」（参照の同一性）だけで、structuredClone した複製や
+// 形だけ似せたオブジェクトは拒否することを検証。外部から偽の「喪失結果」を持ち込ませないため。
+// また同じ executionCallId の再 prepare では同じシンクと identity が再利用されることも確認する。
 it.skipIf(process.platform === 'win32')(
   'accepts only the original private lost-capture result, never its clone or matching shape',
   async () => {
@@ -431,6 +487,10 @@ it.skipIf(process.platform === 'win32')(
   },
 );
 
+// 【補足】publisher 喪失時のキャンセル結果に含めるエラー詳細のサイズ上限を検証:
+// message は UTF-8 で 1024 バイト以内（絵文字のようなマルチバイト文字を途中で切らない）、
+// type は 128 文字以内に切り詰める。expect.soft は失敗してもテストを継続する（複数の失敗をまとめて報告）。
+// `%#` はテスト名にケースの番号を埋め込むプレースホルダー。
 it.skipIf(process.platform === 'win32').each([
   { message: 'x'.repeat(4096), expectedMessage: 'x'.repeat(1024) },
   { message: 'x'.repeat(1023) + '😀', expectedMessage: 'x'.repeat(1023) },
@@ -463,6 +523,7 @@ it.skipIf(process.platform === 'win32').each([
   },
 );
 
+// 【補足】publisher が finalize に返す「完了済み capture（manifest 付き）」の結果フィクスチャ。
 const finalizedFixture: ToolResultEnvelope = {
   executionStatus: 'cancelled',
   responseParts: [{ text: 'fixture preview' }],
@@ -481,6 +542,9 @@ const finalizedFixture: ToolResultEnvelope = {
   },
 };
 
+// 【補足】publisher が生きていて HTTP エラー（409/503/401）で finalize を拒否した場合は、
+// 「接続不能（喪失）」ではないので producer_lost 扱いにせず、例外で失敗することを検証。
+// .then(成功時, 失敗時) で結果を { value } / { error } に変換して比較している。
 it.skipIf(process.platform === 'win32').each([409, 503, 401])(
   'rejects finalize when a live publisher refuses with HTTP %i',
   async (status) => {
@@ -506,6 +570,7 @@ it.skipIf(process.platform === 'win32').each([409, 503, 401])(
   },
 );
 
+// 【補足】同様に accept を publisher が HTTP エラーで拒否した場合も例外になることを検証。
 it.skipIf(process.platform === 'win32').each([409, 503, 401])(
   'rejects accept when a live publisher refuses with HTTP %i',
   async (status) => {
@@ -532,6 +597,9 @@ it.skipIf(process.platform === 'win32').each([409, 503, 401])(
   },
 );
 
+// 【補足】finalize は成功（manifest 確定）した後、accept の前に publisher が消えた場合:
+// finalize が返したオブジェクト自身なら manifest を保持したまま deliveryStatus 'blocked' で受理し、
+// 複製（structuredClone / スプレッドコピー）は拒否する。結果オブジェクトが改変されないことも確認。
 it.skipIf(process.platform === 'win32')(
   'keeps a finalized manifest when the publisher disappears before its cancellation receipt',
   async () => {
@@ -557,6 +625,9 @@ it.skipIf(process.platform === 'win32')(
     expect(prepares()).toBe(1);
   },
 );
+// 【補足】finalize 済み結果の accept 時に publisher が消えた場合でも、停止証明の条件が欠けていれば
+// （成功ステータス、物理結果なし、未中断、昇格済み、PID 不一致、グループ生存/判定不能）
+// blocked として受理せず例外にすることを検証。
 it
   .skipIf(process.platform === 'win32')
   .each([

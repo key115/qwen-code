@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: PlanEmitter（./PlanEmitter.ts）の単体テスト。
+// PlanEmitter は TODO ツール（todo_write）の結果を ACP の `plan` 更新に変換して送る
+// emitPlan() と、ツール結果表示（resultDisplay）や引数から TODO 一覧を取り出す
+// extractPlan() を持つ。実際の変換ロジックは @qwen-code/acp-bridge/transcriptReplay に
+// あり、ここではその結果が ACP フレームとして期待どおりの形になるかを確認する。
+// 主な利用元: Session.ts と tool-call-emitter.ts（TODO ツール完了時に plan を送る）。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { PlanEmitter } from './PlanEmitter.js';
 import type { SessionContext, TodoItem } from '../types.js';
@@ -24,7 +30,11 @@ describe('PlanEmitter', () => {
     emitter = new PlanEmitter(mockContext);
   });
 
+  // 【補足】emitPlan: TODO 一覧を ACP の plan エントリ（content / priority / status）へ変換して送る。
+  // TODO の id は ACP 標準に欄が無いので各エントリの `_meta.qwenTodo.id` に、プラン ID・
+  // セッションワークフロー判定・元ツール呼び出し ID はフレーム全体の `_meta` に載る。
   describe('emitPlan', () => {
+    // 【補足】planId / sessionWorkflow / sourceCallId をすべて渡したときのフル形式を完全一致で検証する。
     it('should send plan update with converted todo entries', async () => {
       const todos: TodoItem[] = [
         { id: '1', content: 'First task', status: 'pending' },
@@ -68,6 +78,8 @@ describe('PlanEmitter', () => {
       });
     });
 
+    // 【補足】TODO が空でも plan フレームは送られる（クライアントの表示をクリアするため）。
+    // 付加情報が何も無いので `_meta` キー自体が付かない。
     it('should handle empty todos array', async () => {
       await emitter.emitPlan({ todos: [] });
 
@@ -86,6 +98,9 @@ describe('PlanEmitter', () => {
       expect(update['_meta']).toBeUndefined();
     });
 
+    // 【補足】ctx.cumulativeUsage があれば、その時点の累計を `_meta.stats` に刻む。web-shell は
+    // 連続する plan の stats の差分を取り、TODO タスクごとのトークン数・API 時間を算出する。
+    // そのため送信後に累計が進んでも、送った値が変わらない（コピーである）ことが重要。
     it('stamps a copy of the cumulative usage on _meta.stats when present', async () => {
       const cumulativeUsage = {
         promptTokens: 100,
@@ -106,10 +121,13 @@ describe('PlanEmitter', () => {
       const update = sendUpdateSpy.mock.calls[0][0];
       expect(update['_meta']).toEqual({ stats: { ...cumulativeUsage } });
       // Snapshot is a copy: later accumulation must not mutate what was sent.
+      // スナップショットはコピーである: 後続の累積で送信済みの値が書き換わってはならない。
       cumulativeUsage.promptTokens = 999;
       expect(update['_meta'].stats.promptTokens).toBe(100);
     });
 
+    // 【補足】Qwen の TODO には優先度の概念が無いが、ACP の plan エントリでは priority が必須なので
+    // 既定値 'medium' が入ることを確認する。
     it('should set default priority to medium for all entries', async () => {
       const todos: TodoItem[] = [
         { id: '1', content: 'Task', status: 'pending' },
@@ -122,7 +140,11 @@ describe('PlanEmitter', () => {
     });
   });
 
+  // 【補足】extractPlan(resultDisplay, args?): TODO 一覧の抽出。優先順は
+  // (1) type 'todo_list' のオブジェクト → (2) その JSON 文字列 → (3) resultDisplay が無いときだけ args.todos。
+  // 抽出できなければ null を返し、呼び出し側は plan を送らない。
   describe('extractPlan', () => {
+    // 【補足】ツール結果表示がオブジェクトで渡されるケース（ライブ実行時の典型）。
     describe('from resultDisplay object', () => {
       it('should extract todos from valid todo_list object', () => {
         const resultDisplay = {
@@ -169,7 +191,7 @@ describe('PlanEmitter', () => {
       it('should return null for object without todos array', () => {
         const resultDisplay = {
           type: 'todo_list',
-          items: [], // wrong key
+          items: [], // wrong key （誤ったキー名。正しくは todos）
         };
 
         const result = emitter.extractPlan(resultDisplay);
@@ -178,6 +200,8 @@ describe('PlanEmitter', () => {
       });
     });
 
+    // 【補足】resultDisplay が JSON 文字列のケース（保存済み履歴から復元したときなど【推測】）。
+    // 不正な JSON は例外を投げずに null になることも確認する。
     describe('from resultDisplay JSON string', () => {
       it('should extract todos from valid JSON string', () => {
         const resultDisplay = JSON.stringify({
@@ -212,6 +236,9 @@ describe('PlanEmitter', () => {
       });
     });
 
+    // 【補足】resultDisplay が null/undefined のとき、ツール呼び出し引数 args.todos を代替の入力元にする。
+    // ただし resultDisplay がエラー文字列のとき（ツールが失敗したとき）は args を使わない:
+    // 失敗した書き込み内容を「成功したプラン」として表示してしまわないため。
     describe('from args fallback', () => {
       it('should extract todos from args when resultDisplay is null', () => {
         const args = {
@@ -278,6 +305,7 @@ describe('PlanEmitter', () => {
       });
     });
 
+    // 【補足】入力が無い・空・type 違いなど、いずれも null を返すべき境界ケース。
     describe('edge cases', () => {
       it('should return null when both resultDisplay and args are undefined', () => {
         const result = emitter.extractPlan(undefined, undefined);

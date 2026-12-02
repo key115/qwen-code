@@ -84,10 +84,11 @@ export class JsonOutputAdapter
 
   // 【補足】LLM 試行のやり直し（再試行・モデルフォールバック）時に、溜めたメッセージを巻き戻す。
   // - preserveText=true（続きからの再試行）: チェックポイント以降の assistant メッセージのうち、
-  //   破棄されたツール呼び出し（discardedToolCalls）の tool_use を含むものだけを取り除く。
+  //   破棄されたツール呼び出し（discardedToolCalls）の tool_use を含むものだけを取り除く
+  //   （discardedToolCalls が空なら messages は変更しない）。
   // - preserveText=false（最初からやり直し）: チェックポイント以降の assistant メッセージをすべて取り除く
   //   （system メッセージ等は残す）。
-  // どちらも lastAssistantMessage を整合させた後、基底クラスの restartAttempt で組み立て中の状態をリセットする。
+  // 取り除いた場合は lastAssistantMessage も整合させ、最後に基底クラスの restartAttempt で組み立て中の状態をリセットする。
   // splice(start, deleteCount, ...items) は配列の一部を置き換える破壊的操作（チェックポイント以降を retained で置換）。
   override restartAttempt(
     preserveText: boolean,

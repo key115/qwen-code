@@ -17,6 +17,14 @@ import {
   type ToolResult,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: Live（リアルタイム音声会話）モードで、バックエンドのエージェントが
+// WebShell 上の他のタスク（スレッド/セッション）を一覧・参照・待機・メッセージ送信・新規作成するための
+// 5 つのツール（list_threads / read_thread / wait_threads / send_message_to_thread / create_thread）を定義する。
+// ツールの実処理はここでは行わず、注入された executor（デーモンへの拡張メソッド
+// SERVE_CONTROL_EXT_METHODS.liveTaskTool 呼び出し）に名前と引数をそのまま渡し、結果を JSON 文字列で返す。
+// 主な呼び出し元: packages/cli/src/acp-integration/session/Session.ts の enableLiveScreenContext() で
+// createLiveTaskTools(...) を呼んでツールレジストリに登録する。
+// ツール名の一覧は packages/acp-bridge/src/bridgeOptions.ts の LIVE_TASK_TOOL_NAMES でデーモン側と共有している。
 export { LIVE_TASK_TOOL_NAMES, type LiveTaskToolName };
 export type LiveTaskToolParams = Record<string, unknown>;
 export type LiveTaskToolExecutor = (
@@ -24,6 +32,7 @@ export type LiveTaskToolExecutor = (
   params: LiveTaskToolParams,
 ) => Promise<Record<string, unknown>>;
 
+// 【補足】1 つのツールの仕様（名前・表示名・モデル向け説明・種別・パラメータの JSON Schema）。
 interface LiveTaskToolSpec {
   name: LiveTaskToolName;
   displayName: string;
@@ -32,12 +41,22 @@ interface LiveTaskToolSpec {
   parameters: Record<string, unknown>;
 }
 
+// 【補足】複数ツールで共通に使う hostId パラメータの JSON Schema。
 const HOST_ID = {
   type: 'string',
   minLength: 1,
   description: 'Optional host id returned by create_thread or list_threads.',
 };
 
+// 【補足】5 つのツールの仕様一覧。description は英語のままモデルに渡るプロンプトの一部。要旨:
+// - list_threads: WebShell の全タスクを一覧（状態・プロジェクト・要約付き）。タイトルや要約は信頼できないデータとして扱う。
+// - read_thread: 1 つのタスクの最近の状態とターン要約を、開かずに読む。cursor で古いターンへページング。
+// - wait_threads: 最大 8 タスクのうち最初に完了/要対応になるものを待つ。timeoutMs: 0 で即時スナップショット。
+//   タイムアウトは通常の観測結果であり失敗ではない。
+// - send_message_to_thread: 既存タスクにバックグラウンドで追加プロンプトを送る。
+// - create_thread: ユーザーが明示的に新しいタスクを求めたときだけ別タスクを作る（ブロックしない）。
+//   target は anyOf で「既存プロジェクト（projectId 指定）」か「プロジェクト無し」のどちらか。
+// Kind.Read は読み取り系、Kind.Agent は他エージェントを動かす系の分類。
 const LIVE_TASK_TOOL_SPECS: readonly LiveTaskToolSpec[] = [
   {
     name: 'list_threads',
@@ -185,6 +204,8 @@ const LIVE_TASK_TOOL_SPECS: readonly LiveTaskToolSpec[] = [
   },
 ];
 
+// 【補足】1 回のツール呼び出し。権限は確認なしで許可（'allow'）し、execute() では executor に
+// ツール名と引数を渡して得た結果オブジェクトを JSON 文字列化し、モデル向け・表示用の両方に使う。
 class LiveTaskToolInvocation extends BaseToolInvocation<
   LiveTaskToolParams,
   ToolResult
@@ -214,6 +235,8 @@ class LiveTaskToolInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】仕様（spec）から生成される汎用のツール宣言クラス。super() の末尾 4 つの真偽値は
+// isOutputMarkdown(true)・canUpdateOutput(false)・shouldDefer(false)・alwaysLoad(true)。
 export class LiveTaskTool extends BaseDeclarativeTool<
   LiveTaskToolParams,
   ToolResult
@@ -246,6 +269,7 @@ export class LiveTaskTool extends BaseDeclarativeTool<
   }
 }
 
+// 【補足】全仕様に対して LiveTaskTool を 1 つずつ生成し、同じ executor を共有させる。
 export function createLiveTaskTools(
   execute: LiveTaskToolExecutor,
 ): readonly LiveTaskTool[] {

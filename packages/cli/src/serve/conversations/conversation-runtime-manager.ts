@@ -97,7 +97,7 @@ export class ConversationRuntimeManager {
 
   // 【補足】指定ランタイムを終端的に隔離する。手順:
   // 1. 既に同じランタイムを隔離中ならその Promise を返す（冪等）。
-  // 2. 別状態の終端・現役でないランタイムなら例外。
+  // 2. 既に（別のランタイムで）終端状態、または expectedRuntime が現役ランタイムでなければ例外。
   // 3. terminalRuntime を設定（この時点で以後の ensure/assert は失敗する）。
   // 4. onTerminalQuarantine 観測者を同期的に呼ぶ（失敗しても続行）。
   // 5. マイクロタスクで quarantineRuntime を実行し、その Promise を保存して返す。

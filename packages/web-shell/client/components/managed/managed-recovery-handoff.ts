@@ -1,8 +1,14 @@
+// 【補足】このファイルの役割: 回復不能になった（失敗・回復ブロック状態の）セッションの内容を要約し、
+// 新しいセッションへ引き継ぐ（handoff）ための最初のプロンプト文を組み立てる。
+// 【補足】現時点でリポジトリ内の呼び出し元は managed-recovery-handoff.test.ts のみ（Grep で確認）。
+// 【推測】回復メッセージ（managed-recovery-messages.ts の handoff 系文言）と組み合わせて使う想定。
 import type {
   ManagedAgentSessionEvent,
   ManagedAgentSessionSummary,
 } from './managed-agent-provider';
 
+// 【補足】引き継ぎ結果。元セッション ID・ワークスペース情報・エージェント ID と、新セッションに
+// 送る本文 text、および本文が上限で切り詰められたかを示す truncated。
 export interface ManagedRecoveryHandoff {
   sourceSessionId: string;
   workspaceId?: string;
@@ -12,9 +18,12 @@ export interface ManagedRecoveryHandoff {
   truncated: boolean;
 }
 
+// 【補足】引き継ぎ本文全体の上限は UTF-8 で 32 KiB。
 const MAX_BYTES = 32 * 1024;
 const encoder = new TextEncoder();
 
+// 【補足】文字列を UTF-8 のバイト数 budget 以内に切り詰める。バイト単位で切ると多バイト文字の途中で
+// 切れうるが、`stream: true` でデコードすると末尾の不完全な文字は出力されない（文字化けを防ぐ）。
 function clip(text: string, budget: number): string {
   const bytes = encoder.encode(text);
   return bytes.length <= budget
@@ -25,6 +34,7 @@ function clip(text: string, budget: number): string {
       );
 }
 
+// 【補足】'accepted' イベント（ユーザー入力の受理）の data.prompt からテキストブロックだけを抽出する。
 function userText(event: ManagedAgentSessionEvent): string {
   if (
     event.type !== 'accepted' ||
@@ -46,6 +56,14 @@ function userText(event: ManagedAgentSessionEvent): string {
     .join('\n');
 }
 
+// 【補足】引き継ぎ本文を組み立てる。headings は多言語化された見出し文言。
+// 1. ヘッダー: 導入文・元セッション ID・不確実な点（回復理由コードと該当ターン ID）。
+// 2. タスク: セッションタイトルと最後のユーザー入力（それぞれ上限付きで切り詰め）。
+// 3. 確定済みのやり取り: 'completed' になったターンだけを新しい順に走査し、ユーザー入力と
+//    assistant_delta を連結した回答をブロック化。予算を超えたらそこで打ち切る
+//    （unshift で先頭に足すので、最終的な並びは古い順になる）。
+// 4. 切り詰めが発生した（履歴不完全を含む）場合は末尾に truncated の見出しを付ける。
+// 完了していないターン（失敗の原因となった処理）は「確定済み」に含めず、ヘッダーで不確実として扱う。
 export function buildManagedRecoveryHandoff(
   summary: ManagedAgentSessionSummary,
   events: readonly ManagedAgentSessionEvent[],

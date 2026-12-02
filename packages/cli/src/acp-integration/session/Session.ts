@@ -3645,7 +3645,8 @@ export class Session implements SessionContext {
    * モデル開始済みのターンを `releaseTurn` で確定させるが、この確認があって初めて、そのターンの目的
    * 告知が巻き戻されて次の継続で再送されるのを防げる。
    * 【注意: 実装との差異】この JSDoc の直後に別の JSDoc が続いており、対応するメソッドを持たない。
-   * 内容的には直下の #markGoalModelStarted() の説明（旧版）と思われる【推測】。
+   * 内容的には #markGoalModelStarted() の直後にある #markGoalTurnDelivered()（ランタイムの
+   * markTurnDelivered() を呼んで「届いた」ことを確定させる）の説明と思われる【推測】。
    */
   /**
    * The Goal turn's model request went out: `#settleGoalTurn` finishes it
@@ -18873,7 +18874,8 @@ export class Session implements SessionContext {
     }
   }
 
-  // 【補足】runTool() はツール呼び出し 1 件を実行する中心メソッド（runToolCallsUntracked() から呼ばれる）。
+  // 【補足】runTool() はツール呼び出し 1 件を実行する中心メソッド（主に runToolCallsUntracked() から呼ばれる。
+  // ほかに Code Mode の exec 内ネスト呼び出しや callMcpAppTool() からも呼ばれる）。
   // core の CoreToolScheduler と同じ段階を自前で踏む:
   //   L1 ツール有効化チェック → 部分編集ガード → PreToolUse フック → メディアポリシー判定 → 引数検証（build）
   //   → L3〜L5 権限フロー（ツール既定 → PermissionManager ルール → 承認モード）→ 必要なら ACP の

@@ -2739,9 +2739,8 @@ function validateSessionDisplayName(displayName: string): void {
  * 日本語
  * 保留プロンプトキュー用に、プロンプトのコンテンツブロックから全文テキストを取り出す。最初の `text` ブロックを取り、
  * 画像のみのプロンプトでは画像のプレースホルダーにフォールバックする。
+ * 【補足】実装上は「空でない最初の text ブロック」を返す。text が無く画像があれば IMAGE_ONLY_PROMPT_TEXT、どちらも無ければ空文字。
  */
-// 【補足】【注意: 実装との差異】上の JSDoc は「最初の text ブロックを取る」とあるが、実装が複数 text ブロックを
-// どう扱うかは本体を確認のこと（ここでは未検証）。
 function extractPromptText(
   prompt: readonly BridgePromptContentBlock[],
 ): string {
@@ -3144,6 +3143,11 @@ function maxChildHeap(a: ChildHeapReport, b: ChildHeapReport): ChildHeapReport {
 const RETIREMENT_ADMISSION_WAIT_MS = 10_000;
 const RETIREMENT_NATIVE_RECEIPT_WAIT_MS = 120_000;
 
+// 【補足】createSessionControlPlane: ブリッジ本体を組み立てるファクトリ関数。opts（BridgeOptions）を検証・正規化し、
+// 関数スコープの変数（byId: セッション ID→SessionEntry、チャネル管理、カウンター類）を状態として持つ
+// AcpSessionBridge オブジェクトを返す。createHarness は子プロセス（チャネル）を起動・監視するハーネスの生成関数で、
+// 通常は channel-harness.ts の createChannelHarness が渡される（テストでは差し替え可能）。
+// executionEngines（legacy / managed の 2 系統のエンジンを選択するペア構成）と channelFactory（単一ファクトリ）は排他。
 export function createSessionControlPlane(
   opts: BridgeOptions,
   createHarness: typeof createChannelHarness,
@@ -3197,6 +3201,8 @@ export function createSessionControlPlane(
   // Resolved once beside the other option defaults: this default is
   // load-bearing for every non-daemon consumer, and reading `?? true` inline
   // would let a second `initialize` site drift away from it.
+  // 日本語: 他のオプション既定値と並べて 1 回だけ解決する。この既定値はデーモン以外のすべての利用者にとって重要で、
+  // `?? true` をその場で読むと、2 箇所目の `initialize` がこの値からずれてしまう恐れがあるため。
   const delegateReadTextFileToClient =
     opts.delegateReadTextFileToClient ?? true;
   // `undefined` → default 32 (intentionally tight to avoid resource cliffs).
@@ -3207,6 +3213,12 @@ export function createSessionControlPlane(
   //                    silently disabling the daemon's only resource
   //                    guard is fail-OPEN behavior — we'd rather fail
   //                    boot than serve unbounded.
+  // 日本語
+  // `undefined` → 既定値 32（リソースの急激な枯渇を避けるため意図的に厳しめ）。
+  // `0` → 明示的に無制限（運用者による無効化）。
+  // `Infinity` → 無制限（プログラムからの無効化。上限チェックが `>= max` なので昔から別名として受け付けている）。
+  // `NaN` / 負数 → 例外。CLI/設定の打ち間違いやパースエラーでデーモン唯一のリソースガードが黙って無効になるのは
+  // fail-OPEN（安全側でない）な挙動 — 無制限で動かすより起動に失敗するほうを選ぶ。
   let maxSessions: number;
   if (opts.maxSessions === undefined) {
     maxSessions = DEFAULT_MAX_SESSIONS;
@@ -3230,6 +3242,11 @@ export function createSessionControlPlane(
    * outlives its flags — an overdue settlement can still clear, and the flags
    * go with the channel once it exits — so it falls back to the reason the
    * episode began with.
+   *
+   * 日本語
+   * チャネルが新規セッションを拒否する理由（拒否している場合）。ペア構成の隔離はフラグより長く続く —
+   * 期限超過の決着はまだ解消されうるし、チャネルが終了するとフラグも一緒に消える — ので、
+   * そのエピソードが始まったときの理由にフォールバックする。
    */
   const channelUnavailableReason = (
     ci: ChannelInfo,
@@ -3258,6 +3275,13 @@ export function createSessionControlPlane(
   // condemned channel can never silently displace the first. On a paired
   // Bridge the same conditions start a quarantine with a drain deadline; see
   // `syncChannelQuarantine`.
+  // 日本語
+  // 2 つの独立した条件が、既存セッションは使えるまま、チャネルを「新しい」セッション作業に対して閉じる:
+  // タイムアウトした復元の後始末が失敗した（子の状態がもう分からない）場合と、放棄された復元が決着の猶予期間を
+  // 大きく超えた（子がキャンセルも把握もできない作業を抱えている）場合。どちらも既存作業をはかせてチャネルを
+  // 再利用したいので、同じ 503 の形を共有し `reason` で区別する。単一の変数で追跡せず走査するのは、2 つ目の
+  // 処刑対象チャネルが 1 つ目を黙って置き換えることが無いようにするため。ペア構成のブリッジでは、同じ条件で
+  // 排出期限付きの隔離を開始する。`syncChannelQuarantine` 参照。
   const freshSessionBlocker = (
     engine: BridgeExecutionEngine | undefined,
   ):
@@ -3268,6 +3292,8 @@ export function createSessionControlPlane(
       // A paired quarantine outlives the channel's termination: until its
       // process tree is confirmed gone, the child may still hold work for its
       // sessions, so no fresh session of the same engine may start beside it.
+      // 日本語: ペア構成の隔離はチャネルの終了より長く続く: プロセスツリーの消滅が確認されるまで、子がまだ
+      // セッションの作業を抱えているかもしれないので、同じエンジンの新規セッションをその横で開始してはならない。
       if (ci.harness.isDying && !ci.quarantine) continue;
       const reason = channelUnavailableReason(ci);
       if (reason !== undefined) return { channel: ci, reason };
@@ -3296,6 +3322,10 @@ export function createSessionControlPlane(
    * Q3 of #12737: a quarantined paired channel admits no new prompt. Turns
    * already running may settle; anything new waits until the session is
    * restored on a fresh channel of its engine.
+   *
+   * 日本語
+   * #12737 の Q3: 隔離されたペア構成チャネルは新しいプロンプトを受け付けない。すでに実行中のターンは決着してよいが、
+   * 新しいものはそのエンジンの新しいチャネルでセッションが復元されるまで待つ。
    */
   const assertChannelAdmitsPrompts = (entry: SessionEntry): void => {
     const owner = channelInfoForEntry(entry);
@@ -3310,6 +3340,7 @@ export function createSessionControlPlane(
   };
   const assertFreshSessionAdmissionOpen = (): void => {
     // Paired quarantine is checked after selection so a healthy engine remains usable.
+    // 日本語: ペア構成の隔離は選択後に確認するので、健全なエンジンは引き続き使える。
     if (executionEngines) assertRuntimeNotStopping();
     else assertFreshSessionsAvailable(undefined);
   };
@@ -3339,6 +3370,10 @@ export function createSessionControlPlane(
   // advances on daemon-observed catalog membership and static-metadata
   // changes. Getters return fresh value snapshots so a later mark never
   // mutates a previously handed-out version.
+  // 日本語
+  // ワークスペースのライブ状態プロトコル用の、メモリ上のセッションカタログ時計。generation はこのブリッジ
+  // インスタンスが変わるときだけ変わり、revision はデーモンが観測したカタログのメンバー変化と静的メタデータの
+  // 変化で進む。ゲッターは新しい値のスナップショットを返すので、後の更新が以前に渡したバージョンを書き換えることはない。
   const sessionCatalogGeneration = randomUUID();
   let sessionCatalogRevision = 0;
   const getSessionCatalogVersion = (): BridgeSessionCatalogVersion => ({
@@ -3353,6 +3388,9 @@ export function createSessionControlPlane(
     // bridge map insertion, deletion, and clear emits here after the
     // mutation. Marking before the host callback keeps a throwing
     // `sessionLifecycle` listener from suppressing the revision change.
+    // 日本語: メンバー変化の記録はこの 1 箇所の関所（choke point）を通る — ブリッジの Map への挿入・削除・全消去は
+    // すべて変更後にここで発行される。ホストのコールバックより前に記録することで、例外を投げる
+    // `sessionLifecycle` リスナーが revision の変化を握りつぶせないようにする。
     markSessionCatalogChanged();
     try {
       opts.sessionLifecycle?.(event);
@@ -3378,9 +3416,16 @@ export function createSessionControlPlane(
   // (`--event-ring-size 80000000` instead of `8000000`); at 1M
   // frames × ~500 B/frame the per-session ceiling is already
   // ~500 MB, well past any legitimate use.
+  // 日本語
+  // `eventRingSize` は `maxSessions` と同じ fail-CLOSED 方針: 設定の打ち間違いで SSE のバックプレッシャーが
+  // 黙って無効になるのは、起動失敗より悪い。`maxSessions` と違い無制限の番兵値は無い — 無制限のリングは
+  // 永遠に伸びるため。緩い上限 MAX_EVENT_RING_SIZE が運用者の打ち間違い（`8000000` のつもりの
+  // `--event-ring-size 80000000`）を捕まえる。100 万フレーム × 約 500 B/フレームでセッションあたり
+  // 約 500 MB となり、正当な用途を大きく超える。
   const eventRingSize = opts.eventRingSize ?? DEFAULT_RING_SIZE;
   // `Number.isInteger` already rejects NaN / Infinity / non-finite
   // — no separate `Number.isFinite` guard needed.
+  // 日本語: `Number.isInteger` がすでに NaN / Infinity / 非有限値を弾くので、別途 `Number.isFinite` のガードは不要。
   if (
     !Number.isInteger(eventRingSize) ||
     eventRingSize < 1 ||
@@ -3401,6 +3446,9 @@ export function createSessionControlPlane(
   // derives one from the daemon memory budget (and skips it when the
   // operator pinned the journal flags). No pool → fixed-cap eviction,
   // exactly the pre-growth behavior.
+  // 日本語: ライブジャーナルの適応的な成長は、プール（pool）指定で有効化するオプトイン方式: `runQwenServe` が
+  // デーモンのメモリ予算から導出する（運用者がジャーナルのフラグを固定した場合は省く）。プール無し →
+  // 固定上限での追い出し（成長機能導入前とまったく同じ挙動）。
   const journalGrowthPoolBytes = normalizeJournalGrowthPoolBytes(
     opts.journalGrowthPoolBytes,
   );
@@ -3416,6 +3464,8 @@ export function createSessionControlPlane(
   // Daemon-wired shared-pool accounting (see BridgeOptions): the
   // aggregator reports every sharing session's current cap, this
   // bridge's included. Absent on standalone bridges.
+  // 日本語: デーモンが配線する共有プールの計上（BridgeOptions 参照）: 集計器は、このブリッジを含む共有中の
+  // 全セッションの現在の上限を報告する。単独のブリッジでは未設定。
   const journalGrowthSessionLimits = opts.journalGrowthSessionLimits;
   const channelFactory = opts.channelFactory ?? defaultSpawnChannelFactory;
   async function selectExecutionEngine(
@@ -3457,6 +3507,11 @@ export function createSessionControlPlane(
   // `runQwenServe()` handle might have mutated. Frozen to make
   // accidental mutation throw rather than silently corrupt later
   // spawns.
+  // 日本語
+  // ハンドルごとの環境変数上書きのスナップショットをクロージャに閉じ込める。起動時の `channelFactory` 呼び出しは
+  // これを第 2 引数として受け取るので、既定のファクトリは、並行する別の `runQwenServe()` ハンドルが変更したかもしれない
+  // グローバル状態を参照せずに子の環境変数へマージできる。凍結（Object.freeze）しておくことで、誤った変更は
+  // 後続の起動を黙って壊すのではなく例外を投げる。
   const childEnvOverrides: Readonly<Record<string, string | undefined>> =
     opts.childEnvOverrides
       ? Object.freeze({ ...opts.childEnvOverrides })
@@ -3467,6 +3522,11 @@ export function createSessionControlPlane(
   // marker-shaped override map paired with a factory that ignores its second
   // argument does not attest, because the child would run unleased while the
   // daemon believes the transcripts are fenced.
+  // 日本語
+  // 必須リース（mandatory lease）の証明は AND 条件: 凍結された上書きが正確な Conversations マーカーを提供し、
+  // かつ設定されたファクトリが上書きを起動した子の環境変数へ転送すると証明されていること。マーカー形の上書きでも、
+  // 第 2 引数を無視するファクトリと組み合わせた場合は証明にならない。子はリース無しで動くのに、デーモンは
+  // トランスクリプトが保護（fence）されていると思い込んでしまうため。
   const mandatoryLeaseAttested =
     childEnvOverrides[PRIVATE_CONVERSATIONS_RUNTIME_ENV] ===
       PRIVATE_CONVERSATIONS_RUNTIME_ENABLE &&
@@ -3518,6 +3578,12 @@ export function createSessionControlPlane(
   // How long after the public deadline an abandoned restore may keep holding
   // its slot and fence before the channel stops taking fresh work. One further
   // budget: the request already had that long and missed it once.
+  // 日本語
+  // 放棄された復元の背後で保護されている ID へのリトライのヒント。下層の ACP リクエストはすでに予算全体を超えているので、
+  // 次に意味のあるリトライは少なくとも 1 予算分先になる。運用者が非常に長い復元期限を設定した場合でも、上限で
+  // 広告するヒントを常識的な値に保つ。
+  // 放棄された復元が、公開期限の後どれだけの間スロットと保護を保持し続けてよいか（その後チャネルは新規作業を
+  // 受け付けなくなる）。さらに 1 予算分: そのリクエストはすでにその長さを与えられ、一度逃している。
   const restoreSettlementGraceMs = sessionRestoreTimeoutMs;
   const abandonedRestoreRetryAfterSeconds = restoreRetryAfterSeconds(
     sessionRestoreTimeoutMs,
@@ -3525,6 +3591,8 @@ export function createSessionControlPlane(
   // Bd1yh + Bd1z5: per-permission deadline + per-session pending cap.
   // Permission caps keep the legacy sentinel behavior; prompt caps are
   // stricter because they are an admission-control surface.
+  // 日本語: Bd1yh + Bd1z5: 権限要求ごとの期限 + セッションごとの保留上限。
+  // 権限の上限は旧来の番兵値の挙動を保つ。プロンプトの上限は受付制御（admission control）の面なので、より厳しい。
   const permissionTimeoutRaw =
     opts.permissionResponseTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
   const permissionTimeoutMs =
@@ -3534,8 +3602,11 @@ export function createSessionControlPlane(
         // huge "effectively never" timeout cancel prompts almost
         // immediately — the opposite of intent. Mirrors the sibling
         // `resolvePositiveFiniteMs` / `resolvedChannelIdleTimeoutMs`.
+        // 日本語: 2^31-1 に切り詰める。Node は setTimeout の遅延がこれより大きいと 1ms として扱う
+        // （TimeoutOverflowWarning）ので、「事実上無期限」のつもりの巨大なタイムアウトがほぼ即座にプロンプトを
+        // キャンセルしてしまう — 意図と正反対。兄弟の `resolvePositiveFiniteMs` / `resolvedChannelIdleTimeoutMs` と同じ。
         Math.min(permissionTimeoutRaw, 2_147_483_647)
-      : 0; // 0 = disabled
+      : 0; // 0 = disabled （0 = 無効にする）
   const maxPendingRaw =
     opts.maxPendingPermissionsPerSession ?? DEFAULT_MAX_PENDING_PER_SESSION;
   const maxPendingPerSession =
@@ -3571,6 +3642,13 @@ export function createSessionControlPlane(
   // filesystems two independent calls could disagree if the FS mutates
   // between them. The `path.isAbsolute` guard is a structural input
   // check, not a syscall.
+  // 日本語
+  // 束縛パスは、`spawnOrAttach` が受け取った `workspaceCwd` と比較する正規形。呼び出し元は必ず正規化済みの値を
+  // （`canonicalizeWorkspace` で）渡すこと。`runQwenServe` は起動時にそれを行い、同じ値を `createHttpAcpBridge`
+  // と `createServeApp` の両方へ渡す。直接組み込む場合やテストは先に `canonicalizeWorkspace` を呼ぶこと。
+  // ここで重ねて `realpathSync.native` は呼ばない — 大文字小文字を区別しない/シンボリックリンクのある
+  // ファイルシステムでは、2 回の独立した呼び出しの間に FS が変わると結果が食い違いうるため。
+  // `path.isAbsolute` のガードは構造的な入力チェックで、システムコールではない。
   if (!path.isAbsolute(opts.boundWorkspace)) {
     throw new TypeError(
       `Invalid boundWorkspace: "${opts.boundWorkspace}". Must be an ` +
@@ -3587,6 +3665,11 @@ export function createSessionControlPlane(
   // the `defaultEntry` slot is the FIRST session created (the one a
   // same-workspace attach under `single` scope reuses). Thread-scope
   // sessions add to `byId` but don't displace `defaultEntry`.
+  // 日本語
+  // ワークスペースごとのブリッジモデル: ブリッジはエンジンごとに「アタッチ可能な」チャネルを最大 1 つと、
+  // 既定のアタッチ先エントリを 1 つ持つ。複数セッションの多重化は `channelInfo.sessionIds` で行う。
+  // `defaultEntry` は最初に作成されたセッション（`single` スコープでの同一ワークスペースのアタッチが再利用するもの）。
+  // thread スコープのセッションは `byId` に追加されるが `defaultEntry` は置き換えない。
   let defaultEntry: SessionEntry | undefined;
   const sessionChannels = new WeakMap<HarnessChannel, ChannelInfo>();
   const getChannelInfo = (channel: HarnessChannel): ChannelInfo =>
@@ -3629,6 +3712,8 @@ export function createSessionControlPlane(
   // Tracks the most recent "activity" event for idle-detection by
   // external schedulers. Updated on prompt start/end and session
   // spawn/restore. `null` until the first activity after boot.
+  // 日本語: 外部スケジューラーのアイドル検出用に、最新の「活動」イベントを追跡する。プロンプトの開始/終了と
+  // セッションの起動/復元で更新される。起動後最初の活動までは `null`。
   let lastActivityTimestamp: number | null = null;
   let activePromptCounter = 0;
   function touchActivity(entry: SessionEntry): void {
@@ -3644,6 +3729,11 @@ export function createSessionControlPlane(
    * dispatched), side requests and notifications in flight to the child.
    * These never depend on the child reporting anything, which is why they
    * stay authoritative for a channel that never negotiated.
+   *
+   * 日本語
+   * デーモンが所有する事実のみ: このデーモンが受理したプロンプト（キュー待ち・送出済みのどちらも）、
+   * 子へ送信中のサイドリクエストと通知。これらは子の報告に一切依存しないので、ネゴシエートしなかった
+   * チャネルに対しても正しい根拠であり続ける。
    */
   function entryHasLocalWork(entry: SessionEntry): boolean {
     return (
@@ -3659,6 +3749,10 @@ export function createSessionControlPlane(
    * Whether the child's cached hold set is recent enough to be evidence of
    * anything. Anything older than the grading window is not a report that the
    * Session is idle, it is the absence of a report.
+   *
+   * 日本語
+   * 子のキャッシュ済み保持集合が、何かの根拠になるほど新しいかどうか。判定期間より古いものは
+   * 「セッションがアイドルだ」という報告ではなく、報告が無いことを意味する。
    */
   function childHoldsAreFresh(
     entry: SessionEntry,
@@ -3676,6 +3770,11 @@ export function createSessionControlPlane(
    * holding work for this Session. Positive knowledge only — a channel that
    * never negotiated and one that has gone quiet both answer `false` here,
    * because neither is a report *of work*.
+   *
+   * 日本語
+   * 子が、数えるに足るほど最近、このセッションの作業を保持していると伝えてきたかどうか。肯定的な情報のみ —
+   * ネゴシエートしなかったチャネルも、黙ってしまったチャネルも、ここでは `false` を返す。
+   * どちらも「作業がある」という報告ではないため。
    */
   function childReportsHeldWork(entry: SessionEntry): boolean {
     const owner = channelInfoForEntry(entry);
@@ -3693,6 +3792,13 @@ export function createSessionControlPlane(
    *
    * A channel that never negotiated is not "unknown", it is out of scope:
    * treating it as unknown would make every legacy Session unreapable.
+   *
+   * 日本語
+   * このセッションの子側の状態が現在不明かどうか: チャネルは報告機能をネゴシエートしたが、判定に使えるほど
+   * 新しいスナップショットが届いていない。一度も報告が無いのと黙ってしまったのは意図的に同じ状態 —
+   * 10 分前のスナップショットは、その後バックグラウンドエージェントが起動したかどうかについて何も語らない。
+   *
+   * ネゴシエートしなかったチャネルは「不明」ではなく対象外: 不明扱いすると旧来のセッションがすべて回収不能になる。
    */
   function childWorkIsUnknown(entry: SessionEntry): boolean {
     const owner = channelInfoForEntry(entry);
@@ -3707,6 +3813,12 @@ export function createSessionControlPlane(
    * controller must not be able to mistake "nobody told me" for "nothing is
    * running". The reporting grade published alongside is what lets a caller
    * tell those two apart when it needs to.
+   *
+   * 日本語
+   * ヘルス表示（health surface）上で、このセッションをビジーとみなすかどうか。
+   *
+   * 無知に対しては fail-closed: 不明はビジーと同じに読む。制御側が「誰も教えてくれない」を「何も動いていない」と
+   * 取り違えられてはならないため。併せて公開される報告の等級（grade）で、必要なら呼び出し元は両者を区別できる。
    */
   function entryHasActiveWork(entry: SessionEntry): boolean {
     return (
@@ -3756,6 +3868,22 @@ export function createSessionControlPlane(
    * already a teardown candidate under consideration, and a second path
    * evaluating it concurrently would either duplicate the round trip or race
    * its own guards against the first one's outcome.
+   *
+   * 日本語
+   * すべての条件付き破棄（conditional teardown）が共有するガード。自動クリーンアップは、エントリが決着したことを
+   * 別途証明した上で、処刑対象の所有者経由でクローズしてよい。直接の呼び出し元は保持（retain）しなければならない —
+   * その所有者は信頼できる許可を出せないため。
+   *
+   * 意図的にここに「無い」ものに注意: `childWorkIsUnknown`。不明はスキップの理由ではなく問い合わせる理由 —
+   * 候補は `confirmChildUnheld` へ進み、スナップショットが届いているかどうかにかかわらず、子が自身のクローズゲートの
+   * もとで権威ある回答をする。不明でスキップすると、そうしたセッションは解決する経路が無いまま永遠に保持される。
+   * 問い合わせのコストは上限付きの 1 往復で、応答が無ければやはり保持する。デーモン所有の作業はすべての条件付き
+   * 試行を即座に阻止し、子の保持作業の新しい報告は自動クリーンアップを追加で阻止する。直接の呼び出し元は
+   * 子のクローズゲートのもとでそれを再確認する。
+   *
+   * `activeWorkCloseInFlight` がここにあるのは、条件付きクローズが複数ステップの await を伴う処理だから:
+   * 1 つが進行中の間、このセッションはすでに検討中の破棄候補であり、2 つ目の経路が並行して評価すると、
+   * 往復を重複させるか、自分のガードを 1 つ目の結果と競合させてしまう。
    */
   function entryCanStartConditionalClose(
     entry: SessionEntry,
@@ -3772,6 +3900,11 @@ export function createSessionControlPlane(
     // the conditional close truthfully. Excluded here rather than at the
     // snapshot trigger so every automatic path is covered: the reaper's TTL
     // can elapse inside a slow restore too.
+    // 日本語
+    // 進行中の復元は、放棄されたセッションとそっくりに見えるが実態は正反対。`session/load` は `artifacts.restore()` と
+    // `seedSessionUpdates()` を await する前にエントリを登録し、最初のクライアントはそれらが解決した後にようやく登録される —
+    // その間ずっとクライアントも購読者も保持も無く、子は条件付きクローズに正直に答えてしまう。スナップショットの
+    // トリガー側ではなくここで除外するのは、すべての自動経路をカバーするため: 回収処理の TTL も遅い復元の最中に切れうる。
     const owner = channelInfoForEntry(entry);
     if (owner?.pendingRestoreIds.has(entry.sessionId)) return false;
     if (owner && channelIsCondemned(owner) && !allowCondemnedOwnerClose) {
@@ -3782,6 +3915,10 @@ export function createSessionControlPlane(
     // This differs from a legacy child that never negotiated at all: legacy
     // cleanup keeps its historical behavior, while an incomplete negotiated
     // answer is explicitly known not to cover the full retention predicate.
+    // 日本語
+    // active-work をネゴシエートしたが、デーモンが現在依存するすべてのカテゴリを報告できない子は、通常の破棄を
+    // 許可してはならない。これは一度もネゴシエートしなかった旧来の子とは異なる: 旧来のクリーンアップは従来の挙動を保ち、
+    // 不完全なネゴシエート済みの回答は「保持判定の全体をカバーしていない」と明示的に分かっているため。
     const capability = owner?.harness.activeWork;
     if (
       capability &&
@@ -3797,6 +3934,7 @@ export function createSessionControlPlane(
 
   /**
    * The additional policy guards shared by automatic teardown paths.
+   * （訳）自動破棄の経路が共有する追加のポリシーガード。
    */
   function entryIsAutoCloseCandidate(
     entry: SessionEntry,
@@ -3808,6 +3946,11 @@ export function createSessionControlPlane(
     // workspace at maxSessions after the channel has stopped using it. The
     // reaper may look past it; the remaining guards below and the child's
     // conditional-close probe still authorize teardown.
+    // 日本語
+    // チャネルワーカーはキャッシュしたルートごとに SSE のポンプを 1 つ開いたままにする。そのポンプはセッションを
+    // 見ているユーザーではない。それにエントリを固定させると、チャネルが使わなくなった後もワークスペースが
+    // maxSessions に張り付いてしまう。回収処理はそれを無視してよい。以下の残りのガードと子の条件付きクローズの
+    // 問い合わせが、引き続き破棄を許可する。
     if (
       entry.events.subscriberCount > 0 &&
       !(
@@ -3832,6 +3975,15 @@ export function createSessionControlPlane(
     // off from, and deferring would leave the escape hatch unreachable while
     // the retained Session keeps the channel non-empty, so a channel already
     // given up on could never drain.
+    // 日本語
+    // 子が答えられなかった問い合わせは次のスナップショットで再試行するが、永遠に毎回ではない: 子が決して決着できない
+    // セッションは、さもないとデーモンの生涯にわたって報告周期ごとに再問い合わせされ、そのたびに排出予算をまるごと
+    // 消費し、実行中はこのセッションへの受付を閉じてしまう。遅延は連続失敗回数から導出され、セッションが先へ進んだと
+    // デーモンが知るたび（回答、保持の報告、子がスナップショットからセッションを外す）にクリアされるので、目に見えて
+    // 解消した固着は 1 回の延期で済む。黙って解消したものは、遅延の満了時（段階の上限で制限される）に再問い合わせされる。
+    //
+    // 往復を必要としないチャネルは免除: 後退（back off）すべき問い合わせが無く、延期すると、保持されたセッションが
+    // チャネルを空にしない間、脱出口に到達できなくなり、すでに見放したチャネルが二度と排出できなくなる。
     if (
       childCloseNeedsRoundTrip(owner) &&
       entry.activeWorkCloseRetryAt !== null &&
@@ -3842,6 +3994,8 @@ export function createSessionControlPlane(
     // DAEMON-005: hold the session open during the prompt-settled grace
     // window so a poll-based client can reconnect without forcing a
     // session-rebuild epoch_reset resync.
+    // 日本語: DAEMON-005: プロンプト決着後の猶予期間中はセッションを開いたままにし、ポーリング型クライアントが
+    // セッション再構築（epoch_reset の再同期）を強いられずに再接続できるようにする。
     if (
       entry.promptSettledAt !== null &&
       sessionPromptSettledCloseGraceMs > 0 &&
@@ -3859,6 +4013,12 @@ export function createSessionControlPlane(
    * `activeWorkCloseInFlight` is teardown authorized and being confirmed. Both
    * must refuse admission, or a prompt accepted during the confirmation round
    * trip is lost when the teardown it raced completes.
+   *
+   * 日本語
+   * このセッションが新しい作業を受け付けないかどうか。
+   *
+   * 2 つの状態で意味は 1 つ。`closing` は破棄がすでに進行中、`activeWorkCloseInFlight` は破棄が許可され確認中。
+   * どちらも受付を拒否しなければならない。さもないと、確認の往復中に受理したプロンプトは、競合した破棄が完了した時点で失われる。
    */
   function isClosingOrAuthorizingClose(entry: SessionEntry): boolean {
     return entry.closing || entry.activeWorkCloseInFlight;
@@ -3873,6 +4033,13 @@ export function createSessionControlPlane(
    * client has time to cancel the timer via `subscribeEvents` →
    * `clearPromptSettledClose`. When grace is 0, fires immediately (original
    * behavior).
+   *
+   * 日本語
+   * DAEMON-005: プロンプト決着後の自動クローズをスケジュールする（または即座に実行する）。
+   *
+   * プロンプトが購読者なしで決着したとき `result.finally` から呼ばれる。`sessionPromptSettledCloseGraceMs > 0` なら
+   * `promptSettledAt` を記録し、遅延 `maybeCloseIdleSession` をスケジュールして、再接続するポーリング型クライアントが
+   * `subscribeEvents` → `clearPromptSettledClose` でタイマーを取り消す時間を与える。猶予が 0 なら即座に実行（元の挙動）。
    */
   function schedulePromptSettledClose(entry: SessionEntry): void {
     if (entry.promptSettledCloseTimer !== undefined) {
@@ -3891,6 +4058,7 @@ export function createSessionControlPlane(
       void maybeCloseIdleSession(entry, 'prompt_settled');
     }, sessionPromptSettledCloseGraceMs);
     // Node timer must not prevent process exit.
+    // 日本語: Node のタイマーがプロセス終了を妨げないようにする（unref）。
     entry.promptSettledCloseTimer.unref?.();
   }
 
@@ -3898,6 +4066,10 @@ export function createSessionControlPlane(
    * DAEMON-005: cancel any pending prompt-settled deferred close and clear the
    * stamp. Called when the session is explicitly closed or killed so the stale
    * timer never fires.
+   *
+   * 日本語
+   * DAEMON-005: 保留中のプロンプト決着後の延期クローズを取り消し、記録もクリアする。セッションが明示的に
+   * close/kill されたときに呼ばれ、古いタイマーが発火しないようにする。
    */
   function clearPromptSettledClose(entry: SessionEntry): void {
     if (entry.promptSettledCloseTimer !== undefined) {
@@ -3916,6 +4088,14 @@ export function createSessionControlPlane(
    * hold the session open through the subscriber's churn (subscribe → drain →
    * detach). `rearmPromptSettledClose` reschedules the close for the remaining
    * grace time once the last subscriber detaches.
+   *
+   * 日本語
+   * DAEMON-005: 保留中のタイマーは取り消すが `promptSettledAt` は残す。
+   *
+   * ポーリング型クライアントが再接続したとき `subscribeEvents` から呼ばれる。タイマーを止めることで、クライアントが
+   * 能動的に読み出している間の二重発火を防ぎ、記録を残しておくことで、購読者の出入り（subscribe → drain → detach）の
+   * 間も `entryIsAutoCloseCandidate` がセッションを開いたままにし続ける。最後の購読者が離れたら
+   * `rearmPromptSettledClose` が残りの猶予時間でクローズを再スケジュールする。
    */
   function cancelPromptSettledTimer(entry: SessionEntry): void {
     if (entry.promptSettledCloseTimer !== undefined) {
@@ -3932,6 +4112,13 @@ export function createSessionControlPlane(
    * is running — i.e. after a poll-based client subscribed (cancelling the
    * timer via `cancelPromptSettledTimer`) and then disconnected. If the full
    * grace window has already elapsed the session is closed immediately.
+   *
+   * 日本語
+   * DAEMON-005: 購読者が離れた後、元の `promptSettledAt` 記録からの残り時間で猶予タイマーを再設定する。
+   *
+   * `promptSettledAt` が残っているがタイマーが動いていないとき — つまりポーリング型クライアントが購読し
+   * （`cancelPromptSettledTimer` でタイマーを取り消し）、その後切断したとき — `detachClient` から呼ばれる。
+   * 猶予期間全体がすでに経過していれば、セッションは即座に閉じられる。
    */
   function rearmPromptSettledClose(entry: SessionEntry): void {
     if (entry.promptSettledAt === null) return;
@@ -3961,6 +4148,13 @@ export function createSessionControlPlane(
    * shutdown do NOT come through here: a plain explicit close keeps its force
    * semantics, and an explicit `closeIfUnheld` close reaches the shared
    * retention guard directly.
+   *
+   * 日本語
+   * 「このセッションは切り離されていて、もうやることが無い — 手放す」という判断の唯一の決定箇所。
+   *
+   * すべての自動クリーンアップ経路（最後のクライアントの切り離し、プロンプトの決着、通知の決着、子が自らアイドルと
+   * 報告）はここに集約されるので、自動ポリシーはちょうど 1 箇所にある。明示的な close・kill・シャットダウンは
+   * ここを通らない: 通常の明示的 close は強制の意味を保ち、明示的な `closeIfUnheld` の close は共有の保持ガードへ直接到達する。
    */
   async function maybeCloseIdleSession(
     entry: SessionEntry,
@@ -3981,6 +4175,16 @@ export function createSessionControlPlane(
     // channel kill — taking down every sibling session with it. The in-flight
     // probe resolves this entry one way or the other; if it retains, the
     // tombstone completes on the next settle event.
+    // 日本語
+    // 置き換え前の呼び出し箇所から引き継いだ非対称性に注意: kill 経路は `attachCount` を、close 経路は `clientIds` を基準にする。
+    // kill を求めた起動元は、何もアタッチされていなければ、クライアント ID が残っていても kill される。これは延期された
+    // 明示的 kill なので、子の報告が不完全でも通常のクリーンアップに変えたり、永遠に保留にしたりしてはならない。
+    //
+    // `activeWorkCloseInFlight` は除外し続けなければならない（以前は自動クローズの候補判定がカバーしていた）: 回収処理が
+    // まさにこのエントリを問い合わせ中で、子のクローズゲートを最大 `ACTIVE_WORK_CLOSE_TIMEOUT_MS` 保持している可能性がある。
+    // その間に kill すると `beginClose()` で 'Session close is already in progress' になり、`killSession` は close の
+    // エラーをチャネルの kill に格上げする — 兄弟セッションまで道連れにしてしまう。進行中の問い合わせがこのエントリを
+    // どちらかに決着させ、保持になった場合は次の決着イベントで墓標が完了する。
     if (
       byId.get(entry.sessionId) === entry &&
       !isClosingOrAuthorizingClose(entry) &&
@@ -3991,7 +4195,7 @@ export function createSessionControlPlane(
         `qwen serve: completing deferred kill of session ${JSON.stringify(entry.sessionId)} (${reason})`,
       );
       await bridgeApi.killSession(entry.sessionId).catch(() => {
-        /* best-effort; channel.exited will eventually reap anyway */
+        /* best-effort; channel.exited will eventually reap anyway （訳: ベストエフォート。いずれ channel.exited が回収する） */
       });
       return;
     }
@@ -4016,6 +4220,15 @@ export function createSessionControlPlane(
    * authorized for destruction. Every admission path therefore checks this flag
    * alongside `closing`, which is what restores the atomicity a single
    * synchronous guard-then-teardown sequence used to give for free.
+   *
+   * 日本語
+   * 子に確認してからローカルで破棄する — 両ステップにわたって進行中フラグを保持したまま。
+   *
+   * その範囲が重要。`closeSessionImpl` は `entry.closing` を同期的に立てるので、破棄が始まれば通常のクローズゲートが
+   * 残りをカバーする。しかしその前の条件付きクローズの往復は、最大 `ACTIVE_WORK_CLOSE_TIMEOUT_MS` の await である。
+   * その範囲を無印のままにすると、すでに破棄が許可されたセッションにクライアントがアタッチ・プロンプト・巻き戻しできてしまう。
+   * そのためすべての受付経路が `closing` と並べてこのフラグを確認し、かつて同期的な「ガード→破棄」の一連の処理が
+   * 自然に与えていた原子性を取り戻している。
    */
   async function closeIfChildUnheld(
     entry: SessionEntry,
@@ -4043,12 +4256,21 @@ export function createSessionControlPlane(
       // and a `session/load` for the same persisted id registers a fresh one.
       // Without this, the stale continuation tears down the newly restored
       // Session under its just-attached client.
+      // 日本語
+      // 生存だけでなく同一性も再確認する。`closeSessionImpl` は生の ID で対象を再解決するが、往復の間にその ID が
+      // 「別の」エントリへ再登録されうる — 明示的な kill がこれを取り除き（kill は意図的に進行中フラグを無視し強制の意味を保つ）、
+      // 同じ永続化 ID の `session/load` が新しいエントリを登録する。このチェックが無いと、古い継続処理が、
+      // アタッチしたばかりのクライアントの下で新しく復元されたセッションを破棄してしまう。
       if (byId.get(entry.sessionId) !== entry) return;
       // On a condemned channel we skipped the bounded hold probe above; the
       // agent close that follows must not be unbounded in its place, or we
       // trade one wait on a wedged child for a worse one. Bounding it routes a
       // hang into the unknown-outcome recovery, which kills the channel — and
       // that teardown is exactly what the drain is waiting for.
+      // 日本語
+      // 処刑対象のチャネルでは上の上限付き保持問い合わせを飛ばした。その代わりに続くエージェントの close を無制限に
+      // してはならない。さもないと固まった子への待ちを、より悪い待ちに交換するだけになる。上限を付けることでハングは
+      // 結果不明の回復処理へ回り、それがチャネルを kill する — その破棄こそ排出が待っているものだ。
       const condemnedOwner = channelInfoForEntry(entry);
       const agentCloseTimeoutMs =
         condemnedOwner !== undefined && channelIsCondemned(condemnedOwner)
@@ -4091,6 +4313,24 @@ export function createSessionControlPlane(
    * timeout means we cannot tell whether the child closed. None of those are
    * retried here — the next snapshot resolves it, and a Session that is truly
    * gone will be reported with no holds in that snapshot.
+   *
+   * 日本語
+   * このセッションが何も保持していない場合に限ってクローズするよう所有する子に依頼し、デーモンが自身の破棄を
+   * 完了してよいかを報告する。
+   *
+   * キャッシュされた保持集合は最後のスナップショット作成時点での事実であり、現在の事実とは限らない — その隙間に
+   * 新しい作業が始まりうる。したがって破棄の許可はキャッシュではなく、子が自身のクローズゲートのもとで出す。
+   * キャッシュの役割は「いつ問い合わせる価値があるか」を決めることだけ。
+   *
+   * 子のゲートは **子の側で** チェックを原子的にする: ゲートを保持している間、セッションはプロンプトを受け付けず
+   * 自動ターンも開始しないので、子の読み取りと破棄の間に保持が現れることは無い。デーモン側については何も保証しない —
+   * 下の往復は await であり、その範囲をカバーするのはこの関数ではなく `closeIfChildUnheld` の役目。
+   *
+   * 不確実な場合はすべて false を返す: ネゴシエートしなかったチャネルは既存の経路で扱い、拒否は作業が現れたことを、
+   * タイムアウトは子が閉じたか判断できないことを意味する。いずれもここでは再試行しない — 次のスナップショットが
+   * 解決し、本当に消えたセッションはそのスナップショットで保持なしとして報告される。
+   * 【補足】childHolds（子が報告する保持）の更新は、子からの active-work スナップショット通知（applyActiveWorkSnapshot）で
+   * 行われる。報告をネゴシエートしたチャネルでは、ここでの条件付きクローズの確認が「本当に閉じてよいか」の最終判断になる。
    */
   async function confirmChildUnheld(
     entry: SessionEntry,
@@ -4104,6 +4344,11 @@ export function createSessionControlPlane(
     // thing that can release a non-cancellable request we have given up on, so
     // that internal path may authorize locally. A direct conditional close has
     // no such proof and must retain instead of trusting an unavailable owner.
+    // 日本語
+    // 自動クリーンアップは、エントリの決着を証明した後で、セッションのライフサイクルがすでに処刑対象とした
+    // チャネルに到達することがある。その破棄こそが、見放したキャンセル不能なリクエストを解放できる唯一の手段なので、
+    // その内部経路はローカルで許可してよい。直接の条件付きクローズにはそうした証明が無いので、
+    // 利用不能な所有者を信用せず保持しなければならない。
     if (channelIsCondemned(info)) {
       return allowCondemnedOwnerClose;
     }
@@ -4123,14 +4368,19 @@ export function createSessionControlPlane(
       // or refused. Hoisted above the `closed` branch because a granted close
       // can still fail its local teardown and leave the entry registered and
       // usable, and it must not carry a stale count into the next probe.
+      // 日本語: 子が答えた（許可でも拒否でも）ので、無応答の問い合わせの連続は終わり。`closed` 分岐より上に置いたのは、
+      // 許可されたクローズでもローカルの破棄に失敗してエントリが登録・利用可能なまま残ることがあり、
+      // その場合に古いカウントを次の問い合わせへ持ち越してはならないため。
       entry.activeWorkCloseFailures = 0;
       entry.activeWorkCloseRetryAt = null;
       if (response['closed'] === true) {
-        // The child is done with it; only local teardown remains.
+        // The child is done with it; only local teardown remains. （訳: 子はもうこのセッションを使い終えた。残るはローカルの破棄だけ）
         return true;
       }
       // Refused: adopt a bounded hold set so the cache reflects the reason we
       // are backing off rather than the stale set that sent us here.
+      // 日本語: 拒否された: 上限付きの保持集合を採用し、ここへ来る原因となった古い集合ではなく、
+      // 後退（back off）している理由をキャッシュに反映させる。
       const holds = response['holds'];
       if (
         Array.isArray(holds) &&
@@ -4175,7 +4425,7 @@ export function createSessionControlPlane(
     }
   }
 
-  /** Applies a validated channel-wide snapshot to every Session it names. */
+  /** Applies a validated channel-wide snapshot to every Session it names. （検証済みのチャネル全体のスナップショットを、そこに名前のあるすべてのセッションへ適用する。） */
   function applyActiveWorkSnapshot(
     info: ChannelInfo,
     snapshot: ActiveWorkSnapshotV1,
@@ -4184,6 +4434,8 @@ export function createSessionControlPlane(
     // Reordering guard only. A gap is not an error: each snapshot is complete,
     // so the newest one that arrives is the whole truth regardless of what was
     // lost before it.
+    // 日本語: 順序の入れ替わりへのガードのみ。欠番はエラーではない: 各スナップショットは完全なので、
+    // それ以前に何が失われていても、届いた最新のものが真実のすべてである。
     if (snapshot.seq <= info.harness.activeWork.seq) return;
     info.harness.activeWork.seq = snapshot.seq;
     const now = Date.now();
@@ -4217,6 +4469,15 @@ export function createSessionControlPlane(
     // makes the Session a candidate, and every candidate still has to clear
     // the shared guards — a live SSE subscriber or a registered client keeps it
     // exactly as it keeps any other idle Session.
+    // 日本語
+    // スナップショットに名前のあるものではなく、チャネルが所有するものを走査する: 子が言及しなかったセッションは
+    // 子の側で何も保持していない。報告は完全なので、このチャネルが所有するセッションについての沈黙は、報告の欠落ではなく
+    // そのセッションについての表明である — よって「不在」と「保持なしで報告」は同じ事実で、同じ経路をたどる。
+    // これは応答が戻ってこなかったクローズからデーモンが回復する方法でもある: 次のスナップショットがそのセッションを
+    // 省き、デーモンが子にもう一度問い合わせ、子はもう持っていないセッションについて `closed` と答える。
+    //
+    // 重要なのは、不在それ自体はローカルの破棄を許可しないこと。セッションを候補にするだけで、どの候補も共有ガードを
+    // 通過しなければならない — ライブの SSE 購読者や登録済みクライアントは、他のアイドルセッションと同様にそれを保持させる。
     for (const sessionId of Array.from(info.sessionIds)) {
       const entry = byId.get(sessionId);
       if (!entry || entry.channel !== info.channel) continue;
@@ -4248,6 +4509,8 @@ export function createSessionControlPlane(
       // Only a change in whether the Session holds anything counts as
       // activity. Cadence reports must not keep `lastActivityAt` warm, or a
       // long-running agent would defeat every idle-based reclaim downstream.
+      // 日本語: セッションが何かを保持しているかどうかの変化だけを活動として数える。定期報告で `lastActivityAt` を
+      // 温め続けてはならない。さもないと長時間動くエージェントが、下流のアイドル基準の回収をすべて無効化してしまう。
       if (previouslyHeld !== undefined && previouslyHeld !== holds.size > 0) {
         touchActivity(entry);
       }
@@ -4263,6 +4526,14 @@ export function createSessionControlPlane(
         // Deliberately not extended to `child_idle`: named with no holds is the
         // wedge the backoff exists for, and clearing there pins the run at a
         // single failure forever.
+        // 日本語
+        // 不在は誤読しようのない唯一の回復シグナル: 子はセッションを完全に手放しているので、問い合わせは `closed` としか
+        // 答えられず、未知の ID には `closeStoredSession` の早期リターンで答え、排出には一切入らない。子がまだ保持していた
+        // セッションに対して得た後退はもう当てはまらず、それを残すと上で述べた整合処理を抑止し、子がすでに破棄した
+        // 幽霊エントリを取り残してしまう。
+        //
+        // 意図的に `child_idle` には広げない: 「名前はあるが保持なし」こそ後退が存在する理由の固着状態であり、
+        // そこでクリアすると連続失敗が 1 回に永遠に固定されてしまう。
         if (!reported.has(sessionId)) {
           entry.activeWorkCloseFailures = 0;
           entry.activeWorkCloseRetryAt = null;
@@ -4276,11 +4547,14 @@ export function createSessionControlPlane(
         // probes is over: once this Session goes idle again the daemon may
         // probe it on the next snapshot instead of waiting out a backoff that
         // was earned against a different state of the world.
+        // 日本語: 保持中の作業の報告は応答なので、無応答のクローズ問い合わせの連続は終わり: このセッションが再び
+        // アイドルになったら、別の状況で得た後退を待たずに、次のスナップショットで問い合わせてよい。
         entry.activeWorkCloseFailures = 0;
         entry.activeWorkCloseRetryAt = null;
       }
     }
     // Background tasks and held work finish only in these reports.
+    // 日本語: バックグラウンドタスクと保持中の作業は、これらの報告の中でしか完了を知らせない。
     drainQuarantinedChannel(info);
   }
 
@@ -4294,6 +4568,14 @@ export function createSessionControlPlane(
    * without the `promptActive` reset here a wedged agent would pin
    * `promptActive` true forever and the session reaper would skip the
    * session indefinitely.
+   *
+   * 日本語
+   * セッションのアクティブプロンプトの記録を冪等にクリアする。ただし `promptId` がまだ所有している場合のみ。
+   * 所有権の判定が重要: 期限切れで FIFO が解放された後、固まったエージェントの古い `promptPromise` が遅れて
+   * 決着することがあり — その時点で次のプロンプトがすでにアクティブ — その `activePromptId`/`promptActive` を
+   * 奪ってはならない。プロンプトの決着経路、エコー失敗経路、期限切れ経路から呼ばれる。ここで `promptActive` を
+   * リセットしないと、固まったエージェントが `promptActive` を永遠に true に固定し、セッション回収処理が
+   * そのセッションを無期限にスキップしてしまう。
    */
   function settleActivePromptState(entry: SessionEntry, promptId: string) {
     if (entry.activePromptId !== promptId) return;
@@ -4315,6 +4597,8 @@ export function createSessionControlPlane(
     if (raw === undefined) return fallback;
     // Clamp to 2^31-1: Node.js treats setInterval delays larger than
     // this as 1ms, which would cause a tight CPU-burning loop.
+    // 日本語: 2^31-1 に切り詰める。Node.js は setInterval の遅延がこれより大きいと 1ms として扱い、
+    // CPU を焼く高頻度ループになってしまう。
     return raw > 0 && Number.isFinite(raw) ? Math.min(raw, 2_147_483_647) : 0;
   }
 
@@ -4383,6 +4667,10 @@ export function createSessionControlPlane(
    * Whether this channel should be torn down once its visible work drains,
    * rather than handed back to the idle-channel policy. Derived, not sticky:
    * a channel is condemned only while a reason still holds.
+   *
+   * 日本語
+   * このチャネルを、見えている作業がはけた時点でアイドルチャネルのポリシーに戻すのではなく破棄すべきかどうか。
+   * 固定値ではなく導出値: 理由が残っている間だけ処刑対象になる。
    */
   function channelShouldReapWhenIdle(ci: ChannelInfo): boolean {
     return (
@@ -4392,7 +4680,7 @@ export function createSessionControlPlane(
       ci.unsettledAbandonedNewSessions.size > 0 ||
       ci.isQuarantined ||
       ci.newSessionCleanupFailed ||
-      // A paired quarantine retires the channel even after its cause clears.
+      // A paired quarantine retires the channel even after its cause clears. （訳: ペア構成の隔離は、原因が解消した後もチャネルを退役させる）
       ci.quarantine !== undefined
     );
   }
@@ -4403,13 +4691,15 @@ export function createSessionControlPlane(
       ci.overdueAbandonedRestores.size > 0 ||
       ci.newSessionCleanupFailed ||
       ci.overdueAbandonedNewSessions.size > 0 ||
-      // A paired quarantine stays condemned after an overdue cause clears.
+      // A paired quarantine stays condemned after an overdue cause clears. （訳: ペア構成の隔離は、期限超過の原因が解消した後も処刑対象のまま）
       ci.quarantine !== undefined
     );
   }
 
   // Paired quarantines whose root process exited while the registry has not
   // released its process tree yet. They keep their engine closed.
+  // 日本語: ルートプロセスは終了したが、レジストリがまだプロセスツリーを解放していないペア構成の隔離。
+  // これらはエンジンを閉じたままにする。
   const releasingQuarantines = new Set<ChannelInfo>();
 
   /**
@@ -4420,6 +4710,14 @@ export function createSessionControlPlane(
    * account for, so the quarantine never ends before the channel does: its
    * settled sessions are closed now and again as each one settles, it retires
    * as soon as it drains, and the drain deadline bounds the wait.
+   *
+   * 日本語
+   * ペア構成チャネルが初めて新規セッションを受け付けなくなったときに隔離を開始する。原因を設定する箇所は
+   * すべてその後でこれを呼ぶ。
+   *
+   * 現在の原因はいずれも「子がデーモンにはもう把握できない作業を抱えている」ことを意味するので、隔離は
+   * チャネルより先に終わることは無い: 決着済みのセッションは今すぐ、そして決着するたびにクローズされ、
+   * 排出し終えた時点で退役し、排出期限が待ち時間を制限する。
    */
   function syncChannelQuarantine(ci: ChannelInfo): void {
     if (!executionEngines || !harness.has(ci.harness)) return;
@@ -4476,6 +4774,10 @@ export function createSessionControlPlane(
    * The root process exiting ends the channel, but the quarantine ends only
    * once the registry has released the process tree: until then descendants
    * may still hold the sessions' work, so the engine stays closed.
+   *
+   * 日本語
+   * ルートプロセスの終了でチャネルは終わるが、隔離が終わるのはレジストリがプロセスツリーを解放してから:
+   * それまでは子孫プロセスがセッションの作業を抱えている可能性があるので、エンジンは閉じたまま。
    */
   function finishQuarantineAtExit(ci: ChannelInfo): void {
     const episode = ci.quarantine;
@@ -4517,6 +4819,10 @@ export function createSessionControlPlane(
    * turns are asked to cancel and the channel is terminated with the ordinary
    * escalation, but sessions, ids and admission stay allocated until the exit
    * handler runs.
+   *
+   * 日本語
+   * 期限はクリーンアップを開始するだけで、プロセスについて何も証明しない。実行中のターンにはキャンセルを依頼し、
+   * チャネルは通常のエスカレーションで終了させるが、セッション・ID・受付枠は終了ハンドラーが走るまで確保したまま。
    */
   function onChannelQuarantineDeadline(
     ci: ChannelInfo,
@@ -4548,6 +4854,7 @@ export function createSessionControlPlane(
     }
     // Terminating the channel starts its exit check (see
     // `onChannelTerminationStart`).
+    // 日本語: チャネルの終了で終了チェックが始まる（`onChannelTerminationStart` 参照）。
     void harness.killChannelWithLog(ci.harness, 'quarantine drain deadline');
   }
 
@@ -4558,6 +4865,12 @@ export function createSessionControlPlane(
    * or reap starts terminating the channel (the deadline, a drained channel's
    * reap, a failed close's recovery), when its transport fails, or when its
    * root exits before the registry releases the tree.
+   *
+   * 日本語
+   * 終了開始から 1 予算分（レジストリ自身の終了猶予より短くはならない）経っても消滅が確認できない子は、運用者の
+   * 対応が必要と報告される。その間エンジンは閉じたまま。kill または回収がチャネルの終了を始めたとき（期限、
+   * 排出済みチャネルの回収、失敗したクローズの回復）、トランスポートが失敗したとき、レジストリがツリーを解放する前に
+   * ルートが終了したときに設定される。
    */
   function armQuarantineExitCheck(
     ci: ChannelInfo,
@@ -4593,6 +4906,14 @@ export function createSessionControlPlane(
    * channel busy. A message from another session is new input and is refused,
    * and so is every turn once the channel's termination has begun. A session
    * fenced by a tightening change is refused before this is asked.
+   *
+   * 日本語
+   * 隔離中のチャネルがバックグラウンド通知ターンを実行してよいかどうか。バックグラウンド作業の報告は、その作業が
+   * 隔離前に始まったものでも隔離中に受理されたターンが始めたものでも受け付ける: 作業はすでに存在し、報告を拒否しても
+   * チャネルが早く退役するわけではない（子は報告をキューに残し、保持中の作業として報告し続ける）。受理されたターンが
+   * チャネルをどれだけビジーにできるかは、拒否ではなく排出期限が制限する。他セッションからのメッセージは新しい入力
+   * なので拒否し、チャネルの終了が始まった後はすべてのターンを拒否する。権限を厳しくする変更で保護されたセッションは、
+   * これが問われる前に拒否される。
    */
   function quarantineAdmitsBackgroundTurn(
     ci: ChannelInfo,
@@ -4606,6 +4927,10 @@ export function createSessionControlPlane(
    * channel's termination would interrupt: no queued or running prompt, no
    * automatic turn, no notification or side request in flight, no background
    * task and no work the child reports holding.
+   *
+   * 日本語
+   * 隔離中チャネル上のセッションに、チャネルの終了で中断されるものが何も残っていないかどうか: キュー待ち/実行中の
+   * プロンプト、自動ターン、送信中の通知やサイドリクエスト、バックグラウンドタスク、子が保持を報告する作業のいずれも無い。
    */
   function entryIsSettled(entry: SessionEntry): boolean {
     return (
@@ -4621,6 +4946,10 @@ export function createSessionControlPlane(
    * Close the settled Sessions of a quarantined channel. Each close is
    * authorized locally and bounded, as on any condemned channel; closing the
    * last one lets the ordinary reap retire the channel before its deadline.
+   *
+   * 日本語
+   * 隔離中チャネルの決着済みセッションをクローズする。各クローズは他の処刑対象チャネルと同様にローカルで許可され
+   * 上限付き。最後の 1 つを閉じると、通常の回収処理が期限前にチャネルを退役させられる。
    */
   function drainQuarantinedChannel(ci: ChannelInfo): void {
     if (!ci.quarantine || ci.harness.isDying) return;
@@ -4665,6 +4994,11 @@ export function createSessionControlPlane(
    * Admit a request for a Session that is not a turn but still starts work in
    * the child, the way a prompt is admitted, and count it until it answers so
    * idle cleanup and quarantine drains do not close the Session under it.
+   *
+   * 日本語
+   * ターンではないが子で作業を開始するセッションへのリクエストを、プロンプトと同じように受け付け、応答するまで数える。
+   * これによりアイドルクリーンアップや隔離の排出がその最中にセッションを閉じないようにする。
+   * 【補足】戻り値の関数は「終了時に呼ぶ解放関数」。呼び出し側は try/finally でこれを呼んで sideRequestCount を戻す。
    */
   function beginSideRequest(entry: SessionEntry): () => void {
     assertSessionAdmitsSideRequest(entry);
@@ -4696,6 +5030,19 @@ export function createSessionControlPlane(
    * does not belong here: it retains the Session rather than authorizing its
    * close, and it sits ahead of the condemned check, so folding it in would
    * flip a dying-and-condemned channel from retain to authorize.
+   *
+   * 日本語
+   * このチャネルでの条件付きクローズが、そもそも子に問い合わせる必要があるかどうか。
+   *
+   * 自動クリーンアップ版の `confirmChildUnheld` にある 2 つの「ローカルで許可」の近道の鏡像: active-work を
+   * ネゴシエートしなかったチャネルと、エントリの決着がすでに証明された処刑対象チャネルは、どちらも往復なしで
+   * ローカルにクローズされる。「問い合わせ」を後退させるガードは、この 2 条件を手で導出し直さずこれを参照すること。
+   * さもないと、誰の許可も要らない破棄を延期し続けてしまう — 処刑対象チャネルでは、その破棄こそ誰も答えない
+   * リクエストを解放できる唯一の手段で、保持されたセッションがチャネルを空にせず、排出を永遠に完了させない。
+   *
+   * `confirmChildUnheld` の 3 つ目の往復なしの出口 `isDying` は意図的にここに含めない: それはクローズを許可するのでは
+   * なくセッションを保持し、処刑対象チェックより前にあるので、ここに畳み込むと「終了中かつ処刑対象」のチャネルが
+   * 保持から許可へ反転してしまう。
    */
   function childCloseNeedsRoundTrip(owner: ChannelInfo | undefined): boolean {
     return (
@@ -4717,6 +5064,15 @@ export function createSessionControlPlane(
    * that is the failure this whole change exists to remove. A paired Bridge
    * bounds the wait instead: its quarantine drain deadline terminates the
    * channel (see `syncChannelQuarantine`).
+   *
+   * 日本語
+   * 公開期限を超えた復元は、ACP リクエストがキャンセルできないので実行したまま残される — しかし「キャンセルできない」
+   * が「永遠に待つ」を意味してはならない。放棄後さらに 1 予算分経っても決着しない復元は、チャネルを「新しい」
+   * セッション作業に対して閉じる: それは受付枠、進行中エントリ、セッション ID の保護を保持しており、他の何も
+   * それを解放できない。既存のセッションは動き続け、それらがはけたらチャネルは回収され、トランスポートが閉じて
+   * ハングしたリクエストがようやく解放される。まだ生きた兄弟がいるチャネルを強制 kill することは意図的にしない —
+   * それこそこの変更全体が取り除こうとした障害である。ペア構成のブリッジは代わりに待ち時間を制限する:
+   * 隔離の排出期限がチャネルを終了させる（`syncChannelQuarantine` 参照）。
    */
   function armRestoreSettlementGrace(
     ci: ChannelInfo,
@@ -4806,13 +5162,15 @@ export function createSessionControlPlane(
       | 'modelProviders'
       | 'skills';
     tightening: boolean;
-    /** Only the workspace-control engine persists it. */
+    /** Only the workspace-control engine persists it. （ワークスペース制御エンジンだけがこれを永続化する。） */
     persistedByControl: boolean;
     payload: Record<string, unknown>;
   }
 
   // Workspace commands that change what live sessions may do. A paired Bridge
   // also sends each of them to every live channel of another engine.
+  // 日本語: ライブセッションに許される操作を変えるワークスペースコマンド。ペア構成のブリッジは、
+  // それぞれを別エンジンのすべてのライブチャネルにも送る。
   function sessionAffectingChange(
     method: string,
     params: Record<string, unknown> | undefined,
@@ -4870,6 +5228,8 @@ export function createSessionControlPlane(
 
   // Track ACP settlement rather than the public timeout: a late settings
   // reload can still change the approval mode used by a queued delegation.
+  // 日本語: 公開タイムアウトではなく ACP の決着を追跡する: 遅れて来た設定の再読み込みでも、
+  // キュー待ちの委譲（delegation）が使う承認モードを変えうるため。
   async function trackApprovalModeReload<T>(
     ci: ChannelInfo,
     request: Promise<T>,
@@ -4883,7 +5243,7 @@ export function createSessionControlPlane(
     }
   }
 
-  /** Sends a change to every live channel of another engine; returns the ones that did not acknowledge it. */
+  /** Sends a change to every live channel of another engine; returns the ones that did not acknowledge it. （別エンジンのすべてのライブチャネルへ変更を送り、受領確認しなかったものを返す。） */
   async function propagateWorkspaceChange(
     change: WorkspaceChange,
     timeoutMs: number,
@@ -4894,6 +5254,8 @@ export function createSessionControlPlane(
   }> {
     // Legacy is workspace control. A Legacy channel that replaced a timed-out
     // one while the command ran has read the current settings itself.
+    // 日本語: Legacy はワークスペース制御を担う。コマンド実行中にタイムアウトしたチャネルを置き換えた
+    // Legacy チャネルは、現在の設定を自分で読み込んでいる。
     const targets = liveChannelInfos().filter(
       (ci) => ci.harness.executionEngine !== 'legacy',
     );
@@ -4925,6 +5287,8 @@ export function createSessionControlPlane(
         // Sent outside workspace control, like a Managed resource read: a slow
         // answer quarantines the channel rather than retiring it, so a late
         // acknowledgement can still end that quarantine.
+        // 日本語: Managed のリソース読み取りと同様、ワークスペース制御の外で送る: 応答が遅いとチャネルを退役ではなく
+        // 隔離するので、遅れて来た受領確認でもその隔離を終わらせられる。
         const request = ci.connection.extMethod(
           SERVE_CONTROL_EXT_METHODS.workspaceChange,
           params,
@@ -4953,6 +5317,7 @@ export function createSessionControlPlane(
         } catch (error) {
           // An exited channel's sessions are gone, and a fresh session starts
           // a new channel that reads current settings.
+          // 日本語: 終了したチャネルのセッションは消えており、新しいセッションは現在の設定を読み込む新しいチャネルで始まる。
           if (error instanceof BridgeChannelClosedError) return;
           if (error instanceof BridgeTimeoutError) {
             void request.then(
@@ -4979,6 +5344,12 @@ export function createSessionControlPlane(
    * change that tightens permissions also cancels running turns now, refuses
    * permission requests and background turns, and cancels Goal turns the child
    * reports later, including on sessions that register on the channel later.
+   *
+   * 日本語
+   * チャネルを隔離する（#12737 Q2/Q3）: 新規セッションを受け付けず、そのセッションも新しい作業を受け付けず、決着済みの
+   * ものはクローズされ、遅れて来た受領確認が先に隔離を終わらせない限り排出期限で退役する。権限を厳しくする変更の場合は
+   * さらに、実行中のターンを即座にキャンセルし、権限要求とバックグラウンドターンを拒否し、子が後で報告する Goal ターンも
+   * キャンセルする（後からこのチャネルに登録されたセッションも含む）。
    */
   function refuseUnacknowledgedChannel(
     ci: ChannelInfo,
@@ -5020,6 +5391,12 @@ export function createSessionControlPlane(
    * an episode that began for another cause or that another cause has joined,
    * nor one whose channel is already terminating (the deadline starts that);
    * the fence lifts even then. Sessions already closed stay closed.
+   *
+   * 日本語
+   * チャネルが逃したすべての変更に対する、遅れて来た正確な受領確認は、その権限の保護（fence）を解除する（エンジンが
+   * それらの変更を保持したため）。さらに #12737 Q3 が許すとおり、排出期限前に隔離を終わらせる。ただし別の原因で
+   * 始まった、または別の原因が加わったエピソードや、チャネルがすでに終了中（期限がそれを開始する）のエピソードは
+   * 終わらせない。その場合も保護は解除される。すでにクローズされたセッションは閉じたまま。
    */
   function acknowledgeMissingWorkspaceChange(
     ci: ChannelInfo,
@@ -5037,6 +5414,7 @@ export function createSessionControlPlane(
     const episode = ci.quarantine;
     // With this cause gone, any other one, or the one the episode began with,
     // is what the channel reports now.
+    // 日本語: この原因が消えたので、他の原因（あるいはエピソード開始時の原因）が、チャネルが今報告する理由になる。
     if (
       !episode ||
       ci.harness.isDying ||
@@ -5062,6 +5440,9 @@ export function createSessionControlPlane(
     );
   }
 
+  // 【補足】セッション回収処理（reaper）: sessionReapIntervalMs ごとに setInterval で全セッションを走査し、
+  // 購読者・ハートビートが TTL（sessionIdleTimeoutMs）を超えて途絶えたセッションを closeIfChildUnheld で閉じる。
+  // クライアントが detach を送らずにクラッシュした場合の取りこぼしを拾う役割。
   function startSessionReaper(): void {
     if (sessionReapIntervalMs <= 0) return;
     writeStderrLine(
@@ -5077,6 +5458,8 @@ export function createSessionControlPlane(
         // Shared guards first (`pendingPromptCount` rather than `promptActive`,
         // so queued prompts and the FIFO hand-off gap between two prompts also
         // block the reap), then the reaper's own TTL policy on top.
+        // 日本語: まず共有ガード（`promptActive` ではなく `pendingPromptCount` を使うので、キュー待ちのプロンプトや
+        // 2 つのプロンプト間の FIFO 受け渡しの隙間も回収を阻止する）、その上に回収処理自身の TTL ポリシー。
         if (
           !entryIsAutoCloseCandidate(entry, {
             allowChannelSubscribers: true,
@@ -5089,6 +5472,9 @@ export function createSessionControlPlane(
         // The reaper covers the crash path where detach was never sent —
         // clientIds still > 0 but no SSE subscriber and no heartbeat for
         // the configured TTL.
+        // 日本語: 注: ここでは clientIds.size を確認しない。通常の経路は「最後の detach でクローズ」が扱う
+        // （クライアントが detach を送る → 即座にクローズ）。回収処理がカバーするのは detach が送られなかった
+        // クラッシュ経路 — clientIds は 0 より大きいが、設定された TTL の間 SSE 購読者もハートビートも無い場合。
         const lastActive =
           entry.sessionLastSeenAt ?? Date.parse(entry.createdAt);
         const idle = now - lastActive;
@@ -5102,6 +5488,8 @@ export function createSessionControlPlane(
         // the child having nothing left to run. Ask before destroying, on the
         // same terms as every other automatic path: an idle-looking cache is
         // never enough on its own.
+        // 日本語: TTL が示すのは「クライアントが関心を失った」ことで、「子に実行するものが何も残っていない」ことではない。
+        // 他のすべての自動経路と同じ条件で、破棄する前に問い合わせる: アイドルに見えるキャッシュだけでは決して十分でない。
         void closeIfChildUnheld(entry, {
           trigger: 'idle_timeout',
           closeReason: 'idle_timeout',
@@ -5197,6 +5585,11 @@ export function createSessionControlPlane(
     // The FIFO tail awaits this promise so no extension request remains in flight
     // when prompt ownership advances, except when the prompt deadline invokes the
     // documented DAEMON-003 overlap policy.
+    // 日本語
+    // 同一リビジョンの拡張は、キャンセルが処理された後（または対象プロンプトがすでに決着していれば）に解決する。
+    // それを実装していない ACP 互換のカスタムエージェントは、標準の session/cancel 通知を 1 回受け取る。
+    // FIFO の末尾はこの Promise を待つので、プロンプトの所有権が進むときに拡張リクエストが送信中のまま残ることは無い。
+    // 例外は、プロンプト期限が文書化された DAEMON-003 の重なりポリシーを発動する場合。
     pending.cancelForwardDrain = previousDrain
       ? Promise.allSettled([previousDrain, initial]).then(() => {})
       : initial;
@@ -5254,6 +5647,8 @@ export function createSessionControlPlane(
     // so any count read here is partial (or zero). Treat it as unknown:
     // emit only the marker, never a partial count the list merge would
     // overlay onto the sidecar-enriched one.
+    // 日本語: 復元中はストアが await をまたいで再投入されるので、ここで読む件数は部分的（または 0）。不明として扱う:
+    // マーカーだけを出し、一覧のマージがサイドカーで補強された件数に上書きしてしまう部分的な件数は決して出さない。
     const artifactCountPending =
       channelInfoForEntry(entry)?.pendingRestoreIds.has(entry.sessionId) ===
       true;
@@ -5294,6 +5689,11 @@ export function createSessionControlPlane(
       // reading the omission as zero — while live-state, occupancy and
       // live-only consumers still see the session (the accessor's
       // contract is "all live sessions", not "all settled sessions").
+      // 日本語
+      // session/load は artifacts.restore() を await する前にエントリを登録し、rewind はライブエントリへ復元する。
+      // どちらの期間もセッションを保留としてマークする。曖昧さを明示的に伝えることで、一覧のマージが省略を 0 と読まず
+      // サイドカー補強済みの件数を保つ — 一方でライブ状態・占有・ライブ専用の利用者には引き続きセッションが見える
+      // （アクセサーの契約は「すべての決着済みセッション」ではなく「すべてのライブセッション」）。
       ...(artifactCountPending
         ? { artifactCountPending: true }
         : artifactCount > 0
@@ -5307,11 +5707,17 @@ export function createSessionControlPlane(
   // SessionEntry as a fast cap-check index; the mediator is the
   // single source of truth for the actual pending registry and the
   // duplicate-vote LRU.
+  // 日本語
+  // 保留中および解決済みの権限状態は `MultiClientPermissionMediator`（下で構築）に置かれる。ブリッジは各 SessionEntry に
+  // 上限チェック用の高速インデックスとして `entry.pendingPermissionIds: Set<string>` を持つが、実際の保留レジストリと
+  // 重複投票の LRU については mediator が唯一の正である。
 
   // Validate the optional consensus quorum override defensively at
   // construction. The settings layer is the primary enforcement
   // point, but the bridge also rejects malformed values here so a
   // buggy host wiring path can't NaN-poison the mediator.
+  // 日本語: 任意の合意定足数（consensus quorum）の上書きを、構築時に防御的に検証する。主な検査箇所は設定層だが、
+  // ホストの配線経路にバグがあっても mediator が NaN で汚染されないよう、ブリッジでも不正値を拒否する。
   const permissionConsensusQuorum = opts.permissionConsensusQuorum;
   if (
     permissionConsensusQuorum !== undefined &&
@@ -5331,6 +5737,11 @@ export function createSessionControlPlane(
   // backed publisher in production), we use the canonical no-op
   // fallback so the mediator can still run for embedded callers /
   // tests without an audit consumer.
+  // 日本語
+  // エージェントの `requestPermission` コールバックが記録を直接渡せるよう、BridgeClient より前に mediator を作る。
+  // 監査（audit）の発行先のフォールバック: ホストが提供しない場合（本番では cli/serve/run-qwen-serve.ts が実際の
+  // `PermissionAuditRing` に支えられた発行先を包む）は、正規の no-op フォールバックを使い、監査の利用者がいない
+  // 組み込み呼び出し元やテストでも mediator が動くようにする。
   const permissionAudit: PermissionAuditPublisher =
     opts.permissionAudit ?? createNoOpPermissionAuditPublisher();
   const permissionMediator = new MultiClientPermissionMediator(
@@ -5360,6 +5771,12 @@ export function createSessionControlPlane(
   // a window between (a) shutdown snapshotting `byId` for kills and
   // (b) `server.close` rejecting new connections, during which a
   // late-arriving `POST /session` slips a fresh child past cleanup.
+  // 日本語
+  // `shutdown()` が立てる。`shutdown()` のスナップショット取得「後」に既存の接続上で送出された進行中の `spawnOrAttach` が、
+  // シャットダウン経路から見えない子を作るのではなく即座に失敗するようにする。これが無いと、`runQwenServe` の
+  // server.listen → bridge.shutdown の順序により、(a) シャットダウンが kill 用に `byId` をスナップショットする時点と
+  // (b) `server.close` が新規接続を拒否する時点の間に隙間ができ、遅れて届いた `POST /session` が新しい子を
+  // 後始末の網をすり抜けて作ってしまう。
   let shuttingDown = false;
   let runtimeStopToken = randomUUID();
   let lastRuntimeStop: BridgeRuntimeStopResult | undefined;
@@ -5380,6 +5797,8 @@ export function createSessionControlPlane(
   // Tee writeServeDebugLine through the optional onDiagnosticLine callback.
   // The module-level writeServeDebugLine is left intact for other entry points;
   // inside createHttpAcpBridge we use this wrapper exclusively.
+  // 日本語: writeServeDebugLine を、任意の onDiagnosticLine コールバックにも分岐（tee）させる。
+  // モジュールレベルの writeServeDebugLine は他の入口のためにそのまま残し、createHttpAcpBridge の内部ではこのラッパーだけを使う。
   const teeServeDebugLine = (message: string): void => {
     writeServeDebugLine(message);
     if (opts.onDiagnosticLine && isServeDebugLoggingEnabled()) {
@@ -5394,6 +5813,11 @@ export function createSessionControlPlane(
   // and coalesce here). Thread-scope uses `workspaceKey#uuid` so
   // simultaneous calls don't collide while still being awaitable from
   // `shutdown()`.
+  // 日本語
+  // single スコープでの並行 `spawnOrAttach` 呼び出しを合流（coalesce）させ、shutdown が待つために進行中の thread スコープの
+  // 起動を追跡する。single スコープは workspaceKey を重複排除キーにする（エントリは最大 1 つ。並行する呼び出し元は
+  // そろって `defaultEntry` チェックを通り、ここで合流する）。thread スコープは `workspaceKey#uuid` を使い、
+  // 同時呼び出しが衝突しないようにしつつ `shutdown()` から待機可能にする。
   const inFlightSpawns = new Map<string, Promise<BridgeSession>>();
   let unboundSessionSpawns = 0;
   const abandonedNewSessionSettlements = new Set<Promise<void>>();
@@ -5401,6 +5825,8 @@ export function createSessionControlPlane(
   // reach their first await. Restore admission checks the same map, closing
   // the opposite race from `inFlightRestores`: whichever operation reserves
   // the id first owns its registration window.
+  // 日本語: 呼び出し元指定 ID の起動と、正確な ID での遅延クリーンアップが最初の await に達する前に ID を予約する。
+  // 復元の受付も同じ Map を確認し、`inFlightRestores` とは逆方向の競合を閉じる: 先に ID を予約した操作がその登録期間を所有する。
   const inFlightSessionIdReservations = new Map<
     string,
     { token: symbol; settlementPromise: Promise<void> }
@@ -5424,6 +5850,12 @@ export function createSessionControlPlane(
      * entry and skips the kill. The IIFE folds this counter into
      * `entry.attachCount` when it calls `createSessionEntry`. BQ9tV
      * race-guard equivalent for coalesced restore waiters.
+     *
+     * 日本語
+     * この復元に合流する呼び出し元のための同期的な予約枠。合流者は `promise` を await する「前に」`count++` するので、
+     * 起動元の切断回収処理（`killSession({ requireZeroAttaches: true })`）は新しく登録されたエントリの `attachCount` が
+     * 0 でないことを見て kill をスキップする。IIFE（即時実行関数）は `createSessionEntry` を呼ぶときにこのカウンターを
+     * `entry.attachCount` に畳み込む。合流した復元待機者向けの、BQ9tV 競合ガードに相当するもの。
      */
     coalesceState: { count: number };
   }
@@ -5432,6 +5864,9 @@ export function createSessionControlPlane(
   // `session/load` replays history through SSE and `session/resume` restores
   // context; running either twice for the same id at the same time can
   // duplicate history frames or race two entries into `byId`.
+  // 日本語: 同じセッション ID への並行した明示的復元呼び出しを合流させる。`session/load` は SSE で履歴を再生し、
+  // `session/resume` は文脈を復元する。同じ ID でどちらかを同時に 2 回実行すると、履歴フレームが重複したり、
+  // 2 つのエントリが `byId` へ競合して入ったりしうる。
   const inFlightRestores = new Map<string, InFlightRestore>();
 
   // Sessions whose worktree ownership is being transferred to a replacement
@@ -5442,6 +5877,12 @@ export function createSessionControlPlane(
   // it on every outcome up to the marker flip; past the flip the release
   // belongs to a completed severance, so a post-commit failure leaves the
   // entry fenced for the retry that finishes the transfer.
+  // 日本語
+  // worktree の所有権を置き換え先セッションへ移譲中（worktree リセット）のセッション。ID が含まれている間、置き換えられる
+  // セッションのチェックアウトや cwd に到達しうる書き込み処理はすべて同期的に受付を拒否する。SessionEntry ではなく ID を
+  // キーにするのは、エントリが置き換わってもこの障壁が残り、プロセスと共にしか消えないようにするため。リセットルートは
+  // マーカー反転までのすべての結果でこれをクリアする。反転以降の解放は完了した切り離しに属するので、コミット後の失敗では
+  // 移譲を完了させるリトライのためにエントリは保護されたまま残る。
   const resetPendingSessions = new Set<string>();
 
   /**
@@ -5453,6 +5894,13 @@ export function createSessionControlPlane(
    * a goal control starts a turn that never passes `sendPrompt`. Each is
    * admitted precisely in the idle state the transfer requires, so each fails
    * closed on the same id-keyed barrier.
+   *
+   * 日本語
+   * `sendPrompt` 以外の書き込み処理のための障壁チェック: rewind はセッションの cwd 配下のファイルを復元し、フォーク
+   * エージェントはそこでツールを実行し、シェルコマンドは `effectiveCwd` で実行され、ブランチ/メッセージ削除は永続化済み
+   * 履歴を変更し、cwd 変更はチェックアウト内でセッションを移動し、ワークフロー操作はその cwd でセッションのツール
+   * レジストリを通じて実行され、Goal 制御は `sendPrompt` を通らないターンを開始する。いずれも移譲が必要とする
+   * アイドル状態でのみ受け付けられるので、どれも同じ ID キーの障壁で fail-closed になる。
    */
   function assertSessionResetNotPending(sessionId: string): void {
     assertRuntimeNotStopping();
@@ -5464,6 +5912,8 @@ export function createSessionControlPlane(
   // `session/load` emits history replay as session_update notifications before
   // the ACP request returns. Keep a temporary bus so those replay frames land in
   // the ring, then promote the same bus into the registered SessionEntry.
+  // 日本語: `session/load` は ACP リクエストが返る前に、履歴の再生を session_update 通知として発行する。
+  // 一時的なバスを用意してその再生フレームをリングに入れ、その同じバスを登録される SessionEntry に昇格させる。
   const pendingRestoreEvents = new Map<string, EventBus>();
 
   // Current journal byte caps of this bridge's live sessions, including
@@ -5471,6 +5921,10 @@ export function createSessionControlPlane(
   // with this bridge's baseline cap. Shared with sibling bridges through
   // the daemon-wide aggregator so ONE pool covers every workspace;
   // without it the advisor accounts this bridge's sessions only.
+  // 日本語
+  // このブリッジのライブセッションの現在のジャーナルのバイト上限。まだ byId に登録されていない進行中の復元のバスも
+  // 含み、それぞれこのブリッジの基準上限を持つ。デーモン全体の集計器を通じて兄弟ブリッジと共有し、1 つのプールで
+  // すべてのワークスペースをカバーする。これが無いと、アドバイザーはこのブリッジのセッションしか計上しない。
   const journalSessionLimits = (): JournalGrowthSessionLimit[] => {
     const limits = [...byId.values()].map((entry) => ({
       limitBytes: entry.events.journalLimitBytes() ?? maxJournalBytes,
@@ -5540,6 +5994,9 @@ export function createSessionControlPlane(
       // accumulate stale heartbeat timestamps for clients that no
       // longer exist — the very leak revocation policy is meant to
       // plug.
+      // 日本語: 登録参照と一緒に最終確認時刻のエントリも捨てる。さもないと、切断/再接続を繰り返すクライアント
+      // （それぞれ新しい `clientId` を選ぶ）を扱う長寿命のデーモンに、もう存在しないクライアントの古いハートビート時刻が
+      // 溜まっていく — まさに失効ポリシーが塞ごうとしているリーク。
       entry.clientLastSeenAt.delete(clientId);
     } else {
       entry.clientIds.set(clientId, count - 1);
@@ -5551,6 +6008,8 @@ export function createSessionControlPlane(
   // only at sites where the registered clientId corresponds to an
   // `attachCount` contribution (a direct `++` or a pre-folded coalesce
   // reservation) — never for owner-style registrations.
+  // 日本語: エントリの台帳に `clientId` のアタッチ参照を 1 つ記録する。登録する clientId が `attachCount` への寄与
+  // （直接の `++` か、事前に畳み込んだ合流予約）に対応する箇所でのみ呼ぶこと — 所有者型の登録では決して呼ばない。
   const recordAttachRef = (entry: SessionEntry, clientId: string): void => {
     entry.attachRefs.set(clientId, (entry.attachRefs.get(clientId) ?? 0) + 1);
   };
@@ -5559,6 +6018,8 @@ export function createSessionControlPlane(
   // ledger ref was actually released; callers must gate every
   // `attachCount` decrement on that result so duplicate, unknown or
   // owner-clientId detaches cannot steal another attacher's count.
+  // 日本語: `clientId` のアタッチ参照を 1 つ解放する。台帳の参照が実際に解放されたときだけ true を返す。呼び出し元は
+  // `attachCount` の減算をすべてこの結果で判定すること。重複・不明・所有者 clientId の切り離しが他のアタッチ者のカウントを奪えないようにするため。
   const releaseAttachRef = (entry: SessionEntry, clientId: string): boolean => {
     const refs = entry.attachRefs.get(clientId);
     if (refs === undefined || refs <= 0) return false;
@@ -5580,6 +6041,8 @@ export function createSessionControlPlane(
     // `attachCountDelta - 1` covers coalesce reservations that never
     // registered a clientId (their promise rejects), so they carry no
     // ledger entry to release.
+    // 日本語: 開始者自身の寄与は、実際にアタッチ台帳に記録されていた場合だけ巻き戻す。残りの `attachCountDelta - 1` は
+    // clientId を登録しなかった合流予約（その Promise は reject される）の分で、解放すべき台帳エントリを持たない。
     const released = releaseAttachRef(entry, clientId) ? 1 : 0;
     entry.attachCount = Math.max(
       0,
@@ -5600,6 +6063,10 @@ export function createSessionControlPlane(
     return clientId;
   };
 
+  // 【補足】constructChannelInfo: 新しく起動した ACP チャネル（子プロセス接続）に対して BridgeClient を作り、
+  // ChannelInfo とハーネス（HarnessChannel）を組み立てる。BridgeClient のコンストラクタには、子からの通知や
+  // 要求（権限要求、モデル切替通知、トークン使用量、サブセッション作成など）をブリッジ側の状態へ届ける
+  // コールバックが多数渡される（以下の各引数のコメント参照）。
   function constructChannelInfo(
     channel: AcpChannel,
     acpChannelId: string,
@@ -5614,6 +6081,10 @@ export function createSessionControlPlane(
       // (Stage 1.5 multiplex), so if ACP ever grows a no-sessionId
       // call we'd silently drop it on a multi-session channel
       // instead of throwing. Surface that ambiguity loudly.
+      // 日本語
+      // BfFut: 現在の ACP ではセッションごとの通知/リクエストすべてに sessionId が付くので、sessionId 無しの分岐は
+      // 理論上到達不能。しかしチャネルはマルチセッション（Stage 1.5 の多重化）なので、もし ACP に sessionId 無しの
+      // 呼び出しが増えたら、マルチセッションのチャネルでは例外にならず黙って捨ててしまう。その曖昧さを大きく表面化させる。
       (sessionId) => {
         if (sessionId) {
           const entry = byId.get(sessionId);
@@ -5640,9 +6111,14 @@ export function createSessionControlPlane(
       // adapter into BridgeClient's fs proxy methods. Tests + Mode A
       // consumers + channels / IDE companion omit it; BridgeClient
       // falls back to its inline fs proxy.
+      // 日本語: 任意の `BridgeFileSystem` の注入を転送し、本番の `qwen serve` が `WorkspaceFileSystem` アダプターを
+      // BridgeClient の fs プロキシメソッドに配線できるようにする。テスト・Mode A の利用者・チャネル/IDE コンパニオンは
+      // 省略し、BridgeClient はインラインの fs プロキシにフォールバックする。
       opts.fileSystem,
       // §2.3: centralised model_switched publish — keeps cache + generation
       // update atomic. BridgeClient calls this instead of inlining publish.
+      // 日本語: §2.3: model_switched の発行を一元化 — キャッシュと generation の更新を原子的に保つ。
+      // BridgeClient は発行処理をインライン化せず、これを呼ぶ。
       (entry, modelId, originator, subscriptionSignedOut) =>
         publishModelSwitched(
           entry as SessionEntry,
@@ -5652,6 +6128,7 @@ export function createSessionControlPlane(
         ),
       // A2: centralised approval_mode_changed publish on in-session mode
       // promotion. `previous` is read from the bridge state cache.
+      // 日本語: A2: セッション内のモード昇格時の approval_mode_changed 発行を一元化。`previous` はブリッジの状態キャッシュから読む。
       (entry, modeId, originator, planExecutionMode) => {
         const se = entry as SessionEntry;
         publishApprovalModeChanged(
@@ -5671,12 +6148,20 @@ export function createSessionControlPlane(
       // the per-WS-connection `ClientMcpRegistrar`. Omitted callers (tests,
       // Mode A) never host a client MCP server, so the method stays
       // unreachable.
+      // 日本語
+      // 逆方向ツールチャネル（issue #5626、Phase 2）: 任意のクライアントホスト MCP 送信先の検索を転送し、
+      // `BridgeClient.extMethod` が子からの `qwen/control/client_mcp/message` に、WS 接続ごとの `ClientMcpRegistrar` へ
+      // 到達して答えられるようにする。省略する呼び出し元（テスト、Mode A）はクライアント MCP サーバーをホストしないので、
+      // このメソッドは到達不能のまま。
       opts.clientMcpSender,
       (sessionId) => sessionIds.has(sessionId),
       // Daemon token-burn accounting: forward per-round token usage observed
       // at the session/update fan-in to the daemon host's metrics ring via
       // the telemetry seam. Optional-chained so non-daemon callers (tests,
       // Mode A) that wire no `tokenUsage` metric are a silent no-op.
+      // 日本語: デーモンのトークン消費の計上: session/update の集約点で観測したラウンドごとのトークン使用量を、テレメトリの
+      // 接続点を通じてデーモンホストのメトリクスリングへ転送する。オプショナルチェーン（`?.`）なので、`tokenUsage` メトリクスを
+      // 配線しない非デーモンの呼び出し元（テスト、Mode A）では黙って何もしない。
       (inputTokens, outputTokens, durationMs, apiErrors, apiRetries) =>
         telemetry.metrics?.tokenUsage?.(
           inputTokens,
@@ -5688,6 +6173,8 @@ export function createSessionControlPlane(
       // `create_sub_session` tool: forward the request/response hook so a child
       // tool can ask the daemon to spawn a sub-session and (for 'first-turn')
       // return its result. Omitted → the method reports daemon-only.
+      // 日本語: `create_sub_session` ツール: リクエスト/レスポンスのフックを転送し、子のツールがデーモンにサブセッションの
+      // 起動を依頼し、（'first-turn' の場合は）その結果を返せるようにする。省略時はメソッドが「デーモン専用」と報告する。
       opts.onCreateSubSession,
       (sessionId, event) => {
         const request = generationRequests.get(event.requestId);
@@ -5735,9 +6222,12 @@ export function createSessionControlPlane(
       },
       // Child-side automatic title updates change persisted catalog
       // metadata the bridge never sees; forward the catalog-clock mark.
+      // 日本語: 子側での自動タイトル更新は、ブリッジが見ない永続化カタログのメタデータを変えるので、カタログ時計の記録を転送する。
       markSessionCatalogChanged,
       // A Goal turn drains the mid-turn queue but owns no prompt slot, so
       // nothing else would settle what its last drain missed.
+      // 日本語: Goal ターンはターン途中キューを取り出すがプロンプト枠を持たないので、最後の取り出しで漏れたものを
+      // 決着させるものが他に無い。
       (sessionId) => {
         const entry = byId.get(sessionId);
         if (entry?.channel !== channel) return;
@@ -5774,6 +6264,7 @@ export function createSessionControlPlane(
           entry.pendingPromptList.some((p) => !p.terminalPublished) ||
           // An unacknowledged change that tightened permissions admits no
           // model turn at all until it is acknowledged (#12737 Q2).
+          // 日本語: 権限を厳しくする変更が受領確認されていない間は、確認されるまでモデルのターンを一切受け付けない（#12737 Q2）。
           entry.workspaceChangeFence !== undefined ||
           (infoRef.current?.quarantine !== undefined &&
             !quarantineAdmitsBackgroundTurn(infoRef.current, turn))
@@ -5784,6 +6275,8 @@ export function createSessionControlPlane(
         // turnError/turnErrorEvent stay: only a new user prompt
         // supersedes the previous turn's failure — an admitted
         // background turn must not erase it from getSessionSummary().
+        // 日本語: turnError/turnErrorEvent は残す: 前のターンの失敗を上書きするのは新しいユーザープロンプトだけ —
+        // 受理されたバックグラウンドターンがそれを getSessionSummary() から消してはならない。
         clearPromptSettledClose(entry);
         entry.sessionLastSeenAt = Date.now();
         touchActivity(entry);
@@ -5791,6 +6284,7 @@ export function createSessionControlPlane(
       },
       // The child starts Goal turns without asking; a fenced Session's are
       // cancelled as soon as they are reported.
+      // 日本語: 子は問い合わせずに Goal ターンを開始する。保護されたセッションの Goal ターンは報告され次第キャンセルする。
       (sessionId) => {
         const entry = byId.get(sessionId);
         if (
@@ -5824,6 +6318,12 @@ export function createSessionControlPlane(
     // `channelInfo` (the attach target) is assigned only AFTER
     // initialize succeeds so callers don't attach to a still-
     // handshaking channel.
+    // 日本語
+    // `initialize` ハンドシェイクの「前に」`aliveChannels` へ追加し `channel.exited` ハンドラーを登録する:
+    // エージェントの子は `channelFactory(boundWorkspace)` が返った瞬間から存在するので、ハンドシェイク期間
+    // （最大 `initTimeoutMs`、既定 10 秒）中の `killAllSync()` でも見つけられないと、`process.exit(1)` 時に孤児プロセスになる。
+    // 初期化失敗・子のクラッシュ・遅いシャットダウンは、いずれも下のハンドラー経由で同じクリーンアップ経路に収束する。
+    // `channelInfo`（アタッチ先）は initialize 成功「後」にのみ代入し、呼び出し元がまだハンドシェイク中のチャネルにアタッチしないようにする。
     const physical: HarnessChannel = {
       id: acpChannelId,
       executionEngine: engine,
@@ -5868,6 +6368,9 @@ export function createSessionControlPlane(
     return physical;
   }
 
+  // 【補足】beforeChannelExit / handleChannelExit: チャネル（子プロセス）終了時の後始末。
+  // そのチャネル上の全セッションについて、保留プロンプトの終端発行（flushPromptTerminals）、session_died の発行、
+  // バスのクローズ、byId からの除去などを行う。隔離中のチャネルなら finishQuarantineAtExit で隔離終了も扱う。
   function beforeChannelExit(info: ChannelInfo): void {
     if (info.workspaceMcpDiscoveryTimer) {
       clearTimeout(info.workspaceMcpDiscoveryTimer);
@@ -5915,6 +6418,15 @@ export function createSessionControlPlane(
     // but daemon stays up) still logs — there's no upstream
     // context line in that flow, and the message confirms the
     // cleanup actually ran.
+    // 日本語
+    // 「予期しない」チャネル終了についての運用者向けの手がかり。これが無いとエージェントのクラッシュ（OOM / segfault）は
+    // デーモンのログから見えない: 影響を受けた各 SSE 購読者は `session_died` フレームを見て切断し、デーモンの子 stderr 転送は
+    // 子が死ぬ前に書いたもの（SIGKILL / segfault では多くの場合何も無い）を出すだけで、運用者は `qwen serve` 自身の出力から
+    // エージェントのプロセスが消えたことを判断できない。
+    //
+    // `shuttingDown` 中は抑止する。運用者はすでに `runQwenServe` のシグナルハンドラーから "received SIGINT, draining..." を
+    // 見ているため。単独の killSession のケース（最後のセッションが去りチャネルは破棄されるがデーモンは動き続ける）は
+    // 引き続きログを出す — その流れには上流の文脈を示す行が無く、メッセージがクリーンアップの実行を確認する役目を持つため。
     const channelExitExpected =
       shuttingDown ||
       (info.harness.isDying && !info.harness.transportFailureInitiatedTeardown);
@@ -5956,6 +6468,7 @@ export function createSessionControlPlane(
       cancelPendingForSession(sid);
       // DAEMON-002/005: every still-pending prompt owes its formal
       // terminal before the bus closes below.
+      // 日本語: DAEMON-002/005: まだ保留中のすべてのプロンプトは、下でバスが閉じる前に正式な終端を出さなければならない。
       flushPromptTerminals(
         sessEntry,
         'channel_closed',
@@ -5973,13 +6486,13 @@ export function createSessionControlPlane(
                   persistenceUnconfirmed: true,
                 }
               : {}),
-            // BX9_P: thread exitCode/signalCode through.
+            // BX9_P: thread exitCode/signalCode through. （訳: exitCode/signalCode を引き継ぐ）
             exitCode: exitInfo?.exitCode ?? null,
             signalCode: exitInfo?.signalCode ?? null,
           },
         });
       } catch {
-        /* bus already closed */
+        /* bus already closed （訳: バスはすでに閉じている） */
       }
       if (sessEntry.promptActive) {
         sessEntry.promptActive = false;
@@ -6002,6 +6515,8 @@ export function createSessionControlPlane(
       // Tombstone the id so any late `extNotification` from the
       // dying child can't leak into the early-event buffer for a
       // future load/resume of the same persisted session id.
+      // 日本語: ID に墓標を付け、終了中の子から遅れて届く `extNotification` が、同じ永続化セッション ID の将来の
+      // load/resume 用の早期イベントバッファに漏れ込まないようにする。
       info.client.markSessionClosed(sid);
       if (defaultEntry === sessEntry) defaultEntry = undefined;
       sessEntry.events.close();
@@ -6051,6 +6566,9 @@ export function createSessionControlPlane(
     getChannelIdleTimeoutMs: () => opts.channelIdleTimeoutMs,
   });
 
+  // 【補足】recordNewSessionPublicTimeout / settleAbandonedNewSession: newSession が公開タイムアウトを超えた場合の扱い。
+  // 下層の ACP 呼び出しはキャンセルできないので「放棄」として記録し、遅れて作成されたセッションは決着後に閉じる。
+  // さらに 1 予算分決着しなければ overdue としてチャネルを新規作業に対して閉じる（復元の放棄と同じ考え方）。
   function recordNewSessionPublicTimeout(
     ci: ChannelInfo,
     requestedSessionId: string | undefined,
@@ -6310,6 +6828,13 @@ export function createSessionControlPlane(
     }
   }
 
+  // 【補足】doSpawn: 新しいセッションを作成する中核処理（spawnOrAttach から呼ばれる）。おおまかな流れ:
+  // 1) エンジン選択と ensureChannel でチャネル（子プロセス）を取得/起動する。
+  // 2) ACP の connection.newSession() を初期化タイムアウトとトランスポート切断との race で呼ぶ。
+  // 3) 成功したら createSessionEntry で SessionEntry を作り byId に登録、開始コミットや親セッションの永続化を行う。
+  // 4) modelServiceId / approvalMode が指定されていればモデル・承認モードを適用する。
+  // 失敗時は、そのチャネル唯一の試行だった場合だけ空チャネルを破棄する（他セッションを巻き込まない）。
+  // 引数が多いのは、HTTP の作成リクエスト・サブセッション・worktree/branch など多数の呼び出し元を 1 関数で扱うため。
   async function doSpawn(
     modelServiceId: string | undefined,
     effectiveScope: 'single' | 'thread',
@@ -6352,6 +6877,17 @@ export function createSessionControlPlane(
     // repeated failing creates would still find this channel via
     // `ensureChannel`, never spawning a fresh one. Tear down the
     // empty channel so the next attempt gets a clean spawn.
+    // 日本語
+    // デーモンの単一チャネルを取得または作成し、その上で `connection.newSession()` を呼ぶ。セッションは子の
+    // プロセス / OAuth / ファイルキャッシュ / 階層メモリの解析結果を共有する。
+    //
+    // 確立済みチャネル上の newSession は、チャネルが死なずに失敗しうる（認証、設定など）。他のセッションがまだ使っている
+    // 場合、newSession の失敗でチャネルを kill しない — 他のセッションは自分と無関係な問題で作業を失ってしまうため。
+    //
+    // BkwQA: 失敗した newSession がそのチャネル「唯一の」試行だった場合（sessionIds.size === 0）、空のチャネルを残しては
+    // ならない — それは `sessionCount` / `maxSessions`（どちらも `byId` に基づく）から見えない `channelInfo` として残り続け、
+    // 失敗する作成を繰り返しても `ensureChannel` がこのチャネルを見つけ続け、新しいチャネルを起動しない。
+    // 次の試行がきれいに起動できるよう、空のチャネルを破棄する。
     let engine: BridgeExecutionEngine | undefined;
     let ci: ChannelInfo;
     let channelPath: 'reused' | 'joined' | 'spawned_on_request';
@@ -6380,6 +6916,7 @@ export function createSessionControlPlane(
       }
       // Selection checked the engine before the channel wait; a quarantine
       // that began during it must still keep this session out.
+      // 日本語: 選択処理はチャネル待ちの前にエンジンを確認した。その間に始まった隔離でも、このセッションを締め出す必要がある。
       if (engine !== undefined) assertFreshSessionsAvailable(engine);
       ci.sessionSpawnsInFlight++;
     } finally {
@@ -6391,6 +6928,8 @@ export function createSessionControlPlane(
       // restore settles. Transfer ownership before `newSession`, not at
       // registration, so the child's startup notifications are buffered even
       // while the ordinary post-close tombstone is still live.
+      // 日本語: 呼び出し元指定の ID は、放棄された復元の決着後に正当に再利用されうる。所有権の移譲は登録時ではなく
+      // `newSession` の前に行い、通常のクローズ後の墓標がまだ有効でも、子の起動時通知がバッファされるようにする。
       ci.client.markSessionRegistrationInFlight(requestedSessionId);
     }
     let sessionRegistered = false;
@@ -6426,6 +6965,7 @@ export function createSessionControlPlane(
                 : undefined;
             // This legacy-named helper sanitizes and injects trace metadata
             // for any ACP request, not only prompts.
+            // 日本語: この旧名のヘルパーは、プロンプトに限らず任意の ACP リクエストのトレースメタデータを無害化して注入する。
             const request = telemetry.injectPromptContext({
               cwd: boundWorkspace,
               mcpServers: mcpServers ?? [],
@@ -6555,6 +7095,9 @@ export function createSessionControlPlane(
         // attempt — a populated channel keeps running for its other
         // live sessions. If other work is still using the empty channel,
         // arm a deferred reap so the last blocker tears it down.
+        // 日本語: この newSession がチャネルの最初/唯一の試行だった場合だけ回収する — セッションの入ったチャネルは
+        // 他のライブセッションのために動き続ける。他の作業がまだ空チャネルを使っていれば、遅延回収を設定して
+        // 最後の阻害要因が破棄するようにする。
         if (
           harness.hasNoChannelWork(ci.harness, {
             ignoreCurrentSessionSpawn: true,
@@ -6566,6 +7109,9 @@ export function createSessionControlPlane(
           // attaching to the one we're about to tear down. `channelInfo`
           // stays set until OS reap so `killAllSync` mid-SIGTERM still
           // finds a target (BkUyD invariant).
+          // 日本語: 終了中を「同期的に」マークし、ここから `channel.exited` のクリーンアップまでの間に `ensureChannel()` を呼ぶ
+          // 並行の `spawnOrAttach` が、これから破棄するチャネルにアタッチせず新しいチャネルを起動するようにする。
+          // `channelInfo` は OS の回収まで設定したままにし、SIGTERM 途中の `killAllSync` でも対象を見つけられるようにする（BkUyD 不変条件）。
           emptyFailureTeardownStarted = true;
           void harness.killChannelWithLog(
             ci.harness,
@@ -6580,6 +7126,8 @@ export function createSessionControlPlane(
       // Let an already-settled transport failure publish its synchronous
       // lifecycle marker before installing a session from a response that was
       // admitted immediately ahead of the fatal frame.
+      // 日本語: 致命的なフレームの直前に受理された応答からセッションを組み込む前に、すでに決着したトランスポート障害が
+      // 同期的なライフサイクルマーカーを発行できるよう、1 マイクロタスク分譲る。
       await Promise.resolve();
       if (ci.harness.isDying) {
         throw new BridgeChannelClosedError('after newSession');
@@ -6587,8 +7135,10 @@ export function createSessionControlPlane(
 
       // Late-shutdown re-check (BUy4U): shutdown() may have flipped
       // while we were in `connection.newSession` (~1s on cold start).
+      // 日本語: 遅いシャットダウンの再確認（BUy4U）: `connection.newSession` の間（コールドスタートで約 1 秒）に
+      // shutdown() が切り替わっているかもしれない。
       if (shuttingDown) {
-        // Don't kill the channel — see comment above. Just throw.
+        // Don't kill the channel — see comment above. Just throw. （訳: チャネルは kill しない — 上のコメント参照。例外を投げるだけ）
         throw new Error('AcpSessionBridge is shutting down');
       }
 
@@ -6632,6 +7182,12 @@ export function createSessionControlPlane(
       // once at creation; a failed read stays undefined (no boundary). The
       // attach/coalesce paths return before this point, so an existing
       // session's recorded start commit is never recomputed from a moved HEAD.
+      // 日本語
+      // 通常のセッション（branch/worktree のメタ無し）は開始コミットを記録し、変更概要のコミット・フォールバックが
+      // <baseCommit>..HEAD に範囲を絞れるようにする。それを渡さないすべての通常の生成元（スケジュールタスク、サブセッション、
+      // ライブタスク、a2a など）のために、ここで一元的に取得する（R5-1）。作成時に 1 回だけ読み、読み取りに失敗したら
+      // undefined（境界なし）のまま。attach/合流の経路はここより前に返るので、既存セッションの記録済み開始コミットが
+      // 動いた HEAD から再計算されることは無い。
       const startCommit =
         baseCommit ??
         (branch || worktree ? undefined : getHeadCommit(boundWorkspace));
@@ -6681,6 +7237,24 @@ export function createSessionControlPlane(
       // and is linked in memory, and losing the whole sub-session over a
       // transcript hiccup is the worse failure — the caller is told via the flag
       // instead. Only sub-sessions carry a parent.
+      // 日本語
+      // 親の系譜を子のトランスクリプトに永続化し、デーモン再起動後も残るようにする（`listSessions` が再水和する）。
+      // ライブの `SessionEntry` はすでに `parentSessionId` を公開しているので、メモリ上のフィルタは今回の実行では動く —
+      // しかしトランスクリプトの記録が無いと、次の再起動で永続化一覧からリンクが消える。
+      //
+      // そのためこれは起動のクリティカルパス上にあり、他の初期化往復と同じ規律に従う: `withTimeout` で上限を付け、
+      // トランスポート切断と race させる（応答しない子やチャネルが死んだ子が、起動/受付/並行性の枠を占有してはならない）。
+      // 確定した結果は `BridgeSession.parentSessionPersisted` で呼び出し元に伝える（API 契約ではない stderr だけでなく）。
+      // これにより `create_sub_session` / SDK は、永続的にリンクされた子とライブ専用の子を区別できる。成功には
+      // `persisted === true` が必須。
+      //
+      // タイムアウトやトランスポート切断は最終結果で、再試行しない: `withTimeout` は下層の `extMethod` をキャンセルしないので、
+      // 再試行すると重なったリクエストが始まり、その遅れた完了が報告済みの結果と矛盾しうる。再試行するのは「即時の」（同期的な）
+      // 拒否 — 確定的に失敗し、送信中のものが何も残っていない — だけで、ループ全体で 1 つの期限を共有する。
+      // `recordParentSession` は子の側で冪等なので、遅れて完了したタイムアウト済みの書き込みでも二重追記にはならない。
+      //
+      // 書き込みが最終的に失敗しても子は巻き戻さない: 子は存在しメモリ上ではリンクされており、トランスクリプトの不調で
+      // サブセッション全体を失うほうが悪い障害 — 代わりにフラグで呼び出し元に伝える。親を持つのはサブセッションだけ。
       let parentSessionPersisted: boolean | undefined;
       if (entry.parentSessionId) {
         const parentDeadline = Date.now() + initTimeoutMs;
@@ -6713,6 +7287,7 @@ export function createSessionControlPlane(
             );
             // A reachable child gives a definitive answer — do not retry a
             // `persisted: false` (recording service off; a retry can't fix it).
+            // 日本語: 到達可能な子は確定的な答えを返す — `persisted: false`（記録サービスが無効。再試行では直せない）は再試行しない。
             parentSessionPersisted =
               (parentResult as { persisted?: boolean } | undefined)
                 ?.persisted === true;
@@ -6727,11 +7302,11 @@ export function createSessionControlPlane(
               parentSessionPersisted = false;
               break;
             }
-            // else: immediate transient rejection — retry within the deadline.
+            // else: immediate transient rejection — retry within the deadline. （訳: それ以外は即時の一時的な拒否 — 期限内で再試行する）
           }
         }
         if (parentSessionPersisted === false) {
-          // One diagnostic covering both the cause and the API consequence.
+          // One diagnostic covering both the cause and the API consequence. （訳: 原因と API 上の帰結の両方を 1 つの診断メッセージで伝える）
           writeStderrLine(
             `qwen serve: parentSessionId for ${entry.sessionId} was not persisted ` +
               `(${lastParentErr ?? 'unknown'}) — the parent link is live-only ` +
@@ -6756,6 +7331,11 @@ export function createSessionControlPlane(
       // The outcome is reported to the caller via `modelApplied` so a
       // create carrying a selection can tell a confirmed switch from a
       // silent fallback to the agent default model.
+      // 日本語
+      // ACP の `newSession` はモデル ID を取らないので、呼び出し元の `modelServiceId` は `unstable_setSessionModel` で反映する。
+      // 理由は `applyModelServiceId` を参照（transportClosedReject との race、成功時に model_switched を発行、失敗時に
+      // model_switch_failed、セッションは破棄しない）。結果は `modelApplied` で呼び出し元に報告され、選択付きの作成が
+      // 確定した切替とエージェント既定モデルへの黙ったフォールバックを区別できる。
       let modelApplied: boolean | undefined;
       if (modelServiceId) {
         modelApplied = await applyModelServiceId(
@@ -6785,7 +7365,7 @@ export function createSessionControlPlane(
             });
             sessionRemovedDuringInitialization = true;
           } catch {
-            /* preserve the preparation failure */
+            /* preserve the preparation failure （訳: 準備処理の失敗を保持する） */
           }
           throw error;
         }
@@ -6801,7 +7381,7 @@ export function createSessionControlPlane(
             });
             sessionRemovedDuringInitialization = true;
           } catch {
-            /* best-effort; preserve the approval-mode failure */
+            /* best-effort; preserve the approval-mode failure （訳: ベストエフォート。承認モードの失敗を保持する） */
           }
           throw err;
         }
@@ -6815,6 +7395,10 @@ export function createSessionControlPlane(
       // or approval-mode initialization, the exited handler already removed the entry from
       // byId. Without this check, the caller would get HTTP 200 with
       // a sessionId that already 404s on every subsequent request.
+      // 日本語
+      // Bd1zc: 返す前にエントリがまだ生きているか再確認する。モデル/承認モードの呼び出しは制御を譲り `channel.exited` と
+      // 競合する — モデルや承認モードの初期化中に子がクラッシュした場合、終了ハンドラーがすでにエントリを byId から除去している。
+      // このチェックが無いと、呼び出し元は以後のリクエストがすべて 404 になる sessionId と共に HTTP 200 を受け取ってしまう。
       if (!byId.has(entry.sessionId)) {
         throw new Error(
           `Session ${entry.sessionId} died during session initialization`,
@@ -6825,6 +7409,9 @@ export function createSessionControlPlane(
       // SPAWNED UNDER `'single'` may claim it. Publish it only after
       // fatal initialization has succeeded, otherwise a concurrent attach
       // can join a session that the failing initializer is about to close.
+      // 日本語: `defaultEntry` は single スコープのアタッチ先 — `'single'` で「起動された」セッションだけが取得できる。
+      // 致命的な初期化が成功した後にだけ公開する。さもないと、並行するアタッチが、失敗中の初期化処理がこれから閉じようと
+      // しているセッションに参加してしまう。
       if (effectiveScope === 'single' && !defaultEntry) defaultEntry = entry;
 
       return {
@@ -6858,12 +7445,15 @@ export function createSessionControlPlane(
           // The child rejected the attempt or returned another id. Purge any
           // startup frames buffered for the requested id and restore the
           // ordinary post-close tombstone.
+          // 日本語: 子がその試行を拒否したか、別の ID を返した。要求した ID 用にバッファされた起動フレームを破棄し、
+          // 通常のクローズ後の墓標に戻す。
           ci.client.markSessionClosed(requestedSessionId);
         }
       }
       ci.sessionSpawnsInFlight = Math.max(0, ci.sessionSpawnsInFlight - 1);
       // A creation admitted before a quarantine began lands a settled session
       // on the quarantined channel.
+      // 日本語: 隔離開始前に受理された作成は、隔離中のチャネルに決着済みのセッションを置くことになる。
       if (sessionRegistered) drainQuarantinedChannel(ci);
       if (!sessionRegistered) {
         if (!emptyFailureTeardownStarted) {
@@ -6906,6 +7496,15 @@ export function createSessionControlPlane(
    * (session keeps running its previous model — that's the safer
    * default than tearing down a shared session because one client
    * asked for an unknown model).
+   *
+   * 日本語
+   * `unstable_setSessionModel` を送り、`model_switched` イベントをブロードキャストする。セッション作成時（doSpawn 経由）と、
+   * 呼び出し元が modelServiceId を渡したアタッチ時の両方で使う — 既存セッションは別のモデルで動いているかもしれない。
+   *
+   * `entry.modelChangeQueue` で直列化するので、異なるモデルを指定した 2 つの並行アタッチがエージェントへ競合して届くことは無い。
+   * 失敗時は、クライアント横断で観測できるよう `model_switch_failed` イベントを発行し、HTTP の呼び出し元がエラーを見られるよう
+   * 再スローする（セッションは以前のモデルで動き続ける — 1 クライアントが未知のモデルを求めたからといって共有セッションを
+   * 破棄するより安全な既定動作）。
    */
   async function applyModelServiceId(
     entry: SessionEntry,
@@ -6924,17 +7523,27 @@ export function createSessionControlPlane(
     // full `timeoutMs`. Matches what `sendPrompt` and `setSessionModel`
     // already do — without this, a callback-attach with a broken model
     // wedges the HTTP handler for 10s.
+    // 日本語
+    // `transportClosedReject` と race させ、モデル切替中に子がクラッシュしたら `timeoutMs` 全体を待たず即座に失敗させる。
+    // `sendPrompt` と `setSessionModel` がすでにしていることと同じ — これが無いと、壊れたモデルでのコールバック・アタッチが
+    // HTTP ハンドラーを 10 秒間固めてしまう。
     const transportClosed = getTransportClosedReject(entry);
     const work = entry.modelChangeQueue.then(async () => {
       // A1: mark a bridge-driven model roundtrip so the agent's
       // `current_model_update` extNotification (this path also drives
       // `Session.setModel`, which emits it) is suppressed by the demux —
       // the authoritative `model_switched` is published below.
+      // 日本語: A1: ブリッジ主導のモデル往復であることを記録し、エージェントの `current_model_update` 拡張通知
+      // （この経路は `Session.setModel` も駆動し、それが通知を発行する）を振り分け処理で抑止する —
+      // 正式な `model_switched` は下で発行する。
       entry.modelRoundtripInFlight = true;
       // Mirror setSessionModel: only reconcile after a change that landed. A
       // rejected roundtrip leaves the cache unchanged (often still unset on
       // the create/attach path), so reconciling would emit a corrective
       // model_switched right beside the model_switch_failed below.
+      // 日本語: setSessionModel と同じく、変更が実際に反映された後でだけ整合を取る。拒否された往復はキャッシュを変えない
+      // （作成/アタッチ経路ではまだ未設定のことが多い）ので、整合を取ると下の model_switch_failed のすぐ横に訂正用の
+      // model_switched を発行してしまう。
       let succeeded = false;
       try {
         const persistDefault = !isScheduledTaskRunSource({
@@ -6979,6 +7588,8 @@ export function createSessionControlPlane(
         // caller — a shared session swallowing a denied model change
         // silently would surprise the others. `publish()` never throws
         // (see `publishModelSwitched`), so no wrapper.
+        // 日本語: 失敗を呼び出し元だけでなくアタッチ中の全クライアントへ知らせる — 共有セッションが拒否されたモデル変更を
+        // 黙って飲み込むと、他のクライアントが驚く。`publish()` は決して例外を投げない（`publishModelSwitched` 参照）のでラップ不要。
         entry.events.publish({
           type: 'model_switch_failed',
           data: {
@@ -7002,6 +7613,7 @@ export function createSessionControlPlane(
     });
     // Tail swallows failures so subsequent model changes still run; the
     // original caller still observes the rejection on `work`.
+    // 日本語: 末尾で失敗を握りつぶし、後続のモデル変更が引き続き実行されるようにする。元の呼び出し元は `work` で拒否を観測できる。
     entry.modelChangeQueue = work.then(
       () => undefined,
       () => undefined,
@@ -7009,6 +7621,8 @@ export function createSessionControlPlane(
     return work;
   }
 
+  // 【補足】applyApprovalMode: 承認モード（approval mode。ツール実行前に人間の承認を求めるかの方針）をセッションへ適用する。
+  // approvalModeQueue で直列化し、ACP 往復の後に approval_mode_changed を発行する（モデル変更と同じ構造）。
   async function applyApprovalMode(
     entry: SessionEntry,
     mode: ApprovalMode,
@@ -7103,6 +7717,7 @@ export function createSessionControlPlane(
         );
         // DAC controls remain session-scoped; persistence only changes the
         // workspace default used by future sessions.
+        // 日本語: DAC 制御はセッション単位のまま。永続化が変えるのは、将来のセッションが使うワークスペースの既定値だけ。
         if (persisted && planMode === undefined) {
           broadcastWorkspaceEvent(
             {
@@ -7199,10 +7814,13 @@ export function createSessionControlPlane(
   }
 
   // Session teardown also cancels work that outlives an individual turn.
+  // 日本語: セッションの破棄では、個々のターンより長く生きる作業もキャンセルする。
   const cancelPendingForSession = (sessionId: string) => {
     // Mediator first (it cancels each pending,
     // emits `permission_resolved`, writes audit, settles the
     // Promise), THEN clear the bridge's fast cap-check index.
+    // 日本語: まず mediator（各保留をキャンセルし、`permission_resolved` を発行し、監査を書き、Promise を決着させる）、
+    // その「後で」ブリッジの高速な上限チェック用インデックスをクリアする。
     permissionMediator.forgetSession(sessionId);
     byId.get(sessionId)?.pendingPermissionIds.clear();
     byId.get(sessionId)?.pendingInteractions.clear();
@@ -7218,6 +7836,13 @@ export function createSessionControlPlane(
    * chatty sessions. The rejection message names the FIRST caller,
    * which can be misleading if a later method observes the failure;
    * the cost-benefit favors the single-listener invariant.
+   *
+   * 日本語
+   * `sendPrompt` / `setSessionModel` / `applyModelServiceId` が ACP 呼び出しと race させる、セッションごとの
+   * `transportClosedReject` Promise を遅延初期化する。セッションの生涯でチャネルに付ける利用不能 race は 1 つだけ
+   * （最初の呼び出し元が「勝って」Promise を作り、以降はそれを再利用）— 呼び出しごとに付けると、会話の多いセッションでは
+   * Node のリスナー一覧がプロンプト数に比例して伸びる。拒否メッセージは最初の呼び出し元の名前を含むので、後のメソッドが
+   * 失敗を観測した場合は紛らわしいかもしれないが、費用対効果で単一リスナーの不変条件を優先した。
    */
   const getTransportClosedReject = (entry: SessionEntry): Promise<never> => {
     if (!entry.transportClosedReject) {
@@ -7233,6 +7858,8 @@ export function createSessionControlPlane(
     // #7139: host-shaped Windows paths reach the in-container bridge via
     // clients and persisted registrations; the shared helper maps them to
     // the bind mount before the absolute-path check.
+    // 日本語: #7139: ホスト形式の Windows パスが、クライアントや永続化された登録を通じてコンテナ内のブリッジに届く。
+    // 共有ヘルパーが絶対パスチェックの前にそれらをバインドマウントへ対応付ける。
     const workspaceCwd =
       translateAndCheckAbsoluteWorkspacePath(rawWorkspaceCwd);
     if (workspaceCwd === null) {
@@ -7352,7 +7979,7 @@ export function createSessionControlPlane(
           error,
           `workspace MCP detail timeout for ${serverName}`,
         );
-        // The base MCP status remains useful when one detail query fails.
+        // The base MCP status remains useful when one detail query fails. （訳: 詳細クエリが 1 つ失敗しても、基本の MCP 状態は有用なまま）
       }
     };
     await Promise.all(
@@ -7557,6 +8184,7 @@ export function createSessionControlPlane(
     } catch {
       // Failure to observe completion is not proof that uncancellable auth
       // work stopped. Retiring its owning channel is the safe drain.
+      // 日本語: 完了を観測できなかったことは、キャンセル不能な認証作業が止まった証明ではない。それを所有するチャネルを退役させるのが安全な排出。
     }
     if (
       info.harness.isDying ||
@@ -7576,6 +8204,10 @@ export function createSessionControlPlane(
    * Caps on the one variable-length field a child controls in its heap
    * report. V8 exposes 11 spaces on Node 22 and 13 on Node 24, all named well
    * under 64 characters, so a legitimate report never approaches either.
+   *
+   * 日本語
+   * 子がヒープ報告で制御できる唯一の可変長フィールドの上限。V8 は Node 22 で 11、Node 24 で 13 の領域（space）を公開し、
+   * 名前はどれも 64 文字より十分短いので、正当な報告がこれらの上限に近づくことは無い。
    */
   const MAX_CHILD_HEAP_UNCLASSIFIED_NAMES = 64;
   const MAX_CHILD_HEAP_SPACE_NAME_LENGTH = 64;
@@ -7591,6 +8223,16 @@ export function createSessionControlPlane(
    *
    * `Number.isFinite` and not just `typeof`, because `typeof NaN === 'number'`
    * — the same reason the rss and cpu checks above are written this way.
+   *
+   * 日本語
+   * 子が自己申告したヒープ情報を信頼境界（trust boundary）で検証する。
+   *
+   * 不正なものには部分的に埋めた報告ではなく `undefined` を返す: これらの数値は子がヒープ上限に収まるかを判断するために
+   * あり、一部のフィールドを既定値で埋めた報告は、完全に見えながらピークを過小評価してしまう。ブロック全体を拒否すれば
+   * チャネルの最後の正常な報告が残り、それが誠実なフォールバックになる。
+   *
+   * `typeof` だけでなく `Number.isFinite` を使うのは `typeof NaN === 'number'` だから — 上の rss と cpu のチェックがこの書き方な
+   * のと同じ理由。
    */
   const parseChildHeapReport = (
     value: unknown,
@@ -7609,6 +8251,7 @@ export function createSessionControlPlane(
       const n = raw[key];
       // Negative bytes or pause times are not a degraded reading, they are a
       // broken sender; treat them like any other malformed field.
+      // 日本語: 負のバイト数や停止時間は劣化した測定値ではなく、壊れた送信者。他の不正なフィールドと同じに扱う。
       if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
         return undefined;
       }
@@ -7620,6 +8263,10 @@ export function createSessionControlPlane(
     // daemon memory should not add an unbounded retained container. Real
     // values come from V8's heap-space list: around a dozen entries with
     // short names, so these caps are far above anything legitimate.
+    // 日本語
+    // 上限を設けるのは、デーモンがこの配列を子の生涯にわたってチャネルにキャッシュし、その内容を子が選ぶため。報告中で唯一の
+    // 可変長フィールドであり、デーモンのメモリを抑える取り組みの中で、無制限に保持されるコンテナを増やすべきではない。
+    // 実際の値は V8 のヒープ領域一覧から来る: 短い名前の十数個程度なので、これらの上限は正当な値をはるかに上回る。
     const names = raw['unclassifiedSpaceNames'];
     if (
       !Array.isArray(names) ||
@@ -7646,13 +8293,23 @@ export function createSessionControlPlane(
   // extMethod and cache rss/cpu on its channel. The daemon's metrics sampler
   // fires this fire-and-forget, then reads the cache synchronously — keeping the
   // async round-trip off the sampler's hot path.
+  // 日本語
+  // デーモン状態の子リソース: 各ライブ子の `workspaceResource` 拡張メソッドをポーリングし、rss/cpu をそのチャネルに
+  // キャッシュする。デーモンのメトリクスサンプラーはこれを投げっぱなし（fire-and-forget）で呼び、その後キャッシュを同期的に
+  // 読む — 非同期の往復をサンプラーのホットパスから外すため。
   const STALE_CHILD_RESOURCE_MS = 30_000;
   // In-flight guard, per child: a status request waits up to `initTimeoutMs`
   // (10s), longer than the 5s sample cadence — so without this a degraded child
   // (the exact case the chart should surface) would accumulate concurrent polls
   // and pile more load onto an already-struggling pipe. At most one outstanding
   // poll per child, so one wedged engine does not stop the other's readings.
+  // 日本語
+  // 子ごとの実行中ガード: 状態リクエストは最大 `initTimeoutMs`（10 秒）待ち、5 秒のサンプル周期より長い — そのため、
+  // これが無いと劣化した子（まさにグラフで見せたいケース）に並行ポーリングが溜まり、すでに苦しいパイプにさらに負荷を
+  // かけてしまう。子ごとに未完了のポーリングは最大 1 つなので、1 つのエンジンが固まっても他方の測定は止まらない。
   const childResourceRefreshing = new WeakSet<HarnessChannel>();
+  // 【補足】`WeakSet` はキー（ここではチャネルオブジェクト）への弱参照を持つ集合。チャネルが GC されれば自動的に消えるので、
+  // 終了したチャネルを手動で取り除く必要が無い（Java の WeakHashMap のキー集合に近い）。
   const refreshChannelResource = async (info: ChannelInfo): Promise<void> => {
     if (childResourceRefreshing.has(info.harness)) return;
     childResourceRefreshing.add(info.harness);
@@ -7673,6 +8330,9 @@ export function createSessionControlPlane(
       // it always has. A Managed child is only observed: sampling must neither
       // re-arm its idle timer nor retire it on a slow answer, or an open
       // dashboard would decide how long it lives.
+      // 日本語: ワークスペース制御チャネルは従来どおりワークスペース制御として読み続ける。Managed の子は観測するだけ:
+      // サンプリングがアイドルタイマーを再設定したり、応答が遅いからと退役させたりしてはならない。さもないと、
+      // 開いたままのダッシュボードがその寿命を決めることになってしまう。
       const res: {
         rssBytes?: unknown;
         cpuPercent?: unknown;
@@ -7683,10 +8343,13 @@ export function createSessionControlPlane(
           : await withWorkspaceStatusRead(info, request);
       // A channel that started dying during the await is no longer read; only
       // stamp a child that is still live.
+      // 日本語: await 中に終了し始めたチャネルはもう読まない。まだ生きている子にだけ記録する。
       if (!liveChannelInfos().includes(info)) return;
       // `typeof NaN === 'number'` is true, so also require finiteness at this
       // trust boundary — a misbehaving child returning NaN would otherwise be
       // cached and read as NaN before the sampler's finiteGauge() catches it.
+      // 日本語: `typeof NaN === 'number'` は true なので、この信頼境界では有限性も要求する — さもないと、NaN を返す
+      // 不正な子の値がキャッシュされ、サンプラーの finiteGauge() が捕まえる前に NaN として読まれてしまう。
       if (typeof res.rssBytes === 'number' && Number.isFinite(res.rssBytes)) {
         info.harness.childRssBytes = res.rssBytes;
       }
@@ -7696,6 +8359,7 @@ export function createSessionControlPlane(
       ) {
         // Clamp on receive too — enforce the [0,100] JSDoc invariant here, not
         // only on the child's send side.
+        // 日本語: 受信側でも切り詰める — [0,100] という JSDoc の不変条件を、子の送信側だけでなくここでも強制する。
         info.harness.childCpuPercent = Math.min(
           100,
           Math.max(0, res.cpuPercent),
@@ -7705,6 +8369,8 @@ export function createSessionControlPlane(
       // block keeps its last good marks rather than having them cleared: these
       // are lifetime high-water values, so dropping them would lose history the
       // child cannot resend.
+      // 日本語: 正しい形式の報告でのみ上書きする。ブロックを送らなくなった子は、クリアされずに最後の正常な記録を保持する:
+      // これらは生涯の最高水位なので、捨てると子が再送できない履歴を失うことになる。
       const heap = parseChildHeapReport(res.heap);
       if (heap) info.harness.childHeap = heap;
       info.harness.childResourceAt = Date.now();
@@ -7714,6 +8380,10 @@ export function createSessionControlPlane(
       // once it ages out, so a stuck child reads 0 rather than a frozen value.
       // Log at debug so an operator watching child rss/cpu flatline to 0 can
       // tell "the poll is failing" apart from "the child is genuinely idle".
+      // 日本語
+      // 子に到達できない / 切替途中 — 最後の正常なキャッシュを保つ（最初の成功前なら何も無い）。読み取り側の鮮度ガードが
+      // 古くなったら捨てるので、固まった子は凍結した値ではなく 0 として読まれる。debug レベルでログを出し、子の rss/cpu が
+      // 0 に張り付くのを見た運用者が「ポーリングが失敗している」と「子が本当にアイドル」を区別できるようにする。
       teeServeDebugLine(
         `child-resource refresh failed for channel ${info.id}: ${
           err instanceof Error ? err.message : String(err)
@@ -7730,6 +8400,8 @@ export function createSessionControlPlane(
     // One reading per engine of a paired Bridge, combined the way the daemon
     // combines workspaces: rss and cpu add up (cpu is already a share of the
     // whole machine), the age is the oldest, heap marks keep their maxima.
+    // 日本語: ペア構成のブリッジではエンジンごとに 1 つの測定値を、デーモンがワークスペースをまとめるのと同じ方法でまとめる:
+    // rss と cpu は合計（cpu はすでにマシン全体に対する割合）、経過時間は最も古いもの、ヒープの記録は最大値を保つ。
     const totals: ChildResourceTotals = {
       rssBytes: 0,
       cpuPercent: 0,
@@ -7743,6 +8415,8 @@ export function createSessionControlPlane(
       // Staleness: a child that goes unresponsive without a channel swap would
       // otherwise show its last-good rss/cpu forever (a zombie looking
       // healthy). Drop the reading once it ages past the window so it reads 0.
+      // 日本語: 鮮度: チャネルの切替なしに応答しなくなった子は、さもないと最後の正常な rss/cpu を永遠に表示し続ける
+      // （健全に見えるゾンビ）。期間を過ぎたら測定値を捨て、0 として読ませる。
       const ageMs = now - info.harness.childResourceAt;
       if (ageMs > STALE_CHILD_RESOURCE_MS) continue;
       totals.rssBytes += info.harness.childRssBytes ?? 0;
@@ -7753,11 +8427,15 @@ export function createSessionControlPlane(
       // Bounded by the guard above, so a caller summing several children's
       // readings can say how far apart they were taken. Without it a sum of
       // readings up to `STALE_CHILD_RESOURCE_MS` apart looks instantaneous.
+      // 日本語: 上のガードで上限があるので、複数の子の測定値を合計する呼び出し元は、それらがどれだけ離れて取得されたかを示せる。
+      // これが無いと、最大 `STALE_CHILD_RESOURCE_MS` 離れた測定値の合計が瞬間値のように見えてしまう。
       totals.ageMs = Math.max(totals.ageMs, ageMs);
       totals.children += 1;
       // Deliberately not defaulted. Unlike rss/cpu, where 0 is a plausible
       // reading, a zeroed heap report would assert the child needed no old
       // generation — the one conclusion that must never be manufactured.
+      // 日本語: 意図的に既定値を入れない。0 があり得る測定値である rss/cpu と違い、0 埋めのヒープ報告は「子は old generation を
+      // 必要としなかった」と主張してしまう — 決して捏造してはならない唯一の結論。
       const heap = info.harness.childHeap;
       if (heap) {
         totals.heapReported += 1;
@@ -7770,6 +8448,8 @@ export function createSessionControlPlane(
   // The last sessionless language change on a paired Bridge. A Legacy child
   // re-reads the persisted settings when it starts; a Managed channel that
   // starts later is sent this before its first session request instead.
+  // 日本語: ペア構成ブリッジでの、セッションに紐付かない最後の言語変更。Legacy の子は起動時に永続化された設定を
+  // 読み直す。後から起動する Managed チャネルには、代わりに最初のセッションリクエストの前にこれを送る。
   let rememberedUserLanguage:
     | { language: string; syncOutputLanguage: boolean; scope?: 'workspace' }
     | undefined;
@@ -7799,7 +8479,7 @@ export function createSessionControlPlane(
     );
     return response;
   };
-  /** Best-effort: a failure is logged and never blocks the session. */
+  /** Best-effort: a failure is logged and never blocks the session. （ベストエフォート: 失敗はログに出し、セッションを決して止めない。） */
   const deliverRememberedUserLanguage = async (
     info: ChannelInfo,
   ): Promise<void> => {
@@ -7884,6 +8564,8 @@ export function createSessionControlPlane(
     return result;
   };
 
+  // 【補足】notifyAgentSessionClose: セッションのクローズ/kill 時に、ACP の子へセッションを閉じるよう通知する。
+  // 失敗してもログを出すだけ（opts.throwOnFailure で呼び出し元に伝えることもできる）。
   const notifyAgentSessionClose = async (
     entry: SessionEntry,
     ci: ChannelInfo | undefined,
@@ -7964,6 +8646,8 @@ export function createSessionControlPlane(
       // The child's close refusal crosses the ACP wire as a JSON-RPC
       // error record (plain object with `code`/`message`), not an `Error`
       // instance — `String()` would collapse it to `[object Object]`.
+      // 日本語: 子のクローズ拒否は ACP のワイヤ上を `Error` インスタンスではなく JSON-RPC のエラーレコード
+      // （`code`/`message` を持つ素のオブジェクト）として渡ってくる — `String()` では `[object Object]` に潰れてしまう。
       writeStderrLine(
         `qwen serve: ${label} ACP session close notification failed ` +
           `for session ${JSON.stringify(entry.sessionId)}: ${extractErrorMessage(
@@ -7991,6 +8675,17 @@ export function createSessionControlPlane(
    * delivering `approval_mode_changed` twice to the requesting
    * session (which already received the session-scoped publish on
    * its own bus).
+   *
+   * 日本語
+   * イベントをすべてのライブセッションのバスへ配信（fan-out）する。変更系のイベント（`tool_toggled`、
+   * `workspace_initialized`、`mcp_server_restart*`、永続化された `approval_mode_changed` の写し）がこれを呼ぶ。
+   *
+   * メンバーメソッドではなくローカルクロージャにしているのは、ブリッジ実装内の呼び出し箇所が、`this` がまだプロキシに
+   * なっていないファクトリのスコープ内で実行されるため。
+   *
+   * 任意の `skipSessionId` — 指定するとそのセッションをブロードキャストから除外する。`setSessionApprovalMode` が、
+   * 要求元セッション（すでに自分のバスでセッション単位の発行を受け取っている）に `approval_mode_changed` を二重に
+   * 届けないために使う。
    */
   const broadcastWorkspaceEvent = (
     envelope: Omit<BridgeEvent, 'id' | 'v'>,
@@ -8038,6 +8733,13 @@ export function createSessionControlPlane(
     // subtracting 1 when `skipSessionId` is set. Counting actual skips
     // makes the alarm condition self-consistent regardless of whether
     // the `skipSessionId` matches any live session.
+    // 日本語
+    // ブロードキャストに少なくとも 1 つの対象受信者（スキップした要求元を除く）がいて、かつ全員がイベントを落とした場合だけ
+    // 警告に格上げする。要求元をスキップした単一セッションのワークスペースでは自然に受信者 0 になる — それは「全員が落とした」
+    // 状態ではなく、単に届け先がいないだけ。
+    //
+    // `skipSessionId` が設定されたら無条件に 1 を引くのではなく、実際にスキップしたセッション数を数える。実際のスキップを
+    // 数えることで、`skipSessionId` がライブセッションと一致するかどうかにかかわらず、警告条件が自己整合的になる。
     const eligible = sessions.length - skippedCount;
     if (eligible > 0 && successCount === 0 && !shuttingDown) {
       writeStderrLine(
@@ -8046,6 +8748,8 @@ export function createSessionControlPlane(
     }
   };
 
+  // 【補足】createSessionEventBus: セッション用の EventBus（SSE 配信用のリングバッファ付きイベントバス）を作る。
+  // TurnBoundaryCompactionEngine はターン境界でライブジャーナルを圧縮（compaction）し、メモリ使用量を抑える。
   const createSessionEventBus = (sessionId: string): EventBus =>
     new EventBus(
       eventRingSize,
@@ -8064,6 +8768,9 @@ export function createSessionControlPlane(
         // from every session's CURRENT journal cap (stateless — no ledger
         // to reconcile when a session is reaped), so granted headroom dies
         // with its session.
+        // 日本語: 適応的な成長: エンジンは上限を超えて追い出す前に問い合わせる。ポリシーは、このブリッジのライブセッション全体の
+        // 成長を各セッションの「現在の」ジャーナル上限から計算する（状態を持たない — セッションが回収されても整合を取る台帳が無い）
+        // ので、与えられた余裕はそのセッションと共に消える。
         ...(journalGrowthPolicy
           ? {
               onJournalGrowth: (current: {
@@ -8073,12 +8780,15 @@ export function createSessionControlPlane(
                 // The daemon-wired aggregator already covers every
                 // sharing bridge's live sessions (this bridge's included);
                 // standalone bridges fall back to their own enumeration.
+                // 日本語: デーモンが配線した集計器は、共有するすべてのブリッジ（このブリッジを含む）のライブセッションをすでにカバーしている。
+                // 単独のブリッジは自分の列挙にフォールバックする。
                 const allSessionLimits = journalGrowthSessionLimits
                   ? [...journalGrowthSessionLimits()]
                   : journalSessionLimits();
                 // A requester whose bus lives outside both maps (defensive
                 // — today it is either registered or mid-restore) must
                 // still be charged at its current cap.
+                // 日本語: バスがどちらの Map にも無い要求元（防御的な処理 — 現状は登録済みか復元中のどちらか）も、現在の上限で計上する必要がある。
                 if (
                   !byId.has(sessionId) &&
                   !pendingRestoreEvents.has(sessionId)
@@ -8110,6 +8820,8 @@ export function createSessionControlPlane(
         // Fired once, on the FIRST ingest/seed failure (the bus keeps the
         // degraded flag set silently afterwards). The bus doesn't know its
         // session, so the sessionId context is injected here.
+        // 日本語: 最初の取り込み/シード失敗時に 1 回だけ発火する（その後バスは劣化フラグを黙って立てたまま）。
+        // バスは自分のセッションを知らないので、sessionId の文脈はここで注入する。
         onCompactionError: (err) => {
           writeStderrLine(
             `qwen serve: compaction degraded for session=${JSON.stringify(sessionId)}; replay snapshot may lag behind live events: ${
@@ -8122,6 +8834,8 @@ export function createSessionControlPlane(
 
   // §2.3 publish helpers — centralise cache + generation + bus publish so
   // every `model_switched` / `approval_mode_changed` site stays atomic.
+  // 日本語: §2.3 の発行ヘルパー — キャッシュ + generation + バス発行を一元化し、すべての `model_switched` /
+  // `approval_mode_changed` の発行箇所を原子的に保つ。
 
   const publishModelSwitched = (
     entry: SessionEntry,
@@ -8135,6 +8849,9 @@ export function createSessionControlPlane(
     // no-op); per its documented contract we don't wrap it — a try/catch
     // here would be dead code for "bus closed" and would mislabel a real
     // programming error (e.g. a `TypeError`) as a benign bus-closed swallow.
+    // 日本語: `EventBus.publish` は決して例外を投げない（閉じたバスでは undefined を返す no-op）。文書化された契約どおり
+    // ラップしない — ここに try/catch を書くと「バスが閉じている」ケースには死んだコードとなり、本物のプログラミングエラー
+    // （例: `TypeError`）を無害なバス閉鎖として誤って握りつぶしてしまう。
     entry.events.publish({
       type: 'model_switched',
       ...(entry.activePromptId ? { promptId: entry.activePromptId } : {}),
@@ -8190,6 +8907,7 @@ export function createSessionControlPlane(
     syncRestoreStateApprovalMode(entry, payload.next, entry.planExecutionMode);
     entry.approvalModePublishGeneration++;
     // See `publishModelSwitched`: `publish()` never throws, so no wrapper.
+    // 日本語: `publishModelSwitched` 参照: `publish()` は決して例外を投げないのでラップ不要。
     entry.events.publish({
       type: 'approval_mode_changed',
       ...(entry.activePromptId ? { promptId: entry.activePromptId } : {}),
@@ -8209,6 +8927,8 @@ export function createSessionControlPlane(
   // §2.2 post-roundtrip reconciliation — after a bridge-driven model or
   // approval-mode change settles, re-read the agent's actual state and
   // emit a corrective event if it drifted from the cached value.
+  // 日本語: §2.2 往復後の整合 — ブリッジ主導のモデル/承認モード変更が決着した後、エージェントの実際の状態を読み直し、
+  // キャッシュ値からずれていたら訂正イベントを発行する。
   const reconcileAfterRoundtrip = async (
     entry: SessionEntry,
     target: 'model' | 'approvalMode',
@@ -8226,6 +8946,7 @@ export function createSessionControlPlane(
     const genBefore = genOf();
     // Set when a newer change published while our status read was in
     // flight; we re-run once after releasing the guard (see `finally`).
+    // 日本語: 状態の読み取り中に新しい変更が発行されたら立てる。ガード解除後に 1 回だけ再実行する（`finally` 参照）。
     let rerun = false;
     try {
       const status = await requestSessionStatus<ServeSessionContextStatus>(
@@ -8241,6 +8962,11 @@ export function createSessionControlPlane(
         // bare `genOf() !== genBefore` at `finally` time — because a
         // corrective publish below bumps the generation itself and would
         // otherwise self-trigger an unbounded reconcile loop.
+        // 日本語
+        // RPC 中に新しい変更が発行された。その変更自身の `reconcileAfterRoundtrip` は上の実行中ガードで中断したので、
+        // 再実行しないと最新の変更は整合されない。この（もう古い）読み取りは捨てて 1 回だけ再実行する。再実行はこの
+        // generation 変化のシグナルで判定する — `finally` 時点での単なる `genOf() !== genBefore` ではない — なぜなら下の
+        // 訂正発行自体が generation を進めるので、さもないと自己誘発の無限整合ループになってしまう。
         rerun = true;
         writeStderrLine(
           `[reconcile] session=${entry.sessionId} target=${target} action=skipped reason=generation_changed genBefore=${genBefore} genAfter=${genOf()}`,
@@ -8281,6 +9007,10 @@ export function createSessionControlPlane(
         // forward-compatible with a future 5th mode), NOT an enum gate. An
         // unknown id here would fan out to every SSE client and land in the
         // reducer's `state.approvalMode`, so drop it before publishing.
+        // 日本語
+        // 振り分け経路（`handleInSessionModeUpdate`）と同じ列挙値の最終防衛: `actual` はエージェントが渡す `unknown` 型の ID で、
+        // SDK の `isApprovalModeChangedData` は構造チェック（将来の 5 番目のモードに意図的に前方互換）であって列挙値のゲートではない。
+        // 未知の ID はすべての SSE クライアントへ配信されリデューサーの `state.approvalMode` に入ってしまうので、発行前に捨てる。
         if (actual && !KNOWN_APPROVAL_MODES.has(actual)) {
           writeStderrLine(
             `[reconcile] session=${entry.sessionId} target=approvalMode action=dropped reason=unknown_mode mode=${actual}`,
@@ -8314,6 +9044,11 @@ export function createSessionControlPlane(
       // never disconnect will hold their last-seen state until the next
       // successful roundtrip triggers another reconcile; reconnecting
       // clients get a fresh `session_snapshot` on attach.
+      // 日本語
+      // 状態の読み取りに失敗した — ずれを確認も訂正もできない。どのクライアントも解読できないバスイベントを出すのではなく、
+      // 運用者ログにシグナルを残す: `reconciliation_failed` は既知の SDK イベント種別ではないので、`asKnownDaemonEvent` が捨て、
+      // リデューサーには届かない。切断しない長寿命の SSE 接続は、次の成功した往復が再び整合を起こすまで最後に見た状態を保ち、
+      // 再接続するクライアントはアタッチ時に新しい `session_snapshot` を受け取る。
       writeStderrLine(
         `[reconcile] session=${entry.sessionId} target=${target} action=failed error=${
           err instanceof Error ? err.message : String(err)
@@ -8325,6 +9060,9 @@ export function createSessionControlPlane(
     }
   };
 
+  // 【補足】createSessionEntry: SessionEntry を初期値で生成し、byId とチャネルの sessionIds に登録する。
+  // 新規作成（doSpawn）と復元（restore 系）の両方から呼ばれる。登録後に早期イベント（newSession 処理中に発火したもの）を
+  // 新しいバスへ流し込む。
   const createSessionEntry = (
     ci: ChannelInfo,
     sessionId: string,
@@ -8428,6 +9166,8 @@ export function createSessionControlPlane(
       promptSettledCloseTimer: undefined,
       // A restore or creation already in flight when the channel missed a
       // tightening change lands under the same fence as the sessions it found.
+      // 日本語: チャネルが権限を厳しくする変更を逃した時点ですでに進行中だった復元や作成は、そのチャネルにあった
+      // セッションと同じ保護（fence）の下に置かれる。
       ...(ci.workspaceChangeFence !== undefined
         ? { workspaceChangeFence: ci.workspaceChangeFence }
         : {}),
@@ -8447,6 +9187,11 @@ export function createSessionControlPlane(
     // this session a working id that never emits anything. Restore and
     // caller-supplied spawn paths transfer ownership before their ACP call;
     // this remains a defense for routes that only learn the id from the child.
+    // 日本語
+    // 正当な所有者は、この ID に対する放棄済み復元の保護を上書きする。その保護は設計上 TTL を持たず、セッション更新・
+    // ガードレールイベント・通知を黙って捨てるので、残したままだとこのセッションは何も発行しない「動く ID」を
+    // 渡されることになる。復元と呼び出し元指定 ID の起動経路は ACP 呼び出しの前に所有権を移譲するので、これは子から
+    // ID を知るだけのルートのための防御として残っている。
     ci.client.clearAbandonedRestoreFence(entry.sessionId);
     touchActivity(entry);
     telemetry.metrics?.sessionLifecycle('spawn');
@@ -8460,11 +9205,15 @@ export function createSessionControlPlane(
       // Drain any guardrail events that fired during this session's
       // `newSession` handler (before this entry registered) onto the
       // freshly-created EventBus. Idempotent on unknown sessionIds.
+      // 日本語: このセッションの `newSession` ハンドラー中（このエントリの登録前）に発火したガードレールイベントを、
+      // 新しく作った EventBus へ流し込む。未知の sessionId に対しては冪等（何もしない）。
       ci.client.drainEarlyEvents(entry.sessionId, entry);
     }
     return entry;
   };
 
+  // 【補足】persistSessionSource: セッションの生成元（sourceType/sourceId）を子のトランスクリプトへ永続化する。
+  // 成功したかを boolean で返し、失敗しても例外は投げない（ベストエフォート）。
   async function persistSessionSource(
     entry: SessionEntry,
     daemonOwnedStandaloneCreation = false,
@@ -8513,12 +9262,12 @@ export function createSessionControlPlane(
     try {
       opts.onDiagnosticLine?.(message, 'warn');
     } catch {
-      /* Best effort. */
+      /* Best effort. （訳: ベストエフォート） */
     }
     try {
       writeStderrLine(message);
     } catch {
-      /* Best effort. */
+      /* Best effort. （訳: ベストエフォート） */
     }
     return false;
   }
@@ -8757,7 +9506,7 @@ export function createSessionControlPlane(
       );
       setGeneratedUiStatus(entry, status);
     } catch {
-      // Missing status support cannot revive the last enabled receipt.
+      // Missing status support cannot revive the last enabled receipt. （訳: 状態取得のサポートが無いことは、最後の有効な受領記録を復活させない）
     }
   };
 
@@ -8772,6 +9521,14 @@ export function createSessionControlPlane(
   // `reconcileAfterRoundtrip` reads back, so seeding it keeps the comparison
   // format-stable. Mode ids pass the same `KNOWN_APPROVAL_MODES` backstop the
   // demux/reconcile paths use.
+  // 日本語
+  // A5: エージェントのセッション作成応答（`newSession` / `loadSession` / `resumeSession` はいずれも `models` + `modes` を返す）
+  // からスナップショットのキャッシュを初期化する。これが無いと最初の変更までキャッシュは未設定のままで、一度も切り替えて
+  // いないセッションへのコールドな `?snapshot=1` アタッチは `{ currentModelId: null, currentApprovalMode: null }` を返し、
+  // SDK リデューサーの `!= null` ガードがクライアントを未初期化のままにしてしまう — A5 の主目的（初回アタッチ）が台無しになる。
+  // エージェントの `currentModelId` はすでに公開済みのセレクター（旧来形式または不透明）で、`reconcileAfterRoundtrip` が読み戻す
+  // ものと一致するので、これで初期化すれば比較の形式が安定する。モード ID は振り分け/整合経路と同じ
+  // `KNOWN_APPROVAL_MODES` の最終防衛を通す。
   const seedSnapshotCaches = (
     entry: SessionEntry,
     resp: {
@@ -8839,12 +9596,19 @@ export function createSessionControlPlane(
     // `includes(expectedUri)` — a substring match would cause a
     // sessionId of `"a"` to falsely match a message containing
     // `"session:abc"`.
+    // 日本語
+    // `data.uri` を省き、人間向けのメッセージに URI を埋め込む ACP サーバー向けのフォールバック。`includes(expectedUri)` ではなく
+    // 正規形 "Resource not found: <uri>" との完全一致を使う — 部分一致だと、sessionId `"a"` が `"session:abc"` を含む
+    // メッセージに誤って一致してしまう。
     return (
       typeof maybe.message === 'string' &&
       maybe.message === `Resource not found: ${expectedUri}`
     );
   };
 
+  // 【補足】replayFieldsFor: SSE 再接続やアタッチ応答に含める「リプレイ用フィールド」（直近イベントのスナップショット、
+  // lastEventId、epoch など）をエントリのイベントバスから組み立てる。refreshedReplayFieldsFor はこれに永続化
+  // トランスクリプトの上限付きページを組み合わせた版。
   const replayFieldsFor = (
     entry: Pick<
       SessionEntry,
@@ -8884,6 +9648,8 @@ export function createSessionControlPlane(
     // Clients seed their reconnect cursor from `lastEventId`; the epoch
     // token must travel with it so a daemon restart between this response
     // and the first subscribe is detected (stale cursor + dead epoch).
+    // 日本語: クライアントは `lastEventId` から再接続カーソルを初期化する。この応答から最初の subscribe までの間の
+    // デーモン再起動を検出できる（古いカーソル + 死んだ epoch）よう、epoch トークンも一緒に運ぶ必要がある。
     const eventEpoch = entry.events.epoch;
     const snapshot = entry.events.snapshotReplay(liveReplayMode);
     if (!snapshot) {
@@ -9055,6 +9821,12 @@ export function createSessionControlPlane(
     // would strand the interaction: the session summary still advertises it
     // (input-needed badge) while the re-opening client receives nothing to
     // answer.
+    // 日本語
+    // アクティブなターンにはライブジャーナルが必要で、永続化ページでは代替できない。保留中の権限要求/質問はメモリ上の
+    // ジャーナルにしか無く — チャットのトランスクリプトには決して永続化されない — RPC プロンプト無しでそれに待機する
+    // ターン（Goal とバックグラウンド通知のターン）は promptActive を立てないので、下の !promptActive チェックでは
+    // カバーされない。ここで空の liveJournal と共に永続化ページを返すと、その対話が取り残される: セッション要約は
+    // まだそれを広告する（入力待ちバッジ）のに、開き直したクライアントは答えるものを何も受け取らない。
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const lastEventId = entry.events.lastEventId;
@@ -9067,6 +9839,7 @@ export function createSessionControlPlane(
         do {
           // Check before every read, including empty-page traversal and a
           // retry after activity started while the previous read was pending.
+          // 日本語: 空ページの走査や、前の読み取り中に活動が始まった後の再試行も含め、すべての読み取りの前に確認する。
           if (
             entry.promptActive ||
             entry.goalTurnActive === true ||
@@ -9130,6 +9903,12 @@ export function createSessionControlPlane(
             // journal holds exactly the events published since the last
             // turn boundary (the terminal itself folds into the replay
             // window), so no history scan is needed.
+            // 日本語
+            // メモリ上の終端以降に新しいターン内容がジャーナルに記録されていない間だけ追記する: 自動ターン（cron/バックグラウンド通知）は
+            // entry.turnError をクリアせずに実行され、その新しい内容の後ろに古いエラーを再追記すると、リフレッシュしたトランスクリプト内で
+            // 位置がずれてしまう。記録用イベントはターン内容を持たないので追記を阻止してはならない。新しいターンの終端はブロードキャスト時に
+            // turnErrorEvent をクリアする。ジャーナルには最後のターン境界以降に発行されたイベントだけがある（終端自体はリプレイ窓に
+            // 畳み込まれる）ので、履歴の走査は不要。
             const journal = lifecycleSnapshot?.liveJournal ?? [];
             const hasNewerTurnContent = journal.some(
               isRefreshAppendTurnContent,
@@ -9208,11 +9987,15 @@ export function createSessionControlPlane(
         // Not transient: only a human answer, a cancel or a timeout clears
         // a pending interaction, so a re-fetched page cannot contain it
         // either. Keep retrying only the genuinely transient terms.
+        // 日本語: 一時的なものではない: 保留中の対話をクリアするのは人間の回答・キャンセル・タイムアウトだけなので、取り直した
+        // ページにもそれは含まれない。本当に一時的な条件だけ再試行を続ける。
         if (entry.pendingInteractions.size > 0) break;
       } catch {
         // A failed bounded read (missing/unreadable persisted transcript or a
         // workspace timeout) must not tear down a healthy live session; fall
         // back to the in-memory replay instead of surfacing a terminal error.
+        // 日本語: 上限付きの読み取りの失敗（永続化トランスクリプトが無い/読めない、ワークスペースのタイムアウト）で健全な
+        // ライブセッションを破棄してはならない。終端エラーを表に出さず、メモリ上のリプレイにフォールバックする。
         break;
       }
     }
@@ -9225,6 +10008,11 @@ export function createSessionControlPlane(
    * `data.update._meta` shape), persisted-transcript events carry the
    * ACP update flat under `data` with `_meta` at `data._meta`, so this
    * accepts both shapes.
+   *
+   * 日本語
+   * トランスクリプトページのイベントから `qwen.session.recordId` を読む。`replayRecordId`（eventBus でラップされた
+   * `data.update._meta` の形だけを扱う）と違い、永続化トランスクリプトのイベントは ACP の更新を `data` 直下に平らに持ち
+   * `_meta` は `data._meta` にあるので、両方の形を受け付ける。
    */
   function transcriptEventRecordId(event: BridgeEvent): string | undefined {
     if (event.type !== 'session_update') return undefined;
@@ -9243,6 +10031,8 @@ export function createSessionControlPlane(
     return typeof recordId === 'string' ? recordId : undefined;
   }
 
+  // 【補足】withCompactedModLogs: 圧縮（compaction）で畳み込まれたターンに含まれていた mod_log イベントを、
+  // 永続化ページのイベント列の適切な位置（ユーザー記録の開始位置）に差し戻す。
   function withCompactedModLogs(
     pageEvents: BridgeEvent[],
     compactedTurns: readonly BridgeEvent[],
@@ -9265,6 +10055,8 @@ export function createSessionControlPlane(
 
     // Anchor to the start of each persisted main user record. A wall-clock
     // timestamp alone can't place logs within a multi-frame reply safely.
+    // 日本語: 永続化された各メインのユーザー記録の開始位置に固定する。壁時計のタイムスタンプだけでは、
+    // 複数フレームにまたがる返信の中にログを安全に配置できない。
     const result: BridgeEvent[] = [];
     let recordId: string | undefined;
     let recordStart = 0;
@@ -9333,6 +10125,19 @@ export function createSessionControlPlane(
    * Best-effort: any failure
    * (missing transcript, workspace timeout, no recordId in the page)
    * yields `undefined` and the caller simply omits the field.
+   *
+   * 日本語
+   * リプレイのスナップショットが `recordId` 無しの `history_truncated` マーカーを持つ場合に、ページネーションの起点
+   * （anchor）を補完する。
+   *
+   * 進行中のターンがターン境界の前にジャーナルを上限超えまで押し上げたライブセッションでは、保持された窓に recordId 付きの
+   * `session_update` が無い — `qwen.session.recordId` は永続化トランスクリプトのリプレイ時（HistoryReplayer）にだけ付けられ、
+   * ライブのイベントストリームには決して付かない — ので、圧縮エンジンのマーカーは起点無しで送られ、クライアントは後方へ
+   * ページングするための `beforeRecordId` を持たない。最後の永続化トランスクリプトページから最も古い recordId を読んで返し、
+   * クライアントが落ちた履歴を回復できるようにする。最も古い起点は意図的に保守的: クライアントがすでに表示している記録を
+   * 取り直すことは無いが、その代わり同じページ内で起点より新しい記録は後方ページングでは到達できなくなる。
+   * ベストエフォート: 失敗（トランスクリプトが無い、ワークスペースのタイムアウト、ページに recordId が無い）はすべて
+   * `undefined` になり、呼び出し元は単にそのフィールドを省く。
    */
   async function resolveHistoryAnchorRecordId(
     entry: SessionEntry,
@@ -9353,6 +10158,10 @@ export function createSessionControlPlane(
     // eventBus-wrapped (`data.update._meta`) and the flat persisted
     // (`data._meta`) shapes so this holds for the in-memory snapshot
     // and the refreshed persisted page alike.
+    // 日本語
+    // すでに recordId を持つマーカー（または recordId を持つ保持済みの session_update）には補完が不要 — クライアントは
+    // それを直接起点にできる。`transcriptEventRecordId` は eventBus ラップ形（`data.update._meta`）と平らな永続化形
+    // （`data._meta`）の両方を読むので、これはメモリ上のスナップショットにもリフレッシュした永続化ページにも成り立つ。
     const hasRecordId = events.some(
       (e) =>
         transcriptEventRecordId(e) !== undefined ||
@@ -9370,12 +10179,14 @@ export function createSessionControlPlane(
       // The backward page is chronological ascending; the first recordId
       // we hit is the oldest in the last page — a conservative anchor
       // that cannot re-fetch displayed records.
+      // 日本語: 後方ページは時系列昇順なので、最初に見つかる recordId が最後のページで最も古いもの — 表示済みの記録を
+      // 取り直さない保守的な起点。
       for (const event of page.events) {
         const recordId = transcriptEventRecordId(event);
         if (recordId !== undefined) return recordId;
       }
     } catch {
-      // Best-effort: a failed read must not break session load.
+      // Best-effort: a failed read must not break session load. （訳: ベストエフォート: 読み取り失敗でセッションのロードを壊してはならない）
     }
     return undefined;
   }
@@ -9389,6 +10200,10 @@ export function createSessionControlPlane(
   // admitted synchronously. Best-effort: admission failures (sendPrompt
   // throws synchronously by contract) and async failures are logged, never
   // propagated — a successful load/resume must not error over a side effect.
+  // 日本語
+  // 未回答の ask_user_question でトランスクリプトが終わっているセッションに対し、復元用プロンプトを投げっぱなしで発火する。
+  // プロンプトが同期的に受理された場合だけ true を返す。ベストエフォート: 受理の失敗（sendPrompt は契約上同期的に例外を
+  // 投げる）と非同期の失敗はログに出すだけで伝播しない — 成功した load/resume が副作用のせいでエラーになってはならない。
   const maybeFireRestoreAskUserQuestionPrompt = (
     entry: SessionEntry,
     restoreAskUserQuestionHint: boolean,
@@ -9402,11 +10217,15 @@ export function createSessionControlPlane(
       // Nobody can answer the re-hung question without an attached client;
       // internal restores (boot rehydrate, keepalive, sub-session resume)
       // pass no clientId and must not fabricate an unbounded permission wait.
+      // 日本語: アタッチ中のクライアントがいなければ、掛け直した質問に誰も答えられない。内部の復元（起動時の再水和、
+      // キープアライブ、サブセッションの再開）は clientId を渡さないので、無期限の権限待ちを作り出してはならない。
       requestedClientId === undefined ||
       options.suppressRestorePrompt === true ||
       // Admission-time busy check: pendingPromptCount flips synchronously
       // when a prompt is accepted, before the queue callback sets
       // promptActive; Goal turns never set promptActive at all.
+      // 日本語: 受理時点のビジー判定: pendingPromptCount はプロンプト受理時に同期的に変わり、キューのコールバックが
+      // promptActive を立てるより前。Goal ターンは promptActive をまったく立てない。
       entry.promptActive ||
       entry.pendingPromptCount > 0 ||
       entry.goalTurnActive === true ||
@@ -9505,13 +10324,19 @@ export function createSessionControlPlane(
           ? { compactedReplay: summarizeReplay(restored.compactedReplay) }
           : {}),
       };
-      // Coalesced summary waiters can inherit the full owner's fields.
+      // Coalesced summary waiters can inherit the full owner's fields. （訳: 合流した要約待機者は所有者のフィールドをすべて引き継げる）
       delete projected.replayProjectionWatermark;
       return projected;
     }
     return restored;
   }
 
+  // 【補足】restoreSessionWithReplay: 永続化済みセッションの復元（action: 'load' = 履歴を再生して開く /
+  // 'resume' = 文脈だけ復元）の中核。
+  // 1) すでにライブなら既存エントリへアタッチして返す（warm attach）。
+  // 2) 同じ ID の復元が進行中なら、要求の形が一致する場合に合流（coalesce）して結果を待つ。
+  // 3) それ以外は ACP の session/load・session/resume を期限付きで呼び、SessionEntry を登録し、成果物・リプレイを準備する。
+  // 期限超過は「放棄（abandoned）」として扱い、ID を保護しつつ下層リクエストの決着を待つ（armRestoreSettlementGrace 参照）。
   async function restoreSessionWithReplay(
     action: 'load' | 'resume',
     req: BridgeRestoreSessionRequest,
@@ -9607,6 +10432,8 @@ export function createSessionControlPlane(
       // marker carries no recordId (live session, in-flight turn capped
       // the journal before any turn boundary). Best-effort; omitted on
       // any failure so load never breaks on its account.
+      // 日本語: スナップショットの切り詰めマーカーに recordId が無い場合（ライブセッションで、進行中のターンがターン境界の前に
+      // ジャーナルを上限に達させた）、ページネーションの起点を補完する。ベストエフォート。失敗時は省略し、これが原因でロードが壊れることは無い。
       const historyAnchorRecordId =
         action === 'load'
           ? await resolveHistoryAnchorRecordId(existing, replayFields)
@@ -9652,6 +10479,8 @@ export function createSessionControlPlane(
       // Warm attach (page reload / second tab on a live session) gets the
       // same early artifact snapshot as a fresh restore, so the header entry
       // does not wait for the gated fetch on the most common re-open path.
+      // 日本語: 温かいアタッチ（ページ再読み込みやライブセッションの 2 つ目のタブ）にも新規復元と同じ早期の成果物スナップショットを渡し、
+      // 最もよくある開き直しの経路で、ヘッダーの項目がゲート付きの取得を待たずに済むようにする。
       const existingArtifacts = await existing.artifacts.listRestored();
       return {
         sessionId: existing.sessionId,
@@ -9669,6 +10498,7 @@ export function createSessionControlPlane(
           : {}),
         // Late attachers get the same ACP state the original restore
         // caller saw; spawn-only sessions don't carry a state payload.
+        // 日本語: 遅れてアタッチした者は元の復元呼び出し元と同じ ACP 状態を受け取る。起動のみのセッションは状態ペイロードを持たない。
         state: existing.restoreState ?? {},
         ...(existingArtifacts.length > 0
           ? { artifacts: existingArtifacts }
@@ -9719,6 +10549,13 @@ export function createSessionControlPlane(
       // of a different mode. Only the reverse — a full request joining a
       // summary restore — stays fenced: that projection lacks the nested
       // detail the full client expects.
+      // 日本語
+      // コールドな復元は、実効的な要求の形が一致する場合にだけ合流する。action・リプレイの伝送方式・応答ページ・継承履歴ポリシーを
+      // またいで共有すると、別の呼び出し元向けに選ばれたリプレイを返しかねない。同じ形の合流には影響しない。唯一の一方向の例外は
+      // liveReplayMode: summary の要求は進行中の full の復元と安全に共有できる。復元が決着すると、デーモンは登録されたエントリから
+      // 待機者自身のモード用にリプレイのフィールドを計算し直すため — 2 つのジャーナルは上限の圧力下で食い違いうる（それぞれ共有上限に
+      // 対して独立に追い出す）ので、所有者の投影フィールドを別モードの待機者に再利用したり絞り込んだりすることは決してできない。
+      // 逆方向 — full の要求が summary の復元に合流する — だけは保護されたまま: その投影は full のクライアントが期待する入れ子の詳細を欠くため。
       if (
         inFlight.lifecycle.phase === 'abandoned' ||
         action !== inFlight.action ||
@@ -9731,6 +10568,8 @@ export function createSessionControlPlane(
         // cleanup settle, which takes at least as long as the budget the
         // request already blew through. Hinting the ordinary 5s here would
         // just spin the caller against a fence it cannot clear.
+        // 日本語: 放棄された復元は、本物の ACP リクエストとその後始末が決着するまで保護され、それには少なくともそのリクエストが
+        // すでに超過した予算分の時間がかかる。ここで通常の 5 秒をヒントにしても、呼び出し元が外せない保護に対して空回りするだけ。
         const abandoned = inFlight.lifecycle.phase === 'abandoned';
         throw new RestoreInProgressError(
           req.sessionId,
@@ -9748,6 +10587,8 @@ export function createSessionControlPlane(
       // owner's `requireZeroAttaches` disconnect-reaper observes our
       // intent. The IIFE folds this counter into `entry.attachCount`
       // at `createSessionEntry` time.
+      // 日本語: await する前に「同期的に」アタッチを予約し、起動元の `requireZeroAttaches` 切断回収処理がこちらの意図を観測できるようにする。
+      // IIFE は `createSessionEntry` の時点でこのカウンターを `entry.attachCount` に畳み込む。
       inFlight.coalesceState.count++;
       let restored: BridgeRestoredSession;
       try {
@@ -9755,6 +10596,7 @@ export function createSessionControlPlane(
       } catch (err) {
         // Roll back our reservation so a subsequent retry isn't
         // permanently skewed if the in-flight restore failed.
+        // 日本語: 進行中の復元が失敗した場合に後続のリトライが恒久的にずれないよう、予約を巻き戻す。
         inFlight.coalesceState.count--;
         throw err;
       }
@@ -9763,6 +10605,8 @@ export function createSessionControlPlane(
         // Restore owner's session got reaped before our await
         // resumed (channel died mid-microtask, etc). Roll back the
         // reservation too — there's no entry for it to live on.
+        // 日本語: こちらの await が再開する前に、復元所有者のセッションが回収された（マイクロタスク途中でチャネルが死んだ等）。
+        // 予約も巻き戻す — それが載るエントリが無いため。
         inFlight.coalesceState.count--;
         throw new SessionNotFoundError(
           restored.sessionId,
@@ -9788,6 +10632,12 @@ export function createSessionControlPlane(
       // would include nested frames the summary client discards and the full
       // journal's `history_truncated` marker even when the summary journal
       // never truncated.
+      // 日本語
+      // 所有者の結果は、所有者のライブリプレイモード向けに選ばれたリプレイフィールドを持つ。モードが異なる待機者（full の復元に
+      // 合流した summary のロード — 保護が許す唯一の非対称な方向）は、上の既存エントリへのアタッチ経路と同じく — 登録前に —
+      // 登録されたエントリから自分のフィールドを計算し直し、所有者の投影前の full ジャーナルを引き継がない — それには summary の
+      // クライアントが捨てる入れ子フレームや、summary のジャーナルが切り詰められていなくても full ジャーナルの `history_truncated`
+      // マーカーが含まれてしまうため。
       const waiterReplayFields =
         liveReplayMode !== inFlight.liveReplayMode
           ? historyPageSize !== undefined
@@ -9802,6 +10652,8 @@ export function createSessionControlPlane(
       // in-memory fallback, so re-assert after the await above: a channel
       // death mid-fetch would otherwise attach the waiter to a session the
       // daemon already tore down.
+      // 日本語: `refreshedReplayFieldsFor` は取得失敗をメモリ上のフォールバックに飲み込むので、上の await の後で再確認する:
+      // 取得中にチャネルが死ぬと、さもないとデーモンがすでに破棄したセッションに待機者をアタッチしてしまう。
       try {
         assertAttachableSessionEntry(restored.sessionId, entry);
       } catch (error) {
@@ -9814,9 +10666,13 @@ export function createSessionControlPlane(
       // when the IIFE registered the entry. Spread `restored` so the
       // ACP state propagates to coalesced waiters (BQ9tV-equivalent
       // for restore waiter consistency).
+      // 日本語: 注: ここで entry.attachCount を増やしてはならない — IIFE がエントリを登録したとき、`createSessionEntry` が
+      // coalesceState.count から同期的に初期化済み。`restored` をスプレッドして ACP 状態を合流した待機者へ伝える
+      // （復元待機者の一貫性のための BQ9tV 相当）。
       const clientId = registerClient(entry, req.clientId);
       // This coalescer's attachCount contribution was pre-folded via
       // `coalesceState.count`, so only the ledger is updated here.
+      // 日本語: この合流者の attachCount への寄与は `coalesceState.count` で事前に畳み込まれているので、ここでは台帳だけを更新する。
       recordAttachRef(entry, clientId);
       let previousApprovalMode: ApprovalMode | undefined;
       if (req.approvalMode) {
@@ -9864,6 +10720,8 @@ export function createSessionControlPlane(
         // `restorePromptAdmitted` term; a prompt the owner parked while the
         // restore was in flight must still read as active here so the
         // waiter's caller never relocates or resets under a deferred prompt.
+        // 日本語: 所有者側の復元応答と違い、待機者には `restorePromptAdmitted` の項が無い。復元中に所有者が保留したプロンプトも
+        // ここではアクティブと読ませ、待機者の呼び出し元が遅延プロンプトの下で移設やリセットをしないようにする。
         hasActivePrompt: hasInFlightPromptActivity(entry),
         hasRunningBackgroundTasks: entry.hasRunningBackgroundTasks,
         ...(entry.backgroundTurn
@@ -9893,6 +10751,8 @@ export function createSessionControlPlane(
     // Live counter shared with coalesced waiters (see InFlightRestore
     // doc comment). Mutated synchronously by the coalesce branch above
     // and read once by the IIFE when seeding `entry.attachCount`.
+    // 日本語: 合流した待機者と共有するライブカウンター（InFlightRestore のドキュメントコメント参照）。上の合流分岐が同期的に変更し、
+    // IIFE が `entry.attachCount` を初期化するときに 1 回だけ読む。
     const coalesceState = { count: 0 };
     const admission =
       options.skipFreshSessionAdmission === true
@@ -9932,6 +10792,10 @@ export function createSessionControlPlane(
       // to someone else. Closing by bare id would tear down that owner and
       // tombstone its id. Bail out and let the usurper's own lifecycle govern
       // the child session instead.
+      // 日本語
+      // 上の同一 ID の起動拒否の背後にある多層防御。放棄された復元は決して `createSessionEntry` に到達しない — 期限が登録前に
+      // 拒否する — ので、この ID のライブエントリは「どれも」他者のもの。素の ID でクローズするとその所有者を破棄し、ID に墓標を
+      // 付けてしまう。ここで手を引き、子セッションの扱いは横取りした側自身のライフサイクルに任せる。
       const usurper = byId.get(req.sessionId);
       if (usurper?.channel === channel.channel) {
         writeStderrLine(
@@ -10025,6 +10889,7 @@ export function createSessionControlPlane(
           }
           // `isQuarantined` is itself both a reap-when-idle reason and a
           // fresh-admission blocker, so there is no separate flag to set here.
+          // 日本語: `isQuarantined` はそれ自体が「アイドルになったら回収」の理由かつ新規受付の阻害要因なので、ここで別のフラグを立てる必要は無い。
           channel.isQuarantined = true;
           writeStderrLine(
             `qwen serve: quarantining ACP channel after timed-out session/${action} cleanup failed for ${JSON.stringify(req.sessionId)}: ${extractErrorMessage(error)}`,
@@ -10056,6 +10921,8 @@ export function createSessionControlPlane(
         // goes back to the normal idle policy; if the channel is quarantined
         // or another abandoned restore is still outstanding, those reasons
         // keep standing on their own.
+        // 日本語: 隠れた作業は終わった。他にこのチャネルを処刑対象にするものが無ければ通常のアイドルポリシーに戻る。チャネルが
+        // 隔離中か、別の放棄済み復元がまだ残っていれば、それらの理由がそれぞれ単独で効力を持ち続ける。
         channel.unsettledAbandonedRestores.delete(req.sessionId);
         const graceTimer = channel.restoreSettlementTimers.get(req.sessionId);
         if (graceTimer !== undefined) {
@@ -10093,6 +10960,10 @@ export function createSessionControlPlane(
       // `createSessionEntry -> drainEarlyEvents` clears the tombstone,
       // so without this allow-list the tombstone would silently drop
       // them. Cleared in the matching `finally` below.
+      // 日本語
+      // ACP の `loadSession`/`unstable_resumeSession` 呼び出しの「前に」、この ID を復元中としてマークする。その ACP 呼び出し中に
+      // 届いた復元時のガードレールイベントは、復元後の `createSessionEntry -> drainEarlyEvents` が墓標をクリアする「前に」
+      // `bufferEarlyEvent` に到達するので、この許可リストが無いと墓標がそれらを黙って捨ててしまう。下の対応する `finally` でクリアする。
       restoreChannel.client.markRestoreInFlight(req.sessionId);
       let state: BridgeSessionState;
       let replayUpdates: SessionUpdate[] = [];
@@ -10102,6 +10973,7 @@ export function createSessionControlPlane(
       let replayAnchorRecordId: string | undefined;
       let restoreAskUserQuestionHint = false;
       // Before the restore deadline starts; this never throws.
+      // 日本語: 復元期限が始まる前に行う。これは決して例外を投げない。
       await deliverRememberedUserLanguage(restoreChannel);
       try {
         const rawRestore = telemetry.withSpan(
@@ -10123,6 +10995,8 @@ export function createSessionControlPlane(
                 // side. Only a daemon-internal caller sets
                 // `req.mcpServers` (the SDK's `RestoreSessionRequest`
                 // intentionally has no such field).
+                // 日本語: デーモン全体の MCP はエージェント側の設定から来る。`req.mcpServers` を設定するのはデーモン内部の呼び出し元だけ
+                // （SDK の `RestoreSessionRequest` には意図的にそのフィールドが無い）。
                 mcpServers: req.mcpServers ?? [],
                 _meta: {
                   ...sessionSourceRequestMeta(
@@ -10135,6 +11009,7 @@ export function createSessionControlPlane(
                     : {}),
                   // Decline decisions known before the child RPC: keep the
                   // child's replay finalize-skip aligned with the re-hang.
+                  // 日本語: 子への RPC 前に分かっている辞退の判断: 子のリプレイの finalize スキップを、質問の掛け直しと揃える。
                   ...(opts.restoreAskUserQuestion === true &&
                   (req.clientId === undefined ||
                     options.suppressRestorePrompt === true)
@@ -10224,6 +11099,9 @@ export function createSessionControlPlane(
             // so a late result that lands cleanly hands the channel back to
             // the configured idle policy instead of forcing a cold respawn on
             // the strength of a timeout it already recovered from.
+            // 日本語: この復元が本当に未解決である間だけチャネルを処刑対象にする。`settleAbandonedRestore` がエントリをクリアするので、
+            // 遅れてきれいに届いた結果は、すでに回復したタイムアウトを理由にコールドな再起動を強いるのではなく、チャネルを設定された
+            // アイドルポリシーに戻す。
             restoreChannel.unsettledAbandonedRestores.add(req.sessionId);
             const channelWasEmpty = harness.hasNoChannelWork(
               restoreChannel.harness,
@@ -10356,6 +11234,8 @@ export function createSessionControlPlane(
         // Self + any coalescers we accumulated while the restore was
         // in flight. Coalescers must not bump attachCount themselves
         // (they read it off the registered entry on the next tick).
+        // 日本語: 自分自身 + 復元中に溜まった合流者の分。合流者は自分で attachCount を増やしてはならない
+        // （次のティックで登録済みエントリから読む）。
         racedEntry.attachCount += 1 + coalesceState.count;
         const clientId = registerClient(racedEntry, req.clientId);
         recordAttachRef(racedEntry, clientId);
@@ -10436,6 +11316,7 @@ export function createSessionControlPlane(
         }
         // A restore that raced another registration attaches to the live
         // entry; carry the same early artifact snapshot as a fresh restore.
+        // 日本語: 別の登録と競合した復元はライブエントリにアタッチする。新規復元と同じ早期の成果物スナップショットを持たせる。
         const racedArtifacts = await racedEntry.artifacts.listRestored();
         return {
           sessionId: racedEntry.sessionId,
@@ -10481,6 +11362,7 @@ export function createSessionControlPlane(
           lifecycleReason: action,
           // Re-seed the persisted parent lineage the caller recovered from the
           // transcript, so a restored sub-session's status reports its parent.
+          // 日本語: 呼び出し元がトランスクリプトから回収した永続化済みの親の系譜を再設定し、復元したサブセッションの状態が親を報告するようにする。
           ...(req.parentSessionId
             ? { parentSessionId: req.parentSessionId }
             : {}),
@@ -10585,6 +11467,10 @@ export function createSessionControlPlane(
       // `coalesceState.count`; later coalescers will hit the byId
       // early-return path instead and increment `entry.attachCount`
       // directly.
+      // 日本語
+      // 同期的な合流予約を新しいエントリの `attachCount` に畳み込む。この時点で、こちらより先に来た合流者はすべて
+      // inFlightRestores の分岐に当たって `coalesceState.count` を増やしているはず。後から来た合流者は byId の早期リターン経路に
+      // 当たり、`entry.attachCount` を直接増やす。
       entry.attachCount = coalesceState.count;
       registeredEntry = entry;
       let restorePromptAdmitted = false;
@@ -10631,6 +11517,11 @@ export function createSessionControlPlane(
       // joining a restored live history would surprise them.
       // `defaultEntry` is reserved for sessions created through
       // `doSpawn` under `'single'` scope.
+      // 日本語
+      // 明示的な `session/load` / `session/resume` は「この ID をくれ」という要求であり、`single` スコープで ID を省略した後続の
+      // `POST /session` 呼び出し元の暗黙のアタッチ先になってはならない。それらの呼び出し元は「何か既定のもの」を求めたのであって、
+      // 復元されたライブ履歴に黙って参加させると驚かせてしまう。`defaultEntry` は `'single'` スコープで `doSpawn` により作成された
+      // セッション専用。
       return {
         sessionId: entry.sessionId,
         workspaceCwd: entry.workspaceCwd,
@@ -10665,10 +11556,13 @@ export function createSessionControlPlane(
       ci?.pendingRestoreIds.delete(req.sessionId);
       // A restore admitted before a quarantine began lands a settled session
       // on the quarantined channel.
+      // 日本語: 隔離開始前に受理された復元は、隔離中のチャネルに決着済みのセッションを置くことになる。
       if (ci) drainQuarantinedChannel(ci);
       // Pair with `markRestoreInFlight`. Once the IIFE settles, either
       // `createSessionEntry` ran (`drainEarlyEvents` already cleared
       // the tombstone) or the restore failed (handled below).
+      // 日本語: `markRestoreInFlight` と対になる。IIFE が決着した時点で、`createSessionEntry` が実行された（`drainEarlyEvents` が
+      // すでに墓標をクリア済み）か、復元が失敗した（下で処理）かのどちらか。
       ci?.client.clearRestoreInFlight(req.sessionId);
       pendingRestoreEvents.delete(req.sessionId);
       if (!registeredEntry) {
@@ -10707,6 +11601,10 @@ export function createSessionControlPlane(
         // the same id within 60s would drain stale frames into the
         // new session. `markSessionClosed` already does both: refresh
         // tombstone + delete `earlyEvents[id]`.
+        // 日本語
+        // 復元失敗時は、この復元期間中に子がバッファしたガードレールイベントを破棄し、かつ ID に墓標を付け直す。これが無いと、
+        // 60 秒以内に同じ ID の復元が成功した場合に古いフレームが新しいセッションへ流れ込む。`markSessionClosed` はすでに両方を
+        // 行う: 墓標の更新 + `earlyEvents[id]` の削除。
         ci?.client.markSessionClosed(req.sessionId);
       }
       if (ci) {
@@ -10761,6 +11659,8 @@ export function createSessionControlPlane(
         // Delete BEFORE settling: `hasNoChannelWork` counts in-flight
         // restores as channel work, so this restore's own entry would
         // otherwise block the reap of a channel it left empty.
+        // 日本語: 決着「前に」削除する: `hasNoChannelWork` は進行中の復元をチャネルの作業として数えるので、さもないとこの復元自身の
+        // エントリが、自分が空にしたチャネルの回収を阻止してしまう。
         if (ci) void harness.startIdleTimer(ci.harness, 'session restore');
         void harness.settleReleasedRuntimeWork('session restore');
       }
@@ -10768,6 +11668,11 @@ export function createSessionControlPlane(
     return await promise;
   }
 
+  // 【補足】closeSessionImpl: セッションの明示的クローズ（closeSession / killSession / 自動クローズ）の実体。
+  // 1) closing を立てて新規受付を止め、保留中の権限要求を解決する。
+  // 2) ACP の子へクローズを通知（notifyAgentSessionClose）し、拒否されたらセッションを生かしたまま例外を返す。
+  // 3) 保留プロンプトの終端を発行し、session_closed を発行してバスを閉じ、添付・成果物を片付け、byId から除去する。
+  // 4) チャネルが空になればアイドルタイマーを開始する。
   async function closeSessionImpl(
     sessionId: string,
     context?: BridgeClientRequestContext,
@@ -10819,6 +11724,8 @@ export function createSessionControlPlane(
     // DAEMON-005: remember the deferred-close stamp before clearing it. If the
     // child refuses the close, the session is still alive and may need the
     // grace window again once the prompt settles and no subscriber remains.
+    // 日本語: DAEMON-005: クリアする前に延期クローズの記録を覚えておく。子がクローズを拒否した場合、セッションはまだ生きており、
+    // プロンプトが決着して購読者がいなくなったら再び猶予期間が必要になるかもしれない。
     const deferredCloseStamp = entry.promptSettledAt;
     clearPromptSettledClose(entry);
     const reason = closeOpts?.reason ?? 'client_close';
@@ -10845,6 +11752,13 @@ export function createSessionControlPlane(
     // and WILL NOT fail if this reverts to module-scoped channelInfo.
     // Keep `channelInfoForEntry(entry)` until a deterministic overlap
     // test lands.
+    // 日本語
+    // 危険（HAZARD）: チャネルは、モジュールスコープの `channelInfo`（現在のアタッチ先）ではなく `channelInfoForEntry(entry)`
+    // （`aliveChannels` からエントリの実際のチャネルを探す）で解決すること。両者はチャネルの重なり期間 — A が終了中で、B が新しく
+    // 起動され `channelInfo` になっている — に食い違い、`channelInfo` を使うと (1) `B.channel !== entry.channel` なので
+    // `sessionIds.delete()` を飛ばし、(2) A ではなく B のクライアントで `markSessionClosed` を呼んでしまう。回帰テストは単一チャネルの
+    // 疎通確認だけなので、これがモジュールスコープの channelInfo に戻っても失敗しない。決定的な重なりテストができるまで
+    // `channelInfoForEntry(entry)` を維持すること。
     const ci = channelInfoForEntry(entry);
     if (!ci) {
       writeStderrLine(
@@ -10857,6 +11771,8 @@ export function createSessionControlPlane(
     try {
       // Resolve permission waits before asking the agent to drain active turns;
       // otherwise a turn blocked in requestPermission can deadlock close.
+      // 日本語: エージェントにアクティブなターンの排出を依頼する前に権限待ちを解決する。さもないと requestPermission で
+      // ブロックされたターンがクローズをデッドロックさせうる。
       if (!requireIdle) {
         permissionMediator.forgetSession(sessionId);
         entry.pendingPermissionIds.clear();
@@ -10900,6 +11816,10 @@ export function createSessionControlPlane(
       // unknown outcome because the close RPC may already have succeeded.
       // Terminate that process so its leases become stale and channel-exit
       // cleanup removes every bridge entry it owned.
+      // 日本語
+      // 子の RequestError は確定的なクローズ拒否: 子はセッションを生かしたままなので、再試行しても安全。トランスポート障害は
+      // クローズ RPC がすでに成功している可能性があり結果不明。そのプロセスを終了させてリースを古くし、チャネル終了時の
+      // クリーンアップがそれが所有していたブリッジのエントリをすべて除去するようにする。
       const retirementRefused =
         retirement &&
         error instanceof SessionRetirementError &&
@@ -10907,6 +11827,7 @@ export function createSessionControlPlane(
       if (retirement && !retirementRefused) {
         // The durable fence remains authoritative after any ambiguous close.
         // Do not terminate a shared ACP child and disturb other sessions.
+        // 日本語: 曖昧なクローズの後も永続的な保護が正である。共有の ACP の子を終了させて他のセッションを乱してはならない。
         throw error;
       }
       if (retirementRefused || isDefinitiveAcpRequestError(error)) {
@@ -10919,6 +11840,11 @@ export function createSessionControlPlane(
         // deferred-close path would just call closeSessionImpl again and be
         // refused again. The idle reaper closes the session once the grace
         // window expires.
+        // 日本語
+        // DAEMON-005: 子がクローズを拒否し、セッションは生きたまま。プロンプト決着後の猶予の記録を元に戻し、猶予期間が引き続き
+        // セッションを開いたままにし、再接続するポーリング型クライアントが延期クローズを取り消せるようにする。ここでタイマーは
+        // 再設定しない: 延期クローズの経路は closeSessionImpl を再び呼んで、また拒否されるだけ。猶予期間が切れたらアイドル回収処理が
+        // セッションを閉じる。
         if (deferredCloseStamp !== null) {
           entry.promptSettledAt = deferredCloseStamp;
         }
@@ -10963,6 +11889,7 @@ export function createSessionControlPlane(
     }
     // Agent-owned state, including the writer lease, is gone before bridge
     // visibility is removed. A failed strict close remains retryable.
+    // 日本語: 書き込みリースを含むエージェント所有の状態は、ブリッジから見えなくなる前に消えている。失敗した厳格なクローズは再試行可能なまま。
     if (entry.promptActive) {
       entry.promptActive = false;
       activePromptCounter--;
@@ -10979,11 +11906,15 @@ export function createSessionControlPlane(
     // Tombstone the closed sessionId so any late `extNotification`
     // from the (now-defunct) child can't seed the early-event buffer
     // and leak into a future load/resume of the same persisted id.
+    // 日本語: クローズした sessionId に墓標を付け、（もう存在しない）子から遅れて届く `extNotification` が早期イベントバッファに
+    // 入り込み、同じ永続化 ID の将来の load/resume に漏れないようにする。
     ci?.client.markSessionClosed(sessionId);
     // DAEMON-002/005: publish the formal terminal for every still-pending
     // prompt (active AND queued) before `session_closed` and the bus close
     // below — afterwards the bus swallows publishes and subscribers keyed
     // on promptId would never see a turn terminal.
+    // 日本語: DAEMON-002/005: 下の `session_closed` とバスのクローズより前に、まだ保留中のすべてのプロンプト（アクティブも
+    // キュー待ちも）の正式な終端を発行する — その後はバスが発行を握りつぶし、promptId で待つ購読者はターンの終端を見られなくなる。
     flushPromptTerminals(
       entry,
       'session_closed',
@@ -11000,15 +11931,18 @@ export function createSessionControlPlane(
           // wire consumers; new code should read envelope-level
           // `originatorClientId` (matches `session_metadata_updated`,
           // `model_switched`, `approval_mode_changed`, etc.).
+          // 日本語: `data.closedBy` は既存のワイヤ利用者との後方互換のために残している。新しいコードはエンベロープの
+          // `originatorClientId`（`session_metadata_updated`、`model_switched`、`approval_mode_changed` などと同じ）を読むこと。
           ...(originatorClientId ? { closedBy: originatorClientId } : {}),
         },
         ...(originatorClientId ? { originatorClientId } : {}),
       });
     } catch {
-      /* bus already closed */
+      /* bus already closed （訳: バスはすでに閉じている） */
     }
     // `session_closed` is terminal. Close the bus before ACP cancel so any
     // late cancellation frames from the agent are intentionally dropped.
+    // 日本語: `session_closed` は終端。ACP の cancel より前にバスを閉じ、エージェントから遅れて届くキャンセルのフレームを意図的に捨てる。
     entry.events.close();
     await entry.attachments.close().catch((error) => {
       writeStderrLine(
@@ -11038,7 +11972,7 @@ export function createSessionControlPlane(
           await cancelActivePrompt();
         }
       } catch {
-        /* no active prompt or session already torn down */
+        /* no active prompt or session already torn down （訳: アクティブなプロンプトが無いか、セッションはすでに破棄済み） */
       }
     }
     if (ci) {
@@ -11062,7 +11996,7 @@ export function createSessionControlPlane(
     };
   }
 
-  // Every live channel, workspace control first.
+  // Every live channel, workspace control first. （訳: すべてのライブチャネル。ワークスペース制御を先頭にする）
   function runtimeStopTargets(): ChannelInfo[] {
     const control = liveChannelInfo();
     return liveChannelInfos().sort(
@@ -11079,6 +12013,7 @@ export function createSessionControlPlane(
       [...harness.values()].some((c) => c.isDying) ||
       // A quarantined channel is already on its way out, and one whose
       // process tree the registry has not released yet is not gone.
+      // 日本語: 隔離中のチャネルはすでに退場途中で、レジストリがプロセスツリーをまだ解放していないチャネルは消えていない。
       [...channelInfos()].some((c) => c.quarantine !== undefined) ||
       releasingQuarantines.size > 0
     )
@@ -11121,6 +12056,7 @@ export function createSessionControlPlane(
       ...(channels[0] ? { channelId: channels[0].id } : {}),
       // Epochs are allocated monotonically, so a channel started after this
       // snapshot always raises the newest one and stales its confirmation.
+      // 日本語: epoch は単調に割り当てられるので、このスナップショット後に起動したチャネルは常に最新の epoch を引き上げ、確認を古くする。
       runtimeEpoch:
         channels.length > 0
           ? Math.max(...channels.map((ci) => ci.harness.runtimeEpoch))
@@ -11156,6 +12092,9 @@ export function createSessionControlPlane(
     };
   }
 
+  // 【補足】stopWorkspaceRuntime: ワークスペースランタイム全体の停止（runtimeStop）。新規受付を止め、全チャネルを排出・終了させ、
+  // その進捗をスナップショット（runtimeStopSnapshot）として報告できるようにする。マルチワークスペースのデーモンがランタイムを
+  // 取り外す際に使う【推測】。
   function stopWorkspaceRuntime(
     request: BridgeRuntimeStopRequest,
     timeoutMs = 60_000,
@@ -11247,7 +12186,7 @@ export function createSessionControlPlane(
               (ci) => ci.harness.isDying || !harness.has(ci.harness),
             );
             if (exited.length > 0) {
-              // Root exit/transport failure can precede the owned descendants.
+              // Root exit/transport failure can precede the owned descendants. （訳: ルートの終了/トランスポート障害は、所有する子孫プロセスより先に起きうる）
               await Promise.all(
                 exited.map((ci) => ci.channel.registryReleased),
               );
@@ -11281,6 +12220,7 @@ export function createSessionControlPlane(
         if (runtimeStop === operation) runtimeStop = undefined;
         // The stop cancelled idle timers; channels it left running return to
         // the idle policy.
+        // 日本語: 停止処理はアイドルタイマーを取り消した。停止で動いたまま残ったチャネルはアイドルポリシーに戻る。
         for (const ci of channels) {
           if (!ci.harness.isDying && harness.has(ci.harness)) {
             void harness.startIdleTimer(ci.harness, 'workspace runtime stop');
@@ -11306,6 +12246,8 @@ export function createSessionControlPlane(
 
   startSessionReaper();
 
+  // 【補足】以下はターン途中メッセージ（mid-turn message）キューの補助関数群。ID のリングバッファ管理、通常 FIFO への昇格、
+  // アイドル時の未取り出しメッセージの整合（settle）などを行う。
   const rememberMidTurnId = (ring: string[], messageId: string) => {
     ring.push(messageId);
     if (ring.length > MID_TURN_RECONCILIATION_RING_SIZE) {
@@ -11325,6 +12267,8 @@ export function createSessionControlPlane(
     // check throws on the first dead reference, and the fallback would then
     // replace the ENTIRE prompt with the marker, discarding the siblings the
     // store still holds.
+    // 日本語: 受付「前に」すでに消えた参照を取り除く: 受付チェックは最初の死んだ参照で例外を投げ、そのフォールバックは
+    // プロンプト「全体」をマーカーで置き換えて、ストアがまだ保持している兄弟ブロックまで捨ててしまうため。
     const resolvableBlocks: BridgePromptContentBlock[] = [];
     let degraded = 0;
     for (const block of content ?? []) {
@@ -11389,6 +12333,8 @@ export function createSessionControlPlane(
     // SessionAttachmentReferenceError can no longer reject this result
     // asynchronously: admission-time reference checks throw synchronously
     // (handled above) and dispatch degrades in place.
+    // 日本語: SessionAttachmentReferenceError はもうこの結果を非同期に拒否できない: 受付時の参照チェックは同期的に例外を投げ
+    // （上で処理）、送出処理はその場で劣化して続行する。
     void result.catch((error: unknown) => {
       writeStderrLine(
         `[mid-turn] session=${JSON.stringify(entry.sessionId)} failed to run promoted message ${JSON.stringify(messageId)}: ${JSON.stringify(error instanceof Error ? error.message : String(error))}`,
@@ -11401,6 +12347,10 @@ export function createSessionControlPlane(
    * Hand back every mid-turn message the turn that just ended never drained:
    * `queueOnly` callers drive their own follow-through, everything else starts
    * through the normal prompt path.
+   *
+   * 日本語
+   * 終わったばかりのターンが取り出さなかったターン途中メッセージをすべて返す: `queueOnly` の呼び出し元は自分で後続処理を行い、
+   * それ以外は通常のプロンプト経路で開始する。
    */
   const settleUndrainedMidTurnMessages = (
     entry: SessionEntry,
@@ -11429,6 +12379,8 @@ export function createSessionControlPlane(
       // queue without a turn, so take it out of the queue views that showed
       // it. It is not remembered as settled, so a retry is refused again
       // rather than acknowledged.
+      // 日本語: 拒否された（例えば隔離中のチャネル）: メッセージはターン無しでキューを離れたので、それを表示していたキューの
+      // ビューから取り除く。決着済みとしては記憶しないので、再試行は受領されず再び拒否される。
       if (!promoted && message.originatorClientId) {
         try {
           entry.events.publish({
@@ -11442,7 +12394,7 @@ export function createSessionControlPlane(
             originatorClientId: message.originatorClientId,
           });
         } catch {
-          /* bus may be closed during session teardown */
+          /* bus may be closed during session teardown （訳: セッション破棄中はバスが閉じている可能性がある） */
         }
       }
     }
@@ -11455,6 +12407,11 @@ export function createSessionControlPlane(
    * race the prompt settle already closes. Promoting is the supported path
    * while a Goal is still active: the child's `claimGoalTurn` makes the
    * promoted prompt wait for the permit and run as the next Goal turn.
+   *
+   * 日本語
+   * Goal ターンの取り出し期間を閉じる。Goal ターンは子の内部からターン途中キューを取り出すので、最後の取り出し後にキューに
+   * 入ったメッセージは、さもないと消費する予定のものが何も無いままキューに残る — プロンプトの決着がすでに閉じている競合と同じ。
+   * Goal がまだアクティブな間は昇格が正規の経路: 子の `claimGoalTurn` が昇格したプロンプトに許可を待たせ、次の Goal ターンとして実行させる。
    */
   const settleMidTurnQueueAfterAutomaticTurn = (sessionId: string) => {
     const entry = byId.get(sessionId);
@@ -11465,6 +12422,7 @@ export function createSessionControlPlane(
     touchActivity(entry);
     // A prompt owns the queue and settles it on its own terminal; a Goal turn
     // that started again already re-armed the child's drain.
+    // 日本語: プロンプトはキューを所有し自分の終端で決着させる。再び開始した Goal ターンはすでに子の取り出しを再設定している。
     if (
       entry.goalTurnActive === true ||
       entry.backgroundTurn !== undefined ||
@@ -11485,8 +12443,13 @@ export function createSessionControlPlane(
   // Runtime-added MCP servers live only in the live child. Keep their names
   // so a paired Bridge can tell that the Managed engine cannot reproduce this
   // runtime's configuration.
+  // 日本語: 実行時に追加された MCP サーバーはライブの子の中にしか存在しない。その名前を保持し、ペア構成のブリッジが、
+  // Managed エンジンではこのランタイムの設定を再現できないと判断できるようにする。
   const runtimeMcpServerNames = new Set<string>();
   let runtimeMcpServerChannelId: string | undefined;
+  // 【補足】startSessionGeneration: セッションに紐付くサイド生成（btw のサイド質問、コンテンツ生成など）を ACP 拡張メソッドで開始し、
+  // 結果をストリーム用キュー（generation-stream）で呼び出し元へ流す。中断シグナル（AbortSignal）で取り消され、終了時に
+  // endSideRequest() で sideRequestCount を戻す。
   function startSessionGeneration(
     sessionId: string,
     prompt: string,
@@ -11590,9 +12553,13 @@ export function createSessionControlPlane(
     return queue;
   }
 
+  // 【補足】bridgeApi: AcpSessionBridge インターフェースの実装本体（オブジェクトリテラル）。ここから下のメソッド群
+  // （spawnOrAttach / sendPrompt / cancelSession / closeSession / killSession / subscribeEvents / restore 系 など）が
+  // HTTP ルート（packages/cli/src/serve/ 配下）から呼ばれる公開 API。上で定義したクロージャ内の状態とヘルパーを使う。
   const bridgeApi: AcpSessionBridge = {
     // Derived once from the frozen overrides and the configured channel
     // factory; immutable for the bridge's lifetime.
+    // 日本語: 凍結した上書きと設定されたチャネルファクトリから 1 回だけ導出し、ブリッジの生涯にわたって不変。
     mandatoryLeaseAttested,
     setLiveScreenContextCaptureHandler(handler) {
       liveScreenContextCaptureHandler = handler;
@@ -11689,6 +12656,11 @@ export function createSessionControlPlane(
       // summing it would overstate backpressure by the number of in-flight
       // prompts and shadow the separate "Active tasks" line. Cheap: each list
       // is bounded by maxPendingPromptsPerSession.
+      // 日本語
+      // デーモン状態の「Queued」グラフ用のキュー深さゲージ: セッションごとの FIFO でまだ待っているプロンプト（`state === 'queued'`）
+      // だけを数え、実行中のものは数えない。`pendingPromptCount` は実行中 + キュー待ちをまとめているので、それを合計すると
+      // 実行中のプロンプト数だけバックプレッシャーを過大に見せ、別の「Active tasks」の線を覆い隠してしまう。各一覧は
+      // maxPendingPromptsPerSession で上限があるので軽い。
       let total = 0;
       for (const entry of byId.values()) {
         for (const pending of entry.pendingPromptList) {
@@ -11700,6 +12672,7 @@ export function createSessionControlPlane(
 
     // Daemon Status child-resource: sync cache read for the sampler + the async
     // refresh it fires each tick to update that cache.
+    // 日本語: デーモン状態の子リソース: サンプラー用のキャッシュ同期読み取り + そのキャッシュを更新するために毎ティック発火する非同期更新。
     getChildResourceSnapshot,
     refreshChildResource,
 
@@ -11721,6 +12694,13 @@ export function createSessionControlPlane(
      * then combined: a runtime with zero Sessions is vacuously `full`, and
      * folding that in as evidence made a deployment whose only real Sessions
      * were unreported aggregate to `partial`. Counts compose; grades do not.
+     *
+     * 日本語
+     * 事前に畳んだ等級（grade）ではなく、生のカバー件数。
+     *
+     * 等級はランタイムごとに計算してから合成するのではなく、デーモン全体で計算する必要がある: セッションが 0 のランタイムは
+     * 自明に `full` であり、それを根拠として畳み込むと、実在のセッションがすべて未報告のデプロイメントが `partial` に集約されて
+     * しまった。件数は合成できるが、等級はできない。
      */
     get activeWorkCoverage() {
       let covered = 0;
@@ -11735,10 +12715,14 @@ export function createSessionControlPlane(
         // A child that negotiated but reports late or omits a category still
         // tells us *something*; only a channel that never negotiated at all
         // leaves us with nothing, which is what `none` is reserved for.
+        // 日本語: ネゴシエートしたが報告が遅い、あるいはカテゴリを省く子でも「何か」は教えてくれる。何も得られないのは一度も
+        // ネゴシエートしなかったチャネルだけで、`none` はそのためにある。
         onNegotiatedChannel++;
         // Missing categories and a stale snapshot are the same kind of defect
         // from a controller's point of view: the boolean does not cover what
         // it claims to. Both land in `partial` rather than being invisible.
+        // 日本語: 制御側から見ると、カテゴリの欠落と古いスナップショットは同種の欠陥: boolean が主張する範囲をカバーしていない。
+        // どちらも見えなくするのではなく `partial` に分類する。
         if (
           ACTIVE_WORK_HOLD_CATEGORIES.some(
             (category) => !capability.categories.includes(category),
@@ -11753,6 +12737,10 @@ export function createSessionControlPlane(
         // grade; letting it also drag the age down would double-count it, and
         // it would make a positive staleness coexist with a grade saying
         // nothing is covered. Bounded by the stale window by construction.
+        // 日本語
+        // あらゆる報告の中で最も古いものではなく、意図的に「カバーされた」報告の中で最も古いもの。カバーされていないセッションは
+        // すでに格下げされた等級として現れる。それに経過時間まで引き下げさせると二重計上になり、「何もカバーされていない」という等級と
+        // 正の古さが共存してしまう。構造上、古さの窓で上限がある。
         if (
           entry.childHoldsAt !== null &&
           (oldestCoveredReportAt === null ||
@@ -11949,6 +12937,8 @@ export function createSessionControlPlane(
       );
     },
 
+    // 【補足】spawnOrAttach: `POST /session` の本体。single スコープで既存の既定セッションがあればそれにアタッチし
+    // （attachCount++、必要ならモデル/承認モード適用）、無ければ doSpawn で新規作成する。並行呼び出しは inFlightSpawns で合流させる。
     async spawnOrAttach(req) {
       if (req.sessionId !== undefined)
         retirementLedger?.assertOpen(req.sessionId);
@@ -11958,6 +12948,9 @@ export function createSessionControlPlane(
         // connections can still hit `POST /session`. Refuse here so
         // late-arrivers don't spawn children the shutdown path won't
         // see — they'd otherwise leak past `process.exit(0)`.
+        // 日本語: `runQwenServe.close()` は `server.close()` より「前に」`bridge.shutdown()` を呼ぶ。その間も確立済みの HTTP 接続は
+        // `POST /session` を叩ける。ここで拒否し、遅れて来た者がシャットダウン経路から見えない子を起動しないようにする — さもないと
+        // それらは `process.exit(0)` をすり抜けて漏れてしまう。
         throw new Error('AcpSessionBridge is shutting down');
       }
       // Fast-path the common case: clients pre-flight `caps.workspaceCwd`
@@ -11969,6 +12962,12 @@ export function createSessionControlPlane(
       // sent a non-canonical alias (`/work/./bound`, mixed casing on
       // case-insensitive FS, a symlinked aliased path, …) — that
       // still needs the realpath to compare correctly.
+      // 日本語
+      // よくあるケースの高速経路: クライアントは `caps.workspaceCwd` を事前に取得し、まったく同じ文字列を送り返すので、等価チェックで
+      // spawnOrAttach ごとの `realpathSync.native` システムコールを節約できる。`server.ts` の cwd 省略経路もここを呼ぶ前に
+      // `cwd = boundWorkspace` を合成するので、この分岐に当たる。クライアントが正規形でない別名（`/work/./bound`、大文字小文字を
+      // 区別しない FS での大小混在、シンボリックリンクの別名パスなど）を送った場合は完全な正規化に進む — 正しく比較するには
+      // やはり realpath が必要なため。
       const workspaceKey = resolveWorkspaceKey(req.workspaceCwd);
       const trustedStandaloneSpawn = trustedStandaloneSpawnRequests.get(req);
       trustedStandaloneSpawnRequests.delete(req);
@@ -11987,6 +12986,9 @@ export function createSessionControlPlane(
       // it falls back to `defaultSessionScope`. The string-validation
       // happens here (rather than at the route layer alone) so direct
       // callers — tests, embeds, future entry points — can't bypass it.
+      // 日本語: この呼び出しの実効スコープを解決する。リクエストごとの `req.sessionScope` はデーモン全体の既定値を上書きし、
+      // 省略すれば `defaultSessionScope` にフォールバックする。文字列の検証をルート層だけでなくここでも行うのは、直接の呼び出し元
+      // — テスト、組み込み、将来の入口 — が回避できないようにするため。
       if (
         req.sessionScope !== undefined &&
         req.sessionScope !== 'single' &&
@@ -12043,6 +13045,15 @@ export function createSessionControlPlane(
           // ordering guarantee that matters for the killSession
           // race is "bump runs before any await inside this
           // microtask," which is what we get here.
+          // 日本語
+          // BRSCi: どの await よりも「前に」アタッチカウンターを増やし、下のモデル切替で制御を譲っても、起動元の切断回収処理
+          // （server.ts の `requireZeroAttaches: true`）がこのアタッチを観測できるようにする。加算は同期的 → killSession の同期部分の
+          // チェックに対して原子的。
+          //
+          // BVryk + BWGSL: カウンターはもう厳密に単調ではない — `detachClient()` は HTTP 応答を書けなかったアタッチを巻き戻すために
+          // 減算する。今も守っている競合ガードの不変条件は「attachCount は、応答が書かれた、または書かれようとしているアタッチ中の
+          // クライアント数を表す」であり、減算は架空だったアタッチに対する対称的な後始末。killSession の競合にとって重要な順序保証は
+          // 「加算はこのマイクロタスク内のどの await よりも前に実行される」であり、それがここで得られる。
           existing.attachCount++;
           const clientId = registerClient(existing, req.clientId);
           recordAttachRef(existing, clientId);
@@ -12053,6 +13064,10 @@ export function createSessionControlPlane(
           // every attached client sees the change. If the new model is
           // rejected, propagate as a spawn-style error rather than
           // silently returning an attach-with-stale-model.
+          // 日本語
+          // 呼び出し元がアタッチ時に modelServiceId を渡した場合、セッションは現在「別の」モデルで動いているかもしれない。
+          // /session/:id/model と同じ setSessionModel を発行して要求に応える。`model_switched` イベントを出し、アタッチ中の全クライアントが
+          // 変更を見られるようにする。新しいモデルが拒否されたら、古いモデルのままのアタッチを黙って返すのではなく、起動時と同様のエラーとして伝える。
           if (req.modelServiceId) {
             // Swallow: matches the create-session catch in `doSpawn`
             // below — a model-switch rejection on an already-running
@@ -12061,6 +13076,10 @@ export function createSessionControlPlane(
             // returning an error without the sessionId would deny
             // the caller any way to recover). The
             // `model_switch_failed` SSE event is the visible signal.
+            // 日本語
+            // 握りつぶす: 下の `doSpawn` での作成時の catch と同じ — すでに動いているセッションでのモデル切替の拒否で、アタッチを 500 に
+            // してはならない（セッションは現在のモデルで完全に動作する。破棄したり sessionId 無しでエラーを返したりすると、呼び出し元は
+            // 回復する手段を失う）。`model_switch_failed` の SSE イベントが目に見えるシグナルになる。
             await applyModelServiceId(
               existing,
               req.modelServiceId,
@@ -12121,6 +13140,8 @@ export function createSessionControlPlane(
         // attach (the spawn was someone else's, not theirs). If the
         // reporter asked for a different modelServiceId than the spawn
         // chose, apply it now.
+        // 日本語: 合流: 別の呼び出し元がすでに同じワークスペースで起動途中なら、その結果を待つ。報告者の呼び出しはアタッチとして扱われる
+        // （起動したのは自分ではなく他者）。報告者が起動時に選ばれたものと別の modelServiceId を求めていたら、ここで適用する。
         const inFlight = inFlightSpawns.get(workspaceKey);
         if (inFlight) {
           const session = await inFlight;
@@ -12133,6 +13154,11 @@ export function createSessionControlPlane(
           // matching killSession sync prefix" only if the bump is
           // the first sync step after `await inFlight`. Doing the
           // model-switch await first re-opens the race.
+          // 日本語
+          // BRSCi: 進行中の起動がこちらに解決したのと同じマイクロタスク内で、さらなる await の「前に」同期的にアタッチカウンターを増やす。
+          // 起動元のルートハンドラーのマイクロタスク（`killSession({requireZeroAttaches})` を呼ぶ）は、こちらの spawnOrAttach() の解決後に
+          // 実行される。「すべてのアタッチの加算は対応する killSession の同期部分より前に実行される」という順序保証は、加算が
+          // `await inFlight` 後の最初の同期ステップである場合にだけ成り立つ。先にモデル切替を await すると競合が再び開いてしまう。
           const attachedEntry = byId.get(session.sessionId);
           // BX9_U: even with the BRSCi bump-before-await ordering,
           // there are still adversarial paths where the entry could
@@ -12143,6 +13169,11 @@ export function createSessionControlPlane(
           // returned undefined. Fail loud with a descriptive error
           // so the caller can distinguish "immediate agent death"
           // from a stale sessionId and retry into a fresh spawn.
+          // 日本語
+          // BX9_U: BRSCi の「await 前に加算」の順序でも、`await inFlight` の解決からこちらの継続処理の実行までの間にエントリが破棄される
+          // 悪条件の経路は残る（例: クラッシュする起動中に channel.exited が発火、ルートハンドラー外からの直接の bridge.killSession 呼び出し）。
+          // その場合 byId.get() は undefined を返した。説明的なエラーで大きく失敗し、呼び出し元が「エージェントの即死」と古い sessionId を
+          // 区別して、新しい起動で再試行できるようにする。
           if (!attachedEntry) {
             throw new SessionNotFoundError(
               session.sessionId,
@@ -12157,6 +13188,7 @@ export function createSessionControlPlane(
             // Same swallow as above — we picked up an in-flight
             // spawn, the session is real, model-switch failure
             // shouldn't deny us the sessionId.
+            // 日本語: 上と同じ握りつぶし — 進行中の起動を拾っただけでセッションは本物なので、モデル切替の失敗で sessionId を拒まれるべきではない。
             await applyModelServiceId(
               attachedEntry,
               req.modelServiceId,
@@ -12208,6 +13240,11 @@ export function createSessionControlPlane(
       // late `settleAbandonedRestore` would close it out from under its owner.
       // Reject instead — the restore either completes and the caller attaches,
       // or it settles and the id frees up.
+      // 日本語
+      // 呼び出し元指定の ID はエージェントがそのまま使うので、新規起動が同じ ID を所有する復元と衝突しうる。受け付けると、復元の
+      // ライフサイクルがまだ制御している ID を新しいセッションに渡してしまう: 放棄時の通知保護がそのイベントを黙って飲み込み、
+      // 遅れた `settleAbandonedRestore` が所有者の足元からそれをクローズしてしまう。代わりに拒否する — 復元が完了すれば呼び出し元は
+      // アタッチでき、決着すれば ID は空く。
       if (req.sessionId !== undefined) {
         if (executionEngines) {
           if (!isAddressableSessionId(req.sessionId)) {
@@ -12255,6 +13292,8 @@ export function createSessionControlPlane(
       // (a fresh-spawn race that's about to register hasn't hit
       // `byId` yet but should still count toward the limit). Attaches
       // returned above bypass this — only NEW children are gated.
+      // 日本語: 上限チェック: 登録済みセッションと進行中の起動の両方を数える（登録直前の新規起動の競合はまだ `byId` に無いが、
+      // 上限には数えるべき）。上で返したアタッチはこれを迂回する — ゲートされるのは新しい子だけ。
       assertFreshSessionAdmissionOpen();
       if (
         byId.size +
@@ -12372,6 +13411,12 @@ export function createSessionControlPlane(
       // claimed graceful shutdown. Use a unique key per spawn so
       // simultaneous thread-scope spawns don't collide on the
       // workspace key.
+      // 日本語
+      // スコープにかかわらず進行中の起動を追跡する。`single` では上の合流経路にも使われる（並行する `spawnOrAttach` がエントリを
+      // 見つけて同じ Promise を待つ）。`thread` では合流は不要（呼び出しごとに専用のセッション）だが、`shutdown()` は
+      // `inFlightSpawns.values()` をスナップショットして、穏当な破棄のためにどの起動を待つべきかを知る。これが無いと、`thread`
+      // スコープのシャットダウンは進行中の起動が子の後始末を終える前に返り、デーモンが穏当なシャットダウンを宣言した後に stderr の
+      // ノイズが出る。同時の thread スコープ起動がワークスペースキーで衝突しないよう、起動ごとに一意なキーを使う。
       const tracker =
         effectiveScope === 'single'
           ? workspaceKey
@@ -12399,12 +13444,22 @@ export function createSessionControlPlane(
         // or rejected — leaving a rejected promise behind would
         // poison every future coalescing-path call for this
         // workspace (single-scope) or grow unbounded (thread-scope).
+        // 日本語: 起動が解決しても拒否されても、常に進行中の枠をクリアする — 拒否された Promise を残すと、このワークスペースへの将来の
+        // 合流経路の呼び出しをすべて汚染する（single スコープ）か、無制限に増える（thread スコープ）。
         inFlightSpawns.delete(tracker);
       }
     },
 
     // Keep this method non-async: admission failures must throw before
     // HTTP routes return 202.
+    // 日本語: このメソッドは async にしないこと: 受付の失敗は HTTP ルートが 202 を返す前に例外として投げる必要がある。
+    // 【補足】sendPrompt: `POST /session/:id/prompt` の本体。おおまかな流れ:
+    // 1) 同期的に受付チェック（セッション存在、閉鎖中でない、キュー上限、worktree リセット障壁など）。失敗はすぐ throw。
+    // 2) PendingPromptEntry を作って pendingPromptList に追加し、期限（DAEMON-003）を設定する。
+    // 3) entry.promptQueue に連結して FIFO で順番を待ち、先頭に来たら running に昇格し、添付を解決し、_meta を無害化して
+    //    ACP の connection.prompt() へ転送（トランスポート切断・期限との race）。
+    // 4) 結果に応じて publishPromptTerminal で正式な終端を 1 回だけ発行し、finally で後始末（自動クローズの予約など）。
+    // 戻り値は Promise だが、ルートは結果を待たず 202 を返し、終端は SSE で届く。
     sendPrompt(sessionId, req, signal, context) {
       if (
         req.eventDetailMode !== undefined &&
@@ -12430,6 +13485,10 @@ export function createSessionControlPlane(
       // a prompt that was never enqueued, and a channel relay would mark the
       // event delivered and lose it instead of waking the session and
       // retrying.
+      // 日本語
+      // 受付段階の失敗は「同期的に」投げる（下の worktree リセット障壁や継続経路の閉鎖中チェックと同じ契約）: 拒否された Promise だと、
+      // HTTP ルートがキューに入っていないプロンプトに幻の 202 を返し、チャネルのリレーがイベントを配達済みとしてマークして、
+      // セッションを起こして再試行する代わりにそれを失ってしまう。
       retirementLedger?.assertOpen(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
       if (isClosingOrAuthorizingClose(entry)) {
@@ -12444,6 +13503,9 @@ export function createSessionControlPlane(
       // write to a checkout whose ownership just moved. Synchronous throw so
       // the prompt route rejects before returning 202 (same admission
       // contract as PromptQueueFullError).
+      // 日本語: worktree リセットの障壁: 移譲は障壁設定から結果までこのセッションの worktree を所有し、その間に受理したプロンプトは
+      // 所有権が移ったばかりのチェックアウトに書き込んでしまう。プロンプトのルートが 202 を返す前に拒否するよう同期的に throw する
+      // （PromptQueueFullError と同じ受付契約）。
       if (resetPendingSessions.has(sessionId)) {
         throw new SessionResetPendingError(sessionId);
       }
@@ -12456,6 +13518,8 @@ export function createSessionControlPlane(
         // deferred rejection would let the prompt route return a phantom
         // 202 that the channel relay consumes as durable acceptance, losing
         // the event (the route's key-forget cannot un-send the 202).
+        // 日本語: 到達可能な兄弟の受付チェックと同様に同期的に: 遅延した拒否だと、プロンプトのルートが幻の 202 を返し、チャネルのリレーが
+        // それを確定的な受理として消費してイベントを失う（ルートのキー忘却では送った 202 を取り消せない）。
         throw standaloneWorkingDirectoryMissingError();
       }
       if (!Array.isArray(req.prompt)) {
@@ -12483,6 +13547,9 @@ export function createSessionControlPlane(
       // checks `signal.aborted` only AFTER reaching the head — wasted
       // queue churn on every retry-after-abort, plus a confusing trace
       // where the prompt appears to "run" before erroring.
+      // 日本語: 事前に中断済み: キューを完全に飛ばす。これが無いと、プロンプトは promptQueue に連結されて順番を待ち、FIFO ワーカーは
+      // 先頭に到達した「後で」初めて `signal.aborted` を確認する — 中断後の再試行ごとに無駄なキューの出入りが起き、エラーの前に
+      // プロンプトが「実行された」ように見える紛らわしいトレースになる。
       const dispatchSignal = context?.dispatchSignal;
       dispatchSignal?.throwIfAborted();
       if (signal?.aborted) {
@@ -12510,6 +13577,8 @@ export function createSessionControlPlane(
       // genuinely queued (another prompt is already running/queued) —
       // the first prompt on an idle session starts immediately and
       // doesn't need a queue event.
+      // 日本語: 観測のためにこのプロンプトを保留キューで追跡する。SSE の `pending_prompt_added` イベントは、本当にキュー待ちになった場合
+      // （別のプロンプトがすでに実行中/キュー待ち）だけ発行する — アイドルなセッションの最初のプロンプトは即座に開始するのでキューイベントは不要。
       const promptId = context?.promptId ?? randomUUID();
       const invocationContext: InvocationContextV1 = Object.freeze({
         version: 1,
@@ -12550,6 +13619,10 @@ export function createSessionControlPlane(
       // require visible writes beyond it (identity-based attribution,
       // immune to clock skew). Best-effort: absence degrades reconcile
       // to its marker-less evidence chain, never blocks admission.
+      // 日本語
+      // 送出マーカー: 先行書き込みの `in_flight` が書かれる前にトランスクリプト末尾の uuid を取得し、コールドロード時の整合処理が
+      // それ以降の目に見える書き込みを要求できるようにする（ID ベースの帰属なので時計のずれの影響を受けない）。ベストエフォート:
+      // 無ければ整合処理はマーカー無しの証拠チェーンに劣化するだけで、受付を止めることは無い。
       let tailUuid: string | undefined;
       try {
         tailUuid = entry.promptLedger?.transcriptTailUuid?.(sessionId);
@@ -12589,6 +13662,15 @@ export function createSessionControlPlane(
       // the alternative (poisoning the session until the old call settles)
       // would give up the "follow-up prompt dispatches normally" recovery
       // property the deadline exists to provide.
+      // 日本語
+      // DAEMON-003: 絶対的な壁時計の期限。受付時（202 の時点）に設定し、キュー待ちと実行の両方をカバーする。期限切れになると、プロンプトは
+      // 正式な `turn_error{code:'prompt_deadline_exceeded'}` 終端を受け取り、セッションごとの FIFO は（固まっているかもしれない）
+      // `promptPromise` と race する `deadlineReject` で解放され、エージェントは既存の中断経路でベストエフォートにキャンセルされる。
+      // チャネルは kill しない — 他セッションと共有されている可能性がある。固まったエージェントのチャネルの回収は追跡中の今後の課題。
+      // 固まった呼び出しが残ったまま FIFO を解放するので、次のプロンプトは同じ ACP セッション上でそれと重なる: `cancel()` を無視して
+      // ストリーミングを続けるエージェントは、古い `session/update` を新しいターンの出力に混ぜてしまう。これは受け入れたトレードオフ —
+      // 代替案（古い呼び出しが決着するまでセッションを汚染する）では、期限が提供するための「後続のプロンプトは通常どおり送出される」という
+      // 回復性を失ってしまう。
       const deadlineMs = context?.deadlineMs;
       const hasDeadline =
         typeof deadlineMs === 'number' &&
@@ -12603,6 +13685,7 @@ export function createSessionControlPlane(
         });
         // The race consumer may not be attached yet (or ever, for a queued
         // prompt that never dispatches) — keep the rejection handled.
+        // 日本語: race の利用側はまだ付いていないかもしれない（送出されないキュー待ちのプロンプトでは永遠に付かない）— 拒否を処理済みにしておく。
         deadlinePromise.catch(() => {});
         pendingEntry.cancelForwardDeadline = deadlinePromise.then(
           () => undefined,
@@ -12626,6 +13709,8 @@ export function createSessionControlPlane(
           // Unlock the dispatch race / FIFO first, then abort so the
           // existing onAbort path (prompt_cancelled UI signal +
           // prompt approval cancellation + best-effort connection.cancel) runs.
+          // 日本語: まず送出の race / FIFO のロックを解き、その後で中断し、既存の onAbort 経路（prompt_cancelled の UI シグナル + プロンプトの
+          // 承認のキャンセル + ベストエフォートの connection.cancel）を実行させる。
           deadlineReject?.(deadlineErr);
           pendingAbort.abort(deadlineErr);
         };
@@ -12700,6 +13785,8 @@ export function createSessionControlPlane(
       // Force the body's sessionId to match the routing id — a client that
       // sent a stale id in the body would otherwise be dispatched to the
       // wrong agent process.
+      // 日本語: 本文の sessionId をルーティング用 ID に強制的に合わせる — 本文に古い ID を送ったクライアントは、さもないと
+      // 誤ったエージェントプロセスへ送出されてしまう。
       let handoffOwnerPromptId: string | undefined;
       const result = entry.promptQueue.then(() =>
         telemetry.runWithContext(capturedContext, async () => {
@@ -12708,11 +13795,15 @@ export function createSessionControlPlane(
           // Check abort BEFORE promoting state — if `removePendingPrompt`
           // already aborted this entry, skip the running transition and
           // the `pending_prompt_started` event entirely.
+          // 日本語: 状態を昇格する「前に」中断を確認する — `removePendingPrompt` がすでにこのエントリを中断していたら、running への遷移と
+          // `pending_prompt_started` イベントを完全に飛ばす。
           dispatchSignal?.throwIfAborted();
           if (pendingAbort.signal.aborted) {
             // A deadline that expired while this prompt was still queued
             // aborted with the typed error; surface it to the caller so
             // queued and running expiry reject identically.
+            // 日本語: このプロンプトがまだキュー待ちの間に期限が切れた場合は型付きエラーで中断されている。呼び出し元にそれを伝え、
+            // キュー待ちと実行中の期限切れが同じように拒否されるようにする。
             if (
               pendingAbort.signal.reason instanceof PromptDeadlineExceededError
             ) {
@@ -12727,6 +13818,7 @@ export function createSessionControlPlane(
             throw standaloneWorkingDirectoryMissingError();
           }
           // A prompt queued before the quarantine began is still a new turn.
+          // 日本語: 隔離開始前にキューに入ったプロンプトも、新しいターンであることに変わりない。
           assertChannelAdmitsPrompts(entry);
           pendingEntry.startedAt = Date.now();
           // If this prompt was queued behind another, promote it to
@@ -12736,9 +13828,14 @@ export function createSessionControlPlane(
           // has a queued phase but still needs the started event: the
           // originator suppresses its own stream echo, and a daemon-owned
           // mid-turn message has no client-side row to render.
+          // 日本語
+          // このプロンプトが他のプロンプトの後ろでキュー待ちだった場合、FIFO の先頭に到達した今、'running' に昇格して開始イベントを発行する。
+          // 即座に開始する昇格済みのターン途中メッセージ（POST 中にターンが決着した）はキュー待ちの段階を持たないが、開始イベントは必要:
+          // 発信元は自分のストリームのエコーを抑止し、デーモン所有のターン途中メッセージにはクライアント側で描画する行が無いため。
           if (pendingEntry.state === 'queued' || isPromotedMidTurn) {
             if (pendingEntry.state === 'queued') {
               // Promotion can still fail before the child receives the prompt.
+              // 日本語: 昇格は、子がプロンプトを受け取る前に失敗することもある。
               handoffOwnerPromptId =
                 entry.todoStopGuardAwaitingQueuedPromptOwnerPromptId;
               pendingEntry.state = 'running';
@@ -12772,6 +13869,8 @@ export function createSessionControlPlane(
                 // for this promptId, transpose the turn behind later
                 // prompts, and race the deferred close-on-prompt-complete
                 // on a detached session.
+                // 日本語: 再受付ではなく、その場で劣化させる: FIFO の末尾に再受付したフォールバックは、この promptId の終端を二重にし、ターンを
+                // 後のプロンプトの後ろへ入れ替え、切り離されたセッションでのプロンプト完了時の延期クローズと競合してしまう。
                 let dispatchBlocks = req.prompt;
                 let resolvedPrompt: ContentBlock[];
                 try {
@@ -12787,6 +13886,7 @@ export function createSessionControlPlane(
                   // Degrade per block: one dead reference drops itself and
                   // keeps its resolvable siblings instead of replacing the
                   // whole prompt with the marker.
+                  // 日本語: ブロックごとに劣化させる: 1 つの死んだ参照はそれ自身だけを落とし、解決可能な兄弟は残す（プロンプト全体をマーカーで置き換えない）。
                   const perBlock =
                     await entry.attachments.resolveContentDegrading(
                       dispatchBlocks,
@@ -12794,6 +13894,7 @@ export function createSessionControlPlane(
                   dispatchBlocks = perBlock.retainedBlocks;
                   // The batch resolve threw on a dead reference, so the
                   // marker always applies here.
+                  // 日本語: 一括解決が死んだ参照で例外を投げたので、ここでは常にマーカーを付ける。
                   resolvedPrompt = withAttachmentDegradationMarker(
                     perBlock.resolvedBlocks,
                   );
@@ -12816,6 +13917,10 @@ export function createSessionControlPlane(
                 // DAEMON_CONTINUE_META_KEY note), so the continuation runs
                 // through this tracked admission path instead of an untracked
                 // internal agent prompt.
+                // 日本語
+                // 信頼済みの継続: これを文脈に設定するのは `continueSession` だけ。下の除去処理が信頼できない呼び出し元から取り除く継続メタキーを
+                // 付け直し（IDX-7 / DAEMON_CONTINUE_META_KEY の注記を参照）、継続が追跡されない内部エージェントプロンプトではなく、この
+                // 追跡付きの受付経路を通って実行されるようにする。
                 const isContinue = context?.continue === true;
                 const isRestoreAskUserQuestion =
                   context?.restoreAskUserQuestion === true;
@@ -12842,6 +13947,7 @@ export function createSessionControlPlane(
                   // External prompt callers cannot self-trigger a continuation;
                   // only `continueSession` (via the trusted `isContinue` flag
                   // below) re-arms it after this strip.
+                  // 日本語: 外部のプロンプト呼び出し元は自分で継続を起こせない。この除去の後で付け直すのは `continueSession`（下の信頼済み `isContinue` フラグ経由）だけ。
                   delete meta[DAEMON_CONTINUE_META_KEY];
                   delete meta[DAEMON_CONFIRM_CANCELLATION_META_KEY];
                   delete meta[DAEMON_RESTORE_ASK_USER_QUESTION_META_KEY];
@@ -12877,6 +13983,8 @@ export function createSessionControlPlane(
                   // metadata; the daemon prompt route validates the worker
                   // authorization and re-arms it through the trusted
                   // `channelPrompt` context flag below.
+                  // 日本語: チャネルの分類は認証済みチャネルワーカーのメタデータ。デーモンのプロンプトルートがワーカーの認可を検証し、下の信頼済み
+                  // `channelPrompt` 文脈フラグを通じて付け直す。
                   delete meta[CHANNEL_PROMPT_META_KEY];
                   delete meta[CHANNEL_OUTPUT_MODE_META_KEY];
                   delete meta[CHANNEL_WORKFLOW_ORIGIN_META_KEY];
@@ -12955,6 +14063,7 @@ export function createSessionControlPlane(
                 })();
                 // Resolving attachments can yield; a quarantine that began
                 // meanwhile still refuses the prompt before it is sent.
+                // 日本語: 添付の解決は制御を譲ることがある。その間に始まった隔離でも、送信前にプロンプトを拒否する。
                 assertChannelAdmitsPrompts(entry);
                 if (isPromotedMidTurn && pendingEntry.removed) {
                   throw new DOMException('Prompt aborted', 'AbortError');
@@ -12976,6 +14085,8 @@ export function createSessionControlPlane(
                 // teardown flush); the terminalPublished latch then
                 // suppresses the resolve in publishPromptTerminal, and a
                 // background admission awaiting this record would hang.
+                // 日本語: この送出が添付を解決している間に、ブリッジ側で終端がすでに発行されていることがある（期限切れ、破棄時の一括終端）。
+                // その場合 terminalPublished ラッチが publishPromptTerminal での resolve を抑止するので、この記録を待つバックグラウンドの受付がハングしてしまう。
                 if (pendingEntry.terminalPublished) {
                   entry.activePromptTerminal.resolve();
                 }
@@ -13016,6 +14127,21 @@ export function createSessionControlPlane(
                   // in the transcript from the first attempt.
                   // Continuations carry no user prompt to echo (empty `prompt`);
                   // the original user_message_chunk is already in the transcript.
+                  // 日本語
+                  // ユーザーのプロンプトをセッションバスへエコーし、SSE を購読している他のクライアントがエージェントの応答と並べて入力を見られるようにする。
+                  //
+                  // 対話的なプロンプト経路だけが `user_message_chunk` を発行していなかった — `Session#executePrompt`（エージェント側）はプロンプトを
+                  // 直接 LLM へ渡し、cron 経路（Session.ts:1402）と `HistoryReplayer`（65 行目）は明示的に発行する。このエコーが無いと、マルチクライアントの
+                  // UI は他者のプロンプトに対するアシスタントのテキストしか見えず、誰が何を言ったかの記録が無かった。
+                  //
+                  // 発信元の重複排除: SDK 利用者の `normalizeDaemonEvent` は `suppressOwnUserEcho: true` のとき、
+                  // `event.originatorClientId === opts.clientId` ならエコーを除外する。これにより発信元のローカル UI が自分の入力を二重描画しない。
+                  //
+                  // マルチモーダル: コンテンツブロックごとに 1 エンベロープ。テキスト以外のブロックはそのまま通す（【注意】原文のこの文は途中で
+                  // 切れている: "the agent's Core multimodal echo is a" の後が欠落）。当面は一般的なテキスト経路が即効性のある修正。
+                  //
+                  // リトライ: エコーしない — 元の user_message_chunk は最初の試行からすでにトランスクリプトにある。
+                  // 継続はエコーすべきユーザープロンプトを持たない（`prompt` が空）。元の user_message_chunk はすでにトランスクリプトにある。
                   if (!isRetry && !isContinue && !isRestoreAskUserQuestion) {
                     echoPromptToSessionBus(
                       entry,
@@ -13055,6 +14181,8 @@ export function createSessionControlPlane(
                   // A guarded write can still be refused before this point.
                   // Keep the Goal's ID for its terminal, retiring only its
                   // permission ownership once the prompt starts writing.
+                  // 日本語: ガード付きの書き込みは、この時点の前でもまだ拒否されうる。終端のために Goal の ID は残し、プロンプトが書き込みを始めたら
+                  // 権限の所有だけを退役させる。
                   if (entry.goalTurnId !== undefined) {
                     entry.retiringGoalTurnId = entry.goalTurnId;
                   }
@@ -13095,6 +14223,7 @@ export function createSessionControlPlane(
                 )
                   .then((response) => {
                     // A successful RPC response proves the child drained its preceding automatic execution.
+                    // 日本語: RPC の成功応答は、子が先行する自動実行を排出し終えたことの証明になる。
                     if (
                       precedingBackgroundTurnId &&
                       byId.get(sessionId) === entry
@@ -13112,6 +14241,8 @@ export function createSessionControlPlane(
                     // prompt's active state. The deferred
                     // close-on-prompt-complete lives in `result.finally`
                     // (after the terminal broadcast), not here.
+                    // 日本語: 所有権で判定: 期限がすでに FIFO を解放した後の遅れた決着が、次のプロンプトのアクティブ状態をクリアしてはならない。
+                    // プロンプト完了時の延期クローズはここではなく `result.finally`（終端のブロードキャスト後）にある。
                     settleActivePromptState(entry, pendingEntry.promptId);
                   });
                 // Race against channel termination: if the underlying transport
@@ -13128,6 +14259,14 @@ export function createSessionControlPlane(
                 // indefinitely — the deadline rejection settles the raced
                 // promise so the FIFO moves on even though the agent-side
                 // `promptPromise` never resolves.
+                // 日本語
+                // チャネル終了と race させる: プロンプト送信中に下層のトランスポートが死ぬ（子のクラッシュ、ストリームの破棄）と、ワイヤが応答を
+                // 届けないので SDK の保留リクエストの Promise がハングしうる。その場合にプロンプトを即座に失敗させ、セッションごとの FIFO が
+                // 無制限の await で次のキュー待ちプロンプトを汚染しないようにする。単一リスナーの不変条件は `getTransportClosedReject` 参照。
+                //
+                // 任意の `deadlinePromise`（DAEMON-003）も同じ race に加わる: `cancel()` を無視しつつチャネルを生かし続けるバグのあるエージェントは、
+                // さもないとこの race を無期限に開いたままにできる — 期限の拒否が race した Promise を決着させるので、エージェント側の
+                // `promptPromise` が決して解決しなくても FIFO は先へ進む。
                 const racedPromise = deadlinePromise
                   ? raceLongLived(
                       [promptPromise, deadlinePromise],
@@ -13151,6 +14290,11 @@ export function createSessionControlPlane(
                 // so the turn visibly ends. The `...Once` latch dedups against
                 // the abort path. Side-effect only — the caller's `racedPromise`
                 // reference still surfaces the rejection.
+                // 日本語
+                // ユーザーのエコー（`echoPromptToSessionBus`）は転送の「前に」すでに発行済み。転送自体が失敗し（トランスポートの死、ACP の子のエラー）、
+                // それがすでにブロードキャスト済みのユーザー起点のキャンセルでなければ、他の購読者は終端シグナルを受け取れずに取り残される。
+                // 補償として `prompt_cancelled{reason:'forward_failed'}` を発行し、ターンが目に見えて終わるようにする。`...Once` ラッチが中断経路との
+                // 重複を排除する。副作用のみ — 呼び出し元の `racedPromise` 参照は引き続き拒否を表面化させる。
                 void racedPromise
                   .then(
                     () => {},
@@ -13160,6 +14304,8 @@ export function createSessionControlPlane(
                         // aborted the prompt — the abort listener (onAbort)
                         // ran synchronously and handled the cancel broadcast
                         // and cancellation handshake. Nothing to compensate.
+                        // 日本語: onDeadline がすでに終端を発行しプロンプトを中断した — 中断リスナー（onAbort）が同期的に実行され、キャンセルの
+                        // ブロードキャストとキャンセルのハンドシェイクを処理済み。補償するものは無い。
                         return;
                       }
                       if (
@@ -13179,6 +14325,8 @@ export function createSessionControlPlane(
                         // already ends the turn visibly; a phantom
                         // forward-failure line and prompt_cancelled broadcast
                         // would misreport it.
+                        // 日本語: 構造化されたターンエラー（例: loop_detected）: 転送は成功し、デーモンがターンを実行した後でそれを拒否した。正式な
+                        // turn_error 終端がすでにターンを目に見えて終わらせており、幻の転送失敗の行と prompt_cancelled のブロードキャストは誤報になる。
                         cancelDispatchedTurnApprovals();
                         return;
                       }
@@ -13200,6 +14348,8 @@ export function createSessionControlPlane(
                 // Always wire `pendingAbort.signal` (not the caller's
                 // `signal` directly) so that `removePendingPrompt` can
                 // trigger the cancel path on running prompts too.
+                // 日本語: 呼び出し元の `signal` を直接ではなく常に `pendingAbort.signal` を配線し、`removePendingPrompt` が実行中のプロンプトでも
+                // キャンセル経路を起動できるようにする。
                 const abortSignal = pendingAbort.signal;
                 const onAbort = () => {
                   broadcastPromptCancelledOnce(
@@ -13255,6 +14405,10 @@ export function createSessionControlPlane(
       // registration order and the broadcasts are synchronous, which is what
       // guarantees the terminal frame precedes the deferred
       // close-on-prompt-complete in `result.finally`.
+      // 日本語
+      // 順序を変えないこと — この `result.then` は下の `result.finally` より前に登録されていなければならない: 同じ Promise のハンドラーは
+      // 登録順に実行され、ブロードキャストは同期的なので、それによって終端フレームが `result.finally` 内のプロンプト完了時の延期クローズより
+      // 先に来ることが保証される。
       result.then(
         (promptResult) => {
           publishPromptTerminal(entry, pendingEntry, {
@@ -13278,12 +14432,14 @@ export function createSessionControlPlane(
       );
       // Tail swallows failures so subsequent prompts still run. The caller
       // still sees rejections on its own `result` reference.
+      // 日本語: 末尾で失敗を握りつぶし、後続のプロンプトが引き続き実行されるようにする。呼び出し元は自分の `result` 参照で拒否を観測できる。
       const drainCancelForwarding = async (): Promise<void> => {
         try {
           await pendingEntry.cancelForwardDrain;
         } catch {
           // The initiating mutation already reports or logs forwarding
           // failures. The queue only needs to fence any in-flight write.
+          // 日本語: 発端となった変更処理がすでに転送の失敗を報告またはログ出力している。キューは送信中の書き込みを保護するだけでよい。
         }
       };
       entry.promptQueue = result.then(
@@ -13301,6 +14457,10 @@ export function createSessionControlPlane(
           // `removePendingPrompt`) — splice it now, but skip the `completed`
           // event: its `pending_prompt_completed{state:'removed'}` already
           // announced the queue-view change.
+          // 日本語
+          // このプロンプトを保留一覧から取り除き、SSE 購読者がキューの表示を更新できるよう completed イベントを発行する。
+          // 削除された「実行中」のプロンプトはまだ一覧にある（`removePendingPrompt` 参照）— ここで取り除くが、`completed` イベントは
+          // 飛ばす: その `pending_prompt_completed{state:'removed'}` がすでにキュー表示の変化を告知しているため。
           const listIdx = entry.pendingPromptList.indexOf(pendingEntry);
           if (listIdx !== -1) {
             entry.pendingPromptList.splice(listIdx, 1);
@@ -13308,6 +14468,8 @@ export function createSessionControlPlane(
             // (and thus had an `added` event). The first prompt on an idle
             // session starts immediately without `added`, so publishing
             // `completed` would produce an unpaired event.
+            // 日本語: 本当にキュー待ちだった（したがって `added` イベントがあった）場合だけ `completed` を発行する。アイドルなセッションの
+            // 最初のプロンプトは `added` 無しで即座に開始するので、`completed` を発行すると対になっていないイベントになる。
             if (isQueued && !pendingEntry.removed) {
               try {
                 entry.events.publish({
@@ -13321,7 +14483,7 @@ export function createSessionControlPlane(
                   ...(originatorClientId ? { originatorClientId } : {}),
                 });
               } catch {
-                /* bus may be closed during session teardown */
+                /* bus may be closed during session teardown （訳: セッション破棄中はバスが閉じている可能性がある） */
               }
             }
           }
@@ -13338,10 +14500,13 @@ export function createSessionControlPlane(
             : [];
           // A refused prompt never took ownership of the active Goal's
           // queue or its held send-now request.
+          // 日本語: 拒否されたプロンプトは、アクティブな Goal のキューやその保留中の「今すぐ送信」要求の所有権を取っていない。
           if (!goalOwnsQueue) delete entry.sendNowAfterDrains;
           // An approval this turn asked for can no longer be answered: a
           // send-now interrupt ends the turn from inside the child, which
           // stops waiting on the request without the host's cancel path.
+          // 日本語: このターンが求めた承認にはもう答えられない: 「今すぐ送信」の割り込みは子の内部からターンを終わらせ、ホストの
+          // キャンセル経路を通らずに要求の待機をやめるため。
           if (pendingEntry.dispatched) {
             permissionMediator.cancelForPrompt(
               sessionId,
@@ -13351,6 +14516,8 @@ export function createSessionControlPlane(
           // Release the old turn before handing back queue-only messages. Its
           // caller synchronously reserves the next FIFO slot, then ordinary
           // promotions follow it without exposing the fallback as queued.
+          // 日本語: キュー専用メッセージを返す前に古いターンを解放する。その呼び出し元は同期的に次の FIFO 枠を予約し、通常の昇格は
+          // フォールバックをキュー待ちとして見せずにその後に続く。
           releasePromptSlot();
           settleUndrainedMidTurnMessages(entry, undrainedMessages);
           // DAEMON-005: deferred close-on-prompt-complete. Lives here (not
@@ -13365,12 +14532,20 @@ export function createSessionControlPlane(
           // schedulePromptSettledClose defers the close by
           // sessionPromptSettledCloseGraceMs (default 0 = immediate) so
           // poll-based clients can reconnect without a session rebuild.
+          // 日本語
+          // DAEMON-005: プロンプト完了時の延期クローズ。（`promptPromise.finally` ではなく）ここに置くのは、終端のブロードキャスト — 上で同じ
+          // Promise に登録した `result.then` — がバスのクローズ前に実行されるようにするため。条件: 誰もアタッチ/購読しておらず、他に保留中の
+          // プロンプトが無く（キュー待ちの後続がいればセッションは排出を続け、自分でクローズを起こす）、このエントリそのものがまだ登録されていること —
+          // killSession の即時削除の後、同じ永続化 ID が `session/load` によって「新しい」エントリとして再登録されうるが、遅れた決着がそれを
+          // 閉じてはならない。schedulePromptSettledClose はクローズを sessionPromptSettledCloseGraceMs（既定 0 = 即時）だけ延期し、
+          // ポーリング型クライアントがセッション再構築なしで再接続できるようにする。
           schedulePromptSettledClose(entry);
           drainQuarantinedChannelFor(entry);
         })
         .catch(() => {});
       // Arm only after synchronous admission succeeds. The signal may have
       // aborted in an admission callback, before the queued work can run.
+      // 日本語: 同期的な受付が成功した後でのみ設定する。シグナルは、キュー待ちの作業が実行される前に受付のコールバック内で中断済みかもしれない。
       if (signal?.aborted) {
         onCallerAbort();
       } else {
@@ -13382,6 +14557,8 @@ export function createSessionControlPlane(
       return result;
     },
 
+    // 【補足】cancelSession: `POST /session/:id/cancel` の本体。アクティブなプロンプトにだけ ACP の cancel 通知を送る（キュー待ちは対象外）。
+    // 先に prompt_cancelled をブロードキャストし、保留中の権限要求を cancelled で解決してから通知を転送する。
     async cancelSession(sessionId, req, context) {
       opts.onDiagnosticLine?.(
         `qwen serve: bridge cancelSession for session=${sessionId}`,
@@ -13422,6 +14599,20 @@ export function createSessionControlPlane(
       // `...Once` dedups against the `sendPrompt` abort path by prompt id, so
       // a client that POSTs /cancel and then drops its socket doesn't emit two
       // `prompt_cancelled` frames for the same turn.
+      // 日本語
+      // `prompt_cancelled` をブロードキャストし、SSE を購読している他のクライアントが、以降の `agent_message_chunk` が来ないことから推測する
+      // のではなく、キャンセルを第一級のイベントとして見られるようにする。`session_closed` と同じ（クライアント間同期の監査で見つかった同じ
+      // 欠落、2026-05-24）。ACP の cancel 転送の前に発行する（`broadcastPromptCancelled` の「キャンセルは要求されたが未確定」の意味を参照）。
+      //
+      // 設計上、無条件に行う: `activePromptOriginatorClientId` で判定しないのは、そのフィールドはアクティブなプロンプトが発信元を持つ場合にしか
+      // 設定されず、判定すると匿名のアクティブプロンプトでブロードキャストが落ちてしまうため。本当にアイドルなセッションへのキャンセルは
+      // 無害な no-op で、利用者は冪等に扱う。
+      //
+      // 下の保留中の権限要求の解決は意図的に発信元を付けない（それらの解決はシステム起点で、ユーザーの投票ではない）。この最上位の
+      // `prompt_cancelled` はキャンセルしたクライアントを持つので、他の UI がその帰属を表示できる。
+      //
+      // `...Once` は prompt ID で `sendPrompt` の中断経路との重複を排除するので、/cancel を POST してからソケットを切ったクライアントが
+      // 同じターンに 2 つの `prompt_cancelled` フレームを出すことは無い。
       broadcastPromptCancelledOnce(
         entry,
         sessionId,
@@ -13434,6 +14625,8 @@ export function createSessionControlPlane(
       // requestPermission calls with outcome.cancelled. Do this *before*
       // forwarding the notification so the agent's wind-down sees the
       // resolutions.
+      // 日本語: ACP 仕様: プロンプトのキャンセルは、未解決の requestPermission 呼び出しを outcome.cancelled で解決しなければならない（MUST）。
+      // エージェントの終了処理がその解決を見られるよう、通知の転送「前に」行う。
       permissionMediator.cancelForTurnCancel(sessionId);
       // Cancel intentionally bypasses the prompt queue: it's a notification
       // that the agent uses to wind down the *currently active* prompt, not
@@ -13449,6 +14642,15 @@ export function createSessionControlPlane(
       // there. Clients that want a hard stop should stop posting new
       // prompts and call `cancelSession` after their last prompt
       // resolves, or kill the session via the channel-exit path.
+      // 日本語
+      // キャンセルは意図的にプロンプトキューを迂回する: それはエージェントが「現在アクティブな」プロンプトを終わらせるために使う通知であり、
+      // キュー待ちの作業の後ろで待つものではない。
+      //
+      // 契約（複数プロンプトのクライアント向け）: キャンセルが影響するのはアクティブなプロンプトだけ。クライアントが以前に POST し、
+      // アクティブなものの後ろでまだキュー待ちのプロンプトは、アクティブなプロンプトが `stopReason: 'cancelled'` で解決した後も実行され続ける。
+      // これは ACP の「cancel は現在のターンを終わらせる通知」という意味に合わせたもの — 複数プロンプトのキューイングは仕様外のデーモンの
+      // 便宜機能なので、cancel の効力をそこまで広げない。完全に止めたいクライアントは、新しいプロンプトの送信をやめ、最後のプロンプトが
+      // 解決した後に `cancelSession` を呼ぶか、チャネル終了の経路でセッションを kill すること。
       const notif: CancelNotification = req
         ? { ...req, sessionId }
         : { sessionId };
@@ -13472,6 +14674,10 @@ export function createSessionControlPlane(
             // caller-declared provenance instead of being re-labelled 'user'.
             // A user cancel after an earlier interruption cannot rewrite that
             // immutable reason, so it is latched on the entry for `onAbort`.
+            // 日本語
+            // `onAbort` が転送用のキャンセルメタデータに変換し戻すのは `notif` ではなく中断理由（abort reason）なので、送出前に届いたキャンセル
+            // （ゲートが false で直接転送されない）でも、'user' と付け替えられずに呼び出し元が宣言した由来を持たせる必要がある。先に中断が
+            // あった後のユーザーのキャンセルはその不変の理由を書き換えられないので、`onAbort` のためにエントリにラッチしておく。
             if (
               getPromptCancelAbortReason(notif._meta) ===
               USER_CANCEL_ABORT_REASON
@@ -13494,6 +14700,9 @@ export function createSessionControlPlane(
       );
     },
 
+    // 【補足】subscribeEvents: `GET /session/:id/events`（SSE）の本体。セッションの EventBus を購読する非同期イテレーター
+    // （AsyncIterable）を返す。Last-Event-ID があればリングバッファから再送（replay）し、snapshot オプション時は合成の
+    // session_snapshot フレームを差し込む。
     subscribeEvents(sessionId, subOpts) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
@@ -13504,6 +14713,9 @@ export function createSessionControlPlane(
       // for the remaining window once the last subscriber drops. Only cancel
       // after subscribe succeeds so a failed subscribe preserves the pending
       // close.
+      // 日本語: DAEMON-005: 再接続したポーリング型クライアントは延期タイマーを止めるが、猶予保持の記録は残し、セッションが
+      // subscribe → drain → detach のサイクルを生き延びるようにする。最後の購読者が去ると `detachClient` が残り時間でタイマーを再設定する。
+      // subscribe が成功した後でだけ取り消すので、失敗した subscribe は保留中のクローズを保つ。
       cancelPromptSettledTimer(entry);
       if (!subOpts?.snapshot) return raw;
 
@@ -13520,6 +14732,14 @@ export function createSessionControlPlane(
       // use case (initial attach). So inject up front when there is no
       // resume cursor, and otherwise after `replay_complete` so the
       // client applies replayed deltas before the snapshot seeds state.
+      // 日本語
+      // A5: イテレーターをラップして合成の `session_snapshot` フレームを差し込み、新しくアタッチ/再接続したクライアントが追加の往復なしに
+      // サイドチャネルのリデューサーを初期化できるようにする。キャッシュ状態は yield 時に同期的に取得する。
+      //
+      // バスが `replay_complete` を出すのは `Last-Event-ID` による再開経路だけ（`eventBus.subscribe` はリプレイ処理全体を
+      // `opts.lastEventId !== undefined` で判定する）。新しい接続には `Last-Event-ID` が無いので `replay_complete` は決して来ない —
+      // その番兵だけでスナップショットを判定すると、主な用途（初回アタッチ）で黙って何もしない。そこで再開カーソルが無ければ最初に差し込み、
+      // それ以外は `replay_complete` の後に差し込んで、クライアントがリプレイされた差分を適用してからスナップショットで状態を初期化するようにする。
       const snapshotFrame = (): BridgeEvent => ({
         v: EVENT_SCHEMA_VERSION,
         type: 'session_snapshot',
@@ -13580,21 +14800,30 @@ export function createSessionControlPlane(
       return entry.events.snapshotReplay();
     },
 
+    // 【補足】respondToPermission / respondToSessionPermission: 権限要求（ツール実行の許可など）へのクライアントの投票を
+    // MultiClientPermissionMediator へ渡す。存在の有無が漏れないよう、エラーの優先順位（404 を 400 より先に）に注意している。
     respondToPermission(requestId, response, context) {
       // Legacy workspace-level vote route. Look up the session via
       // mediator's resolved+pending peek, forward to session-scoped
       // handler if both ids agree.
+      // 日本語: 旧来のワークスペース単位の投票ルート。mediator の解決済み+保留中の参照（peek）でセッションを探し、両方の ID が一致すれば
+      // セッション単位のハンドラーへ転送する。
       const sessionId = permissionMediator.peekSessionFor(requestId);
       // Also check `byId.has(sessionId)`. The mediator's resolved LRU
       // survives session teardown by design; without this guard,
       // `respondToSessionPermission` would throw `SessionNotFoundError`
       // once `byId.delete(sessionId)` ran.
+      // 日本語: `byId.has(sessionId)` も確認する。mediator の解決済み LRU は設計上セッション破棄後も残るので、このガードが無いと
+      // `byId.delete(sessionId)` の実行後に `respondToSessionPermission` が `SessionNotFoundError` を投げてしまう。
       if (sessionId === undefined || !byId.has(sessionId)) {
         // Short-circuit to false (404) BEFORE clientId validation when
         // the requestId is unknown. Without this, a probe with a
         // fabricated clientId could distinguish "session exists with
         // these clients" (400) from "no such request" (404), creating
         // a cross-session client-registration oracle.
+        // 日本語: requestId が未知なら、clientId の検証「前に」false（404）で即座に返す。これが無いと、でっち上げた clientId での探りで
+        // 「これらのクライアントを持つセッションが存在する」（400）と「そのようなリクエストは無い」（404）を区別でき、セッションを
+        // またいだクライアント登録の神託（oracle。情報漏えいの手がかり）になってしまう。
         writeStderrLine(
           `qwen serve: legacy permission vote ${JSON.stringify(requestId)} ` +
             `has no live session (peek returned ${JSON.stringify(sessionId)}); ` +
@@ -13616,6 +14845,8 @@ export function createSessionControlPlane(
       // Cross-session reject: a vote whose requestId belongs to a
       // DIFFERENT session must return false (404) WITHOUT validating
       // `context.clientId` against this session's registry.
+      // 日本語: セッション横断の拒否: requestId が「別の」セッションに属する投票は、このセッションのレジストリに対して `context.clientId` を
+      // 検証せずに false（404）を返さなければならない。
       const actualSessionId = permissionMediator.peekSessionFor(requestId);
       if (actualSessionId !== undefined && actualSessionId !== sessionId) {
         teeServeDebugLine(
@@ -13632,6 +14863,10 @@ export function createSessionControlPlane(
       // throws `InvalidClientIdError` (400), leaking session-exists
       // information. Logged unconditionally so operators can correlate
       // unexpected 404s without debug mode.
+      // 日本語
+      // エラーの優先順位: `peekSessionFor` が `undefined`（タイムアウト / LRU から追い出し / 未登録）を返したら、clientId の検証「前に」
+      // `false`（404）を返す。このガードが無いと処理は `resolveTrustedClientId` に進み、`InvalidClientIdError`（400）を投げて
+      // セッションの存在情報を漏らしてしまう。運用者が debug モード無しで予期しない 404 を突き合わせられるよう、無条件にログを出す。
       if (actualSessionId === undefined) {
         writeStderrLine(
           `qwen serve: rejected permission vote ${JSON.stringify(requestId)} ` +
@@ -13644,6 +14879,8 @@ export function createSessionControlPlane(
       // `resolveTrustedClientId` throws `InvalidClientIdError`
       // (mapped to 400 by the route) when the supplied id isn't in
       // `entry.clientIds`.
+      // 日本語: requestId がこのセッションに一致した — ここで初めて clientId を検証する。`resolveTrustedClientId` は、渡された ID が
+      // `entry.clientIds` に無ければ `InvalidClientIdError`（ルートで 400 に対応付け）を投げる。
       const trustedClientId = resolveTrustedClientId(entry, context?.clientId);
       // Voter cancel sentinel: when the ACP body is
       // `{outcome: 'cancelled'}`, the wire frame doesn't carry an
@@ -13658,6 +14895,14 @@ export function createSessionControlPlane(
       // precondition here — the collision-defense at request issue
       // time already prevents agents from advertising the sentinel
       // as an option, so this guard closes the only remaining vector.
+      // 日本語
+      // 投票者のキャンセル番兵: ACP の本文が `{outcome: 'cancelled'}` のとき、ワイヤのフレームは `optionId` を持たない。mediator 内部の番兵に
+      // 対応付け、有効なポリシーにかかわらず mediator が保留をキャンセルとして解決できるようにする。
+      //
+      // mediator は `allowedOptionIds` に対する選択肢の検証「前に」`CANCEL_VOTE_SENTINEL` を認識するので、
+      // `{outcome: 'selected', optionId: '__cancelled__'}` を送るワイヤクライアントはすべてのポリシー判定をすり抜けられてしまう。
+      // ここで前提条件を強制する — 要求発行時の衝突防御がすでにエージェントによる番兵の選択肢広告を防いでいるので、このガードで
+      // 残る唯一の攻撃経路を塞ぐ。
       if (
         response.outcome.outcome === 'selected' &&
         response.outcome.optionId === CANCEL_VOTE_SENTINEL
@@ -13680,10 +14925,10 @@ export function createSessionControlPlane(
       });
       switch (outcome.kind) {
         case 'resolved':
-        case 'recorded': // consensus-policy intermediate vote
+        case 'recorded': // consensus-policy intermediate vote （合意ポリシーでの途中の投票）
           return true;
         case 'already_resolved':
-          // Mediator already emitted `permission_already_resolved`.
+          // Mediator already emitted `permission_already_resolved`. （訳: mediator がすでに `permission_already_resolved` を発行済み）
           return false;
         case 'unknown_request':
           teeServeDebugLine(
@@ -13707,6 +14952,8 @@ export function createSessionControlPlane(
       }
     },
 
+    // 【補足】branchSession: セッションの履歴を分岐（fork）させて新しいセッションを作る。元セッションのチャネルで分岐を実行し、
+    // 永続化された新セッションを restore で開く。ACP は送出後の分岐をキャンセルできないため、実際の結果が分かるまでキューと予約を保持する。
     async branchSession(sessionId, req, context) {
       if (shuttingDown) throw new Error('AcpSessionBridge is shutting down');
 
@@ -13744,6 +14991,7 @@ export function createSessionControlPlane(
 
       // A branch mutates the superseded session's persisted history and spawns
       // a derivative session while the checkout's ownership is in flux.
+      // 日本語: 分岐は、チェックアウトの所有権が流動的な間に、置き換えられるセッションの永続化履歴を変更し派生セッションを起動する。
       assertSessionResetNotPending(sessionId);
 
       const concurrentSideTask =
@@ -13752,6 +15000,8 @@ export function createSessionControlPlane(
       // prompt is accepted, before its queue callback sets promptActive. A
       // check inside the branch callback would observe post-prompt state and
       // silently wait instead of rejecting.
+      // 日本語: 受付時点のチェック: pendingPromptCount はプロンプト受理時に、そのキューのコールバックが promptActive を立てるより前に
+      // 同期的に変わる。分岐のコールバック内でチェックするとプロンプト後の状態を見てしまい、拒否せずに黙って待つことになる。
       if (
         !isSideTask &&
         (entry.pendingPromptCount > 0 ||
@@ -13806,6 +15056,10 @@ export function createSessionControlPlane(
           // lives on A; routing through B reports session-not-found or
           // operates on the wrong runtime state. The NEW session's
           // restore below stays on the intended channel.
+          // 日本語
+          // 危険（HAZARD）: 元セッションへの変更は `ci.connection`（現在のアタッチ先）ではなく、エントリ「自身の」接続で送出すること。
+          // チャネルの重なり期間（A が終了中、B が新しく起動され `channelInfo`）には元セッションはまだ A にあり、B 経由だと session-not-found を
+          // 報告するか、誤ったランタイム状態を操作してしまう。下の「新しい」セッションの復元は意図したチャネルに留まる。
           const mutation = entry.connection.extMethod(
             isSideTask
               ? SERVE_CONTROL_EXT_METHODS.sessionSideTask
@@ -13828,6 +15082,10 @@ export function createSessionControlPlane(
           // transport-closed race rejects only when the channel exits — a
           // branch whose channel died cannot be observed or delivered anyway —
           // so a slow-but-alive fork still waits for its real outcome.
+          // 日本語
+          // ACP は送出後の分岐をキャンセルできない。実際の結果が分かるまでキューと予約を保持し、呼び出し元がタイムアウトの後に観測されない
+          // コミット済みセッションを見ることが無いようにする。トランスポート切断の race はチャネル終了時にだけ拒否する — チャネルが死んだ分岐は
+          // どのみち観測も配達もできない — ので、遅いが生きているフォークは実際の結果を待ち続ける。
           const result = await harness.withWorkspaceControl(
             sourceCi.harness,
             async () => {
@@ -13876,6 +15134,8 @@ export function createSessionControlPlane(
           // persisted-only path that never becomes a live session. Mark
           // before any restore attempt so a committed branch is visible to
           // catalog-version watchers even when the restore later fails.
+          // 日本語: この時点でフォークは永続的にコミット済み（ライブセッションにならない永続化専用の経路も含む）。どの復元の試行よりも前に
+          // 記録し、後で復元が失敗しても、コミット済みの分岐がカタログのバージョン監視者に見えるようにする。
           markSessionCatalogChanged();
           const sourceWarnings: string[] = [];
           const copySources = async (attachments?: SessionAttachmentStore) => {
@@ -13885,6 +15145,7 @@ export function createSessionControlPlane(
                 : [];
               // Let the child release the target writer before restore, even
               // if copying sources exceeds the normal request timeout.
+              // 日本語: ソースのコピーが通常のリクエストタイムアウトを超えても、復元の前に子が対象の書き込みリースを解放できるようにする。
               const copied = (await raceLongLived(
                 entry.connection.extMethod('qwen/session/sources/copy', {
                   sessionId,
@@ -13964,6 +15225,8 @@ export function createSessionControlPlane(
                 // A fork inherits the parent's dangling ask_user_question
                 // tail, but forks cannot run that tool — never fire a
                 // restore prompt into a brand-new branch.
+                // 日本語: フォークは親の未回答の ask_user_question の末尾を継承するが、フォークはそのツールを実行できない — 生まれたての分岐に
+                // 復元用プロンプトを決して発火しない。
                 suppressRestorePrompt: true,
               },
             );
@@ -13997,6 +15260,7 @@ export function createSessionControlPlane(
             } catch (cleanupErr) {
               // Same wire-shape hazard as `notifyAgentSessionClose`: a
               // child refusal arrives as a plain JSON-RPC error record.
+              // 日本語: `notifyAgentSessionClose` と同じワイヤ形式の危険: 子の拒否は素の JSON-RPC エラーレコードとして届く。
               writeStderrLine(
                 `qwen serve: branchSession live-state close for ${result.newSessionId} failed: ${extractErrorMessage(cleanupErr)}`,
               );
@@ -14094,6 +15358,8 @@ export function createSessionControlPlane(
       };
     },
 
+    // 【補足】changeSessionCwd: セッションの作業ディレクトリ（cwd）を変更する。プロンプトキューに連結して実行中のプロンプトの完了を待ち、
+    // 後続のプロンプトが古い cwd で動かないようにする。
     async changeSessionCwd(
       sessionId: string,
       req: ChangeSessionCwdRequest,
@@ -14121,6 +15387,10 @@ export function createSessionControlPlane(
       // *replacement* (never armed), so the superseded id fails closed here.
       // The handoff route arms the barrier on the session it is moving and
       // owns it for the whole transfer; it alone may pass the exemption.
+      // 日本語
+      // 移設はセッションの cwd を移動させる — 移譲中のチェックアウトのサブディレクトリへの移動も含む。リセットルートは「置き換え先」を
+      // 移設する（障壁は設定されない）ので、置き換えられる ID はここで fail-closed になる。引き継ぎ（handoff）ルートは移動するセッションに
+      // 障壁を設定し、移譲の間ずっとそれを所有する。例外を通過してよいのはそれだけ。
       if (!req.allowWhileResetPending) {
         assertSessionResetNotPending(sessionId);
       }
@@ -14128,6 +15398,9 @@ export function createSessionControlPlane(
       // Chain onto promptQueue and update tail — ensures:
       // 1. cd waits for any in-flight prompt to complete
       // 2. Subsequent prompts wait for cd to complete (prevents stale config.cwd)
+      // 日本語: promptQueue に連結して末尾を更新する — これで次が保証される:
+      // 1. cd は送信中のプロンプトの完了を待つ
+      // 2. 後続のプロンプトは cd の完了を待つ（古い config.cwd を防ぐ）
       const cdPromise = entry.promptQueue.then(async () => {
         const ci = assertLivePromptEntry(sessionId, entry);
         harness.reserveRuntimeOperation(ci.harness.executionEngine);
@@ -14169,6 +15442,7 @@ export function createSessionControlPlane(
 
           // State update inside the queue lambda — always executes when
           // the extMethod settles, regardless of caller timeout.
+          // 日本語: 状態の更新はキューのラムダ内で行う — 呼び出し元のタイムアウトに関係なく、extMethod が決着すれば常に実行される。
           entry.effectiveCwd = extResult.newCwd;
           if (
             isReservedStandaloneSessionSourceType(entry.sourceType) &&
@@ -14205,6 +15479,7 @@ export function createSessionControlPlane(
       });
 
       // Queue tail follows the physical cd attempt, including its deadline.
+      // 日本語: キューの末尾は、期限も含めて物理的な cd の試行に追従する。
       entry.promptQueue = cdPromise.then(
         () => undefined,
         () => undefined,
@@ -14216,6 +15491,7 @@ export function createSessionControlPlane(
 
       // Timeout is caller-facing only: surfaces a deadline exceeded error
       // to the HTTP client without advancing the queue prematurely.
+      // 日本語: タイムアウトは呼び出し元向けだけ: キューを早まって進めずに、HTTP クライアントへ期限超過エラーを表面化させる。
       const result = await withTimeout(
         cdPromise,
         Math.max(initTimeoutMs, 30_000),
@@ -14233,6 +15509,8 @@ export function createSessionControlPlane(
       return { sessionId, ...result };
     },
 
+    // 【補足】commit/releaseManagedConversationBinding: Managed エンジン（Conversations ランタイム）のセッションと会話ディレクトリの
+    // 紐付けを確定/解除する。expectation（期待するディレクトリの inode など）と一致するかを検証してから操作する【推測】。
     async commitManagedConversationBinding(sessionId, expectation) {
       let entry = byId.get(sessionId);
       if (!entry) throw standaloneWorkingDirectoryMissingError();
@@ -14387,6 +15665,13 @@ export function createSessionControlPlane(
       // start (only worktree.baseCommit, which is NOT gated here because this
       // runs before clearSessionWorktree), so this still fills their boundary
       // on hand-back (R6-1).
+      // 日本語
+      // 未設定のときだけ埋める: 開始コミットは作成時に記録されたら不変。worktree を訪れる通常のセッションはすでに作成時の開始 S を持つ。
+      // 返却時に worktree の後の作成時の先端 T を昇格させて S を上書きしてはならない（S..T のコミットが恒久的に隠れてしまう）。
+      // ブランチセッションは開始を branch.baseCommit に記録し最上位の値を持たないので、ガードはそれも記録済みとして扱う必要がある —
+      // さもないと返却時に T が最上位に入り、要約優先のフックが T..HEAD を組み立て、ブランチセッションの範囲が空になる（R7-1）。
+      // worktree として作成されたセッションは最上位にもブランチにも開始を持たない（worktree.baseCommit だけで、これは
+      // clearSessionWorktree より前に実行されるのでここでは判定しない）ので、返却時に境界が埋められる（R6-1）。
       if (
         entry &&
         baseCommit &&
@@ -14403,6 +15688,8 @@ export function createSessionControlPlane(
       // session with no live entry still counts (a dormant session is
       // quiescent, but a restore racing the transfer must not re-admit it —
       // the reset route holds the worktree-keyed restore lock for that).
+      // 日本語: 障壁は ID をキーにしエントリの置き換えを生き延びる。ライブエントリの無いセッションに設定しても数える（休眠中の
+      // セッションは静止しているが、移譲と競合する復元に再受付させてはならない — そのためにリセットルートは worktree キーの復元ロックを保持する）。
       resetPendingSessions.add(sessionId);
       return byId.has(sessionId);
     },
@@ -14424,6 +15711,13 @@ export function createSessionControlPlane(
       // never arrived) survives a single pass over the key snapshot at count 1
       // — and a non-empty `clientIds` is precisely what holds the idle close
       // off. Re-snapshot the keys each pass, once per remaining registration.
+      // 日本語
+      // 登録済みのクライアントをすべて切り離す。最後の切り離しは自然なアイドルクローズの経路を実行し（トランスクリプトと永続化記録は残る）、
+      // それが置き換えられたセッションの望ましい最終状態: worktree が置き換え先へ移った後は、どのクライアントもそれを通じて書き込み続けてはならない。
+      //
+      // 登録は参照カウントされ、1 回の `detachClient` はちょうど 1 つを減らすので、2 回登録された clientId（最初の切り離しが届かなかった
+      // SDK の再接続）は、キーのスナップショットを 1 回なめただけではカウント 1 で生き残る — そして空でない `clientIds` こそがアイドル
+      // クローズを止めているもの。残っている登録ごとに 1 回ずつ、毎回キーを取り直す。
       const entry = byId.get(sessionId);
       if (!entry) return true;
       const registrations = (): number => {
@@ -14439,6 +15733,8 @@ export function createSessionControlPlane(
         // Bail on a pass that made no net progress: a client reconnecting as
         // fast as we detach would otherwise spin this request forever, and the
         // reset route holds the worktree ownership lock while it runs.
+        // 日本語: 正味の進捗が無い回で打ち切る: 切り離すのと同じ速さで再接続するクライアントがいると、さもないとこの要求が永遠に回り続け、
+        // その間リセットルートは worktree の所有権ロックを保持し続ける。
         const remaining = registrations();
         if (remaining >= outstanding) break;
         outstanding = remaining;
@@ -14448,6 +15744,9 @@ export function createSessionControlPlane(
       // the documented end state above is not reached and the superseded
       // session stays live and re-attachable. Report which happened rather
       // than leaving the caller to assume the entry is gone.
+      // 日本語: アイドルクローズは条件付き: 作業を保持する子（worktree 内のバックグラウンドシェル）はそれを拒否しクローズは延期されるので、
+      // 上で述べた最終状態に到達せず、置き換えられたセッションはライブのまま再アタッチ可能になる。呼び出し元にエントリが消えたと
+      // 思い込ませず、どちらが起きたかを報告する。
       return !byId.has(sessionId);
     },
 
@@ -14476,6 +15775,9 @@ export function createSessionControlPlane(
     ...(retirementLedger
       ? {
           getSessionRetirement,
+          // 【補足】retireSessionIfIdle: セッションの「退役（retirement）」。アイドルであることを確認したうえでネイティブのセッションを閉じ、
+          // 結果を SessionRetirementLedger（ディスク上の台帳）に記録する。結果が不明（タイムアウト等）の場合は 'result_unknown' として
+          // 保護（fence）を残し、二重実行を防ぐ。
           async retireSessionIfIdle(
             identity: SessionRetirementIdentity,
             context?: BridgeClientRequestContext,
@@ -14588,6 +15890,7 @@ export function createSessionControlPlane(
               if (recorded.state !== 'retiring') return recorded;
               // Keep the durable fence. Only the outstanding native call can
               // later confirm a close or explicitly refuse before starting.
+              // 日本語: 永続的な保護は残す。後でクローズを確定したり、開始前に明示的に拒否したりできるのは、未完了のネイティブ呼び出しだけ。
               retiringSessions.set(sessionId, 'result_unknown');
               return { ...recorded, state: 'result_unknown' };
             }
@@ -14598,6 +15901,7 @@ export function createSessionControlPlane(
       const close = closeSessionImpl(sessionId, context, closeOpts);
       // Keep processing a late acknowledgement while blocking new work for
       // this session. Deleting after a timeout requires a fresh request.
+      // 日本語: このセッションへの新しい作業は止めつつ、遅れて来る受領確認の処理は続ける。タイムアウト後の削除には新しい要求が必要。
       return closeOpts?.forDeletion
         ? withTimeout(
             close,
@@ -14632,7 +15936,7 @@ export function createSessionControlPlane(
       if (!entry) throw new SessionNotFoundError(sessionId);
       resolveTrustedClientId(entry, context?.clientId);
       if (entry.displayName === undefined) {
-        // Keep the route's session lease free for admission and renames.
+        // Keep the route's session lease free for admission and renames. （訳: ルートのセッションリースを受付と名前変更のために空けておく）
         void entry.connection
           .extMethod(SERVE_CONTROL_EXT_METHODS.sessionTitle, {
             sessionId,
@@ -14644,6 +15948,7 @@ export function createSessionControlPlane(
             markSessionCatalogChanged();
             // A manual rename can already be visible while its write queues
             // behind the automatic title write.
+            // 日本語: 手動の名前変更は、その書き込みが自動タイトルの書き込みの後ろでキュー待ちの間にもう見えていることがある。
             if (
               byId.get(sessionId) !== entry ||
               entry.displayName !== undefined
@@ -14664,6 +15969,8 @@ export function createSessionControlPlane(
       return { displayName: entry.displayName };
     },
 
+    // 【補足】updateSessionMetadata: 表示名（displayName）や GitHub PR の紐付けなど、セッションのメタデータを更新し、
+    // session_metadata_updated イベントを発行する。すべての検証を先に行い、部分適用を避けている。
     updateSessionMetadata(sessionId, metadata, context) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
@@ -14673,6 +15980,10 @@ export function createSessionControlPlane(
       // envelope-level `originatorClientId`). Prior to this, the
       // metadata broadcast had no originator stamp at all — UIs
       // couldn't tell which client renamed the session.
+      // 日本語
+      // 信頼済みの発信元を取得し、ブロードキャストのエンベロープが変更を特定のクライアントに帰属できるようにする（エンベロープの
+      // `originatorClientId` を付ける `model_switched`、`approval_mode_changed` などと揃える）。以前はメタデータのブロードキャストに
+      // 発信元がまったく付いておらず、UI はどのクライアントがセッション名を変えたか分からなかった。
       const metadataOriginatorClientId =
         context?.clientId !== undefined
           ? resolveTrustedClientId(entry, context.clientId)
@@ -14680,6 +15991,7 @@ export function createSessionControlPlane(
       // Validate everything before mutating anything: a combined
       // displayName+pr request must not partially apply when the pr is
       // invalid.
+      // 日本語: 何かを変更する前にすべてを検証する: displayName+pr を組み合わせた要求で pr が不正なら、部分的に適用されてはならない。
       if (metadata.pr !== undefined) {
         const pr = metadata.pr as unknown;
         if (
@@ -14694,6 +16006,8 @@ export function createSessionControlPlane(
           // The url is interpolated into the stderr audit line — control
           // characters would let a client forge log lines (the displayName
           // branch rejects them for the same reason).
+          // 日本語: url は stderr の監査行に埋め込まれる — 制御文字があるとクライアントがログ行を偽造できてしまう（displayName の分岐も
+          // 同じ理由でそれを拒否する）。
           hasControlCharacter((pr as SessionPrInfo).url) ||
           ((pr as SessionPrInfo).state !== undefined &&
             (pr as SessionPrInfo).state !== 'open' &&
@@ -14721,6 +16035,7 @@ export function createSessionControlPlane(
         }
         // Empty names could clear the live entry without recording a
         // tombstone, allowing the old title to reappear in the catalog.
+        // 日本語: 空の名前だと墓標を記録せずにライブエントリをクリアでき、古いタイトルがカタログに再出現しうる。
         validateSessionDisplayName(metadata.displayName);
         const nextDisplayName = metadata.displayName || undefined;
         const titleSource = metadata.titleSource ?? 'manual';
@@ -14729,6 +16044,8 @@ export function createSessionControlPlane(
           // The catalog exposes display names; an actual rename is a
           // static-metadata change. Mark before the SSE publish so the
           // revision never trails the client-visible event.
+          // 日本語: カタログは表示名を公開するので、実際の名前変更は静的メタデータの変更。SSE 発行の前に記録し、revision が
+          // クライアントに見えるイベントより遅れないようにする。
           markSessionCatalogChanged();
           writeStderrLine(
             `qwen serve: updated session metadata ${JSON.stringify(sessionId)} ` +
@@ -14773,12 +16090,12 @@ export function createSessionControlPlane(
                 : {}),
             });
           } catch {
-            /* bus already closed */
+            /* bus already closed （訳: バスはすでに閉じている） */
           }
         }
       }
       if (metadata.pr !== undefined) {
-        // Already validated above, before any mutation.
+        // Already validated above, before any mutation. （訳: 変更の前に、上ですでに検証済み）
         const bound = metadata.pr;
         const existing = entry.prs ?? [];
         const latest = existing[existing.length - 1];
@@ -14787,15 +16104,18 @@ export function createSessionControlPlane(
           latest.url === bound.url &&
           // A re-bind carrying a new state is a change: the live entry,
           // the metadata event, and the catalog revision must all see it.
+          // 日本語: 新しい state を持つ再紐付けは変更: ライブエントリ、メタデータイベント、カタログの revision のすべてがそれを見る必要がある。
           (bound.state === undefined || bound.state === latest.state) &&
           (bound.role === undefined || bound.role === latest.role)
         ) {
-          // Same binding repeated — no change, no event.
+          // Same binding repeated — no change, no event. （訳: 同じ紐付けの繰り返し — 変更なし、イベントなし）
         } else {
           // Re-binding a number refreshes it and moves it to latest; an
           // omitted state preserves the known one (mirrors the sidecar) —
           // only for the same PR: a different repository's same-numbered
           // PR is a different PR and must not inherit its state.
+          // 日本語: 番号の再紐付けはそれを更新して最新に移す。state を省略すると既知のものを保つ（サイドカーと同じ）— ただし同じ PR に限る:
+          // 別リポジトリの同じ番号の PR は別の PR であり、その state を引き継いではならない。
           const known = existing.find(
             (p) =>
               p.number === bound.number &&
@@ -14817,7 +16137,7 @@ export function createSessionControlPlane(
                     role: (bound.role ?? known?.role) as SessionPrInfo['role'],
                   }
                 : {}),
-              // The issue snapshot is daemon-derived, never client-bound.
+              // The issue snapshot is daemon-derived, never client-bound. （訳: issue のスナップショットはデーモンが導出するもので、クライアントが紐付けるものではない）
               ...(known?.issues ? { issues: known.issues } : {}),
             },
           ].slice(-SESSION_PR_LIST_LIMIT);
@@ -14834,6 +16154,7 @@ export function createSessionControlPlane(
               type: 'session_metadata_updated',
               // Echo the current name: SDK folds treat an absent displayName
               // as "cleared", so a pr-only event must not blank the title.
+              // 日本語: 現在の名前をエコーする: SDK の畳み込みは displayName が無いと「クリアされた」と扱うので、pr だけのイベントでタイトルを空にしてはならない。
               data: {
                 sessionId,
                 ...(entry.displayName !== undefined
@@ -14846,7 +16167,7 @@ export function createSessionControlPlane(
                 : {}),
             });
           } catch {
-            /* bus already closed */
+            /* bus already closed （訳: バスはすでに閉じている） */
           }
         }
       }
@@ -14893,6 +16214,12 @@ export function createSessionControlPlane(
       // refetchers converge now instead of on unrelated churn. The
       // matching-list case above stays silent — reconciliation below the
       // cap is a no-op and must not double the event stream.
+      // 日本語
+      // 整合後の一覧は、呼び出し元の変更がすでに発行したものと「食い違う」: 上限を超えると上の位置ベースのマージと、サイドカーの由来順位付きの
+      // 上限が別々のエントリを追い出すので、その変更自身の `session_metadata_updated` イベントは整合前の一覧を運び、revision で判定する再取得が
+      // 増分→書き直しの間に入るとそれを再トリガー無しでキャッシュしてしまった。正式な一覧を発行しカタログを進め、イベントの利用者と再取得者が
+      // 無関係な変動を待たずに今すぐ収束するようにする。上の一覧一致のケースは黙ったまま — 上限未満の整合は no-op で、イベントストリームを
+      // 二重にしてはならない。
       markSessionCatalogChanged();
       try {
         entry.events.publish({
@@ -14901,6 +16228,7 @@ export function createSessionControlPlane(
             sessionId,
             // Echo the current name: SDK folds treat an absent displayName
             // as "cleared", so a pr-only event must not blank the title.
+            // 日本語: 現在の名前をエコーする: SDK の畳み込みは displayName が無いと「クリアされた」と扱うので、pr だけのイベントでタイトルを空にしてはならない。
             ...(entry.displayName !== undefined
               ? { displayName: entry.displayName }
               : {}),
@@ -14908,7 +16236,7 @@ export function createSessionControlPlane(
           },
         });
       } catch {
-        /* bus already closed */
+        /* bus already closed （訳: バスはすでに閉じている） */
       }
     },
 
@@ -15107,6 +16435,8 @@ export function createSessionControlPlane(
       };
     },
 
+    // 【補足】recordHeartbeat: クライアントからのハートビートを記録する。sessionLastSeenAt / clientLastSeenAt はセッション回収処理の
+    // TTL 判定に使われる。
     recordHeartbeat(sessionId, context) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
@@ -15116,6 +16446,10 @@ export function createSessionControlPlane(
       // token mask client absence by spamming heartbeats with random
       // ids. `resolveTrustedClientId` throws `InvalidClientIdError`,
       // which the route layer maps to `400 invalid_client_id`.
+      // 日本語
+      // どのタイムスタンプを進めるよりも前に任意のクライアント ID を検証し、未知のクライアントがセッションごとの水位を進められないようにする —
+      // さもないと、有効な Bearer トークンを持つ攻撃者が、ランダムな ID でハートビートを乱発してクライアントの不在を隠せてしまう。
+      // `resolveTrustedClientId` は `InvalidClientIdError` を投げ、ルート層はそれを `400 invalid_client_id` に対応付ける。
       const clientId = resolveTrustedClientId(entry, context?.clientId);
       const lastSeenAt = Date.now();
       entry.sessionLastSeenAt = lastSeenAt;
@@ -15135,6 +16469,8 @@ export function createSessionControlPlane(
       // Snapshot the client map so callers can't mutate the live one;
       // `sessionLastSeenAt` is undefined for sessions that have never
       // received a heartbeat (the typical state right after spawn).
+      // 日本語: 呼び出し元がライブの Map を変更できないよう、クライアントの Map をスナップショットする。ハートビートを一度も受け取って
+      // いないセッション（起動直後の典型的な状態）では `sessionLastSeenAt` は undefined。
       return {
         ...(entry.sessionLastSeenAt !== undefined
           ? { sessionLastSeenAt: entry.sessionLastSeenAt }
@@ -15182,6 +16518,26 @@ export function createSessionControlPlane(
       // fold-in 11 (#3263954688). A future refactor can extract a
       // shared `fanOutToSessions(envelope, sessions, opts?)` helper
       // once the `skipSessionId` semantics stabilize.
+      // 日本語
+      // ワークスペース単位の変更（メモリの書き込み / エージェントの CRUD）には、セッション ID を必要としない配信経路が要る。すべてのライブセッションの
+      // バスをベストエフォートで走査する — 閉じたバス（シャットダウン途中、または負荷で追い出された）は黙ってスキップする。
+      //
+      // ルートハンドラーの契約は「書いた後に読める（read-after-write）」で、イベントを逃した SSE 購読者はルートの GET 版で再取得できる。
+      //
+      // エントリごとの例外は通常は stderr に出すが、`shuttingDown` が true のときは debug チャネルに格下げする。`EventBus.publish` は決して
+      // 例外を投げないと文書化されているので、通常運用でここに来るものは想定外 — QWEN_SERVE_DEBUG で黙らせると、ルート層では成功したのに
+      // SSE 購読者がイベントを見なくなる回帰を見逃してしまう。
+      //
+      // PR #4255 の取り込み 9: セッションごとの成功/失敗を追跡する。閉じたバスの戻り値（`EventBus.publish` からの `undefined` —
+      // eventBus.ts:195-207 参照）は失敗（運用者向けシグナル）として数え、投げられた例外（回帰のシグナル）とは区別する。アクティブな
+      // セッションが 0、またはアクティブなバスがすべてイベントを落とした場合は、監視が「全バスが落とした」状況を捉えられるよう無条件の stderr に格上げする。
+      // このファイルにはほぼ重複する 2 つの配信処理が共存する:
+      //   - この `publishWorkspaceEvent` メンバー（PR 16）— ブリッジのプロキシ参照を持つワークスペース変更ルート（メモリ / エージェント）が使う。
+      //   - このファクトリ本体の上で宣言されたローカルクロージャ `broadcastWorkspaceEvent`（PR 17 の変更面）— 呼び出し箇所が `this` がまだ
+      //     プロキシでないファクトリのクロージャ内で動くため `setSessionApprovalMode` が使う。クロージャは永続化された承認モードの写し用に
+      //     任意の `skipSessionId` も取るが、このメンバーは取らない。
+      // この重複は認識済みの負債 — #4297 の取り込み 11（#3263954688）で扱われた。`skipSessionId` の意味が安定したら、将来のリファクタリングで
+      // 共有の `fanOutToSessions(envelope, sessions, opts?)` ヘルパーを抽出できる。
       const sessions = Array.from(byId.values());
       let successCount = 0;
       let failureCount = 0;
@@ -15222,6 +16578,9 @@ export function createSessionControlPlane(
       // per-session maps stay private). Workspace-level mutation routes
       // use this to validate `X-Qwen-Client-Id` without owning a
       // session id.
+      // 日本語: すべてのライブセッションに記録されたクライアント ID の和集合をスナップショットする。呼び出し元が安全に変更できるよう新しい Set で
+      // 返す（セッションごとのライブ Map は非公開のまま）。ワークスペース単位の変更ルートは、セッション ID を持たずに `X-Qwen-Client-Id` を
+      // 検証するためにこれを使う。
       const out = new Set<string>();
       for (const entry of byId.values()) {
         for (const id of entry.clientIds.keys()) out.add(id);
@@ -15229,6 +16588,8 @@ export function createSessionControlPlane(
       return out;
     },
 
+    // 【補足】queryWorkspaceStatus 以降: ワークスペース単位の状態取得・制御（MCP、メモリ、スキル、拡張機能など）を ACP 拡張メソッドで
+    // ワークスペース制御チャネルへ問い合わせるメソッド群。チャネルが無い場合は idle（既定の空状態）を返す。
     async queryWorkspaceStatus(method, idle) {
       return requestWorkspaceStatus(method, idle);
     },
@@ -15334,6 +16695,7 @@ export function createSessionControlPlane(
       }
       // Workspace directory management must work before the first session
       // exists: the Settings panel edits it for a freshly opened workspace.
+      // 日本語: ワークスペースのディレクトリ管理は最初のセッションが存在する前から動く必要がある: 開いたばかりのワークスペースでも設定パネルがそれを編集するため。
       const startsWorkspaceChannel =
         method === SERVE_CONTROL_EXT_METHODS.workspaceMcpRestart ||
         method === SERVE_CONTROL_EXT_METHODS.workspaceDirectories ||
@@ -15375,6 +16737,7 @@ export function createSessionControlPlane(
       const info = liveChannelInfo();
       // A stopping runtime refuses workspace control as before, so nothing is
       // propagated and no engine is treated as unacknowledged.
+      // 日本語: 停止中のランタイムは従来どおりワークスペース制御を拒否するので、何も伝播されず、どのエンジンも未受領確認として扱われない。
       const change =
         executionEngines && !runtimeStop
           ? sessionAffectingChange(method, params)
@@ -15389,6 +16752,7 @@ export function createSessionControlPlane(
       }
       // Other engines still need a change already on disk when workspace
       // control failed or is not live.
+      // 日本語: ワークスペース制御が失敗した、またはライブでない場合でも、他のエンジンにはすでにディスク上にある変更が必要。
       let result: T | undefined;
       let controlError: unknown;
       if (info) {
@@ -15581,6 +16945,8 @@ export function createSessionControlPlane(
       );
     },
 
+    // 【補足】getSession*Status 系: セッション単位の状態（コンテキスト使用量、タスク、エージェント、LSP、リソースなど）を
+    // ACP 拡張メソッド（SERVE_STATUS_EXT_METHODS）で子に問い合わせる薄いラッパー群。HTTP の状態取得ルートから呼ばれる。
     async getSessionContextStatus(sessionId) {
       return requestSessionStatus(
         sessionId,
@@ -15761,6 +17127,7 @@ export function createSessionControlPlane(
     async flushSessionTranscript(sessionId) {
       // The child flushes before every backward page; a one-record page is the
       // existing read-only barrier without adding another ACP extension.
+      // 日本語: 子は後方ページの前に毎回フラッシュする。1 件のページは、別の ACP 拡張を追加せずに済む既存の読み取り専用の障壁になる。
       await requestSessionTranscriptPage({
         sessionId,
         direction: 'backward',
@@ -15798,6 +17165,8 @@ export function createSessionControlPlane(
       // or restarts a live run, through this session's own tool registry in its
       // cwd — the checkout the transfer is moving — and sets none of the busy
       // flags the barrier or the route's quiescence re-check reads.
+      // 日本語: ワークフロー操作は、保存済みワークフロー、呼び出し元が渡したスクリプト、またはライブ実行の再開を、このセッション自身の
+      // ツールレジストリを通じてその cwd — 移譲中のチェックアウト — で実行し、障壁やルートの静止再確認が読むビジーフラグを何も立てない。
       assertSessionResetNotPending(sessionId);
       const endSideRequest = WORKFLOW_ACTIONS_STARTING_WORK.has(action)
         ? beginSideRequest(entry)
@@ -15812,6 +17181,7 @@ export function createSessionControlPlane(
           action,
           // Forwarded only when present, so a control action's request body
           // stays byte-identical to what it was before start input existed.
+          // 日本語: 存在する場合だけ転送し、制御操作のリクエスト本文が開始入力の導入前とバイト単位で同一のままになるようにする。
           ...(input?.args !== undefined ? { args: input.args } : {}),
           ...(input?.sourceRef !== undefined
             ? { sourceRef: input.sourceRef }
@@ -15834,6 +17204,8 @@ export function createSessionControlPlane(
       // A goal `resume` promotes a queued user turn and queues a continuation,
       // so it starts work in this session's cwd without ever passing the
       // fenced `sendPrompt` admission.
+      // 日本語: Goal の `resume` はキュー待ちのユーザーターンを昇格させ継続をキューに入れるので、保護された `sendPrompt` の受付を
+      // 一度も通らずに、このセッションの cwd で作業を開始する。
       assertSessionResetNotPending(sessionId);
       const endSideRequest = GOAL_ACTIONS_STARTING_WORK.has(request.action)
         ? beginSideRequest(entry)
@@ -15863,20 +17235,25 @@ export function createSessionControlPlane(
       );
     },
 
+    // 【補足】continueSession: 中断された最後のターンの「続き」を実行する。まず子に受理/拒否の事前チェックを問い合わせ、
+    // 受理されたら信頼済みの isContinue フラグ付きで通常の sendPrompt 受付経路を通してターンを走らせる。
     async continueSession(sessionId, context) {
       // Validate the originator up-front, mirroring POST /session/:id/prompt, so
       // an unknown client id (or a session that vanished) surfaces as an error
       // to the caller instead of a misleading accepted:true whose continuation
       // is then silently dropped at admission.
+      // 日本語: POST /session/:id/prompt と同様に発信元を最初に検証し、未知のクライアント ID（または消えたセッション）が、
+      // 継続が受付で黙って捨てられる紛らわしい accepted:true ではなく、呼び出し元へのエラーとして表面化するようにする。
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
       resolveTrustedClientId(entry, context?.clientId);
-      // Refused before the child classifies the last turn.
+      // Refused before the child classifies the last turn. （訳: 子が最後のターンを分類する前に拒否する）
       assertChannelAdmitsPrompts(entry);
       const cancelGeneration = entry.cancelGeneration;
 
       // Accept/reject pre-check: the agent classifies the last turn (and rejects
       // when one is already in flight) without firing anything.
+      // 日本語: 受理/拒否の事前チェック: エージェントは何も発火させずに最後のターンを分類する（すでに実行中のものがあれば拒否する）。
       const decision = await requestSessionStatus<{
         accepted: boolean;
         interruption: 'none' | 'interrupted_prompt' | 'interrupted_turn';
@@ -15910,10 +17287,16 @@ export function createSessionControlPlane(
       // + correlation id BEFORE dispatch — mirroring POST /session/:id/prompt —
       // so a client attaching the SSE stream afterwards can replay missed events
       // and correlate turn_complete / turn_error with this continuation.
+      // 日本語
+      // 受理 → 実際のターンを通常のプロンプト受付経路で駆動する（pendingPromptCount / promptActive / 発信元が追跡され、turn-complete が
+      // ブロードキャストされる。エージェントの Session.prompt() は `isContinue` で付け直された信頼済みの継続メタを見てそれを実行する）。
+      // POST /session/:id/prompt と同様に、送出「前に」リプレイカーソルと相関 ID を取得し、後から SSE ストリームにアタッチした
+      // クライアントが見逃したイベントを再生し、turn_complete / turn_error をこの継続と対応付けられるようにする。
       const liveEntry = byId.get(sessionId);
       if (!liveEntry) throw new SessionNotFoundError(sessionId);
       // Cancellation or session replacement can overtake the async pre-check.
       // Recheck synchronously with sendPrompt so continuation never queues.
+      // 日本語: キャンセルやセッションの置き換えが非同期の事前チェックを追い越すことがある。sendPrompt と一緒に同期的に再確認し、継続が決してキューに入らないようにする。
       if (
         liveEntry !== entry ||
         liveEntry.cancelGeneration !== cancelGeneration ||
@@ -15928,6 +17311,8 @@ export function createSessionControlPlane(
       // Epoch token paired with the cursor above, mirroring the prompt 202
       // envelope (DAEMON-001): without it a client that seeds its SSE resume
       // position from this response cannot detect a daemon restart.
+      // 日本語: 上のカーソルと対になる epoch トークン。プロンプトの 202 エンベロープ（DAEMON-001）と同じ: これが無いと、この応答から
+      // SSE の再開位置を初期化したクライアントはデーモンの再起動を検出できない。
       const eventEpoch = liveEntry.events.epoch;
       const promptId = context?.promptId;
 
@@ -15937,6 +17322,10 @@ export function createSessionControlPlane(
       // continuation was never queued. Only failures AFTER the turn is admitted
       // (it then runs async) reach the `.catch` below — those are logged, since
       // the ack already went out and the turn's terminal event covers clients.
+      // 日本語
+      // 同期的に受け付ける: `sendPrompt` はキュー満杯 / 事前中断で同期的に例外を投げるので、受付の失敗はここから伝播し、呼び出し元は
+      // 継続がキューに入らなかったのに紛らわしい accepted:true を受け取るのではなくエラーを受け取る。ターンが受理された「後」の失敗
+      // （その後は非同期で動く）だけが下の `.catch` に届く — 確認応答はすでに送られ、ターンの終端イベントがクライアントをカバーするので、ログに出すだけ。
       let firstWrite: Promise<void> | undefined;
       let rejectFirstWrite: ((error: unknown) => void) | undefined;
       let onPromptWriteStarted = context?.onPromptWriteStarted;
@@ -15958,6 +17347,7 @@ export function createSessionControlPlane(
 
       // No caller signal: a continuation is cancelled via the cancelSession
       // route (entry.connection.cancel), not a per-dispatch AbortController.
+      // 日本語: 呼び出し元のシグナルは無い: 継続のキャンセルは送出ごとの AbortController ではなく cancelSession ルート（entry.connection.cancel）で行う。
       const promptPromise = bridgeApi.sendPrompt(
         sessionId,
         { sessionId, prompt: [] } as Parameters<
@@ -16181,6 +17571,8 @@ export function createSessionControlPlane(
       });
     },
 
+    // 【補足】setSessionModel: `POST /session/:id/model` の本体。applyModelServiceId と同様に modelChangeQueue で直列化し、
+    // トランスポート切断・タイムアウトと race させて unstable_setSessionModel を呼ぶ。
     async setSessionModel(sessionId, req, context) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
@@ -16193,6 +17585,8 @@ export function createSessionControlPlane(
       // method on AgentSideConnection is `unstable_setSessionModel`. Cast
       // through the shape we know rather than couple to the prefix in case
       // it's renamed when the spec stabilizes.
+      // 日本語: ACP SDK は setSessionModel を unstable（まだ仕様外）としており、AgentSideConnection のメソッド名は `unstable_setSessionModel`。
+      // 仕様が安定して名前が変わる場合に備え、接頭辞に依存せず既知の形へキャストする。
       const conn = entry.connection as unknown as {
         unstable_setSessionModel(
           p: SetSessionModelRequest,
@@ -16224,6 +17618,20 @@ export function createSessionControlPlane(
       // late-arriving `model_switched` can race a previously-fired
       // `model_switch_failed`). Both depend on ACP exposing a cancel
       // signal for `unstable_setSessionModel`.
+      // 日本語
+      // `entry.modelChangeQueue` で直列化し、`POST /session/:id/model` が `applyModelServiceId`（例: 別の modelServiceId でのアタッチ）と
+      // 競合してエージェント接続のモデルを不定にしないようにする。`applyModelServiceId` はすでにこのキューに連結しており、ここで同じことを
+      // しないと 2 つの並行モデル変更が交錯し、最後に発行された `model_switched` がエージェントの実際のモデルと一致しないかもしれない。
+      //
+      // 固まった子が HTTP ハンドラーを永遠にブロックできないよう、エージェント呼び出しを `transportClosedReject` および `withTimeout` と
+      // race させる。`sendPrompt`（トランスポートの race）と `applyModelServiceId`（タイムアウト）と同じ — どちらかが欠けていると
+      // 「POST /session/:id/model が永遠に返らない」攻撃面になっていた。単一リスナーの不変条件は `getTransportClosedReject` 参照。
+      //
+      // FIXME(stage-2): 2 つの値がたまたま今日では妥当な桁で一致するので、モデル切替の期限に `initTimeoutMs`（既定 10 秒）を再利用している。
+      // 概念的には別物（コールドスタートのハンドシェイク vs 実行中のモデル入れ替え）で、Stage 2 で `modelSwitchTimeoutMs` に分ければ運用者が
+      // 独立に調整できる — それは `withTimeout` の中断しない挙動（Promise は拒否するが下層の ACP 呼び出しは動き続けるので、遅れて届く
+      // `model_switched` が先に発行済みの `model_switch_failed` と競合しうる）を取り除く好機でもある。どちらも ACP が
+      // `unstable_setSessionModel` のキャンセルシグナルを公開することが前提。
       const transportClosed = getTransportClosedReject(entry);
       const work = entry.modelChangeQueue.then(async () => {
         // A1: suppress the agent's current_model_update notification (this
@@ -16232,12 +17640,19 @@ export function createSessionControlPlane(
         // this callback — i.e. while the flag is still true — mirroring
         // `applyModelServiceId`, so the agent notification can never slip
         // through after the flag clears even if transport ordering changes.
+        // 日本語
+        // A1: ブリッジが変更を所有している間、エージェントの current_model_update 通知（この経路は Session.setModel を駆動し、それが通知を
+        // 発行する）を抑止する。`applyModelServiceId` と同じく、正式な model_switched はこのコールバックの「中」— つまりフラグがまだ true の間 —
+        // で発行するので、トランスポートの順序が変わってもフラグ解除後にエージェントの通知がすり抜けることは無い。
         entry.modelRoundtripInFlight = true;
         // Only reconcile after a change that actually landed. If the
         // roundtrip rejects (timeout / transport close) `publishModelSwitched`
         // never ran and the cache is unchanged, so a reconcile would just emit
         // a confusing corrective `model_switched` alongside the
         // `model_switch_failed` the catch block already publishes.
+        // 日本語: 変更が実際に反映された後でだけ整合を取る。往復が拒否された（タイムアウト / トランスポート切断）場合、`publishModelSwitched` は
+        // 実行されずキャッシュも変わっていないので、整合を取ると catch ブロックがすでに発行する `model_switch_failed` の横に、紛らわしい
+        // 訂正の `model_switched` を出すだけになる。
         let succeeded = false;
         try {
           const result = await raceLongLived(
@@ -16251,6 +17666,8 @@ export function createSessionControlPlane(
           // Cache the advertised selector as received from the caller. Any
           // drift is corrected by `reconcileAfterRoundtrip`, which reads the
           // agent's authoritative selector and re-publishes if it differs.
+          // 日本語: 呼び出し元から受け取った公開セレクターをそのままキャッシュする。ずれは `reconcileAfterRoundtrip` が訂正する（エージェントの
+          // 正式なセレクターを読み、異なれば再発行する）。
           publishModelSwitched(entry, req.modelId, originatorClientId);
           if (
             req._meta?.[SESSION_MODEL_PERSIST_DEFAULT_META_KEY] !== false &&
@@ -16280,6 +17697,7 @@ export function createSessionControlPlane(
       });
       // Tail-swallow on the queue so a model-change failure doesn't poison
       // every subsequent change (matches `applyModelServiceId`'s pattern).
+      // 日本語: キューの末尾で握りつぶし、1 つのモデル変更の失敗が後続の変更をすべて汚染しないようにする（`applyModelServiceId` と同じパターン）。
       entry.modelChangeQueue = work.then(
         () => undefined,
         () => undefined,
@@ -16293,6 +17711,9 @@ export function createSessionControlPlane(
         // their UI / retry. Without this the only signal is the HTTP
         // 5xx, which doesn't reach passive viewers. `publish()` never
         // throws (see `publishModelSwitched`), so no wrapper.
+        // 日本語: `applyModelServiceId` の観測性の契約に合わせる: 失敗したモデル変更を SSE バスに出し、購読者が UI 更新や再試行をできるようにする。
+        // これが無いと唯一のシグナルは HTTP の 5xx で、受動的な閲覧者には届かない。`publish()` は決して例外を投げない
+        // （`publishModelSwitched` 参照）のでラップ不要。
         entry.events.publish({
           type: 'model_switch_failed',
           data: {
@@ -16399,6 +17820,7 @@ export function createSessionControlPlane(
     async setUserLanguage(params) {
       if (executionEngines) {
         // A user write cannot clear a persisted workspace language override.
+        // 日本語: ユーザーの書き込みで、永続化されたワークスペースの言語上書きをクリアすることはできない。
         const workspaceOverride =
           params.scope !== 'workspace' &&
           rememberedUserLanguage?.scope === 'workspace'
@@ -16415,6 +17837,9 @@ export function createSessionControlPlane(
       // refresh and re-reads the persisted files when its channel next
       // spawns, so the daemon route treats the SessionNotFoundError as
       // "skipped", not failed.
+      // 日本語: セッションに紐付かない: すでにライブなすべてのチャネルで実行する — ペア構成のブリッジではエンジンごとに 1 つ。チャネルの無い
+      // ランタイムには更新すべきセッションが無く、次にチャネルが起動したとき永続化ファイルを読み直すので、デーモンのルートは
+      // SessionNotFoundError を失敗ではなく「スキップ」として扱う。
       const channels = liveChannelInfos();
       const [first] = channels;
       if (!first) throw new SessionNotFoundError('user-language');
@@ -16440,6 +17865,7 @@ export function createSessionControlPlane(
       });
       // A channel that could not apply the change counts as one failure; the
       // call itself fails only when no channel applied it.
+      // 日本語: 変更を適用できなかったチャネルは 1 つの失敗として数える。呼び出し自体が失敗するのは、どのチャネルも適用しなかった場合だけ。
       const [answer] = applied;
       if (!answer) throw rejection;
       return {
@@ -16474,6 +17900,10 @@ export function createSessionControlPlane(
       // trusted `originatorClientId` resolution and an opt-in persist
       // hook that writes `tools.approvalMode` to the workspace settings
       // file. Persist is OFF by default — see the interface doc.
+      // 日本語
+      // `qwen/control/session/approval_mode` 経由で転送し、変更が ACP の子自身の `Config`（セッションごとの `setApprovalMode`）に反映されるように
+      // する。ブリッジ層はその上に 2 つを追加する: 信頼済みの `originatorClientId` の解決と、`tools.approvalMode` をワークスペース設定ファイルに
+      // 書き込むオプトインの永続化フック。永続化は既定で OFF — インターフェースのドキュメント参照。
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
       if (
@@ -16537,6 +17967,14 @@ export function createSessionControlPlane(
       // `_context` carries the trusted client id for future event
       // fan-out (e.g. a `session_recap_generated` push event), but
       // recap is informational-only today — no SSE broadcast.
+      // 日本語
+      // `qwen/control/session/recap` への薄い中継 — ACP の子はセッションの LlmClient の履歴に対して `generateSessionRecap` を実行し
+      // `{sessionId, recap}` を返す。履歴が短すぎる場合やモデルの一時的な失敗では `recap` は `null` になりうる。core のヘルパーは決して
+      // 例外を投げないと文書化されているので、ブリッジのエラーとして表面化する経路は: 未知の sessionId（`SessionNotFoundError`）、
+      // 送信中のトランスポート切断（`getTransportClosedReject` との race）、固まった ACP チャネル用の最終防衛 `SESSION_RECAP_TIMEOUT_MS` の race。
+      //
+      // `_context` は将来のイベント配信（例: `session_recap_generated` のプッシュイベント）のための信頼済みクライアント ID を運ぶが、
+      // 現状 recap は情報提供のみで SSE のブロードキャストは無い。
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
       const info = channelInfoForEntry(entry);
@@ -16601,6 +18039,7 @@ export function createSessionControlPlane(
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
       // Authorize the caller against this session — mirrors /prompt.
+      // 日本語: このセッションに対して呼び出し元を認可する — /prompt と同じ。
       resolveTrustedClientId(entry, context?.clientId);
       return entry.pendingPromptList
         .filter((p) => !p.removed && !p.terminalPublished)
@@ -16616,6 +18055,8 @@ export function createSessionControlPlane(
         }));
     },
 
+    // 【補足】getSessionTurnStatus: promptId 指定のターン状態をポーリングで返す。まずメモリ上のオーバーレイ（terminalTurnStatuses）を見て、
+    // 足りなければ子のトランスクリプトを走査して永続化された turn_result で補強し、結果をオーバーレイに書き戻す。
     async getSessionTurnStatus(sessionId, context, promptId) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
@@ -16627,6 +18068,8 @@ export function createSessionControlPlane(
       // An overlay terminal a previous poll already enriched with the
       // child's persisted record fully answers the query; serving it here
       // spares settled prompts a full child transcript scan on every poll.
+      // 日本語: 以前のポーリングが子の永続化記録で補強済みのオーバーレイ終端は、問い合わせに完全に答える。ここでそれを返せば、決着済みの
+      // プロンプトについて毎回のポーリングで子のトランスクリプト全体を走査せずに済む。
       if (
         promptId !== undefined &&
         entry.enrichedTerminalPromptIds.has(promptId)
@@ -16648,6 +18091,7 @@ export function createSessionControlPlane(
           { ...(promptId !== undefined ? { promptId } : {}) },
           // Transcript scans of large histories exceed the 10s init default;
           // give the read the same budget as other transcript reads.
+          // 日本語: 大きな履歴のトランスクリプト走査は既定の初期化 10 秒を超えるので、他のトランスクリプト読み取りと同じ予算を与える。
           SESSION_TRANSCRIPT_TIMEOUT_MS,
         );
       } catch (error) {
@@ -16671,6 +18115,8 @@ export function createSessionControlPlane(
       // nor the return below resurrects a rewound-away result. Rewind also
       // cleared the overlay this read falls back to, so the failure path
       // needs no equivalent guard.
+      // 日本語: 走査中に完了した巻き戻しが、走査結果を取り消しているかもしれない。書き戻しでも下の戻り値でも、巻き戻しで消えた結果が
+      // 復活しないよう捨てる。巻き戻しはこの読み取りがフォールバックするオーバーレイもクリアしたので、失敗経路には同等のガードは不要。
       const persisted =
         result.turnResult &&
         entry.rewindGeneration === rewindGenerationBeforeRead
@@ -16789,10 +18235,13 @@ export function createSessionControlPlane(
       await store.delete(options);
     },
 
+    // 【補足】removePendingPrompt: 保留中のプロンプト（キュー待ち or 実行中）を promptId 指定で取り除く。キュー待ちなら即座に一覧から外して
+    // cancelled の終端を発行し、実行中なら removed フラグを立てて通常のキャンセル経路に任せる。
     removePendingPrompt(sessionId, promptId, context) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
       // Authorize the caller BEFORE performing any mutation.
+      // 日本語: 何かを変更する「前に」呼び出し元を認可する。
       resolveTrustedClientId(entry, context?.clientId);
       const idx = entry.pendingPromptList.findIndex(
         (p) => p.promptId === promptId,
@@ -16801,6 +18250,7 @@ export function createSessionControlPlane(
       const target = entry.pendingPromptList[idx];
       // A running prompt already removed once is invisible to the API —
       // repeat removals are no-ops.
+      // 日本語: 一度削除された実行中のプロンプトは API からは見えない — 繰り返しの削除は何もしない。
       if (target.removed) return { removed: false };
       writeStderrLine(
         `[pending-prompt] session=${sessionId} removing promptId=${promptId} state=${target.state}`,
@@ -16808,6 +18258,8 @@ export function createSessionControlPlane(
       // Abort the prompt: for 'queued' prompts the FIFO will skip
       // dispatch on the `signal.aborted` check; for 'running' prompts
       // this triggers the cancel path.
+      // 日本語: プロンプトを中断する: 'queued' のプロンプトは FIFO が `signal.aborted` のチェックで送出を飛ばし、'running' のプロンプトでは
+      // これがキャンセル経路を起動する。
       target.userCancelRequested = true;
       if (
         target.abortController.signal.aborted &&
@@ -16827,6 +18279,7 @@ export function createSessionControlPlane(
       if (target.state === 'queued') {
         // A queued prompt never dispatches once aborted — safe to drop
         // from the list immediately.
+        // 日本語: キュー待ちのプロンプトは中断後に決して送出されないので、すぐに一覧から外して安全。
         entry.pendingPromptList.splice(idx, 1);
       } else {
         // A RUNNING prompt must stay on the list (hidden from
@@ -16836,12 +18289,19 @@ export function createSessionControlPlane(
         // before the agent cooperates with the cancel, the prompt's
         // terminal would be published into an already-closed bus and
         // silently dropped.
+        // 日本語
+        // 実行中のプロンプトは `result.finally` で決着するまで一覧に残す必要がある（`removed` フラグで `getPendingPrompts` からは隠す）。
+        // ここで取り除くと `flushPromptTerminals` から見えなくなる: エージェントがキャンセルに協力する前にセッションが閉じると、
+        // そのプロンプトの終端はすでに閉じたバスに発行され、黙って捨てられてしまう。
         target.removed = true;
       }
       // Keep the admission slot until this prompt's FIFO node reaches the head
       // and settles through the original result.finally() path. Otherwise a
       // client could enqueue/delete queued prompts repeatedly while one turn is
       // running and bypass maxPendingPromptsPerSession with hidden backlog nodes.
+      // 日本語
+      // このプロンプトの FIFO ノードが先頭に達し、元の result.finally() 経路で決着するまで受付枠を保持する。さもないと、1 つのターンの
+      // 実行中にクライアントがキュー待ちプロンプトの追加/削除を繰り返し、隠れた滞留ノードで maxPendingPromptsPerSession を迂回できてしまう。
       try {
         entry.events.publish({
           type: 'pending_prompt_completed',
@@ -16852,19 +18312,26 @@ export function createSessionControlPlane(
             : {}),
         });
       } catch {
-        /* bus may be closed during session teardown */
+        /* bus may be closed during session teardown （訳: セッション破棄中はバスが閉じている可能性がある） */
       }
       // DAEMON-004: a deleted QUEUED prompt never dispatches, so nothing
       // downstream would ever emit its formal terminal — publish the
       // `cancelled` turn_complete now. Running prompts keep the existing
       // cooperative cancel path (agent returns cancelled → turn_complete);
       // the FIFO node's later AbortError is deduped by the latch.
+      // 日本語
+      // DAEMON-004: 削除されたキュー待ちのプロンプトは決して送出されないので、下流の誰もその正式な終端を出さない — ここで `cancelled` の
+      // turn_complete を発行する。実行中のプロンプトは既存の協調的なキャンセル経路（エージェントが cancelled を返す → turn_complete）を保ち、
+      // FIFO ノードの後の AbortError はラッチで重複排除される。
       if (target.state === 'queued') {
         publishPromptTerminal(entry, target, { kind: 'cancelled' });
       }
       return { removed: true };
     },
 
+    // 【補足】enqueueMidTurnMessage: ターン途中メッセージ（ターン実行中にユーザーが追加で送るメッセージ）をキューに積む。
+    // セッションがアイドルなら通常のプロンプトとして開始し、ビジーなら midTurnMessageQueue に入れて子が次のツール境界で取り出す。
+    // 同じ ID の再送は冪等に扱う。
     enqueueMidTurnMessage(
       sessionId,
       message,
@@ -16880,6 +18347,10 @@ export function createSessionControlPlane(
       // client attached to another session can't push into this turn. Returns
       // the trusted id (or undefined for anonymous callers) for diagnostics.
       // Queue ownership is session-wide.
+      // 日本語
+      // 何かをする前に、このセッションに対して呼び出し元を認可する — `/prompt` と `/btw` と同じ。クライアントが宣言した ID がセッションに
+      // 紐付いていなければ `InvalidClientIdError` を投げるので、別セッションにアタッチしたトークン保持クライアントがこのターンに押し込むことは
+      // できない。診断用に信頼済みの ID（匿名なら undefined）を返す。キューの所有権はセッション全体のもの。
       const originatorClientId = resolveTrustedClientId(
         entry,
         context?.clientId,
@@ -16894,6 +18365,7 @@ export function createSessionControlPlane(
       const trimmed = message.trim();
       // Attachment blocks travel with the message through drain and promotion;
       // text blocks are dropped so the drain never duplicates the message text.
+      // 日本語: 添付ブロックは取り出しと昇格を通じてメッセージと一緒に運ばれる。テキストブロックは捨て、取り出し時にメッセージのテキストが重複しないようにする。
       const mediaBlocks = (options?.content ?? []).filter(
         (block): block is BridgePromptContentBlock =>
           block.type === 'image' || block.type === 'resource',
@@ -16912,6 +18384,8 @@ export function createSessionControlPlane(
           // A retry under the same id is only idempotent when the WHOLE
           // payload matches — accepting different media under an existing id
           // would silently keep the original attachments.
+          // 日本語: 同じ ID での再試行が冪等なのは、ペイロード「全体」が一致する場合だけ — 既存の ID で異なるメディアを受け付けると、
+          // 元の添付を黙って保持してしまう。
           const sameMedia =
             JSON.stringify(existing.content ?? []) ===
             JSON.stringify(mediaBlocks);
@@ -16962,6 +18436,8 @@ export function createSessionControlPlane(
       // Answer retries for daemon-owned ids before rejecting genuinely new
       // work during conditional close. Existing ownership remains idempotent;
       // only fresh admission can race the teardown.
+      // 日本語: 条件付きクローズ中に本当に新しい作業を拒否する前に、デーモン所有の ID の再試行には応答する。既存の所有は冪等のまま。
+      // 破棄と競合しうるのは新規の受付だけ。
       if (isClosingOrAuthorizingClose(entry)) {
         writeStderrLine(
           `[mid-turn] session=${JSON.stringify(entry.sessionId)} rejected: session closing`,
@@ -16970,11 +18446,14 @@ export function createSessionControlPlane(
       }
       // New user input, whether a running turn drains it or it becomes the
       // next prompt: a quarantined channel takes neither.
+      // 日本語: 新しいユーザー入力は、実行中のターンが取り出すにせよ次のプロンプトになるにせよ、隔離中のチャネルはどちらも受け付けない。
       assertChannelAdmitsPrompts(entry);
       // Validate only genuinely new admissions, AFTER the retry-ack rings:
       // a same-id retry whose media was already removed (delete racing an
       // in-flight POST, or a refresh re-enqueueing from the snapshot) must
       // settle idempotently instead of failing with session_attachment_gone.
+      // 日本語: 本当に新しい受付だけを、再試行の確認応答リングの「後で」検証する: メディアがすでに削除された同一 ID の再試行（送信中の POST と
+      // 削除の競合、スナップショットからのリフレッシュでの再投入）は、session_attachment_gone で失敗するのではなく冪等に決着すべき。
       entry.attachments.assertReferences(mediaBlocks);
       const inlineBytes = inlineAttachmentBlockBytes(mediaBlocks);
       if (inlineBytes > 0) {
@@ -17003,6 +18482,12 @@ export function createSessionControlPlane(
       // queue. Without `goalTurnActive` here every mid-turn insert during a
       // Goal turn is rejected as idle even though the client enables the
       // affordance (Goal turns are non-idle in `hasActivePrompt` summaries).
+      // 日本語
+      // POST の送信中にターンが決着していたら、通常のプロンプト経路で開始する。クライアント指定の ID は再試行を冪等に保つ。
+      // 子主導の Goal ターンは `session/prompt` RPC の境界を一度も越えないので、その間 `pendingPromptCount` は 0 のまま — しかし子は
+      // そのターンの内部からツールバッチの合間に「この」キューを取り出すので、セッションは本当にビジーでメッセージはキューに属する。
+      // ここで `goalTurnActive` を見ないと、クライアントが機能を有効にしている（`hasActivePrompt` の要約では Goal ターンは非アイドル）にもかかわらず、
+      // Goal ターン中のターン途中の挿入がすべてアイドルとして拒否されてしまう。
       if (
         entry.pendingPromptCount === 0 &&
         entry.goalTurnActive !== true &&
@@ -17014,6 +18499,10 @@ export function createSessionControlPlane(
         // An automatic background turn has no coordinator collector either, so
         // `queueOnly` steering must still be rejected while one runs; ordinary
         // input belongs in its mid-turn queue.
+        // 日本語
+        // どちらのモードもアイドルになったら新しい所有を拒否する。`queueOnly` の呼び出し元（ライブ操縦）はさらに次のターンを自分で駆動する:
+        // 昇格されたメッセージには、その応答や期限を転送する収集者がいないため。自動のバックグラウンドターンにも調整役の収集者がいないので、
+        // その実行中も `queueOnly` の操縦は拒否する必要がある。通常の入力はターン途中キューに属する。
         if (options?.queueOnly || options?.rejectIfIdle) {
           writeStderrLine(
             `[mid-turn] session=${JSON.stringify(entry.sessionId)} rejected id ${JSON.stringify(messageId)}: session idle`,
@@ -17031,6 +18520,7 @@ export function createSessionControlPlane(
         return promoted ? { accepted: true, messageId } : { accepted: false };
       }
       // Bound the drain queue. Rejected requests remain unowned.
+      // 日本語: 取り出しキューの長さを制限する。拒否された要求は所有されないまま。
       if (entry.midTurnMessageQueue.length >= MAX_MID_TURN_QUEUE_DEPTH) {
         writeStderrLine(
           `[mid-turn] session=${entry.sessionId} rejected: queue full (depth ${entry.midTurnMessageQueue.length} >= ${MAX_MID_TURN_QUEUE_DEPTH})`,
@@ -17054,6 +18544,8 @@ export function createSessionControlPlane(
       // UI enqueues only: an anonymous enqueue (live steering) is an internal
       // delegation prompt — publishing it would surface its raw text in every
       // attached client's queue view and reconciliation snapshot.
+      // 日本語: UI からの追加のみ: 匿名の追加（ライブ操縦）は内部の委譲プロンプト — それを発行すると、生のテキストがアタッチ中の全クライアントの
+      // キュー表示と整合スナップショットに出てしまう。
       if (originatorClientId) {
         try {
           entry.events.publish({
@@ -17068,18 +18560,21 @@ export function createSessionControlPlane(
             originatorClientId,
           });
         } catch {
-          /* bus may be closed during session teardown */
+          /* bus may be closed during session teardown （訳: セッション破棄中はバスが閉じている可能性がある） */
         }
       }
       return { accepted: true, messageId };
     },
 
+    // 【補足】sendMidTurnMessagesNow: キュー済みのターン途中メッセージを「今すぐ送る」要求。子に MID_TURN_SEND_NOW_METHOD を送って
+    // 次のツール境界を待たずに取り出させる（ベストエフォート）。
     sendMidTurnMessagesNow(sessionId, context) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
       resolveTrustedClientId(entry, context?.clientId);
       // Only the user's own messages ask for this; queue-only steering keeps
       // its tool-boundary delivery unless user input travels with it.
+      // 日本語: これを求めるのはユーザー自身のメッセージだけ。キュー専用の操縦は、ユーザー入力が一緒でない限りツール境界での配達を保つ。
       const holdsUserInput = () =>
         entry.midTurnMessageQueue.some((message) => !message.queueOnly);
       if (!holdsUserInput()) {
@@ -17089,6 +18584,7 @@ export function createSessionControlPlane(
         const { activePromptId, goalTurnId, backgroundTurn } = entry;
         // A guarded RPC claims prompt bookkeeping before the write, while
         // the still-live Goal keeps owning its input queue.
+        // 日本語: ガード付きの RPC は書き込みの前にプロンプトの記録を確保し、まだ生きている Goal は自分の入力キューを所有し続ける。
         if (
           goalTurnId !== undefined &&
           !entry.pendingPromptList.some(
@@ -17101,7 +18597,7 @@ export function createSessionControlPlane(
       };
       const owner = turnOwner();
       const request = () => {
-        // A drain answered meanwhile may have taken the messages.
+        // A drain answered meanwhile may have taken the messages. （訳: その間に応答した drain がメッセージを取ったかもしれない）
         if (
           !holdsUserInput() ||
           byId.get(sessionId) !== entry ||
@@ -17111,6 +18607,7 @@ export function createSessionControlPlane(
         }
         // Best-effort: an agent without the method still drains the queue at
         // its next tool boundary.
+        // 日本語: ベストエフォート: このメソッドを持たないエージェントも、次のツール境界でキューを取り出す。
         void entry.connection
           .extMethod(MID_TURN_SEND_NOW_METHOD, { sessionId: entry.sessionId })
           .catch((error: unknown) => {
@@ -17122,6 +18619,7 @@ export function createSessionControlPlane(
       // The child takes a request with no drain out as proof that the host
       // still holds the input, so a drain that is still resolving attachments
       // answers first.
+      // 日本語: 子は、取り出し中のものが無い要求を「ホストがまだ入力を保持している」証拠として扱うので、添付をまだ解決中の取り出しが先に応答する。
       if ((entry.midTurnDrainsAnswering ?? 0) > 0) {
         entry.sendNowAfterDrains = request;
       } else {
@@ -17176,12 +18674,14 @@ export function createSessionControlPlane(
               : {}),
           });
         } catch {
-          /* bus may be closed during session teardown */
+          /* bus may be closed during session teardown （訳: セッション破棄中はバスが閉じている可能性がある） */
         }
       }
       return { removed: true };
     },
 
+    // 【補足】enqueueBackgroundNotification / appendExternalRecord: バックグラウンドタスクの完了通知や外部レコードをセッションへ追加する。
+    // 保留作業のホールド（sideRequest）を使い、最後のクライアントが去った後でも書き込み中にアイドルクローズされないようにする。
     async enqueueBackgroundNotification(sessionId, notification) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
@@ -17217,6 +18717,8 @@ export function createSessionControlPlane(
       // `enqueueBackgroundNotification`: the hold keeps a session whose last
       // client detached (user closed the tab while an agent ran) from being
       // idle-closed under the write.
+      // 日本語: `enqueueBackgroundNotification` と同じ検索・タイムアウト・トランスポート切断の race・保留作業のホールド: ホールドは、最後の
+      // クライアントが切り離した（エージェント実行中にユーザーがタブを閉じた）セッションが書き込み中にアイドルクローズされないようにする。
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
       const info = channelInfoForEntry(entry);
@@ -17237,7 +18739,7 @@ export function createSessionControlPlane(
         );
         const recordId = response['recordId'];
         if (response['deferred'] === true) {
-          // The child holds the record until its running turn settles.
+          // The child holds the record until its running turn settles. （訳: 子は実行中のターンが決着するまで記録を保持する）
           return {
             sessionId,
             recordId: typeof recordId === 'string' ? recordId : '',
@@ -17268,11 +18770,15 @@ export function createSessionControlPlane(
       // mid-turn routes and `getPendingPrompts`. The queue is session-global,
       // so a refreshed client with a newly-issued id can still restore and
       // mutate it.
+      // 日本語: このセッションに対して呼び出し元を認可する — 兄弟のターン途中ルートや `getPendingPrompts` と同じ。キューはセッション全体の
+      // ものなので、新しく発行された ID を持つリフレッシュ後のクライアントでも復元・変更できる。
       resolveTrustedClientId(entry, context?.clientId);
       return {
         // Anonymous enqueues (live steering) stay off the shared surface:
         // their delegation text is not a user message other attached clients
         // should restore into their queue views.
+        // 日本語: 匿名の追加（ライブ操縦）は共有の表示面に出さない: その委譲テキストは、アタッチ中の他のクライアントがキュー表示に復元すべき
+        // ユーザーメッセージではない。
         messages: entry.midTurnMessageQueue
           .filter((message) => message.originatorClientId !== undefined)
           .map((message) => ({
@@ -17281,6 +18787,8 @@ export function createSessionControlPlane(
             // Carry the media blocks so a refreshed client can rebuild the
             // queued row with its attachments (the snapshot is the only
             // recovery source once the client's in-memory copy is gone).
+            // 日本語: メディアブロックも運び、リフレッシュしたクライアントが添付付きでキュー行を再構築できるようにする（クライアントのメモリ上の
+            // コピーが失われたら、スナップショットが唯一の回復源）。
             ...(message.content ? { content: message.content } : {}),
           })),
         settledMessageIds: [...entry.settledMidTurnMessageIds],
@@ -17288,6 +18796,7 @@ export function createSessionControlPlane(
       };
     },
 
+    // 【補足】generateSessionBtw: 「btw（ちなみに）」のサイド質問。メインのターンを止めずにセッションの文脈で別の質問に答えさせる。
     async generateSessionBtw(sessionId, question, signal, _context) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
@@ -17336,6 +18845,7 @@ export function createSessionControlPlane(
       };
     },
 
+    // 【補足】launchSessionForkAgent: セッションの文脈を引き継いだフォークエージェントを起動し、指示（directive）を実行させる。
     async launchSessionForkAgent(sessionId, directive, context) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
@@ -17350,6 +18860,7 @@ export function createSessionControlPlane(
       }
       // The fork agent runs its tools in this session's cwd — the checkout the
       // transfer is moving — and it chains onto the same queue a prompt would.
+      // 日本語: フォークエージェントはこのセッションの cwd — 移譲中のチェックアウト — でツールを実行し、プロンプトと同じキューに連結する。
       assertSessionResetNotPending(sessionId);
       if (
         entry.pendingPromptCount > 0 ||
@@ -17432,6 +18943,8 @@ export function createSessionControlPlane(
       });
     },
 
+    // 【補足】executeShellCommand: ユーザーが直接実行するシェルコマンド（`!` コマンド等）をセッションの cwd で実行し、出力を
+    // session_update としてストリームする。cwd 変更キュー（cwdChangeQueue）の後ろで待ち、変更中の cwd を追い越さない。
     async executeShellCommand(
       sessionId,
       command,
@@ -17458,6 +18971,8 @@ export function createSessionControlPlane(
       // A shell command runs in `entry.effectiveCwd`, which for a worktree
       // session is the checkout itself — the strongest writer vector on the
       // superseded session, not a workspace-cwd one.
+      // 日本語: シェルコマンドは `entry.effectiveCwd` で実行され、worktree セッションではそれがチェックアウトそのもの — 置き換えられる
+      // セッションに対する最も強い書き込み経路で、ワークスペースの cwd ではない。
       assertSessionResetNotPending(sessionId);
       assertSessionAdmitsSideRequest(entry);
 
@@ -17468,6 +18983,8 @@ export function createSessionControlPlane(
       // Race the cwd queue against the caller's abort signal so a shell
       // command cannot park forever on a changeSessionCwd extMethod that
       // never settles (agent crash / deadlock / partitioned ACP channel).
+      // 日本語: cwd キューを呼び出し元の中断シグナルと race させ、決して決着しない changeSessionCwd の extMethod（エージェントのクラッシュ /
+      // デッドロック / 分断された ACP チャネル）でシェルコマンドが永遠に待たされないようにする。
       let abortResolve: (() => void) | undefined;
       const onAbort = () => abortResolve?.();
       try {
@@ -17613,6 +19130,8 @@ export function createSessionControlPlane(
       );
     },
 
+    // 【補足】deleteMessageGroups: 会話履歴からメッセージグループを削除する。成功後はリプレイとジャーナルをリセットし、
+    // 再読み込みするクライアントに正式なトランスクリプトを取り直させる。
     async deleteMessageGroups(sessionId, req, context) {
       const entry = byId.get(sessionId);
       if (!entry || isClosingOrAuthorizingClose(entry))
@@ -17671,6 +19190,7 @@ export function createSessionControlPlane(
         entry.turnErrorEvent = undefined;
         // Clear both reconnect replay and compacted content before publishing
         // invalidation. Reloading clients fetch the authoritative transcript.
+        // 日本語: 無効化を発行する前に、再接続用リプレイと圧縮済みの内容の両方をクリアする。再読み込みするクライアントは正式なトランスクリプトを取得する。
         entry.events.resetReplay();
         const replayStartEventId = entry.events.lastEventId;
         try {
@@ -17723,6 +19243,8 @@ export function createSessionControlPlane(
       // Answer after any rewind admitted before this call has run: a caller
       // asking whether a rewind landed must not be told the turn is still
       // there while the bridge is holding that very rewind in its queue.
+      // 日本語: この呼び出しより前に受理された巻き戻しが実行された後で答える: 巻き戻しが反映されたかを尋ねる呼び出し元に、ブリッジがまさにその
+      // 巻き戻しをキューに保持している間に「ターンはまだある」と答えてはならない。
       await entry.rewindTail;
       return requestSessionStatus(
         sessionId,
@@ -17730,6 +19252,8 @@ export function createSessionControlPlane(
       );
     },
 
+    // 【補足】rewindSession: 会話を指定ターンまで巻き戻す（履歴の切り詰め + ファイルの復元）。プロンプトキューに連結して直列化し、
+    // 成功したら rewindGeneration を進め、オーバーレイを消し、リプレイを再シードする。
     async rewindSession(sessionId, req, context) {
       const entry = byId.get(sessionId);
       if (!entry) throw new SessionNotFoundError(sessionId);
@@ -17752,6 +19276,8 @@ export function createSessionControlPlane(
       // the checkout the transfer is moving — and it is admitted precisely in
       // the idle state the transfer requires, setting none of the flags the
       // barrier or the route's re-check reads.
+      // 日本語: 巻き戻しはセッションの cwd 相対でファイルを復元するので、移譲中のチェックアウトに書き込む — しかも移譲が必要とするアイドル状態で
+      // 正確に受理され、障壁やルートの再確認が読むフラグを何も立てない。
       assertSessionResetNotPending(sessionId);
 
       // Admission-time check: a rewind queued behind an active prompt runs
@@ -17761,6 +19287,11 @@ export function createSessionControlPlane(
       // `isTurnIdle()` guard never fires because the queue guarantees the turn
       // is over before the rewind reaches the agent. Reject synchronously,
       // matching branchSession and launchSessionForkAgent.
+      // 日本語
+      // 受付時点のチェック: アクティブなプロンプトの後ろでキュー待ちになった巻き戻しは、プロンプトの `finally` がビジーフラグをクリアした後に
+      // 実行され、クライアント側のタイムアウトではキュー待ちの作業をキャンセルできない — 呼び出し元に失敗と伝えた後で履歴を切り詰めてしまう。
+      // キューがエージェントに届く前にターンの終了を保証するので、エージェント側の `isTurnIdle()` ガードは決して発火しない。
+      // branchSession や launchSessionForkAgent と同じく同期的に拒否する。
       if (
         entry.pendingPromptCount > 0 ||
         entry.promptActive ||
@@ -17842,7 +19373,7 @@ export function createSessionControlPlane(
                 return event;
               return { ...event, data: { sessionId, update: event.data } };
             });
-            // Reserve the IDs and timestamps assigned when replay is reseeded.
+            // Reserve the IDs and timestamps assigned when replay is reseeded. （訳: リプレイ再シード時に割り当てられる ID とタイムスタンプの分を確保しておく）
             replayBytes += Buffer.byteLength(
               JSON.stringify(
                 pageReplay.map((event) => ({
@@ -17929,6 +19460,8 @@ export function createSessionControlPlane(
           // its real outcome is known so a caller never sees a timeout
           // followed by an unobserved history truncation + file restores —
           // same hazard the branch path documents.
+          // 日本語: ACP は送出後の巻き戻しをキャンセルできない。実際の結果が分かるまでキューを保持し、呼び出し元がタイムアウトの後に観測されない
+          // 履歴の切り詰め + ファイル復元を見ることが無いようにする — 分岐経路が記している危険と同じ。
           response = (await raceLongLived(
             entry.connection.extMethod(
               SERVE_CONTROL_EXT_METHODS.sessionRewind,
@@ -17984,6 +19517,8 @@ export function createSessionControlPlane(
         // Rewind restores into a live entry across awaits; mark the
         // session pending so summaries withhold the partial count (the
         // same marker the load path uses) instead of publishing it.
+        // 日本語: 巻き戻しは await をまたいでライブエントリへ復元するので、セッションを保留としてマークし、要約が部分的な件数を発行せずに
+        // 保留する（ロード経路と同じマーカー）ようにする。
         const rewindChannel = channelInfoForEntry(entry);
         rewindChannel?.pendingRestoreIds.add(entry.sessionId);
         let artifactRestoreWarnings: string[];
@@ -18051,7 +19586,7 @@ export function createSessionControlPlane(
             ...(originatorClientId ? { originatorClientId } : {}),
           });
         } catch {
-          /* bus closed */
+          /* bus closed （訳: バスは閉じている） */
         }
 
         return {
@@ -18073,6 +19608,8 @@ export function createSessionControlPlane(
       return rewindResult;
     },
 
+    // 【補足】manageMcpServer / addRuntimeMcpServer / removeRuntimeMcpServer: ワークスペースの MCP（Model Context Protocol）サーバーの
+    // 有効化・再起動・実行時追加/削除を、ライブの ACP の子へ拡張メソッドで依頼し、成功時に mcp_server_* イベントをブロードキャストする。
     async manageMcpServer(serverName, action, originatorClientId) {
       let releaseAuthentication =
         action === 'authenticate'
@@ -18341,6 +19878,8 @@ export function createSessionControlPlane(
       // The servers live only in the child that recorded them. A replaced or
       // retired channel no longer holds any, so a stale set must not keep
       // every later session on Legacy.
+      // 日本語: サーバーはそれを記録した子の中にしか存在しない。置き換えられた、または退役したチャネルはもう何も保持していないので、
+      // 古い集合のせいで以後のすべてのセッションを Legacy に留めてはならない。
       if (
         runtimeMcpServerNames.size > 0 &&
         liveChannelInfo()?.id !== runtimeMcpServerChannelId
@@ -18357,6 +19896,8 @@ export function createSessionControlPlane(
       // success. Soft-refuse (`budget_warning_only`) returns the skip
       // shape without emitting — the caller (HTTP route) decides how to
       // surface the skip to the SDK consumer.
+      // 日本語: 実行時追加の拡張メソッドをライブの ACP の子と往復させ、成功したら `mcp_server_added` イベントをブロードキャストする。
+      // ソフトな拒否（`budget_warning_only`）は発行せずにスキップの形を返す — 呼び出し元（HTTP ルート）がそのスキップを SDK 利用者にどう見せるかを決める。
       const info = liveChannelInfo();
       if (!info) {
         throw Object.assign(
@@ -18394,6 +19935,7 @@ export function createSessionControlPlane(
           const ok = response as AddOk;
           // Names recorded on a replaced child are gone with it; do not let
           // a later add on the new child inherit them.
+          // 日本語: 置き換えられた子に記録された名前はそれと共に消えた。新しい子での後の追加にそれらを引き継がせない。
           if (runtimeMcpServerChannelId !== info.id) {
             runtimeMcpServerNames.clear();
             runtimeMcpServerChannelId = info.id;
@@ -18420,6 +19962,8 @@ export function createSessionControlPlane(
       // Round-trip the runtime-remove ext-method through
       // the live ACP child and broadcast `mcp_server_removed` on success.
       // Idempotent skip (`not_present`) returns without emitting.
+      // 日本語: 実行時削除の拡張メソッドをライブの ACP の子と往復させ、成功したら `mcp_server_removed` をブロードキャストする。
+      // 冪等なスキップ（`not_present`）は発行せずに返る。
       const info = liveChannelInfo();
       if (!info) {
         throw Object.assign(
@@ -18491,6 +20035,9 @@ export function createSessionControlPlane(
       );
     },
 
+    // 【補足】killSession: セッションの強制終了。closeSession と違い、子のクローズ拒否以外では即座に byId から除去し、session_died を
+    // 発行してバスを閉じる。そのチャネルに他のセッションも進行中の復元も無ければ、チャネル（子プロセス）も回収する。
+    // requireZeroAttaches は server.ts の切断回収処理が使うオプション（他のクライアントがアタッチ済みなら kill しない）。
     async killSession(sessionId, opts) {
       const entry = byId.get(sessionId);
       if (!entry) return false;
@@ -18507,6 +20054,13 @@ export function createSessionControlPlane(
       // spawn-owner-and-attach disconnecting leaves the session
       // orphaned forever (spawn owner's reap bails here, attach's
       // detach does nothing structural).
+      // 日本語
+      // BQ9tV 競合ガード: 他のクライアントがすでにこのエントリにアタッチしていれば回収をスキップする。server.ts の切断回収処理は、切断した起動元が
+      // 本当に唯一のクライアントだった場合だけ回収したいので `requireZeroAttaches: true` を設定する。カウンターの加算とこのチェックはどちらも
+      // 同期的に実行されるので、マイクロタスク境界から競合がすり抜けることは無い。
+      // BkwQP: アタッチのせいで中止するときは墓標を立て、後で `detachClient`（attachCount を 0 に戻す）が延期された回収を完了できるようにする。
+      // これが無いと、起動元とアタッチ者の両方が切断した場合にセッションが永遠に孤立する（起動元の回収はここで中止し、アタッチ者の切り離しは
+      // 構造的には何もしない）。
       if (opts?.requireZeroAttaches && entry.attachCount > 0) {
         entry.spawnOwnerWantedKill = true;
         return false;
@@ -18515,6 +20069,8 @@ export function createSessionControlPlane(
       // teardown for now, but if it ends incomplete and this session
       // survives, the tombstone lets the next detach/settle complete the
       // deferred reap.
+      // 日本語: 上の中止とまったく同じように意図を記録する: 当面は停止処理が破棄を所有するが、停止が不完全に終わってこのセッションが
+      // 生き残った場合、墓標によって次の切り離し/決着で延期された回収を完了できる。
       if (runtimeStop) {
         entry.spawnOwnerWantedKill = true;
         return false;
@@ -18537,6 +20093,8 @@ export function createSessionControlPlane(
       // DAEMON-005: remember the deferred-close stamp before clearing it. If the
       // child refuses the kill, the session is still alive and may need the
       // grace window again once the prompt settles and no subscriber remains.
+      // 日本語: DAEMON-005: クリアする前に延期クローズの記録を覚えておく。子が kill を拒否した場合、セッションはまだ生きており、
+      // プロンプトが決着して購読者がいなくなったら再び猶予期間が必要になるかもしれない。
       const deferredCloseStamp = entry.promptSettledAt;
       clearPromptSettledClose(entry);
       const ci = channelInfoForEntry(entry);
@@ -18548,6 +20106,7 @@ export function createSessionControlPlane(
       }
       // Resolve permission waits before asking the agent to drain active turns;
       // otherwise a turn blocked in requestPermission can deadlock kill.
+      // 日本語: エージェントにアクティブなターンの排出を依頼する前に権限待ちを解決する。さもないと requestPermission でブロックされたターンが kill をデッドロックさせうる。
       permissionMediator.forgetSession(sessionId);
       entry.pendingPermissionIds.clear();
       entry.pendingInteractions.clear();
@@ -18563,6 +20122,10 @@ export function createSessionControlPlane(
         // channel kill would take every sibling session down for a close
         // that is already proceeding. Leave the kill pending instead; the
         // deferred tombstone completes it on the next settle event.
+        // 日本語
+        // 確定的な拒否は、子が生きていてセッションを保持したことを意味する: 子はすでに自身のクローズゲートを保持している（cd や復元が進行中 —
+        // デーモンからは見えない子側の状態）。それをチャネルの kill に格上げすると、すでに進行中のクローズのために兄弟セッションをすべて
+        // 巻き込んでしまう。代わりに kill を保留のままにし、延期された墓標が次の決着イベントでそれを完了する。
         if (isDefinitiveAcpRequestError(error)) {
           entry.closing = false;
           // DAEMON-005: the child refused the kill and the session remains live.
@@ -18572,6 +20135,10 @@ export function createSessionControlPlane(
           // deferred-close path would just call killSession again and be
           // refused again. The idle reaper closes the session once the grace
           // window expires.
+          // 日本語
+          // DAEMON-005: 子が kill を拒否し、セッションは生きたまま。プロンプト決着後の猶予の記録を元に戻し、猶予期間が引き続きセッションを
+          // 開いたままにし、再接続するポーリング型クライアントが延期クローズを取り消せるようにする。ここでタイマーは再設定しない: 延期クローズの
+          // 経路は killSession を再び呼んで、また拒否されるだけ。猶予期間が切れたらアイドル回収処理がセッションを閉じる。
           if (deferredCloseStamp !== null) {
             entry.promptSettledAt = deferredCloseStamp;
           }
@@ -18594,6 +20161,7 @@ export function createSessionControlPlane(
       }
       // Remove from the state eagerly so concurrent `spawnOrAttach`
       // can't reattach to a session we're tearing down.
+      // 日本語: 並行する `spawnOrAttach` が破棄中のセッションに再アタッチできないよう、状態から即座に取り除く。
       if (defaultEntry === entry) defaultEntry = undefined;
       byId.delete(sessionId);
       telemetry.metrics?.sessionLifecycle('die');
@@ -18616,6 +20184,13 @@ export function createSessionControlPlane(
       // smoke only and WILL NOT fail if this reverts to module-scoped
       // channelInfo. Keep `channelInfoForEntry(entry)` until a
       // deterministic overlap test lands.
+      // 日本語
+      // チャネルから切り離す。チャネルが死ぬのは最後のセッションが去ったときだけ — 同じチャネル上の他のセッションは動き続ける。
+      //
+      // 危険（HAZARD）: 上の `closeSession` と同じチャネル重なりの修正。`channelInfoForEntry(entry)` はモジュールスコープの `channelInfo`
+      // （現在のアタッチ先）ではなくエントリの実際のチャネルを返し、重なり期間中に「kill が終了中のチャネル A ではなく新しく起動したチャネル B に
+      // 作用する」連鎖を防ぐ。回帰テストは単一チャネルの疎通確認だけなので、これがモジュールスコープの channelInfo に戻っても失敗しない。
+      // 決定的な重なりテストができるまで `channelInfoForEntry(entry)` を維持すること。
       if (ci && ci.channel === entry.channel) {
         ci.sessionIds.delete(sessionId);
       }
@@ -18623,6 +20198,8 @@ export function createSessionControlPlane(
       // `extNotification` from the (about-to-be-killed) child can't
       // seed the early-event buffer for a subsequent load/resume of
       // the same persisted id.
+      // 日本語: kill した sessionId に墓標を付け、（これから kill される）子から送信中の `extNotification` が、同じ永続化 ID の後続の
+      // load/resume 用の早期イベントバッファに入り込まないようにする。
       ci?.client.markSessionClosed(sessionId);
       // Publish `session_died` BEFORE closing the bus. After the eager
       // `byId.delete` above, the channel.exited handler's
@@ -18630,6 +20207,10 @@ export function createSessionControlPlane(
       // at crash time wouldn't fire. SSE subscribers need this
       // terminal frame to know the session is gone.
       // DAEMON-002/005: pending prompts owe their formal terminal first.
+      // 日本語
+      // バスを閉じる「前に」`session_died` を発行する。上の即時の `byId.delete` の後では、channel.exited ハンドラーの `byId.get(...)` が
+      // undefined を返すので、クラッシュ時の自動発行は起きない。SSE 購読者はセッションが消えたことを知るためにこの終端フレームを必要とする。
+      // DAEMON-002/005: 保留中のプロンプトはまず正式な終端を出さなければならない。
       flushPromptTerminals(
         entry,
         'session_killed',
@@ -18641,7 +20222,7 @@ export function createSessionControlPlane(
           data: { sessionId, reason: 'killed' },
         });
       } catch {
-        /* bus already closed */
+        /* bus already closed （訳: バスはすでに閉じている） */
       }
       entry.events.close();
       await entry.attachments.close().catch((error) => {
@@ -18656,6 +20237,10 @@ export function createSessionControlPlane(
       // `sessionIds`. Killing the channel out from under them would
       // SIGTERM the restore mid-flight and 500 the caller for a
       // failure orthogonal to their request.
+      // 日本語
+      // 他のセッションが残っておらず、かつ復元が進行中でない場合だけチャネルを kill する。`pendingRestoreIds` は、まだ `sessionIds` に
+      // 登録されていない進行中の `session/load` と `session/resume` 呼び出しをカバーする。その足元でチャネルを kill すると、復元の途中で
+      // SIGTERM を送り、呼び出し元の要求と無関係な失敗で 500 を返してしまう。
       if (ci) {
         await harness.reapPendingEmptyChannel(ci.harness);
         if (!ci.harness.isDying) {
@@ -18686,6 +20271,8 @@ export function createSessionControlPlane(
       };
     },
 
+    // 【補足】detachClient: クライアントがセッションから離れたとき（`POST /session/:id/detach` やタブを閉じたとき）に呼ばれる。
+    // アタッチ参照を解放し、最後のクライアントなら maybeCloseIdleSession で自動クローズを検討する。
     async detachClient(sessionId, clientId) {
       // The `attachCount` race guard is monotonic — once any attach
       // bumps it, the spawn-owner's disconnect-reaper becomes a
@@ -18701,6 +20288,14 @@ export function createSessionControlPlane(
       //    client left; session closed immediately, JSONL preserved).
       // The idle reaper serves as a backstop for clients that crash
       // without sending a detach request.
+      // 日本語
+      // `attachCount` の競合ガードは単調 — いずれかのアタッチが増やすと、アタッチしたクライアント自身が切断しても、起動元の切断回収処理は
+      // 恒久的に no-op になる。これは server.ts の `!res.writable && session.attached` 経路が呼び出す対称的な巻き戻し。
+      //
+      // BkwQP: detachClient は attachCount を減らしクライアントの登録を解除する。2 つのクローズ経路:
+      // 1. spawnOwnerWantedKill の墓標 → killSession（起動ハンドシェイク中の切断競合による延期された回収）。
+      // 2. clientIds.size === 0 → closeSessionImpl（最後の登録クライアントが去った。セッションは即座にクローズ、JSONL は保持）。
+      // アイドル回収処理は、切り離し要求を送らずにクラッシュしたクライアントのための最終防衛として働く。
       const entry = byId.get(sessionId);
       if (!entry) return;
       // Only a detach that releases a recorded attach-ref may decrement
@@ -18711,6 +20306,11 @@ export function createSessionControlPlane(
       // registration ref is still dropped unconditionally below —
       // unregisterClient is idempotent and an owner's explicit goodbye
       // must keep the close-on-last-detach path reachable.
+      // 日本語
+      // 記録済みのアタッチ参照を解放する切り離しだけが `attachCount` を減らせる。重複した切り離し、未知/匿名の clientId、所有者型の登録
+      // （起動元、復元の開始者）は台帳の参照を持たないので、他のアタッチ者のカウントを奪って早まった kill を起こすことはもうできない。
+      // 登録参照は下で無条件に破棄する — unregisterClient は冪等で、所有者の明示的な別れの挨拶でも「最後の切り離しでクローズ」の経路に
+      // 到達できる必要がある。
       if (clientId !== undefined && releaseAttachRef(entry, clientId)) {
         if (entry.attachCount > 0) entry.attachCount--;
       }
@@ -18722,11 +20322,18 @@ export function createSessionControlPlane(
       // hold the session open, and the deferred close fires from whichever
       // path settles last. The JSONL transcript on disk survives either way,
       // so session/load can restore it later.
+      // 日本語
+      // 最後の登録クライアントが去った。それがクローズ・kill・何もしないのどれを意味するかは、今では 1 箇所で決まる: 保留中のプロンプト
+      // （アクティブまたはキュー待ち — `pendingPromptCount` は FIFO の受け渡しの隙間もカバーする）、決着していないエージェント、保持なしを
+      // 確認していない子のいずれもセッションを開いたままにし、最後に決着した経路から延期クローズが発火する。ディスク上の JSONL トランスクリプトは
+      // どちらにせよ残るので、後で session/load で復元できる。
       await maybeCloseIdleSession(entry, 'last_client_detached');
       // DAEMON-005: if a poll-based client subscribed and then dropped (timer
       // was cancelled via cancelPromptSettledTimer but stamp is still set),
       // re-arm the grace timer for the remaining window so the session closes
       // on schedule rather than waiting for the idle reaper.
+      // 日本語: DAEMON-005: ポーリング型クライアントが購読してから切断した場合（タイマーは cancelPromptSettledTimer で取り消されたが記録は
+      // まだ残っている）、残りの期間で猶予タイマーを再設定し、アイドル回収処理を待たずに予定どおりセッションが閉じるようにする。
       rearmPromptSettledClose(entry);
     },
 
@@ -18740,6 +20347,12 @@ export function createSessionControlPlane(
       // source of truth) — `channelInfo` only points at the CURRENT
       // attach target, missing any dying channel whose
       // `channel.exited` hasn't fired yet.
+      // 日本語
+      // 生きているすべてのチャネルへ同期的にベストエフォートの SIGKILL を送る（通常は 1 つだが、`killSession` の後に `spawnOrAttach` が
+      // 重なる間は 2 つありうる）。`shuttingDown` を立て、競合する非同期経路が即座に失敗するようにする。
+      //
+      // BkUyD: `aliveChannels`（OS レベルで「まだ生きている」ことの正）を走査する — `channelInfo` は現在のアタッチ先しか指さないので、
+      // `channel.exited` がまだ発火していない終了中のチャネルを見落とす。
       shuttingDown = true;
       harness.cancelIdleTimer();
       stopSessionReaper();
@@ -18758,6 +20371,8 @@ export function createSessionControlPlane(
       harness.killAllSync(channels);
     },
 
+    // 【補足】shutdown: デーモン停止時の穏当なシャットダウン。新規受付を止め、全セッションの権限待ちを解決し、session_died を発行して
+    // バスを閉じ、全チャネルの終了・進行中の起動/復元の決着を Promise.allSettled で待つ。失敗が複数あれば AggregateError にまとめる。
     shutdown(options) {
       if (shutdownPromise) return shutdownPromise;
       const shutdownReason = options?.reason ?? 'daemon_shutdown';
@@ -18772,6 +20387,8 @@ export function createSessionControlPlane(
         // by an in-flight HTTP connection after `runQwenServe.close()`
         // entered the bridge.shutdown() phase fails fast instead of
         // spawning a child this teardown won't see.
+        // 日本語: スナップショットの「前に」設定し、`runQwenServe.close()` が bridge.shutdown() 段階に入った後の送信中の HTTP 接続が起こす
+        // 競合する `spawnOrAttach` が、この破棄から見えない子を起動せずに即座に失敗するようにする。
         shuttingDown = true;
         unregisterJournalGrowthSessionLimits?.();
         harness.cancelIdleTimer();
@@ -18789,12 +20406,21 @@ export function createSessionControlPlane(
         // so this is mostly belt-and-suspenders (a direct internal
         // `ensureChannel` past the gate would still see the dying
         // state and not attach).
+        // 日本語
+        // 生きているすべてのチャネルをスナップショットする（通常は 1 つ。`killSession` の後に `spawnOrAttach` が重なる間は最大 2 つ）—
+        // エントリはここでは意図的に `aliveChannels` から取り除かない。OS が各子を回収したら `channel.exited` ハンドラーがクリアする。これで
+        // BkUyD 不変条件が保たれる: SIGTERM の猶予中に来た 2 回目の Ctrl+C でも `killAllSync` で生きているすべてのチャネルを見つけられる。
+        // 各チャネルを `isDying` にマークすると、競合する `ensureChannel` 呼び出しから見えなくなる — ただし `shuttingDown` がすでに上流で新しい
+        // `spawnOrAttach` を止めているので、これはほぼ念のための二重対策（ゲートを越えた内部の直接の `ensureChannel` でも終了中の状態を見て
+        // アタッチしない）。
         const channels = Array.from(harness.values());
         harness.markDying(channels);
         // Drain mediator pending state before clearing byId so awaiting
         // `requestPermission` callers unwind. Each `forgetSession`
         // settles all matching pending as session_closed; the bridge's
         // per-entry index gets cleared alongside.
+        // 日本語: byId をクリアする前に mediator の保留状態を排出し、待機中の `requestPermission` 呼び出し元がほどけるようにする。各
+        // `forgetSession` は一致する保留をすべて session_closed として決着させ、ブリッジのエントリごとのインデックスも一緒にクリアされる。
         for (const e of entries) {
           permissionMediator.forgetSession(e.sessionId);
           e.pendingPermissionIds.clear();
@@ -18809,6 +20435,10 @@ export function createSessionControlPlane(
         // but at shutdown time the entry has already been removed from
         // `byId` (above), so the handler's `byId.get(...)` is undefined
         // and the automatic publish wouldn't fire.
+        // 日本語
+        // 各バスを閉じる「前に」終端の `session_died` を発行し、SSE 購読者が「デーモンが停止した」と一時的なネットワークエラーを区別して、
+        // 無期限に再試行し続けないようにする。channel.exited ハンドラーも子のクラッシュ時にこれを発行するが、シャットダウン時にはエントリが
+        // すでに（上で）`byId` から除去されているので、ハンドラーの `byId.get(...)` は undefined になり自動発行は起きない。
         for (const e of entries) {
           telemetry.metrics?.sessionLifecycle('die');
           emitSessionLifecycle({
@@ -18819,6 +20449,7 @@ export function createSessionControlPlane(
           });
           // DAEMON-002/005: pending prompts owe their formal terminal
           // before the bus closes.
+          // 日本語: DAEMON-002/005: 保留中のプロンプトは、バスが閉じる前に正式な終端を出さなければならない。
           flushPromptTerminals(
             e,
             'daemon_shutdown',
@@ -18830,7 +20461,7 @@ export function createSessionControlPlane(
               data: { sessionId: e.sessionId, reason: shutdownReason },
             });
           } catch {
-            /* bus already closed */
+            /* bus already closed （訳: バスはすでに閉じている） */
           }
           e.events.close();
         }
@@ -18843,6 +20474,11 @@ export function createSessionControlPlane(
         // would resolve before they finish, and the orphan stderr
         // error from a half-built child would fire AFTER the daemon
         // claimed graceful shutdown (log-confusing).
+        // 日本語
+        // 進行中のチャネルとセッションの起動を待つ。上のスナップショットは登録済みのものしか見ないので、`newSession()` を過ぎたが `byId.set` 前の
+        // doSpawn や、`channelFactory()` を過ぎたが `channelInfo = info` 前の `ensureChannel` を見落とす。doSpawn/ensureChannel での遅い
+        // シャットダウンの再確認が両方を捕まえる — しかしこれらを待たないと `bridge.shutdown()` がそれらの完了前に解決し、作りかけの子からの
+        // 孤児の stderr エラーが、デーモンが穏当なシャットダウンを宣言した「後」に出てしまう（ログが紛らわしい）。
         const inFlightSessionAwaits = Array.from(inFlightSpawns.values()).map(
           (p): Promise<void> =>
             p.then(
@@ -18891,6 +20527,8 @@ export function createSessionControlPlane(
     preheat: harness.preheat,
   };
 
+  // 【補足】sendTrackedPrompt.fn に sendPrompt を後から束縛する（bind で this を bridgeApi に固定）。bridgeApi より前に定義された
+  // maybeFireRestoreAskUserQuestionPrompt（復元時の質問プロンプト再発火）が、追跡付きのプロンプト受付経路を呼べるようにするための前方参照。
   sendTrackedPrompt.fn = bridgeApi.sendPrompt.bind(bridgeApi);
 
   return bridgeApi;

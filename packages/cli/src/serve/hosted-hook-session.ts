@@ -598,6 +598,7 @@ export class HostedHookSession {
    * 名前を付けたオーナーは、後継のインスタンスによって決して解放されなくなる。
    * 【補足】lifecycleV2 が有効なら最後の hook_execution レコードのオーナー ID を引き継ぎ、そうでなければ
    * 'hooks-activation-' + ハッシュ(activationId, epoch) をオーナー ID にする（runtimeSessionId 指定時はそれを使う）。
+   * broker が渡された場合はそれを共有し、このインスタンスは所有しない（ownsBroker=false）。
    */
   constructor(
     private readonly options: HostedWorkspaceBrokerOptions,
@@ -2659,7 +2660,7 @@ export class HostedHookSession {
   // 【補足】レコードをジャーナルへコミットする（writes チェーンで直列化）。
   // - record に関数を渡すと、直前の最新レコードを元に次の値を計算する（読み取り→更新の競合回避）。
   // - 一度キャンセル要求された実行レコードは cancelRequested=true を維持する（後退させない）。
-  // - 内容が同じなら書き込まない。commandId '<ID>:<次のリビジョン>' で重複コミットを防ぐ。
+  // - 内容が同じなら書き込まない。commandId（新規は ID、更新は '<ID>:<次のリビジョン>'）で重複コミットを防ぐ。
   private commit(
     domain: 'hook_registration' | 'hook_execution',
     id: string,

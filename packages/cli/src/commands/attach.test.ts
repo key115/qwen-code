@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen attach --session <id>`（./attach.ts）の単体テスト。
+// attach は `qwen serve` デーモンで動作中のセッションに端末から接続するコマンドで、
+// 1. 接続先デーモンの選択（selectAttachRecord）、2. ベアラートークンの決定（resolveAttachToken）、
+// 3. ワークスペースの決定（resolveAttachWorkspace）、4. サーバー由来エラー文の無害化（formatAttachError）、
+// 5. コマンド定義と起動処理（attachCommand.handler）を、それぞれ describe ごとに検証する。
+// 起動処理のテストでは SDK（@qwen-code/sdk/daemon）を vi.doMock で差し替え、実デーモンなしで動かす。
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -23,6 +29,8 @@ import {
   selectAttachRecord,
 } from './attach.js';
 
+// 【補足】ディスカバリー記録（デーモンが起動時に書き出す接続情報ファイル）1 件分のテスト用データを作る。
+// 既定は認証なし（auth: 'none'）で、ポートごとに URL とワークスペースが異なる。
 function entry(port: number): DaemonDiscoveryEntry {
   return {
     path: `/tmp/daemon-${port}.json`,
@@ -40,10 +48,14 @@ function entry(port: number): DaemonDiscoveryEntry {
   };
 }
 
+// 【補足】ベアラートークン認証が必要なデーモンの記録を作る。スプレッド構文 `{ ...x, auth }` で
+// 元のオブジェクトをコピーしつつ auth だけ上書きしている（元オブジェクトは変更しない）。
 function bearer(port = 4170): DaemonDiscoveryRecord {
   return { ...entry(port).record, auth: 'bearer' };
 }
 
+// 【補足】開発者の環境に QWEN_SERVER_TOKEN が設定されていてもテスト結果が変わらないよう、毎回空にしておく。
+// vi.stubEnv で変えた環境変数は afterEach の vi.unstubAllEnvs() で元に戻る。
 beforeEach(() => {
   vi.stubEnv('QWEN_SERVER_TOKEN', '');
 });
@@ -52,6 +64,9 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+// 【補足】接続先デーモンの選択。登録なし→エラー、1 件→それを選ぶ、複数→--port 必須、
+// --port 指定→そのポート、未知のポート→エラー、停止済み（stale）の記録は生存確認関数で除外、を確認する。
+// 第 3 引数の生存確認関数（alive）を差し替えて、実プロセスの有無に依存しないようにしている。
 describe('qwen attach target selection', () => {
   it('reports when no daemon is registered', () => {
     const result = selectAttachRecord([], undefined);
@@ -103,6 +118,10 @@ describe('qwen attach target selection', () => {
   });
 });
 
+// 【補足】ベアラートークンの決定（認証・セキュリティ）。優先順位は --token → QWEN_SERVER_TOKEN →
+// `daemon start --save-token` が書いた PID ごとの保存ファイル（sidecar）。
+// 環境変数や保存ファイルは「暗黙の資格情報」なので、待ち受けプロセスが本物のデーモンだと確認できない
+// （第 3 引数が false）ときは送らずにエラーにする。PID 再利用先の無関係なサーバーへの漏えいを防ぐため。
 describe('qwen attach token resolution', () => {
   it('does not require a token from an unauthenticated daemon', () => {
     expect(resolveAttachToken(entry(4170).record, undefined)).toEqual({});
@@ -129,6 +148,8 @@ describe('qwen attach token resolution', () => {
   });
 
   it('reads the pid-scoped sidecar written by daemon start --save-token', () => {
+    // 【補足】一時ディレクトリを QWEN_RUNTIME_DIR に指定し、実際に保存ファイルを書いてから読めることを確認する。
+    // ユーザーの実ランタイムディレクトリを汚さないため、finally で一時ディレクトリを削除する。
     const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-attach-'));
     vi.stubEnv('QWEN_RUNTIME_DIR', runtimeDir);
     try {
@@ -151,6 +172,8 @@ describe('qwen attach token resolution', () => {
   });
 });
 
+// 【補足】ワークスペースの決定。明示指定は前後空白を除いて使い、相対パスはシェルの cwd 基準で絶対パス化する。
+// 未指定ならデーモンのワークスペースが 1 つのときだけそれを使い、複数なら推測せず undefined（SDK の既定に任せる）。
 describe('qwen attach workspace resolution', () => {
   it('uses an explicit workspace', () => {
     expect(resolveAttachWorkspace(entry(4170).record, '  /tmp/other  ')).toBe(
@@ -178,6 +201,8 @@ describe('qwen attach workspace resolution', () => {
   });
 });
 
+// 【補足】サーバーから届いたエラー文に端末制御シーケンス（OSC 52 によるクリップボード書き換えや画面消去）が
+// 含まれていても、エスケープ・タブ・改行を除いて 1 行の安全な文字列にすることを確認する（端末インジェクション対策）。
 describe('qwen attach error formatting', () => {
   it('strips terminal escapes, tabs, and newlines from server messages', () => {
     const message = '\x1b]52;c;SGV sbG8=\x07\x1b[2Jfailed\tto\nload';
@@ -189,6 +214,8 @@ describe('qwen attach error formatting', () => {
   });
 });
 
+// 【補足】yargs のコマンド定義の形を確認する。builder に option() を記録するだけの偽 yargs を渡し、
+// 登録されるオプションが port / session / workspace / token の順であることを検証する。
 describe('qwen attach command', () => {
   it('declares the attach command and required session option', () => {
     expect(attachCommand.command).toBe('attach');
@@ -208,6 +235,12 @@ describe('qwen attach command', () => {
   });
 });
 
+// 【補足】handler（起動処理）のテスト。各テスト前に次の準備をする:
+// - フェイクタイマー（vi.useFakeTimers）で、終了待ちの setTimeout を実時間で待たないようにする。
+// - stderr 出力と EPIPE 無視処理をモック化し、出力内容を検証できるようにする。
+// - process.once をスパイし、SIGINT リスナーを earlyShutdown として取り出してテストから Ctrl+C を模擬できるようにする。
+// - ディスカバリー結果を、別 PID 名前空間（生存確認できず生存扱いになる）の 1 件に固定する。
+// afterEach では process.exitCode・タイマー・モックを元に戻す。
 describe('qwen attach client startup', () => {
   let exitCode: typeof process.exitCode;
   let earlyShutdown: (() => void) | undefined;
@@ -241,6 +274,10 @@ describe('qwen attach client startup', () => {
     vi.doUnmock('@qwen-code/sdk/daemon');
   });
 
+  // 【補足】SDK モジュールの動的 import が終わる前に Ctrl+C された場合を再現する。
+  // importStarted / importReady の 2 つの Promise で「import 開始を待つ」「import 完了をテスト側で解放する」を制御し、
+  // その間に earlyShutdown を呼ぶ。結果として終了コード 130 になり、DaemonClient の生成もセッションのロードも
+  // 行われない（中断後に接続してしまわない）ことを確認する。
   it('does not connect when interrupted while the client module is loading', async () => {
     const createClient = vi.fn();
     const load = vi.fn();
@@ -277,6 +314,7 @@ describe('qwen attach client startup', () => {
     expect(load).not.toHaveBeenCalled();
   });
 
+  // 【補足】SDK の import 自体が失敗しても未処理例外にせず、通常のロード失敗と同じ文言で報告し終了コード 1 にする。
   it('reports client import failures through the existing load error', async () => {
     vi.doMock('@qwen-code/sdk/daemon', () => {
       throw new Error('\x1b[2Jclient\nload failed');
@@ -294,6 +332,9 @@ describe('qwen attach client startup', () => {
     );
   });
 
+  // 【補足】DaemonClient にデーモン URL と（認証なしなので空の）トークンを渡すこと、
+  // load() に指定ワークスペースの絶対パスと中断用 AbortSignal を渡すこと、
+  // ロード失敗のエラー文が制御文字・改行を除いた形で表示されることを確認する。
   it('keeps client options, workspace selection and load errors unchanged', async () => {
     const createClient = vi.fn(() => ({}));
     const load = vi.fn().mockRejectedValue(new Error('\x1b[2Jload\nfailed'));

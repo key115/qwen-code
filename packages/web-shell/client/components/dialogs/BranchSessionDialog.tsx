@@ -1,8 +1,14 @@
+// 【補足】このファイルの役割: 会話を「分岐（branch）」して新しいセッションを作るときの確認ダイアログ本体。
+// 分岐先を「現在の作業ディレクトリ（current）」か「新しい Git ワークツリー（worktree）」かラジオボタンで選ばせる。
+// App.tsx がダイアログ枠の中に描画し、onConfirm で App.tsx の confirmBranchSession() が呼ばれて
+// branchCurrentSession()（worktree 選択時は `worktree: {}` 付き）が実行される。
+// 【補足】App.tsx 側では、ワークスペースが Git ワークツリーに対応しない場合はこのダイアログを出さずに直接分岐する。
 import { useState } from 'react';
 import { useI18n } from '../../i18n';
 import { Button } from '../ui/button';
 import { RadioGroup, RadioGroupItem } from '../ui/radio-group';
 
+// 【補足】分岐の隔離方式。文字列リテラルのユニオン型で、Java の enum に近い役割を持つ。
 export type BranchSessionIsolation = 'current' | 'worktree';
 
 export function BranchSessionDialog({
@@ -15,6 +21,8 @@ export function BranchSessionDialog({
   onConfirm: (isolation: BranchSessionIsolation) => void;
 }) {
   const { t } = useI18n();
+  // 【補足】選択中の隔離方式。既定は 'current'（新しいワークツリーを作らない）。
+  // busy（分岐処理中）の間はラジオボタンもボタンも無効化して二重実行を防ぐ。
   const [isolation, setIsolation] = useState<BranchSessionIsolation>('current');
 
   return (

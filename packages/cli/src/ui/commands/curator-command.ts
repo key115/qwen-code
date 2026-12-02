@@ -22,6 +22,20 @@ import type {
 } from './types.js';
 import { CommandKind } from './types.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/curator` とそのサブコマンドの定義。
+// 「自動生成スキル（auto-skill）」= エージェントが作業から学習して `.qwen/skills/` に自動生成した
+// プロジェクトスキルのライフサイクル（active → stale → archived）を手動で確認・操作する。
+// 実処理はすべて packages/core/src/skills/skill-curator.ts の関数に委譲する。
+//   /curator（または /curator status）: 状態表示
+//   /curator run [--dry-run]           : 整理（stale 判定・アーカイブ）を手動実行
+//   /curator pin|unpin <directory>     : 自動整理の対象外にする／戻す
+//   /curator restore <directory>       : アーカイブ済みスキルを復元
+// 変更系の操作は mutationGuard() で安全モード・未信頼フォルダーを拒否する。
+// 組み込みコマンドとして packages/cli/src/services/BuiltinCommandLoader.ts で登録される。
+
+// 【補足】MessageActionReturn（履歴にメッセージを表示する戻り値）を作る小さなヘルパー。
+// `MessageActionReturn['messageType']` はインデックスアクセス型で、型のプロパティの型だけを取り出す
+// TypeScript の構文（Java には無い）。既定値 'info' 付きの引数になっている。
 function message(
   content: string,
   messageType: MessageActionReturn['messageType'] = 'info',
@@ -29,6 +43,11 @@ function message(
   return { type: 'message', messageType, content };
 }
 
+// 【補足】スキルファイルを変更する操作の前に呼ぶ安全チェック。拒否する場合はエラーメッセージを返し、
+// 許可する場合は undefined を返す（呼び出し側は `if (blocked) return blocked;` で早期リターンする）。
+// - 安全モード（safe mode）では変更を禁止。
+// - 未信頼のワークスペース（/trust していないフォルダー）でも禁止。クローンしたばかりの
+//   リポジトリのスキルを勝手に動かしたり復元したりしないため。
 function mutationGuard(config: Config): MessageActionReturn | undefined {
   if (config.isSafeMode()) {
     return message(
@@ -47,21 +66,31 @@ function mutationGuard(config: Config): MessageActionReturn | undefined {
   return undefined;
 }
 
+// 【補足】スキルの追加・移動後に SkillManager のキャッシュを更新し、変更をすぐに
+// 利用可能なスキル一覧へ反映させる。`getSkillManager()?.` は SkillManager が無い場合に何もしない。
 async function refreshSkillCache(config: Config): Promise<void> {
   try {
     await config.getSkillManager()?.refreshCache();
   } catch {
     // Cache refresh is best-effort. The primary mutation already succeeded,
     // so do not turn a transient refresh failure into a misleading retry.
+    //
+    // 日本語
+    // キャッシュの再読み込みはベストエフォート（できればやる）。本来の変更はすでに成功しているので、
+    // 一時的な再読み込み失敗をエラー扱いにして、誤解を招く再試行を促さないようにする。
   }
 }
 
+// 【補足】表示名。スキル名（SKILL.md の name）とディレクトリ名が同じならディレクトリ名だけ、
+// 異なれば「スキル名 (ディレクトリ名)」とする。pin/restore の引数にはディレクトリ名を使うため併記する。
 function displayName(entry: AutoSkillCuratorEntry): string {
   return entry.skillName === entry.directoryName
     ? entry.directoryName
     : `${entry.skillName} (${entry.directoryName})`;
 }
 
+// 【補足】`/curator status` の出力文字列を作る。最終実行時刻と各状態の件数を並べ、
+// stale・ピン留め・アーカイブ済みのスキルがあれば一覧を追加する。
 function formatStatus(status: AutoSkillCuratorStatus): string {
   const lines = [
     t('Auto-skill curator'),
@@ -88,6 +117,11 @@ function formatStatus(status: AutoSkillCuratorStatus): string {
   return lines.join('\n');
 }
 
+// 【補足】`/curator run` の結果を文字列にする。dryRun（試行のみ）の場合は
+// 「アーカイブされる予定」として表示し、実際には何も移動していないことを示す。
+// - seeded: 初めて観測されたスキル（使用記録の起点を作った）
+// - skippedCollisions: アーカイブ先に同名ディレクトリがあり移動できなかったもの
+// - skippedErrors: リネーム（移動）に失敗したもの
 function formatRun(result: AutoSkillCuratorRunResult): string {
   const prefix = result.dryRun
     ? t('Dry run complete.')
@@ -136,6 +170,8 @@ function formatRun(result: AutoSkillCuratorRunResult): string {
   return lines.join('\n');
 }
 
+// 【補足】状態表示の action。`/curator` 単体と `/curator status` の両方で使う（読み取り専用なので
+// mutationGuard は不要）。
 async function statusAction(
   context: CommandContext,
 ): Promise<MessageActionReturn> {
@@ -176,6 +212,8 @@ const runCommand: SlashCommand = {
   action: async (context, args) => {
     const config = context.services.config;
     if (!config) return message(t('Config not loaded.'), 'error');
+    // 【補足】引数は空か `--dry-run` のみ受け付ける。dry-run はファイルを変更しないので
+    // mutationGuard をスキップし、未信頼フォルダーでも結果を確認できる。
     const normalized = args.trim();
     if (normalized !== '' && normalized !== '--dry-run') {
       return message(t('Usage: /curator run [--dry-run]'), 'error');
@@ -188,6 +226,7 @@ const runCommand: SlashCommand = {
       const result = await runAutoSkillCurator(config.getProjectRoot(), {
         dryRun: normalized === '--dry-run',
       });
+      // 【補足】実際にアーカイブ（スキルディレクトリの移動）が起きたときだけキャッシュを更新する。
       if (!result.dryRun && result.archived.length > 0) {
         await refreshSkillCache(config);
       }
@@ -235,6 +274,8 @@ const restoreCommand: SlashCommand = {
       );
     }
   },
+  // 【補足】引数の補完候補: アーカイブ済みスキルのディレクトリ名のうち、入力途中の文字列で始まるもの。
+  // 補完でエラーを出しても入力の邪魔になるだけなので、失敗時は空配列を返す。
   completion: async (context, partialArg) => {
     const config = context.services.config;
     if (!config) return [];
@@ -249,6 +290,10 @@ const restoreCommand: SlashCommand = {
   },
 };
 
+// 【補足】pin / unpin サブコマンドを作るファクトリー関数。`'pin' | 'unpin'` は文字列リテラルの
+// ユニオン型（この 2 値しか受け付けない。Java の enum に近い使い方）。
+// pinned=true ならピン留め（自動整理の対象外）、false なら解除。補完候補は、現在の状態が
+// 目標と異なる（`entry.pinned !== pinned`）active/stale スキルだけに絞る。
 function pinCommand(name: 'pin' | 'unpin', pinned: boolean): SlashCommand {
   return {
     name,
@@ -313,6 +358,8 @@ function pinCommand(name: 'pin' | 'unpin', pinned: boolean): SlashCommand {
 const pinAutoSkillCommand = pinCommand('pin', true);
 const unpinAutoSkillCommand = pinCommand('unpin', false);
 
+// 【補足】親コマンド。サブコマンド無しで `/curator` と打った場合は statusAction を実行する。
+// subCommands の解決（`/curator run` → runCommand など）はコマンドプロセッサー側が行う。
 export const curatorCommand: SlashCommand = {
   name: 'curator',
   get description() {

@@ -27,7 +27,9 @@
 // 2. restoreAgentHostConnections(): デーモン起動時にバックグラウンドで保存済み接続を監視・再接続するループ。
 // 主な呼び出し元: packages/cli/src/serve/routes/agent-host-connection.ts（connect/disconnect ルートで
 // save/remove/find を使う）、packages/cli/src/serve/server.ts（起動時に restoreAgentHostConnections を開始）。
-// 実際の接続処理は agent-host-client.ts の startAgentHostConnection() が担う（循環依存を避けるため動的 import）。
+// 実際の接続処理は agent-host-client.ts の startAgentHostConnection() が担い、関数内で動的 import（`await import(...)`）して使う。
+// 【推測】動的 import にしているのは、重い agent-host-client.ts（アダプターやオーケストレーターを読み込む）を
+// 復元ループが実際に始まるまで読み込まないため。
 
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';

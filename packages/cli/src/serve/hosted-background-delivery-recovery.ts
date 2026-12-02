@@ -13,7 +13,7 @@
 //     ステージ（一時保存）された配信を取り込み・確認応答（ack）する。
 // 呼び出し元: ./hosted-harness-session/session-suspension.ts（detach 側、resolveBackgroundRuntimeSessions）、
 // ./hosted-harness-session/session-open.ts（reattach 側）。設計: docs/design/2026-11-19-managed-runtime-owned-observation.md
-// （コメント中の「Phase 3b」「§4.x」はこの設計文書の段階・節を指すと思われる【推測】）。
+// （コメント中の「Phase 3b」「§4.x」はこの設計文書の段階・節を指す）。
 
 import { parseChildRun } from '@qwen-code/qwen-code-core/managed-runtime/managed-child-run-record.js';
 import { parseMonitorRun } from '@qwen-code/qwen-code-core/managed-runtime/managed-extension-record.js';

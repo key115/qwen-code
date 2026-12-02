@@ -119,6 +119,8 @@ export const ToolStatsDisplay: React.FC<ToolStatsDisplayProps> = ({
     yellow: USER_AGREEMENT_RATE_MEDIUM,
   });
 
+  // 【補足】JSX 内の既存コメントの訳: Header = 見出し行、Divider = 区切り線、
+  // Tool Rows = ツールごとの行、User Decision Summary = ユーザーの承認判断の集計。
   return (
     <Box
       borderStyle="round"
@@ -133,7 +135,7 @@ export const ToolStatsDisplay: React.FC<ToolStatsDisplayProps> = ({
       </Text>
       <Box height={1} />
 
-      {/* Header （見出し行） */}
+      {/* Header */}
       <Box>
         <Box width={TOOL_NAME_COL_WIDTH}>
           <Text bold color={theme.text.primary}>
@@ -157,7 +159,7 @@ export const ToolStatsDisplay: React.FC<ToolStatsDisplayProps> = ({
         </Box>
       </Box>
 
-      {/* Divider （区切り線） */}
+      {/* Divider */}
       <Box
         borderStyle="single"
         borderBottom={true}
@@ -168,14 +170,14 @@ export const ToolStatsDisplay: React.FC<ToolStatsDisplayProps> = ({
         width="100%"
       />
 
-      {/* Tool Rows （ツールごとの行） */}
+      {/* Tool Rows */}
       {activeTools.map(([name, stats]) => (
         <StatRow key={name} name={name} stats={stats as ToolCallStats} />
       ))}
 
       <Box height={1} />
 
-      {/* User Decision Summary （ユーザーの承認判断の集計） */}
+      {/* User Decision Summary */}
       <Text bold color={theme.text.primary}>
         {t('User Decision Summary')}
       </Text>
@@ -222,7 +224,7 @@ export const ToolStatsDisplay: React.FC<ToolStatsDisplayProps> = ({
         </Box>
       </Box>
 
-      {/* Divider （区切り線） */}
+      {/* Divider */}
       <Box
         borderStyle="single"
         borderBottom={true}

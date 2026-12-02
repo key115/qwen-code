@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マルチワークスペース構成の daemon（qwen serve）で、セッション系
+// HTTP ルートが正しいワークスペースランタイムへ振り分けられるかを検証するテスト。
+// - packages/cli/src/serve/server.ts の createServeApp() に、primary / secondary の 2 つの
+//   WorkspaceRuntime（workspace-registry.ts の createWorkspaceRegistry() で登録）を渡した
+//   Express アプリを作り、supertest で HTTP リクエストを投げる。
+// - ACP ブリッジ（acp-session-bridge.ts の AcpSessionBridge）は makeBridge() の偽実装に置き換え、
+//   どのワークスペースのブリッジに何が届いたかを *Calls 配列で検証する。
+// - 主な観点: セッション所有者（owner）ランタイムへのルーティング、未信頼（untrusted）
+//   ワークスペースの拒否、未知 / 曖昧 / 置換中ランタイムで primary へフォールバックしない
+//   fail-closed 動作、永続化セッション（chats/*.jsonl）の一覧・検索・トランスクリプト・
+//   エクスポート・アーカイブ、live-state ルートとカタログキャッシュ無効化。
+// - 対象ルートの実装は主に packages/cli/src/serve/routes/session.ts と server/ 配下にある。
 import * as path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
@@ -65,6 +77,9 @@ import {
 import { SessionArchiveCoordinator } from './server/session-archive.js';
 import { arePermissionBitsEnforced } from '../test-utils/permission-bits.js';
 
+// 【補足】daemon のトレーシング（withDaemonSpan / addDaemonRequestAttribute）をモックする。
+// vi.hoisted() で作った値は、モジュール読み込み時に実行される vi.mock() のファクトリからも参照できる。
+// importOriginal で本物のモジュールを展開し、2 関数だけを差し替える部分モック。
 const telemetryMocks = vi.hoisted(() => ({
   span: vi.fn(),
   attribute: vi.fn(),
@@ -80,6 +95,8 @@ vi.mock(
   }),
 );
 
+// 【補足】各テスト前にモックを初期化し、span を「渡された read() をそのまま実行する」透過実装に戻す。
+// live-state の切断テストなど一部のテストはこれを上書きし、読み取りのタイミングを制御する。
 beforeEach(() => {
   telemetryMocks.span.mockReset();
   telemetryMocks.span.mockImplementation(
@@ -89,6 +106,9 @@ beforeEach(() => {
   telemetryMocks.attribute.mockReset();
 });
 
+// 【補足】テスト用の固定パスと ID。path.resolve(path.sep, ...) で OS ごとの絶対パスになる
+// （Windows ならドライブ付き）。PRIMARY / SECONDARY は登録済みワークスペース、UNKNOWN_CWD は
+// 未登録ワークスペースの代表。LIVE_* は Live（会話ランタイム）関連テスト用のセッション ID。
 const PRIMARY_CWD = path.resolve(path.sep, 'work', 'primary');
 const SECONDARY_CWD = path.resolve(path.sep, 'work', 'secondary');
 const UNKNOWN_CWD = path.resolve(path.sep, 'work', 'unknown');
@@ -104,12 +124,16 @@ const LIVE_COLD_ATTACHED_ID = '550e8400-e29b-41d4-a716-446655440107';
 const LIVE_COLD_REAP_REJECTED_ID = '550e8400-e29b-41d4-a716-446655440108';
 const LIVE_INVALID_CHILD_ID = '550e8400-e29b-41d4-a716-446655440109';
 
+// 【補足】createServeApp() に渡す最小の serve オプション（ループバック + http-bridge モード）。
 const baseOpts: ServeOptions = {
   hostname: '127.0.0.1',
   port: 4170,
   mode: 'http-bridge',
 };
 
+// 【補足】偽ブリッジの型。AcpSessionBridge の全メソッドに加え、各メソッドの呼び出し履歴を
+// readonly 配列で公開し、テストが「どのブリッジに何が届いたか」を検証できるようにする。
+// operationLog は複数操作の実行順序（load → change → kill など）の検証に使う。
 interface FakeBridge extends AcpSessionBridge {
   readonly spawnCalls: BridgeSpawnRequest[];
   readonly promptCalls: Array<{
@@ -237,6 +261,8 @@ interface FakeBridge extends AcpSessionBridge {
   readonly operationLog: string[];
 }
 
+// 【補足】ブリッジが返すライブセッション要約（BridgeSessionSummary）を作るヘルパー。
+// overrides で一部項目だけ差し替える（Partial<T> は全プロパティを省略可能にする型）。
 function makeSummary(
   sessionId: string,
   workspaceCwd: string,
@@ -254,6 +280,11 @@ function makeSummary(
   };
 }
 
+// 【補足】永続化セッション（トランスクリプト）を実ファイルとして書き出すヘルパー。
+// Storage(cwd).getProjectDir()/chats/<sessionId>.jsonl に JSON Lines（1 行 1 レコード）で、
+// user 発話と、必要に応じて assistant 応答・親セッション（parent_session）・
+// セッション出所（session_source）のシステムレコードを書く。
+// 最後に utimes で mtime を固定し、更新日時順の並びを決定的にする。
 async function writeStoredSession(input: {
   sessionId: string;
   cwd: string;
@@ -328,6 +359,7 @@ async function writeStoredSession(input: {
   await fsp.utimes(filePath, input.mtime, input.mtime);
 }
 
+// 【補足】chats/<id>.jsonl を chats/archive/ に移動して「アーカイブ済み」状態を作るヘルパー。
 async function archiveStoredSession(
   cwd: string,
   sessionId: string,
@@ -341,6 +373,11 @@ async function archiveStoredSession(
   );
 }
 
+// 【補足】archive / unarchive / delete のライフサイクルテスト用に、secondary ワークスペースへ
+// 通常でない形のトランスクリプトを用意する。
+// - shape: empty = 空ファイル、damaged = 途中で切れた JSON、orphan = 存在しない親を持つ子セッション
+// - state: active か archived
+// 戻り値の contents は操作前のバイト列で、移動後の内容がバイト単位で一致するかの比較に使う。
 async function writeLifecycleFixture(input: {
   sessionId: string;
   shape: 'empty' | 'damaged' | 'orphan';
@@ -371,6 +408,13 @@ async function writeLifecycleFixture(input: {
       // display name, tripping the (correct, separately tested) unarchive
       // title-collision guard and appending an unrelated custom_title
       // record that this test's byte-exact comparison doesn't expect.
+      //
+      // 日本語
+      // セッション ID ごとに一意にする: qualified（ワークスペース指定）行と unqualified 行は
+      // このフィクスチャを共有し、unarchive のケースでは同じプロジェクトに順に配置される。
+      // プロンプトが同じだと同じ表示名が導出され、（正しく、別途テストされている）unarchive の
+      // タイトル衝突ガードが作動して無関係な custom_title レコードが追記されるため、
+      // このテストのバイト一致比較が想定しない結果になってしまう。
       prompt: `orphan lifecycle fixture ${input.sessionId}`,
       mtime: new Date('2026-07-08T00:00:00.000Z'),
       parentSessionId: '00000000-0000-4000-8000-000000000000',
@@ -394,6 +438,9 @@ async function writeLifecycleFixture(input: {
   };
 }
 
+// 【補足】QWEN_RUNTIME_DIR を一時ディレクトリに差し替えて fn を実行し、終了後（例外時も
+// finally で）環境変数を元に戻してディレクトリを削除する。実ユーザーの ~/.qwen を汚さないため。
+// ジェネリクス <T> で fn の戻り値型をそのまま呼び出し元へ返す。
 async function withRuntimeDir<T>(fn: () => Promise<T>): Promise<T> {
   const previousRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
   const runtimeDir = await fsp.mkdtemp(
@@ -412,6 +459,8 @@ async function withRuntimeDir<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+// 【補足】Live（会話ランタイム）から作られたコーディネーターセッションを secondary に保存する。
+// sourceId に LIVE_SESSION_SOURCE_PREFIX を付けると「Live 由来のセッション」と判定される。
 async function withStoredLiveCoordinators<T>(
   sessionIds: readonly string[],
   fn: (runtimeDir: string) => Promise<T>,
@@ -433,6 +482,7 @@ async function withStoredLiveCoordinators<T>(
   });
 }
 
+// 【補足】Live から作られたが sourceId を持たない「プロジェクト無し（projectless）」タスクを保存する。
 async function withStoredProjectlessLiveTasks<T>(
   sessionIds: readonly string[],
   fn: (runtimeDir: string) => Promise<T>,
@@ -453,6 +503,8 @@ async function withStoredProjectlessLiveTasks<T>(
   });
 }
 
+// 【補足】Live のワーカーセッション（Live コーディネーターを親に持つ子セッション）を保存する。
+// 各ワーカーに固有の親 ID を合成し、親と子の両方のトランスクリプトを書く。
 async function withStoredLiveWorkers<T>(
   sessionIds: readonly string[],
   fn: (runtimeDir: string) => Promise<T>,
@@ -485,6 +537,13 @@ async function withStoredLiveWorkers<T>(
   });
 }
 
+// 【補足】AcpSessionBridge の偽実装（テストダブル）を作る。
+// - summaries がこのブリッジの「ライブセッション」として Map に入る。
+// - 各メソッドは呼び出しを *Calls 配列に記録し、workspaceCwd を含む固定値を返す
+//   （例: enqueueMidTurnMessage は SECONDARY_CWD のときだけ accepted=true）。
+//   これでレスポンスから「どちらのブリッジが応答したか」を区別できる。
+// - options で rewind / shell / cd の挙動や restore 結果（attached, hasActivePrompt, currentCwd）を差し替える。
+// - 最後の `as unknown as FakeBridge` は型合わせ（Java のキャストと違い実行時チェックは無い）。
 function makeBridge(
   workspaceCwd: string,
   summaries: BridgeSessionSummary[] = [],
@@ -540,6 +599,8 @@ function makeBridge(
   const cwdChangeCalls: FakeBridge['cwdChangeCalls'] = [];
   const killCalls: string[] = [];
   const operationLog = options.operationLog ?? [];
+  // 【補足】セッションカタログのバージョン（generation + revision）。markSessionCatalogChanged() で
+  // revision が増え、live-state ルートのキャッシュ無効化テストで使う。generation はブリッジごとに一意。
   let catalogRevision = 0;
   const catalogGeneration = `fake-catalog-gen-${workspaceCwd}-${Math.random()
     .toString(36)
@@ -1119,6 +1180,9 @@ function makeBridge(
   return bridge as unknown as FakeBridge;
 }
 
+// 【補足】WorkspaceRuntime（ワークスペース 1 つ分の実行環境: ブリッジ、信頼状態、世代ガード、
+// ランタイムディレクトリ等）を組み立てる。テストに関係しない workspaceService や
+// ファイルシステムファクトリは空のスタブにしている。
 function makeRuntime(input: {
   workspaceId: string;
   workspaceCwd: string;
@@ -1143,6 +1207,7 @@ function makeRuntime(input: {
   };
 }
 
+// 【補足】DaemonLogger のモック。warn 等は vi.fn() で、ルーティング失敗ログの検証に使う。
 function makeDaemonLog(): DaemonLogger {
   return {
     info: vi.fn(),
@@ -1165,6 +1230,13 @@ function makeDaemonLog(): DaemonLogger {
   };
 }
 
+// 【補足】テストの土台（ハーネス）を作る中心ヘルパー。
+// 1. primary（PRIMARY_CWD）と secondary（SECONDARY_CWD）の偽ブリッジを作る。既定では
+//    それぞれ 1 件のライブセッション（1111... と 2222...）を持つ。
+// 2. 2 つの WorkspaceRuntime を createWorkspaceRegistry() で登録する（ID は primary-id / secondary-id）。
+// 3. createServeApp() で Express アプリを作る。opts で信頼状態、トークン、provenance
+//    （例: live-conversation = Live 会話用の内部ワークスペース）などを切り替える。
+// 戻り値の registry は、テストからランタイム置換（beginReplacement）などの状態遷移を起こすのに使う。
 function makeHarness(opts?: {
   primaryTrusted?: boolean;
   secondaryTrusted?: boolean;
@@ -1273,10 +1345,14 @@ function makeHarness(opts?: {
   return { app, registry, primaryBridge, secondaryBridge };
 }
 
+// 【補足】Host ヘッダー値。serve は DNS リバインディング対策で Host を検証する
+// （packages/cli/src/serve/auth.ts）ため、各リクエストに付ける。
 function host() {
   return `127.0.0.1:${baseOpts.port}`;
 }
 
+// 【補足】メインのテスト群: 2 ワークスペース構成での各セッションルートの振り分けを検証する。
+// beforeEach / afterEach で QWEN_RUNTIME_DIR を一時ディレクトリに差し替え、テスト間で状態が漏れないようにする。
 describe('multi-workspace session dispatch', () => {
   let previousRuntimeDir: string | undefined;
   let testRuntimeDir: string;
@@ -1298,6 +1374,7 @@ describe('multi-workspace session dispatch', () => {
     await fsp.rm(testRuntimeDir, { recursive: true, force: true });
   });
 
+  // 【補足】ランタイムが複数登録されているときだけ /capabilities に workspaces と multi_workspace_sessions 機能が出ることを検証する。
   it('advertises workspaces and multi_workspace_sessions only when multiple runtimes are registered', async () => {
     const { app } = makeHarness();
     const res = await request(app).get('/capabilities').set('Host', host());
@@ -1332,6 +1409,7 @@ describe('multi-workspace session dispatch', () => {
     expect(res.body.limits.maxTotalSessions).toBeNull();
   });
 
+  // 【補足】信頼されたループバック接続で session shell を明示的に有効化したときだけ、マルチワークスペース shell 機能を広告することを検証する。
   it('advertises multi-workspace shell on trusted loopback when explicitly enabled', async () => {
     const { app } = makeHarness({
       serveOptions: { enableSessionShell: true },
@@ -1343,6 +1421,7 @@ describe('multi-workspace session dispatch', () => {
     expect(res.body.features).toContain('multi_workspace_session_shell');
   });
 
+  // 【補足】daemon ステータスのセッション数が全ランタイム合計になり、ワークスペースのメタデータが公開されることを検証する。
   it('aggregates daemon status session count and exposes workspace metadata', async () => {
     const { app } = makeHarness();
     const res = await request(app).get('/daemon/status').set('Host', host());
@@ -1387,6 +1466,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】secondary ランタイムのチャネル問題が daemon ステータスに集約（roll up）されることを検証する。
   it('rolls up secondary runtime channel issues in daemon status', async () => {
     const { app } = makeHarness({ secondaryChannelLive: false });
     const res = await request(app).get('/daemon/status').set('Host', host());
@@ -1403,6 +1483,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】明示 cwd に一致するランタイムのブリッジでセッションが作成されることを検証する。
   it('creates a session on the runtime matching the explicit cwd', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
     const res = await request(app)
@@ -1419,6 +1500,7 @@ describe('multi-workspace session dispatch', () => {
     expect(res.body.workspaceCwd).toBe(SECONDARY_CWD);
   });
 
+  // 【補足】遷移中（置換中）のワークスペースへの作成要求が、再試行可能な unavailable（503）になることを検証する。
   it('returns retryable unavailable for explicit session creation on a transitioning workspace', async () => {
     const { app, registry, primaryBridge, secondaryBridge } = makeHarness();
     const secondaryEntry = registry.getEntryByWorkspaceId('secondary-id');
@@ -1442,6 +1524,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.spawnCalls).toEqual([]);
   });
 
+  // 【補足】作成時に指定した approvalMode が、所有者である非 primary ランタイムの spawn 要求にそのまま渡ることを検証する。
   it('applies a creation-time approvalMode on the owning non-primary runtime', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
     const res = await request(app)
@@ -1454,12 +1537,17 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.spawnCalls).toHaveLength(1);
     // The approval mode rides along with creation on the non-primary runtime,
     // so no follow-up primary-only approval-mode round-trip is required.
+    //
+    // 日本語
+    // 承認モード（approval mode）は非 primary ランタイムでのセッション作成と一緒に適用されるため、
+    // 作成後に primary 専用の approval-mode ルートへ追加で往復する必要はない。
     expect(secondaryBridge.spawnCalls[0]).toMatchObject({
       workspaceCwd: SECONDARY_CWD,
       approvalMode: 'yolo',
     });
   });
 
+  // 【補足】未知・未信頼ワークスペースへのセッション作成が、どのブリッジにも触れる前に拒否されることを検証する。
   it('rejects unknown and untrusted workspace session creation before touching a bridge', async () => {
     const unknown = makeHarness();
     const unknownRes = await request(unknown.app)
@@ -1498,6 +1586,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】secondary のライブセッションルートを実行する直前に、ランタイムの信頼状態を再確認することを検証する。
   it('revalidates runtime trust before dispatching live secondary session routes', async () => {
     const { app, secondaryBridge } = makeHarness({ secondaryTrusted: false });
 
@@ -1514,6 +1603,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.promptCalls).toEqual([]);
   });
 
+  // 【補足】ライブセッション系ルート（prompt, cancel, heartbeat 等）が所有者ランタイムのブリッジへ振り分けられることを検証する。
   it('dispatches live session routes by owner runtime', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
 
@@ -1564,6 +1654,7 @@ describe('multi-workspace session dispatch', () => {
     ]);
   });
 
+  // 【補足】信頼ループバック上で secondary の rewind と shell が所有者ブリッジにだけ届くことを検証する。
   it('routes trusted-loopback secondary rewind and shell only to the owner bridge', async () => {
     const daemonLog = makeDaemonLog();
     const { app, primaryBridge, secondaryBridge } = makeHarness({
@@ -1644,6 +1735,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】rewind の rewindFiles の既定値が維持され、boolean 以外の値が拒否されることを検証する。
   it('preserves rewindFiles defaults and rejects non-boolean values', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       serveOptions: { token: 'secret' },
@@ -1685,6 +1777,7 @@ describe('multi-workspace session dispatch', () => {
   const sourceAuth = (test: request.Test) =>
     test.set('Host', host()).set('Authorization', TEST_AUTHORIZATION);
 
+  // 【補足】セッションソース（sources）の取得・追加・削除が、信頼された secondary 所有者で処理されることを検証する。
   it('session sources use the trusted secondary owner for all metadata operations', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -1727,6 +1820,7 @@ describe('multi-workspace session dispatch', () => {
     expect(primaryBridge.removeSessionSource).not.toHaveBeenCalled();
   });
 
+  // 【補足】所有者が未知 / 未信頼 / 曖昧 / 置換中の場合、sources ルートが primary にフォールバックせず fail-closed になることを検証する。
   it.each(['unknown', 'untrusted', 'ambiguous', 'replacing'] as const)(
     'session sources fail closed for %s owners without primary fallback',
     async (state) => {
@@ -1779,6 +1873,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】rewind の所有者が未知・未信頼・曖昧のとき fail-closed になることを検証する。
   it('fails closed for unknown, untrusted, and ambiguous rewind owners', async () => {
     const unknown = makeHarness();
     const unknownRes = await request(unknown.app)
@@ -1809,6 +1904,7 @@ describe('multi-workspace session dispatch', () => {
     expect(ambiguous.secondaryBridge.rewindSnapshotCalls).toEqual([]);
   });
 
+  // 【補足】未信頼の secondary に対する rewind と shell が、ブリッジ実行前に拒否されることを検証する。
   it('rejects untrusted secondary rewind and shell before bridge execution', async () => {
     const { app, secondaryBridge } = makeHarness({
       secondaryTrusted: false,
@@ -1834,6 +1930,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.shellCalls).toEqual([]);
   });
 
+  // 【補足】HTTP クライアントが切断したとき、所有者である secondary の shell だけが中断（AbortSignal）されることを検証する。
   it('aborts only the owning secondary shell when the HTTP client disconnects', async () => {
     let markStarted: (() => void) | undefined;
     const started = new Promise<void>((resolve) => {
@@ -1882,6 +1979,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.shellCalls).toHaveLength(1);
   });
 
+  // 【補足】secondary 所有者でも shell の厳格な入力検証の順序が変わらないことを検証する。
   it('preserves strict shell validation order for a secondary owner', async () => {
     const disabled = makeHarness({ serveOptions: { token: 'secret' } });
     const disabledResponse = await request(disabled.app)
@@ -1923,6 +2021,7 @@ describe('multi-workspace session dispatch', () => {
     expect(enabled.secondaryBridge.shellCalls).toEqual([]);
   });
 
+  // 【補足】複数ランタイムがあっても primary の rewind / shell の挙動が従来どおりであることを検証する（回帰防止）。
   it('keeps primary rewind and shell behavior when multiple runtimes exist', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       serveOptions: { token: 'secret', enableSessionShell: true },
@@ -1957,6 +2056,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.shellCalls).toEqual([]);
   });
 
+  // 【補足】単一ワークスペースの daemon でも rewind / shell の挙動が保たれることを検証する。
   it('keeps rewind and shell behavior in a single-workspace daemon', async () => {
     const bridge = makeBridge(PRIMARY_CWD, [
       makeSummary('11111111-1111-4111-a111-111111111111', PRIMARY_CWD),
@@ -2006,6 +2106,7 @@ describe('multi-workspace session dispatch', () => {
     expect(bridge.shellCalls).toHaveLength(1);
   });
 
+  // 【補足】rewind の busy・不正ターゲット・部分復元という既存のエラー契約が secondary でも保たれることを検証する。
   it('preserves rewind busy, invalid-target, and partial-restore contracts', async () => {
     const postRewind = (
       app: ReturnType<typeof createServeApp>,
@@ -2057,6 +2158,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】secondary のイベント購読、権限応答、保留プロンプト、close が所有者ブリッジへ届くことを検証する。
   it('dispatches secondary events, permissions, pending prompts, and close', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
 
@@ -2126,6 +2228,7 @@ describe('multi-workspace session dispatch', () => {
     ]);
   });
 
+  // 【補足】ライブ所有者が見つからないとき、primary にフォールバックせず session_not_found を返すことを検証する。
   it('returns session_not_found instead of falling back to primary on live owner miss', async () => {
     const { app } = makeHarness();
     const res = await request(app)
@@ -2137,6 +2240,7 @@ describe('multi-workspace session dispatch', () => {
     expect(res.body.code).toBe('session_not_found');
   });
 
+  // 【補足】session / SSE / permission ルートで所有者が見つからなかったことが daemon ログに記録されることを検証する。
   it('logs live session owner misses for session, SSE, and permission routes', async () => {
     const daemonLog = makeDaemonLog();
     const { app } = makeHarness({ daemonLog });
@@ -2183,6 +2287,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】信頼された非 primary ワークスペースの永続化セッションの load / resume が secondary ブリッジで行われることを検証する。
   it('dispatches trusted non-primary persisted load and resume', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
 
@@ -2216,11 +2321,18 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.cwdChangeCalls).toEqual([]);
   });
 
+  // 【補足】PR 監視の resume フック（prWatchDrainNow）が、復元に成功した後にだけ呼ばれることを検証する。
   it('fires the PR-watch resume hook only after a restore succeeded', async () => {
     // The serve root installs this local and the route's onSessionRestored
     // reads it at call time, so setting it here exercises the real route seam
     // rather than a stub of it. The drain itself is switched off in production;
     // what this pins is that a user's resume reaches the seam at all.
+    //
+    // 日本語
+    // serve のルート（createServeApp）がこの app.locals の値を設置し、ルートの onSessionRestored が
+    // 呼び出し時点でそれを読む。そのためここで設定すれば、スタブではなく実際のルートの接合部（seam）を
+    // 通して検証できる。drain（PR 監視の即時処理）自体は本番では無効化されているが、
+    // ここで固定したいのは「ユーザーの resume がそもそもこの接合部に到達すること」である。
     const { app } = makeHarness();
     const drainNow = vi.fn();
     (
@@ -2235,6 +2347,10 @@ describe('multi-workspace session dispatch', () => {
     expect(drainNow).toHaveBeenCalledTimes(1);
     // The session id rides along so the drain can clear a stale Gone mark for
     // the session that was just restored.
+    //
+    // 日本語
+    // セッション ID も一緒に渡されるので、drain は復元直後のそのセッションに付いた古い Gone
+    // （消滅済み）マークを消去できる。
     expect(drainNow).toHaveBeenCalledWith(
       SECONDARY_CWD,
       '22222222-2222-4222-a222-222222222222',
@@ -2244,6 +2360,12 @@ describe('multi-workspace session dispatch', () => {
     // The failure has to come from the restore itself: an earlier refusal (an
     // untrusted workspace, say) is rejected long before the hook, so it would
     // stay green even with the hook moved above restoreSessionCore.
+    //
+    // 日本語
+    // 復元を試みて失敗した場合は drain を予約してはならない。
+    // その失敗は復元処理そのものから来る必要がある: それより前の拒否（例えば未信頼ワークスペース）は
+    // フックよりずっと手前で弾かれるため、フックを restoreSessionCore より前に移動しても
+    // テストが緑のままになってしまうからだ。
     const failing = makeHarness();
     const failingDrain = vi.fn();
     (
@@ -2263,15 +2385,27 @@ describe('multi-workspace session dispatch', () => {
     // hook's placement rather than an earlier exit. Asserted on the spy: the
     // rejection replaces the implementation, so the bridge's own restoreCalls
     // log is no longer written.
+    //
+    // 日本語
+    // コア処理がブリッジまで到達したことを証明する。これにより、下の「呼ばれていない」検証が
+    // 早期リターンではなくフックの配置位置によるものだと言える。スパイ（spy）に対して検証しているのは、
+    // mockRejectedValue が実装を置き換えるため、ブリッジ自身の restoreCalls ログが書かれなくなるから。
     expect(failing.secondaryBridge.resumeSession).toHaveBeenCalled();
     expect(failingDrain).not.toHaveBeenCalled();
   });
 
+  // 【補足】resume のレスポンスが、予約した drain の完了を待たずに返ることを検証する（デッドロック防止）。
   it('answers a resume without waiting for the drain it scheduled', async () => {
     // §2 forbids awaiting the hook: the watch's per-PR lock is not re-entrant,
     // so a restore the drain dispatched would deadlock against its own drain.
     // A local that never settles is the witness — an awaited hook would hang
     // this request instead of answering it.
+    //
+    // 日本語
+    // 設計書 §2 はフックを await することを禁じている: PR 監視の PR 単位ロックは再入可能（re-entrant）
+    // ではないので、drain が発行した restore が自分自身の drain とデッドロックしてしまう。
+    // 決して settle（解決/拒否）しない Promise を返す関数がその証人となる — フックを await していれば
+    // このリクエストは応答せずにハングする。
     const { app } = makeHarness();
     let scheduled = false;
     (
@@ -2290,10 +2424,16 @@ describe('multi-workspace session dispatch', () => {
     expect(scheduled).toBe(true);
   });
 
+  // 【補足】予約した drain が例外を投げても resume のレスポンスが正常に返ることを検証する。
   it('still answers the resume when the scheduled drain throws', async () => {
     // The hook fires after the response was written, so an escaping throw
     // would reach sendBridgeError with headers already sent. The inner
     // try/catch is what keeps a broken drain from corrupting the answer.
+    //
+    // 日本語
+    // フックはレスポンス書き込み後に呼ばれるので、例外が外に漏れるとヘッダー送信済みの状態で
+    // sendBridgeError に到達してしまう。内側の try/catch があるからこそ、壊れた drain が
+    // レスポンスを破壊しない。
     const { app } = makeHarness();
     (
       app.locals as {
@@ -2310,6 +2450,7 @@ describe('multi-workspace session dispatch', () => {
     expect(res.body.sessionId).toBe('22222222-2222-4222-a222-222222222222');
   });
 
+  // 【補足】Live の休止（cold）セッションを load / resume すると、サーバーが導出した会話ディレクトリへ復元されることを検証する。
   it('restores cold Live load and resume sessions into their server-derived conversation directories', async () => {
     await withStoredLiveCoordinators(
       [LIVE_COLD_LOAD_ID, LIVE_COLD_RESUME_ID],
@@ -2386,6 +2527,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】cold な load / resume が、選択されたワークスペースのランタイムルートの中で実行されることを検証する。
   it.each(['load', 'resume'] as const)(
     'runs a cold %s inside the selected workspace runtime root',
     async (action) => {
@@ -2437,6 +2579,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】Live から作られたプロジェクト無しタスクが Conversations ランタイムで load できることを検証する。
   it('loads a projectless task created from Live in the Conversations runtime', async () => {
     await withStoredProjectlessLiveTasks(
       [LIVE_PROJECTLESS_TASK_ID],
@@ -2482,6 +2625,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】内部ワークスペースで active と archive の両方に同じ ID がある衝突時、active 側のコピーを読むことを検証する。
   it('reads exact active/archive conflicts from the active copy in an internal workspace', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440111';
@@ -2544,6 +2688,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】empty / damaged / orphan のトランスクリプトに対する delete / archive / unarchive が、ワークスペース指定と所有者ルーティングの両方のバッチで正しく処理されることを検証する。
   it.each([
     ['empty', 'delete', '201'],
     ['empty', 'archive', '202'],
@@ -2634,6 +2779,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】通常ファイルでない（ディレクトリ等）トランスクリプトの失敗が、バッチ内の該当項目だけに閉じることを検証する。
   it.each([
     ['qualified', '/workspaces/secondary-id/sessions/archive'],
     ['owner-routed', '/sessions/archive'],
@@ -2686,6 +2832,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】ファイルシステムエラーやトランスクリプト変更エラーによる分類失敗が、バッチ内の該当項目だけに閉じることを検証する。
   it.each([
     [
       'filesystem',
@@ -2784,6 +2931,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】外部の内部ストレージとローカルの内部ストレージが混在するとき primary にフォールバックしないことを検証する。
   it('does not fall back to primary for mixed foreign and local internal storage', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440215';
@@ -2835,6 +2983,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】所有者が確定できない（indeterminate）ライフサイクル操作が、バッチ内の該当項目だけに閉じることを検証する。
   it.each([
     ['qualified', '/workspaces/secondary-id/sessions/archive'],
     ['owner-routed', '/sessions/archive'],
@@ -2890,6 +3039,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】大文字小文字が混在するトランスクリプトを復元しても、private ディレクトリは正規化 ID のままであることを検証する。
   it('keeps the private directory canonical when restoring a mixed-case transcript', async () => {
     const storageSessionId = LIVE_PROJECTLESS_TASK_ID.toUpperCase();
     await withStoredProjectlessLiveTasks(
@@ -2922,6 +3072,11 @@ describe('multi-workspace session dispatch', () => {
         // Storage keeps the persisted spelling, but the directory follows the
         // live entry the bridge registers under the canonical id — otherwise a
         // later Live call would materialize a second, empty directory.
+        //
+        // 日本語
+        // ストレージは永続化された綴り（大文字小文字）を保つが、ディレクトリはブリッジが正規化 ID で
+        // 登録するライブエントリに従う — そうしないと後続の Live 呼び出しが 2 つ目の空ディレクトリを
+        // 作ってしまう。
         expect(materializeConversationDirectory).toHaveBeenCalledWith(
           LIVE_PROJECTLESS_TASK_ID,
         );
@@ -2932,6 +3087,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】Live のセッション ID が通常のトランスクリプトと衝突する場合、ワークスペース未指定のバッチ変更が拒否されることを検証する。
   it('rejects an unqualified batch mutation when a Live session id collides with an ordinary transcript', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440110';
@@ -2978,6 +3134,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】物理ファイルのみの内部所有者と、ライブのみの通常所有者が衝突する場合に拒否されることを検証する。
   it('rejects an internal physical-only owner that collides with an ordinary live-only owner', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440111';
@@ -3012,6 +3169,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】ワークスペースをまたぐライフサイクルバッチが、ID の並び順に関係なく拒否されることを検証する。
   it('rejects a cross-workspace lifecycle batch independently of id order', async () => {
     await withRuntimeDir(async () => {
       const ordinaryId = '550e8400-e29b-41d4-a716-446655440113';
@@ -3049,6 +3207,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】通常の永続化所有者が遷移中のとき、物理ファイルのみの内部所有者への操作が拒否されることを検証する。
   it('rejects an internal physical-only owner when an ordinary persisted owner is transitioning', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440112';
@@ -3090,6 +3249,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】ライフサイクルロック取得中に primary の世代（generation）が変わった場合、通常のバッチが拒否されることを検証する。
   it('rejects an ordinary batch when the primary generation changes under the lifecycle lock', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440210';
@@ -3144,6 +3304,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】アタッチ済みでアクティブな Live ワーカーは、cwd の移動（relocation）を待たずに開けることを検証する。
   it('opens attached active Live workers without waiting for cwd relocation', async () => {
     await withStoredLiveWorkers(
       [LIVE_ACTIVE_LOAD_ID, LIVE_ACTIVE_RESUME_ID],
@@ -3186,6 +3347,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】会話ディレクトリへの移動が拒否されたとき、cold な Live 復元が fail-closed となりロールバックされることを検証する。
   it('fails closed and rolls back a cold Live restore when conversation relocation is rejected', async () => {
     await withStoredLiveCoordinators(
       [LIVE_COLD_REJECTED_ID],
@@ -3228,6 +3390,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】アタッチ済みの cold Live 復元で移動が拒否された場合、自分のリース（lease）だけを切り離すことを検証する。
   it('only detaches its lease when an attached cold Live restore relocation is rejected', async () => {
     await withStoredLiveCoordinators(
       [LIVE_COLD_ATTACHED_ID],
@@ -3261,6 +3424,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】アタッチ 0 件時の回収（reap）が拒否された場合、cold Live 復元のセッションを強制 close しないことを検証する。
   it('does not force-close a cold Live restore when zero-attach reap is rejected', async () => {
     await withStoredLiveCoordinators(
       [LIVE_COLD_REAP_REJECTED_ID],
@@ -3293,6 +3457,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】会話ワークスペースの検証に失敗した場合、cold Live セッションを復元しないことを検証する。
   it('does not restore a cold Live session when conversation workspace validation fails', async () => {
     await withStoredLiveCoordinators(
       [LIVE_INVALID_CHILD_ID],
@@ -3328,6 +3493,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】未知・未信頼の restore cwd が、ブリッジに触れる前に拒否されることを検証する。
   it('rejects unknown and untrusted restore cwd before touching a bridge', async () => {
     const unknown = makeHarness();
     const unknownRes = await request(unknown.app)
@@ -3338,6 +3504,11 @@ describe('multi-workspace session dispatch', () => {
     // An explicit cwd with no registry entry is a permanent absence: 404
     // workspace_not_found (the channel wake path keys Gone on it), not the
     // reversible-state 400 workspace_mismatch.
+    //
+    // 日本語
+    // レジストリに存在しない明示 cwd は「恒久的な不在」なので 404 workspace_not_found を返す
+    // （チャネルの wake 処理はこれをキーに Gone 扱いにする）。可逆な状態を表す
+    // 400 workspace_mismatch ではない。
     expect(unknownRes.status).toBe(404);
     expect(unknownRes.body.code).toBe('workspace_not_found');
     expect(unknownRes.body.boundWorkspace).toBe(PRIMARY_CWD);
@@ -3369,6 +3540,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】親セッションがアクティブなプロンプトを持つ/持たない両方で、secondary のサイドタスクが作成できることを検証する。
   it.each([false, true])(
     'creates a secondary side task with an active parent: %s',
     async (hasActivePrompt) => {
@@ -3402,6 +3574,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】所有者が未知 / 未信頼 / 曖昧 / draining / closed の場合、サイドタスク作成が primary にフォールバックせず拒否されることを検証する。
   it.each(['unknown', 'untrusted', 'ambiguous', 'draining', 'closed'] as const)(
     'rejects side-task creation for %s owners without primary fallback',
     async (state) => {
@@ -3438,6 +3611,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】作成処理が世代（generation）より長く続いた場合、secondary のサイドタスクが所有者側で後始末されることを検証する。
   it('cleans up a secondary side task in its owner when creation outlives the generation', async () => {
     const { app, registry, primaryBridge, secondaryBridge } = makeHarness();
     const generation = registry.getEntryByWorkspaceId('secondary-id')!.current!;
@@ -3478,6 +3652,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】永続化された secondary のサイドタスクが、そのワークスペース内で一覧・復元されることを検証する。
   it('lists and restores persisted secondary side tasks in their workspace', async () => {
     const parentId = '22222222-2222-4222-a222-222222222222';
     const sideTaskId = '33333333-3333-4333-a333-333333333333';
@@ -3538,6 +3713,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.primaryOnlyMutationCalls).toEqual([]);
   });
 
+  // 【補足】branch / fork ルートが非 primary のライブ所有者に対しては 400 で拒否され、ログに記録されることを検証する。
   it.each([
     {
       suffix: 'branch',
@@ -3583,7 +3759,9 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】secondary セッションの cd（作業ディレクトリ変更）ルートのテスト群。
   describe('secondary session cd', () => {
+    // 【補足】cd が所有者に届き、包含チェック（containment）はサーバー制御、クライアント識別子が渡されることを検証する。
     it('dispatches to the owner with server-controlled containment and client identity', async () => {
       const changeCwd = vi.fn<AcpSessionBridge['changeSessionCwd']>(
         async (sessionId, req) => ({
@@ -3618,6 +3796,7 @@ describe('multi-workspace session dispatch', () => {
       expect(primaryBridge.primaryOnlyMutationCalls).toEqual([]);
     });
 
+    // 【補足】secondary セッションを 1 つ load して cd しても、隣のセッションは load されないことを検証する。
     it('allows load then cd for one secondary session without loading its neighbor', async () => {
       const sessionId = '22222222-2222-4222-a222-222222222222';
       const neighborId = '33333333-3333-4333-a333-333333333333';
@@ -3658,6 +3837,7 @@ describe('multi-workspace session dispatch', () => {
       expect(primaryBridge.primaryOnlyMutationCalls).toEqual([]);
     });
 
+    // 【補足】cd の最中に所有世代が close された場合 fail-closed となることを検証する。
     it('fails closed when the owning generation closes during cd', async () => {
       const { app, registry, primaryBridge } = makeHarness({
         secondaryChangeSessionCwdImpl: async (sessionId, req) => {
@@ -3682,6 +3862,7 @@ describe('multi-workspace session dispatch', () => {
       expect(primaryBridge.primaryOnlyMutationCalls).toEqual([]);
     });
 
+    // 【補足】不正な cd 先（未指定・空・相対パス・数値）がブリッジ呼び出し前に拒否されることを検証する。
     it.each([undefined, '', 'relative/path', 42])(
       'rejects malformed target %s before calling a bridge',
       async (targetPath) => {
@@ -3698,6 +3879,7 @@ describe('multi-workspace session dispatch', () => {
       },
     );
 
+    // 【補足】所有者が未知 / 未信頼 / 曖昧 / 置換中の場合、cd が primary にフォールバックせず fail-closed になることを検証する。
     it.each(['unknown', 'untrusted', 'ambiguous', 'replacing'] as const)(
       'fails closed for %s owners without primary fallback',
       async (state) => {
@@ -3733,6 +3915,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】未対応のセッションルートのエラーレスポンスに Conversations ランタイムの識別情報を含めないことを検証する（ログには残る）。
   it('does not expose the Conversations runtime identity in an unsupported session route response', async () => {
     const daemonLog = makeDaemonLog();
     const { app } = makeHarness({
@@ -3762,6 +3945,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】内部（live-conversation）所有者のセッションでは branch / side-task / fork がその所有者ブリッジに届くことを検証する。
   it.each([
     {
       suffix: 'branch',
@@ -3801,6 +3985,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】POST /session/:id/model が所有者である非 primary ブリッジに届くことを検証する。
   it('routes POST /session/:id/model to the owning non-primary workspace bridge', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
 
@@ -3822,9 +4007,13 @@ describe('multi-workspace session dispatch', () => {
     });
     // Owner-scoped: the mutation must land on the secondary bridge only, never
     // the primary one.
+    //
+    // 日本語
+    // 所有者スコープ: 変更は secondary ブリッジにだけ届き、primary には決して届かないこと。
     expect(primaryBridge.setModelCalls).toEqual([]);
   });
 
+  // 【補足】POST /session/:id/feedback が所有者である非 primary ブリッジに届くことを検証する。
   it('routes POST /session/:id/feedback to the owning non-primary workspace bridge', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
 
@@ -3846,6 +4035,7 @@ describe('multi-workspace session dispatch', () => {
     expect(primaryBridge.feedbackCalls).toEqual([]);
   });
 
+  // 【補足】不正な feedback ボディがブリッジ到達前に拒否されることを検証する。
   it('rejects invalid feedback bodies before reaching the bridge', async () => {
     const { app, secondaryBridge } = makeHarness();
     const invalid = [
@@ -3866,6 +4056,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.feedbackCalls).toEqual([]);
   });
 
+  // 【補足】未信頼の非 primary セッションへの feedback が拒否されることを検証する。
   it('rejects feedback on an untrusted non-primary session', async () => {
     const { app, secondaryBridge } = makeHarness({ secondaryTrusted: false });
 
@@ -3879,6 +4070,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.feedbackCalls).toEqual([]);
   });
 
+  // 【補足】POST /session/:id/approval-mode が所有者である非 primary ブリッジに届くことを検証する。
   it('routes POST /session/:id/approval-mode to the owning non-primary workspace bridge', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
 
@@ -3902,6 +4094,7 @@ describe('multi-workspace session dispatch', () => {
     expect(primaryBridge.setApprovalModeCalls).toEqual([]);
   });
 
+  // 【補足】DAC の計画（planning）制御がライブ所有者に届き、primary にフォールバックしないことを検証する。
   it('routes DAC planning controls to the live-session owner without a primary fallback', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
     const res = await request(app)
@@ -3922,9 +4115,14 @@ describe('multi-workspace session dispatch', () => {
     expect(primaryBridge.setApprovalModeCalls).toEqual([]);
   });
 
+  // 【補足】未信頼の非 primary セッションでは model / approval-mode の変更が引き続き拒否されることを検証する。
   it('still rejects model/approval-mode mutations on an untrusted non-primary session', async () => {
     // Opening these routes to non-primary owners must not bypass the trust
     // gate: an untrusted workspace runtime is refused before the bridge runs.
+    //
+    // 日本語
+    // これらのルートを非 primary の所有者に開放しても信頼ゲートを迂回してはならない:
+    // 未信頼ワークスペースのランタイムはブリッジ実行前に拒否される。
     const { app, secondaryBridge } = makeHarness({ secondaryTrusted: false });
 
     const modelRes = await request(app)
@@ -3944,6 +4142,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.setApprovalModeCalls).toEqual([]);
   });
 
+  // 【補足】メッセージグループの一覧と削除がライブ所有者にだけ届くことを検証する。
   it('routes message group listing and deletion only to the live session owner', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -3989,6 +4188,7 @@ describe('multi-workspace session dispatch', () => {
     expect(primaryDelete).not.toHaveBeenCalled();
   });
 
+  // 【補足】古いメッセージグループ（スナップショット不一致）が primary にフォールバックせず 409 conflict になることを検証する。
   it('maps stale message groups to conflict without falling back to primary', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -4009,6 +4209,7 @@ describe('multi-workspace session dispatch', () => {
     expect(primaryDelete).not.toHaveBeenCalled();
   });
 
+  // 【補足】所有者ローカルな操作（recap, btw, mid-turn メッセージ, タスク取消など）が非 primary ブリッジに届くことを検証する。
   it('routes owner-local actions to the owning non-primary workspace bridge', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -4169,10 +4370,16 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】ゴールのライフサイクル制御（pause 等）が所有者である非 primary ブリッジに届くことを検証する。
   it('routes goal lifecycle controls to the owning non-primary workspace bridge', async () => {
     // The Goals page pauses/resumes/edits secondary-workspace goals through
     // the same per-session control route as clear; narrowing the owner
     // resolution to the primary would break every secondary goal control.
+    //
+    // 日本語
+    // Goals ページは secondary ワークスペースのゴールの一時停止/再開/編集を、clear と同じ
+    // セッション単位の control ルート経由で行う。所有者解決を primary に絞ると、
+    // secondary のゴール操作がすべて壊れる。
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
     });
@@ -4202,10 +4409,16 @@ describe('multi-workspace session dispatch', () => {
     expect(primaryBridge.goalControlCalls).toEqual([]);
   });
 
+  // 【補足】ワークスペースをまたぐ PR サイドカーが、所有ワークスペースの chats ディレクトリに保存されることを検証する。
   it('persists a cross-workspace pr sidecar in the OWNING workspace chats dir', async () => {
     // A primary-route metadata PATCH against a secondary-owned session must
     // write the sidecar under the SECONDARY runtime — landing it under the
     // primary would hide the binding from the owning workspace's listing.
+    //
+    // 日本語
+    // secondary 所有セッションに対する primary ルート経由の metadata PATCH は、サイドカー（sidecar）
+    // ファイルを SECONDARY ランタイム配下に書かなければならない — primary 配下に書くと、
+    // 所有ワークスペースの一覧からその PR 紐付けが見えなくなる。
     const { app, secondaryBridge } = makeHarness({ token: TEST_TOKEN });
     const pr = { number: 9517, url: 'https://github.com/o/r/pull/9517' };
     const secondaryPath = new SessionService(
@@ -4242,6 +4455,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】保存済み HTML バージョンが、登録されたセッションと所有者ランタイムからのみ読まれることを検証する。
   it('reads a saved HTML version only from its registered session and owner runtime', async () => {
     const root = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'qwen-snapshot-route-'),
@@ -4327,6 +4541,7 @@ describe('multi-workspace session dispatch', () => {
       await fsp.unlink(file);
       expect((await read()).status).toBe(404);
       // An identical version in the primary runtime must never be a fallback.
+      // primary ランタイムに同一のバージョンがあっても、決してフォールバック先にしてはならない。
       expect(
         await fsp.readFile(path.join(primaryRoot, relativeFile), 'utf8'),
       ).toBe(html);
@@ -4335,6 +4550,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】未信頼の所有者の保存済み HTML 読み取りが、アーティファクト一覧の前に拒否されることを検証する。
   it('rejects saved HTML reads for an untrusted owner before listing its artifacts', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       secondaryTrusted: false,
@@ -4351,6 +4567,7 @@ describe('multi-workspace session dispatch', () => {
     expect(listArtifacts).not.toHaveBeenCalled();
   });
 
+  // 【補足】continue・言語設定・アーティファクト変更が所有者である非 primary ブリッジに届くことを検証する。
   it('routes continue, language, and artifact mutations to the owning non-primary bridge', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -4463,6 +4680,7 @@ describe('multi-workspace session dispatch', () => {
     expect(primaryBridge.removeArtifactCalls).toEqual([]);
   });
 
+  // 【補足】信頼ループバック上では、strict / 非 strict 両方の secondary 変更が実行されることを検証する。
   it('executes strict and non-strict secondary mutations on trusted loopback', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
 
@@ -4506,6 +4724,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.removeArtifactCalls).toHaveLength(1);
   });
 
+  // 【補足】信頼されないトークン無しの埋め込み（embed）では、secondary の continue が拒否されることを検証する。
   it('denies secondary continuation in a non-trusted tokenless embed', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       serveOptions: { hostname: '0.0.0.0' },
@@ -4520,6 +4739,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.continueCalls).toEqual([]);
   });
 
+  // 【補足】未信頼の非 primary 所有者に対する残りの変更系ルートが拒否されることを検証する。
   it('rejects remaining mutations for an untrusted non-primary owner', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       secondaryTrusted: false,
@@ -4570,6 +4790,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】所有者が存在しない・曖昧な場合、残りの変更系ルートが fail-closed になることを検証する。
   it('fails closed for missing and ambiguous remaining mutation owners', async () => {
     const missing = makeHarness({ token: TEST_TOKEN });
     const auth = (test: request.Test) =>
@@ -4653,6 +4874,7 @@ describe('multi-workspace session dispatch', () => {
     expect(ambiguous.secondaryBridge.sendMidTurnNowCalls).toEqual([]);
   });
 
+  // 【補足】残りの変更系ルートで primary へのルーティングが従来どおりであることを検証する。
   it('preserves primary routing for remaining mutations', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -4733,6 +4955,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.removeArtifactCalls).toEqual([]);
   });
 
+  // 【補足】所有者ローカル操作で primary へのルーティングが従来どおりであることを検証する。
   it('preserves primary routing for owner-local actions', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -4755,6 +4978,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.metadataCalls).toEqual([]);
   });
 
+  // 【補足】strict な所有者ローカル操作がベアラー認証の背後に置かれたままであることを検証する。
   it('keeps strict owner-local actions behind bearer authentication', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -4803,6 +5027,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.sendMidTurnNowCalls).toEqual([]);
   });
 
+  // 【補足】全ランタイムのブリッジが対応している場合だけ、ストリーミング BTW 機能を広告することを検証する。
   it('advertises streaming BTW only when every runtime bridge supports it', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -4834,6 +5059,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】ストリーミング BTW の開始・再開・キャンセルがセッション所有者の中で完結することを検証する。
   it('keeps streaming BTW starts, resumes and cancellation in the session owner', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -4902,6 +5128,7 @@ describe('multi-workspace session dispatch', () => {
     expect(primary).not.toHaveBeenCalled();
   });
 
+  // 【補足】アクティブなストリーミング BTW のキャンセルが secondary 所有者だけで行われることを検証する。
   it('cancels an active streaming BTW only in the secondary owner', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -4950,6 +5177,7 @@ describe('multi-workspace session dispatch', () => {
     expect(primary).not.toHaveBeenCalled();
   });
 
+  // 【補足】未信頼の所有者に対するストリーミング BTW が、primary にフォールバックせず拒否されることを検証する。
   it('rejects streaming BTW for an untrusted owner without primary fallback', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       secondaryTrusted: false,
@@ -4976,6 +5204,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondary).not.toHaveBeenCalled();
   });
 
+  // 【補足】secondary 所有者ローカル操作の不正入力が、ブリッジ操作前に拒否されることを検証する。
   it('rejects invalid secondary owner-local inputs before bridge actions', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       token: TEST_TOKEN,
@@ -5017,6 +5246,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】未信頼の非 primary 所有者では、所有者ローカル操作がすべて拒否されることを検証する。
   it('rejects all owner-local actions for an untrusted non-primary owner', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       secondaryTrusted: false,
@@ -5094,6 +5324,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】ワークスペース ID 指定で、非 primary の永続化セッションとライブセッションを合わせて一覧できることを検証する。
   it('lists active persisted and live non-primary workspace sessions by workspace id', async () => {
     await withRuntimeDir(async () => {
       const storedOnlyId = '550e8400-e29b-41d4-a716-446655440101';
@@ -5147,6 +5378,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】organized ビュー以外でのグループ絞り込みが非 primary ワークスペースで拒否されることを検証する。
   it('rejects a group filter without the organized view for non-primary workspaces', async () => {
     const { app } = makeHarness();
 
@@ -5157,6 +5389,7 @@ describe('multi-workspace session dispatch', () => {
     expect(group.body.code).toBe('invalid_session_group_filter');
   });
 
+  // 【補足】非 primary ワークスペースのセッション内容を検索し、スニペット付きで返すことを検証する。
   it('searches non-primary workspace session content and returns snippets', async () => {
     await withRuntimeDir(async () => {
       const contentHitId = '550e8400-e29b-41d4-a716-446655440111';
@@ -5193,6 +5426,7 @@ describe('multi-workspace session dispatch', () => {
       expect(res.status).toBe(200);
       expect(res.body.results).toHaveLength(2);
       // Most recently modified first.
+      // 更新日時が新しい順。
       expect(
         res.body.results.map(
           (result: { session: { sessionId: string } }) =>
@@ -5210,6 +5444,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】セッション検索のクエリパラメータ検証を検証する。
   it('validates the workspace session search query parameters', async () => {
     const { app } = makeHarness();
 
@@ -5242,6 +5477,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】内容検索で maxResults が守られることを検証する。
   it('honors maxResults for workspace session content search', async () => {
     await withRuntimeDir(async () => {
       for (const [index, sessionId] of [
@@ -5267,6 +5503,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】複数形のワークスペースルート（/workspaces/...）でも内容検索ができることを検証する。
   it('searches session content via the plural workspace route spelling', async () => {
     await withRuntimeDir(async () => {
       const hitId = '550e8400-e29b-41d4-a716-446655440131';
@@ -5290,6 +5527,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】検索ヒットに整理状態（organization）と PR サイドカーのバッジが付くことを検証する。
   it('returns organization state and PR sidecar badges on search hits', async () => {
     await withRuntimeDir(async () => {
       const hitId = '550e8400-e29b-41d4-a716-446655440132';
@@ -5328,6 +5566,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】検索クエリの長さ上限が、マッチャーと同様に trim 後の長さで判定されることを検証する。
   it('caps the search query after trimming, like the matcher', async () => {
     await withRuntimeDir(async () => {
       const hitId = '550e8400-e29b-41d4-a716-446655440133';
@@ -5342,6 +5581,10 @@ describe('multi-workspace session dispatch', () => {
 
       // 195 meaningful chars + 6 spaces of padding: raw 201 (over the raw
       // cap) but trimmed 195 — the scan trims too, so this must match.
+      //
+      // 日本語
+      // 意味のある 195 文字 + 空白 6 文字の詰め物: 生の長さは 201（生の上限超過）だが
+      // trim 後は 195 — スキャン側も trim するので、これはヒットしなければならない。
       const res = await request(app)
         .get(
           `/workspace/secondary-id/sessions/search?q=${'a'.repeat(195)}%20%20%20%20%20%20`,
@@ -5353,6 +5596,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】HTTP クライアント切断時にセッション内容スキャンが中断されることを検証する。
   it('cancels the session content scan when the HTTP client disconnects', async () => {
     await withRuntimeDir(async () => {
       await writeStoredSession({
@@ -5409,6 +5653,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】HTTP 切断の AbortSignal が、トランスクリプトのページ読み取り・ターン索引・フック・tool-calls 各ルートへ伝播することを検証する。
   it('propagates HTTP disconnect AbortSignal to readPage, readTurnIndexPage, readTurnHooksPage, and tool-calls routes (R1-7, R1-8, R2-1)', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440198';
@@ -5513,6 +5758,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】信頼ワークスペースのアーカイブ済み非 primary セッションを一覧できることを検証する。
   it('lists archived non-primary workspace sessions for trusted workspaces', async () => {
     await withRuntimeDir(async () => {
       const archivedId = '550e8400-e29b-41d4-a716-446655440130';
@@ -5554,6 +5800,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】organized ビューでピン留めが先頭に来ることを検証する。
   it('lists organized non-primary workspace sessions with pinned first for trusted workspaces', async () => {
     await withRuntimeDir(async () => {
       const pinnedOlderId = '550e8400-e29b-41d4-a716-446655440131';
@@ -5591,6 +5838,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】アーカイブ済みの organized 一覧ではピン留めが先頭で、ライブセッションをマージしないことを検証する。
   it('lists organized archived non-primary sessions pinned first without merging live sessions', async () => {
     await withRuntimeDir(async () => {
       const pinnedArchivedId = '550e8400-e29b-41d4-a716-446655440140';
@@ -5642,6 +5890,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】organized 一覧が不透明（opaque）カーソルで往復ページングできることを検証する。
   it('paginates organized non-primary sessions across an opaque cursor round-trip', async () => {
     await withRuntimeDir(async () => {
       const newestId = '550e8400-e29b-41d4-a716-446655440150';
@@ -5696,6 +5945,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未信頼 secondary でも、アーカイブ済み・organized の永続化一覧はライブのマージ無しで取得できることを検証する。
   it('lists archived and organized persisted sessions for an untrusted secondary without live merge', async () => {
     await withRuntimeDir(async () => {
       const activeId = '550e8400-e29b-41d4-a716-446655440160';
@@ -5759,6 +6009,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未知の絶対パスワークスペースのカタログ要求が workspace_mismatch になることを検証する。
   it('returns workspace_mismatch for unknown absolute workspace catalogs', async () => {
     const { app } = makeHarness();
 
@@ -5793,6 +6044,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】エンコードした cwd 指定で、非 primary の永続化セッションを一覧できることを検証する。
   it('lists active persisted non-primary sessions by encoded workspace cwd', async () => {
     await withRuntimeDir(async () => {
       const storedId = '550e8400-e29b-41d4-a716-446655440103';
@@ -5820,6 +6072,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】非 primary の永続化セッション一覧が数値カーソルでページングできることを検証する。
   it('pages active persisted non-primary workspace sessions with numeric cursors', async () => {
     await withRuntimeDir(async () => {
       const newestId = '550e8400-e29b-41d4-a716-446655440104';
@@ -5878,6 +6131,11 @@ describe('multi-workspace session dispatch', () => {
 
   // Where permission bits do not bind, the mode-000 chats directory stays
   // readable and the fallback is never taken.
+  //
+  // 日本語
+  // パーミッションビットが効かない環境では、モード 000 の chats ディレクトリも読めたままなので、
+  // フォールバックは決して起きない。
+  // 【補足】永続化セッションの探索に失敗した場合（chats を mode 000 にする）、ライブのみの一覧にフォールバックすることを検証する。
   it.skipIf(!arePermissionBitsEnforced())(
     'falls back to live-only listing when persisted probing fails',
     async () => {
@@ -5912,6 +6170,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】不正なワークスペースセレクターに対する従来のエラーメッセージが維持されることを検証する。
   it('preserves the legacy invalid workspace selector message', async () => {
     const { app } = makeHarness();
 
@@ -5928,6 +6187,7 @@ describe('multi-workspace session dispatch', () => {
     }
   });
 
+  // 【補足】未信頼 secondary では、ID 指定でもエンコード cwd 指定でも永続化セッションだけを、ストレージに書き込まずに一覧することを検証する。
   it('lists only persisted sessions for an untrusted secondary by id and encoded cwd without writing storage', async () => {
     await withRuntimeDir(async () => {
       const storedId = '550e8400-e29b-41d4-a716-446655440170';
@@ -5971,6 +6231,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未信頼トランスクリプトのページを、ブリッジ起動やカーソル鍵の書き込み無しに連結して読めることを検証する。
   it('chains untrusted transcript pages without bridge or cursor-key writes', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440270';
@@ -6114,6 +6375,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】トランスクリプト索引のキャッシュがワークスペースのリクエスト間で再利用されることを検証する。
   it('reuses the cached transcript index across workspace requests', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440273';
@@ -6136,6 +6398,10 @@ describe('multi-workspace session dispatch', () => {
       });
       // A 1-byte shared budget lands the index in the oversized class, so
       // the reuse pinned here is the oversized-class retention of #17889.
+      //
+      // 日本語
+      // 共有予算を 1 バイトにすると索引が「サイズ超過クラス」に入るので、ここで固定している再利用は
+      // #17889 で入ったサイズ超過クラスの保持動作である。
       setSessionTranscriptIndexCacheMaxBytesForTest(1);
       try {
         await request(app)
@@ -6152,6 +6418,7 @@ describe('multi-workspace session dispatch', () => {
           .set('Host', host())
           .expect(200);
         // The second request hits the daemon-local index cache: no rebuild.
+        // 2 回目のリクエストは daemon ローカルの索引キャッシュに当たる: 再構築されない。
         expect(builds).toBe(1);
         expect(repeat.body.events).toHaveLength(1);
       } finally {
@@ -6161,6 +6428,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】巨大すぎる未信頼トランスクリプトのレコードが、ブリッジを起動せずに拒否されることを検証する。
   it('rejects an oversized untrusted transcript record without starting the bridge', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440276';
@@ -6193,6 +6461,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】スコープ付きのフックページが読めることを、SSH 経由 / 非経由の両方で検証する。
   it.each([false, true])('reads scoped hook pages (SSH=%s)', async (ssh) => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440283';
@@ -6306,6 +6575,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】ワークスペース指定のターン索引とアンカー付きトランスクリプトが、ブリッジを起動せずに提供されることを検証する。
   it('serves workspace-qualified turn index and anchored transcript without starting the bridge', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440282';
@@ -6368,6 +6638,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】ワークスペースセッションのプロンプト実行中は、未完了の tool call を確定（finalize）しないことを検証する。
   it('does not finalize a dangling tool call while its workspace session prompt is active', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440280';
@@ -6464,6 +6735,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】リーダーのページ予算を超える分割不能な 1 レコードも返されることを検証する。
   it('serves an indivisible record that exceeds the reader page budget', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440281';
@@ -6485,6 +6757,10 @@ describe('multi-workspace session dispatch', () => {
 
       // A single record cannot be split, so it rides over the 4 MiB reader
       // budget (hard ceiling remains the 32 MiB serialization cap).
+      //
+      // 日本語
+      // 単一レコードは分割できないので 4 MiB のリーダー予算を超えても返される
+      // （絶対的な上限は依然としてシリアライズ時の 32 MiB 上限）。
       expect(response.status).toBe(200);
       expect(
         response.body.events.some(
@@ -6497,6 +6773,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】ワークスペーストランスクリプトのカーソルのバイト上限の境界を検証する。
   it('enforces the workspace transcript cursor byte boundary', () => {
     expect(
       workspaceTranscriptCursorExceedsLimitForTesting(
@@ -6508,6 +6785,7 @@ describe('multi-workspace session dispatch', () => {
     ).toBe(false);
   });
 
+  // 【補足】シリアライズ後のバイト予算を超えるトランスクリプトレスポンスが拒否されることを検証する。
   it('rejects workspace transcript responses over the serialized byte budget', () => {
     const sessionId = '550e8400-e29b-41d4-a716-446655440279';
 
@@ -6526,6 +6804,7 @@ describe('multi-workspace session dispatch', () => {
     );
   });
 
+  // 【補足】リプレイ状態からカーソルが大きくなりすぎる場合、ページングが止まることを検証する。
   it('stops pagination when replay state would produce an oversized cursor', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440278';
@@ -6596,6 +6875,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】永続化トランスクリプトのレコードが不一致（別セッション等）の場合 fail-closed になることを検証する。
   it('fails closed for mismatched persisted transcript records', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440271';
@@ -6631,6 +6911,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未信頼トランスクリプトの読み取り中は、ファイルへのデバッグログ出力が抑止されることを検証する。
   it('suppresses file-backed debug logging during untrusted transcript reads', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440274';
@@ -6668,6 +6949,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】アーカイブ済みと未信頼 primary のトランスクリプトの境界（拒否条件）が保たれることを検証する。
   it('keeps archived and untrusted-primary transcript boundaries', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440272';
@@ -6695,6 +6977,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】信頼ランタイムのトランスクリプトを返し、対象が無い・未知の場合は拒否することを検証する。
   it('serves trusted runtimes and rejects missing or unknown transcript targets', async () => {
     await withRuntimeDir(async () => {
       const primarySessionId = '550e8400-e29b-41d4-a716-446655440276';
@@ -6757,6 +7040,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未信頼のカタログが空の場合、ストレージを作らずに空を返すことを検証する。
   it('returns empty untrusted catalogs without creating storage', async () => {
     await withRuntimeDir(async () => {
       const projectDir = new Storage(SECONDARY_CWD).getProjectDir();
@@ -6784,6 +7068,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未信頼のカタログストレージが壊れていても修復（書き込み）しないことを検証する。
   it('does not repair malformed untrusted catalog storage', async () => {
     await withRuntimeDir(async () => {
       const previousDebugLogFile = process.env['QWEN_DEBUG_LOG_FILE'];
@@ -6855,6 +7140,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未信頼 secondary の永続化された子セッションを、ライブのマージ無しでページングできることを検証する。
   it('paginates persisted child sessions for an untrusted secondary without live merge', async () => {
     await withRuntimeDir(async () => {
       const parentSessionId = '550e8400-e29b-41d4-a716-446655440180';
@@ -6902,6 +7188,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未信頼 secondary の既定の永続化カタログをページングできることを検証する。
   it('paginates the default persisted catalog for an untrusted secondary', async () => {
     await withRuntimeDir(async () => {
       const sessionIds = [
@@ -6953,6 +7240,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】閉じたチャネル履歴で永続化ページが埋まっても、ライブセッションが一覧に出ることを検証する。
   it('lists live sessions when closed channel history fills the persisted page', async () => {
     await withRuntimeDir(async () => {
       const liveSessionId = '550e8400-e29b-41d4-a716-4466554401a0';
@@ -7012,6 +7300,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】liveOnly と永続化専用フィルターの併用、および未信頼ワークスペースでの liveOnly が拒否されることを検証する。
   it('rejects liveOnly combined with persisted-only filters or untrusted workspaces', async () => {
     await withRuntimeDir(async () => {
       const trusted = makeHarness();
@@ -7043,6 +7332,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】選択した信頼ワークスペースを、フォールバックや ACP 起動無しにエクスポートできることを検証する。
   it('exports the selected trusted workspace without falling back or starting ACP', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440280';
@@ -7091,6 +7381,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】エンコード cwd 指定で secondary セッションを md / json / jsonl 形式でエクスポートできることを検証する。
   it.each([
     ['md', 'text/markdown', 'secondary md export'],
     ['json', 'application/json', 'secondary json export'],
@@ -7127,6 +7418,7 @@ describe('multi-workspace session dispatch', () => {
     },
   );
 
+  // 【補足】エクスポートのワークスペース・信頼・形式・アクティブセッションの境界条件を検証する。
   it('enforces workspace, trust, format, and active-session export boundaries', async () => {
     await withRuntimeDir(async () => {
       const primaryOnlyId = '550e8400-e29b-41d4-a716-446655440281';
@@ -7225,6 +7517,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】内部ランタイムがアクティブな間も、通常バッチの conflict 結果が維持されることを検証する。
   it('preserves ordinary batch conflict results while an internal runtime is active', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440283';
@@ -7313,6 +7606,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】選択したワークスペースのアーカイブ済みトランスクリプトだけを、全形式でエクスポートすることを検証する。
   it('exports only the selected workspace archived transcript in every format', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440285';
@@ -7369,6 +7663,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】アーカイブ済みエクスポートの状態・セレクター・信頼・形式の境界条件を検証する。
   it('enforces archived export state, selector, trust, and format boundaries', async () => {
     await withRuntimeDir(async () => {
       const activeId = '550e8400-e29b-41d4-a716-446655440286';
@@ -7460,6 +7755,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】永続化ソースのサイズ上限を超えるアーカイブ済みエクスポートが拒否されることを検証する。
   it('rejects archived exports above the persisted source size limit', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440291';
@@ -7497,6 +7793,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】アーカイブ済みエクスポート中の unarchive / delete が conflict として報告されることを検証する。
   it('reports unarchive and delete conflicts while archived export is in flight', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440289';
@@ -7578,6 +7875,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】unarchive が排他リースを保持している間は session_archiving を返すことを検証する。
   it('returns session_archiving while unarchive holds the exclusive lease', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440290';
@@ -7638,6 +7936,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未信頼 secondary でもセッショングループの一覧はでき、変更はブロックされたままであることを検証する。
   it('lists session groups for an untrusted secondary while mutations stay blocked', async () => {
     await withRuntimeDir(async () => {
       const service = createSessionOrganizationService(SECONDARY_CWD);
@@ -7697,6 +7996,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】複数形のセッションルートで未信頼 primary ワークスペースが拒否されることを検証する。
   it('rejects untrusted primary workspace on plural session routes', async () => {
     const daemonLog = makeDaemonLog();
     const { app } = makeHarness({
@@ -7741,6 +8041,7 @@ describe('multi-workspace session dispatch', () => {
       .expect(200);
   });
 
+  // 【補足】エンコード cwd 指定で secondary の永続化セッションを更新しても、primary のサイドカーに触れないことを検証する。
   it('updates a persisted secondary session by encoded cwd without touching the primary sidecar', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440160';
@@ -7848,6 +8149,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】ライブのみの secondary セッションの整理状態更新が、対象ブリッジ経由のフォールバックで行われることを検証する。
   it('updates a live-only secondary session organization through the target bridge fallback', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440161';
@@ -7888,6 +8190,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未信頼 secondary ワークスペースの整理状態更新が拒否されることを検証する。
   it('rejects organization updates for an untrusted secondary workspace', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440162';
@@ -7910,6 +8213,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】アーカイブ済み secondary セッションを、アーカイブ状態を変えずに更新できることを検証する。
   it('updates an archived secondary session without changing its archive state', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440164';
@@ -7956,6 +8260,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】整理状態の更新でワークスペースをまたいだフォールバックをしないことを検証する。
   it('does not fall back across workspaces for organization updates', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440165';
@@ -7987,6 +8292,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】未知の整理状態ワークスペースセレクターが、ブリッジ探索前に拒否されることを検証する。
   it('rejects an unknown organization workspace selector before probing bridges', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
 
@@ -8003,6 +8309,7 @@ describe('multi-workspace session dispatch', () => {
     expect(secondaryBridge.summaryCalls).toEqual([]);
   });
 
+  // 【補足】整理状態の検証エラーとストアエラーが、選択したワークスペースに閉じることを検証する。
   it('keeps organization validation and store errors scoped to the selected workspace', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440167';
@@ -8062,6 +8369,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】複数形のバッチ archive / unarchive / delete が選択したワークスペースに届くことを検証する。
   it('routes plural batch archive, unarchive, and delete to the selected workspace', async () => {
     await withRuntimeDir(async () => {
       const archiveId = '550e8400-e29b-41d4-a716-446655440120';
@@ -8142,6 +8450,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】セッション ID が衝突しても、選択したワークスペースだけを archive / unarchive することを検証する。
   it('archives and unarchives only the selected workspace when session ids collide', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440122';
@@ -8244,6 +8553,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】secondary のメンテナンス処理が、固定されたランタイムルートの中に留まることを検証する。
   it('keeps secondary maintenance inside its fixed runtime root', async () => {
     await withRuntimeDir(async () => {
       const sessionId = '550e8400-e29b-41d4-a716-446655440123';
@@ -8313,6 +8623,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】複数形のセッショングループ CRUD が選択したワークスペースに届くことを検証する。
   it('routes plural session group CRUD to the selected workspace', async () => {
     await withRuntimeDir(async () => {
       const { app } = makeHarness();
@@ -8367,6 +8678,7 @@ describe('multi-workspace session dispatch', () => {
     });
   });
 
+  // 【補足】非 primary のライブセッションを安定したカーソルでページングできることを検証する。
   it('pages live non-primary workspace sessions with a stable cursor', async () => {
     const { app } = makeHarness({
       secondarySummaries: [
@@ -8409,6 +8721,7 @@ describe('multi-workspace session dispatch', () => {
     expect(second.body.nextCursor).toBeUndefined();
   });
 
+  // 【補足】ページング中に永続化セッションが増えても、ライブカーソルのページングが安定することを検証する。
   it('keeps live cursor pagination stable when persisted sessions appear mid-page', async () => {
     await withRuntimeDir(async () => {
       const { app } = makeHarness({
@@ -8462,6 +8775,9 @@ describe('multi-workspace session dispatch', () => {
   });
 });
 
+// 【補足】POST /sessions/live-state（複数ワークスペースのライブ状態を一括取得）のテスト群。
+// 各メンバーは独立に成功/エラーとなり、1 つの失敗が他のメンバーを巻き込まないことが主な観点。
+// batch() はリクエスト送信のヘルパー。
 describe('batch workspace session live-state route', () => {
   const batch = (
     app: ReturnType<typeof makeHarness>['app'],
@@ -8472,6 +8788,7 @@ describe('batch workspace session live-state route', () => {
       .set('Host', host())
       .send({ workspaces });
 
+  // 【補足】primary と secondary のメモリ上スナップショットが順序どおり・完全に返ることを検証する。
   it('returns ordered, complete primary and secondary memory snapshots', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       primarySummaries: [
@@ -8525,6 +8842,7 @@ describe('batch workspace session live-state route', () => {
     expect(secondaryBridge.spawnCalls).toEqual([]);
   });
 
+  // 【補足】メンバーのスナップショットに永続化カタログの行が混ざらないことを検証する。
   it('does not merge persisted catalog rows into a member snapshot', async () => {
     await withRuntimeDir(async () => {
       const { app, secondaryBridge } = makeHarness();
@@ -8545,6 +8863,7 @@ describe('batch workspace session live-state route', () => {
     });
   });
 
+  // 【補足】実行中・待機中の変化は反映されるが catalogVersion は進まないことを検証する。
   it('reflects running and waiting changes without advancing catalogVersion', async () => {
     const { app, primaryBridge } = makeHarness();
     let state = { hasActivePrompt: true, isWaitingForPermission: false };
@@ -8570,6 +8889,7 @@ describe('batch workspace session live-state route', () => {
     expect(versions).toEqual(Array(4).fill(versions[0]));
   });
 
+  // 【補足】未知・未信頼のメンバーは、そのブリッジを読まずにエラーとして隔離されることを検証する。
   it('isolates unknown and untrusted members without reading their bridges', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       secondaryTrusted: false,
@@ -8598,6 +8918,7 @@ describe('batch workspace session live-state route', () => {
     expect(secondaryBridge.listCalls).toEqual([]);
   });
 
+  // 【補足】信頼 secondary を読みつつ、未信頼 primary は拒否されることを検証する。
   it('rejects an untrusted primary while reading a trusted secondary', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       primaryTrusted: false,
@@ -8612,6 +8933,7 @@ describe('batch workspace session live-state route', () => {
     expect(secondaryBridge.listCalls).toEqual([SECONDARY_CWD]);
   });
 
+  // 【補足】内部ワークスペースはブリッジを読まずに隠されることを検証する。
   it('hides internal workspaces without reading their bridges', async () => {
     const { app, registry, secondaryBridge } = makeHarness();
     registry.add(
@@ -8638,6 +8960,7 @@ describe('batch workspace session live-state route', () => {
     expect(secondaryBridge.listCalls).toEqual([]);
   });
 
+  // 【補足】不正なリクエスト本体（envelope）が、どのブリッジを読む前にも拒否されることを検証する。
   it('rejects invalid envelopes before reading any bridge', async () => {
     const { app, primaryBridge } = makeHarness();
     for (const body of [
@@ -8657,6 +8980,7 @@ describe('batch workspace session live-state route', () => {
     expect(primaryBridge.listCalls).toEqual([]);
   });
 
+  // 【補足】仕様上の最大値（20 メンバー、4096 文字のセレクター）が受け付けられることを検証する。
   it('accepts the documented maxima', async () => {
     const { app } = makeHarness();
     const res = await batch(
@@ -8666,6 +8990,10 @@ describe('batch workspace session live-state route', () => {
     expect(res.body.workspaces).toHaveLength(20);
     // The route answers a valid batch with 200 and per-member error objects,
     // so the count alone cannot tell twenty snapshots from twenty failures.
+    //
+    // 日本語
+    // このルートは有効なバッチに対し 200 とメンバーごとのエラーオブジェクトを返すので、
+    // 件数だけでは「20 件のスナップショット」と「20 件の失敗」を区別できない。
     for (const member of res.body.workspaces) {
       expect(member).toMatchObject({
         workspaceId: 'primary-id',
@@ -8687,6 +9015,7 @@ describe('batch workspace session live-state route', () => {
     ]);
   });
 
+  // 【補足】大きすぎる成功メンバーは 413 エラーに置き換えられ、他のメンバーは捨てられないことを検証する。
   it('bounds an oversized successful member without discarding another member', async () => {
     const { app } = makeHarness({
       secondarySummaries: [makeSummary('s'.repeat(600 * 1024), SECONDARY_CWD)],
@@ -8699,6 +9028,7 @@ describe('batch workspace session live-state route', () => {
     expect(res.body.workspaces[1].sessions).toHaveLength(1);
   });
 
+  // 【補足】遷移中のメンバーは 503 になり、健全なメンバーは保たれることを検証する。
   it('returns 503 for a transitioning member while preserving a healthy member', async () => {
     const { app, registry, secondaryBridge } = makeHarness();
     const entry = registry.getEntryByWorkspaceId('secondary-id')!;
@@ -8711,11 +9041,16 @@ describe('batch workspace session live-state route', () => {
     expect(secondaryBridge.listCalls).toEqual([]);
   });
 
+  // 【補足】エントリが現行世代を失ったメンバーは 503 になり、健全なメンバーは保たれることを検証する。
   it('returns 503 for a member whose entry lost its current generation while preserving a healthy member', async () => {
     const { app, registry, secondaryBridge } = makeHarness();
     const entry = registry.getEntryByWorkspaceId('secondary-id')!;
     // The trust reconciler reaches this state when a contained replacement
     // fails to activate: the entry stays resolvable but has no generation.
+    //
+    // 日本語
+    // 信頼リコンサイラー（trust reconciler）は、封じ込められた置換の有効化に失敗したときに
+    // この状態に至る: エントリは解決可能なままだが世代（generation）を持たない。
     entry.current = undefined;
     registry.blockReplacement(entry, 'apply failed');
     const res = await batch(app, ['secondary-id', 'primary-id']).expect(200);
@@ -8727,6 +9062,7 @@ describe('batch workspace session live-state route', () => {
     expect(res.body.workspaces[1].sessions).toHaveLength(1);
   });
 
+  // 【補足】読み取り中にランタイムが置換された場合 fail-closed になることを検証する。
   it('fails closed if the selected runtime is replaced during its read', async () => {
     const { app, registry, secondaryBridge } = makeHarness();
     const entry = registry.getEntryByWorkspaceId('secondary-id')!;
@@ -8745,6 +9081,7 @@ describe('batch workspace session live-state route', () => {
     expect(res.body.workspaces[0]).not.toHaveProperty('sessions');
     expect(res.body.workspaces[1].sessions).toHaveLength(1);
   });
+  // 【補足】予期しないブリッジ失敗は詳細を漏らさない汎用 500 のメンバーになることを検証する。
   it('returns a generic 500 member for an unexpected bridge failure without leaking details', async () => {
     const { app, secondaryBridge } = makeHarness();
     vi.spyOn(secondaryBridge, 'listWorkspaceSessions').mockImplementation(
@@ -8768,6 +9105,7 @@ describe('batch workspace session live-state route', () => {
     expect(res.body.workspaces[1].sessions).toHaveLength(1);
   });
 
+  // 【補足】読み取り中にランタイムが draining になった場合 fail-closed になることを検証する。
   it('fails closed if the selected runtime starts draining during its read', async () => {
     const { app, registry, secondaryBridge } = makeHarness();
     const entry = registry.getEntryByWorkspaceId('secondary-id')!;
@@ -8787,6 +9125,7 @@ describe('batch workspace session live-state route', () => {
     expect(res.body.workspaces[1].sessions).toHaveLength(1);
   });
 
+  // 【補足】失敗したメンバーの破棄されたブリッジエラーがログに残ることを検証する。
   it('logs the discarded bridge error for a failed member', async () => {
     const daemonLog = makeDaemonLog();
     const { app, secondaryBridge } = makeHarness({ daemonLog });
@@ -8807,6 +9146,7 @@ describe('batch workspace session live-state route', () => {
     );
   });
 
+  // 【補足】未信頼メンバーのルーティング失敗が warn ログに残ることを検証する。
   it('logs a routing failure warning for an untrusted member', async () => {
     const daemonLog = makeDaemonLog();
     const { app } = makeHarness({ daemonLog, secondaryTrusted: false });
@@ -8822,6 +9162,7 @@ describe('batch workspace session live-state route', () => {
     );
   });
 
+  // 【補足】バッチ途中でクライアントが切断したら、以降のメンバー読み取りを止めることを検証する。
   it('stops reading members once the client disconnects mid-batch', async () => {
     const { app, registry, primaryBridge } = makeHarness();
     const thirdCwd = path.resolve(path.sep, 'work', 'third');
@@ -8861,6 +9202,10 @@ describe('batch workspace session live-state route', () => {
       // Socket close delivery lags the destroy by a turn or two, so the
       // member after the disconnect may still be read; the batch must stop
       // before the member after that.
+      //
+      // 日本語
+      // ソケットのクローズ通知は destroy から 1〜2 ターン遅れて届くので、切断直後のメンバーは
+      // まだ読まれるかもしれない。バッチはその次のメンバーより前で止まらなければならない。
       expect(thirdBridge.listCalls).toEqual([]);
     } finally {
       pending.abort();
@@ -8871,6 +9216,7 @@ describe('batch workspace session live-state route', () => {
     }
   });
 
+  // 【補足】最後のメンバー読み取り中に切断された場合、レスポンスを書き込まないことを検証する。
   it('skips the response when the client disconnects during the last member read', async () => {
     const { app, primaryBridge } = makeHarness();
     const server = app.listen(0);
@@ -8899,6 +9245,10 @@ describe('batch workspace session live-state route', () => {
         for (const socket of sockets) socket.destroy();
         // Hold the last member read until the disconnect has been delivered,
         // so the post-loop abort check — not the in-loop one — decides.
+        //
+        // 日本語
+        // 切断が届くまで最後のメンバー読み取りを保留し、ループ内ではなくループ後の
+        // 中断チェックで判定されるようにする。
         await readGate;
         return read();
       },
@@ -8914,6 +9264,10 @@ describe('batch workspace session live-state route', () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
       // The member read itself always completes; the guard is what keeps the
       // response from being written to the destroyed socket.
+      //
+      // 日本語
+      // メンバーの読み取り自体は常に完了する。ガードの役割は、破棄済みソケットへ
+      // レスポンスを書き込ませないこと。
       expect(primaryBridge.listCalls).toEqual([PRIMARY_CWD]);
       expect(jsonSpies).toHaveLength(1);
       expect(jsonSpies[0]).not.toHaveBeenCalled();
@@ -8927,6 +9281,7 @@ describe('batch workspace session live-state route', () => {
     }
   });
 
+  // 【補足】ハンドラー実行前に切断されていた場合、どのメンバーも読まないことを検証する。
   it('skips every member read when the client disconnects before the handler runs', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness();
     let dispatched = false;
@@ -8935,6 +9290,11 @@ describe('batch workspace session live-state route', () => {
     // observes an already-destroyed response instead of attaching its close
     // listener in time. The app's own json parser skips the re-parse because
     // the body is already read.
+    //
+    // 日本語
+    // ソケットが生きている間にボディをパースし、切断が届いてから serve アプリへディスパッチする。
+    // これによりハンドラーは close リスナーを間に合うように付けられず、既に破棄されたレスポンスを観測する。
+    // ボディは読み込み済みなので、アプリ自身の JSON パーサーは再パースをスキップする。
     const outer = express();
     outer.use(express.json());
     outer.use((req, res, _next) => {
@@ -8964,6 +9324,7 @@ describe('batch workspace session live-state route', () => {
     }
   });
 
+  // 【補足】バッチリクエストと各メンバーのトレース span が、それぞれのワークスペースに帰属することを検証する。
   it('attributes the batch request and each member span to its workspace', async () => {
     const memberScope = new AsyncLocalStorage<string>();
     const writes: Array<{ scope?: string; key: string; value: unknown }> = [];
@@ -9008,10 +9369,13 @@ describe('batch workspace session live-state route', () => {
   });
 });
 
+// 【補足】GET /workspaces/:selector/sessions/live-state（単一ワークスペースのライブ状態）と、
+// それに伴うカタログキャッシュ無効化のテスト群。
 describe('workspace session live-state route', () => {
   const liveStatePath = (selector: string) =>
     `/workspaces/${selector}/sessions/live-state`;
 
+  // 【補足】v1 のレスポンス形状、変動フィールドの射影、Cache-Control: no-store を厳密に検証する。
   it('returns the exact v1 shape with projected volatile fields and no-store', async () => {
     const { app } = makeHarness({
       primarySummaries: [
@@ -9041,6 +9405,9 @@ describe('workspace session live-state route', () => {
     });
     // The overlay includes turn errors but excludes static catalog fields
     // and interaction details.
+    //
+    // 日本語
+    // オーバーレイにはターンエラーを含めるが、静的なカタログ項目と対話（interaction）の詳細は含めない。
     expect(res.body.sessions).toEqual([
       {
         sessionId: '11111111-1111-4111-a111-111111111111',
@@ -9054,6 +9421,7 @@ describe('workspace session live-state route', () => {
     ]);
   });
 
+  // 【補足】隠しエージェントホストのセッションを除外し、カタログバージョンは変えないことを検証する。
   it('omits the hidden agent host without changing the catalog version', async () => {
     const { app } = makeHarness({
       primarySummaries: [
@@ -9080,6 +9448,7 @@ describe('workspace session live-state route', () => {
     ).toEqual(['11111111-1111-4111-a111-111111111111']);
   });
 
+  // 【補足】メインのプロンプトがアイドルでも、実行中のバックグラウンドタスク状態が保たれることを検証する。
   it.each([true, false, undefined])(
     'preserves running background task state %s while the main prompt is idle',
     async (hasRunningBackgroundTasks) => {
@@ -9106,6 +9475,7 @@ describe('workspace session live-state route', () => {
     },
   );
 
+  // 【補足】アクティブな自動実行（backgroundTurn）が live-state の射影に含まれることを検証する。
   it('preserves the active automatic execution in the live-state projection', async () => {
     const backgroundTurn = {
       turnId: 'automatic-turn',
@@ -9129,10 +9499,16 @@ describe('workspace session live-state route', () => {
     expect(res.body.sessions[0].backgroundTurn).toEqual(backgroundTurn);
   });
 
+  // 【補足】ブリッジの要約に活動ウォーターマークが無い場合 updatedAt を省略することを検証する。
   it('omits updatedAt when the bridge summary has no activity watermark', async () => {
     // A live entry that has not settled a running turn in this bridge (fresh
     // spawn, restore) legitimately carries no watermark. The key must be
     // absent rather than null so old clients decode the response unchanged.
+    //
+    // 日本語
+    // このブリッジで実行中ターンをまだ確定していないライブエントリ（新規 spawn 直後や restore 直後）は、
+    // 正当にウォーターマーク（watermark: 最終活動時刻）を持たない。古いクライアントが変更なしで
+    // デコードできるよう、キーは null ではなく存在しない状態でなければならない。
     const { app } = makeHarness({
       primarySummaries: [
         makeSummary('11111111-1111-4111-a111-111111111111', PRIMARY_CWD, {
@@ -9150,10 +9526,16 @@ describe('workspace session live-state route', () => {
     expect(res.body.sessions[0]).not.toHaveProperty('updatedAt');
   });
 
+  // 【補足】ブリッジが待機・エラーフラグを省略した場合、false を既定値とすることを検証する。
   it('defaults wait and error flags to false when the bridge omits them', async () => {
     // BridgeSessionSummary types these flags optional; a bridge that omits
     // them must not serialize a missing key where the SDK snapshot promises a
     // boolean.
+    //
+    // 日本語
+    // BridgeSessionSummary はこれらのフラグを省略可能（optional）として型付けしている。
+    // SDK のスナップショットが boolean を約束している以上、フラグを省いたブリッジでも
+    // キー欠落のままシリアライズしてはならない。
     const { app } = makeHarness({
       primarySummaries: [
         makeSummary('11111111-1111-4111-a111-111111111111', PRIMARY_CWD),
@@ -9178,6 +9560,7 @@ describe('workspace session live-state route', () => {
     ]);
   });
 
+  // 【補足】ライブセッションが無いランタイムでは空の完全スナップショットを返すことを検証する。
   it('returns an empty complete snapshot for an empty live runtime', async () => {
     const { app } = makeHarness({ primarySummaries: [] });
     const res = await request(app)
@@ -9188,6 +9571,7 @@ describe('workspace session live-state route', () => {
     expect(res.body.catalogVersion.revision).toBe(0);
   });
 
+  // 【補足】信頼セレクターでは選択したワークスペースのブリッジだけを読むことを検証する。
   it('reads only the selected workspace bridge for trusted selectors', async () => {
     const { app, primaryBridge, secondaryBridge } = makeHarness({
       primarySummaries: [
@@ -9214,6 +9598,10 @@ describe('workspace session live-state route', () => {
     ).toEqual(['secondary-a', 'secondary-b']);
     // The watermark comes from the selected bridge only; the primary's value
     // must not leak into a secondary response.
+    //
+    // 日本語
+    // ウォーターマークは選択されたブリッジからのみ取得する。primary の値が secondary の
+    // レスポンスに漏れてはならない。
     expect(
       res.body.sessions.find(
         (s: { sessionId: string }) => s.sessionId === 'secondary-b',
@@ -9223,6 +9611,7 @@ describe('workspace session live-state route', () => {
     expect(primaryBridge.listCalls).toEqual([]);
   });
 
+  // 【補足】未信頼ランタイムはブリッジを読む前に 403 で拒否されることを検証する。
   it('rejects an untrusted runtime with 403 before any bridge read', async () => {
     const { app, secondaryBridge } = makeHarness({
       secondaryTrusted: false,
@@ -9239,6 +9628,7 @@ describe('workspace session live-state route', () => {
     expect(secondaryBridge.listCalls).toEqual([]);
   });
 
+  // 【補足】未知のセレクターは 400 で拒否され、primary にフォールバックしないことを検証する。
   it('rejects an unknown selector with 400 and never falls back to primary', async () => {
     const { app, primaryBridge } = makeHarness();
     const res = await request(app)
@@ -9249,6 +9639,7 @@ describe('workspace session live-state route', () => {
     expect(primaryBridge.listCalls).toEqual([]);
   });
 
+  // 【補足】遷移中のランタイム世代では 503 のセマンティクスが維持されることを検証する。
   it('keeps the 503 semantics for a transitioning runtime generation', async () => {
     const { app, registry } = makeHarness();
     const entry = registry.getEntryByWorkspaceId('secondary-id');
@@ -9263,6 +9654,7 @@ describe('workspace session live-state route', () => {
     expect(res.headers['retry-after']).toBeDefined();
   });
 
+  // 【補足】新しいカタログバージョンを公開するのは、両方のキャッシュスコープを無効化した後だけであることを検証する。
   it('exposes a new version only after invalidating both catalog cache scopes', async () => {
     await withRuntimeDir(async () => {
       const activeOne = '550e8400-e29b-41d4-a716-446655440201';
@@ -9297,18 +9689,25 @@ describe('workspace session live-state route', () => {
       // Pin the bridge's first live-state exposure BEFORE the caches fill,
       // so the invalidation asserted below can only come from the
       // version-comparison arm — never the first-exposure arm.
+      //
+      // 日本語
+      // キャッシュが埋まる前に、ブリッジの初回 live-state 公開を済ませておく。
+      // これにより下で検証する無効化は、初回公開の分岐ではなく、バージョン比較の分岐からしか
+      // 起こりえなくなる。
       await request(app)
         .get(liveStatePath('secondary-id'))
         .set('Host', host())
         .expect(200);
 
       // Populate both cache scopes inside the two-second TTL.
+      // 2 秒の TTL 内に、両方のキャッシュスコープ（active と archived）を埋める。
       expect(ids((await organized('')).body)).toEqual([activeOne]);
       expect(ids((await organized('&archiveState=archived')).body)).toEqual([
         archivedOne,
       ]);
 
       // A daemon-observed mutation lands and advances the catalog clock.
+      // daemon が観測した変更が入り、カタログクロック（revision）が進む。
       const activeTwo = '550e8400-e29b-41d4-a716-446655440203';
       const archivedTwo = '550e8400-e29b-41d4-a716-446655440204';
       await writeStoredSession({
@@ -9329,6 +9728,7 @@ describe('workspace session live-state route', () => {
       secondaryBridge.markSessionCatalogChanged();
 
       // The live-state exposure invalidates both scopes before answering.
+      // live-state の公開は、応答する前に両スコープを無効化する。
       const live = await request(app)
         .post('/sessions/live-state')
         .set('Host', host())
@@ -9345,6 +9745,10 @@ describe('workspace session live-state route', () => {
 
       // An unchanged high-frequency poll must not invalidate again: a third
       // direct write stays hidden behind the still-fresh cache generation.
+      //
+      // 日本語
+      // 変化のない高頻度ポーリングで再び無効化してはならない: 3 回目の直接書き込みは
+      // まだ新鮮なキャッシュ世代の陰に隠れたままになる。
       const activeThree = '550e8400-e29b-41d4-a716-446655440205';
       await writeStoredSession({
         sessionId: activeThree,
@@ -9364,6 +9768,7 @@ describe('workspace session live-state route', () => {
     });
   });
 
+  // 【補足】revision が変わっていなくても、初回の live-state 公開では organized の両スコープを無効化することを検証する。
   it('invalidates both organized cache scopes on the first live-state exposure, revision unchanged', async () => {
     await withRuntimeDir(async () => {
       const activeOne = '550e8400-e29b-41d4-a716-446655440211';
@@ -9398,12 +9803,18 @@ describe('workspace session live-state route', () => {
       // Deliberately fill both organized scopes BEFORE any live-state request:
       // the invalidation asserted below can only come from the first-exposure
       // arm (no lastExposed entry for this bridge yet), not version comparison.
+      //
+      // 日本語
+      // あえて live-state リクエストより前に organized の両スコープを埋める:
+      // 下で検証する無効化は、バージョン比較ではなく初回公開の分岐（このブリッジの lastExposed
+      // エントリがまだ無い）からしか起こりえない。
       expect(ids((await organized('')).body)).toEqual([activeOne]);
       expect(ids((await organized('&archiveState=archived')).body)).toEqual([
         archivedOne,
       ]);
 
       // A direct write lands WITHOUT advancing the catalog clock.
+      // カタログクロックを進めずに、直接書き込みを行う。
       const activeTwo = '550e8400-e29b-41d4-a716-446655440213';
       const archivedTwo = '550e8400-e29b-41d4-a716-446655440214';
       await writeStoredSession({
@@ -9424,6 +9835,9 @@ describe('workspace session live-state route', () => {
 
       // The revision is unchanged, yet the first exposure must still
       // invalidate both scopes before answering.
+      //
+      // 日本語
+      // revision は変わっていないが、初回公開では応答前に両スコープを無効化しなければならない。
       const live = await request(app)
         .get(liveStatePath('secondary-id'))
         .set('Host', host())
@@ -9440,6 +9854,7 @@ describe('workspace session live-state route', () => {
     });
   });
 
+  // 【補足】REST の archive・整理状態・グループ書き込みで revision が進み、何も変えない操作では進まないことを検証する。
   it('advances the version for REST archive, organization, and group writes with exact no-op semantics', async () => {
     await withRuntimeDir(async () => {
       const storedId = '550e8400-e29b-41d4-a716-446655440210';
@@ -9476,6 +9891,7 @@ describe('workspace session live-state route', () => {
       expect(v2).toBeGreaterThan(v1);
 
       // A group delete that reports `deleted: false` changes nothing.
+      // `deleted: false` を返すグループ削除は何も変更しない（revision も進めない）。
       await request(app)
         .delete('/workspaces/secondary-id/session-groups/missing-group')
         .set('Host', host())
@@ -9503,6 +9919,7 @@ describe('workspace session live-state route', () => {
       expect(revision()).toBeGreaterThan(v3);
 
       // The plural group update marks too.
+      // 複数形（plural）のグループ更新ルートも revision を進める。
       const recreated = await request(app)
         .post('/workspaces/secondary-id/session-groups')
         .set('Host', host())
@@ -9519,6 +9936,7 @@ describe('workspace session live-state route', () => {
       expect(revision()).toBeGreaterThan(v4);
 
       // Legacy singular group routes mark the primary runtime's clock.
+      // 旧来の単数形（singular）グループルートは primary ランタイムのクロックを進める。
       const p0 = primaryRevision();
       const legacyCreated = await request(app)
         .post('/workspace/primary-id/session-groups')
@@ -9546,8 +9964,10 @@ describe('workspace session live-state route', () => {
     });
   });
 
+  // 【補足】metadata ルート自身は revision を進めない（リネームの厳密な扱いはブリッジ側の責務）ことを検証する。
   it('does not mark the version from the metadata route — the bridge owns exact rename semantics', async () => {
     // `mutate({ strict: true })` on this route requires a bearer token.
+    // このルートの `mutate({ strict: true })` はベアラートークン（bearer token）を要求する。
     const { app, primaryBridge } = makeHarness({ token: 'secret' });
     const v0 = primaryBridge.getSessionCatalogVersion().revision;
     await request(app)
@@ -9558,6 +9978,10 @@ describe('workspace session live-state route', () => {
       .expect(200);
     // The fake bridge never marks on its own, so any revision change here
     // would be an unconditional route-layer mark — which must not exist.
+    //
+    // 日本語
+    // 偽ブリッジは自分では決して revision を進めないので、ここで revision が変われば
+    // それはルート層による無条件のマークであり、そのようなマークは存在してはならない。
     expect(primaryBridge.getSessionCatalogVersion().revision).toBe(v0);
     expect(primaryBridge.metadataCalls).toHaveLength(1);
   });

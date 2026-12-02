@@ -8,7 +8,7 @@
 // （ManagedInvocationObservation の skill フィールド）を組み立てる。
 // どの Skill / 拡張コマンドが、誰の起点（user / model）で、どの版（pin）で使われたかを記録する。
 // 呼び出し元: packages/cli/src/serve/hosted-workspace-tool-turn.ts（診断ファクト作成時、
-// request.skill がある場合に fact.skill へ設定）。
+// request.skill がある場合に fact.skill へ設定）、hosted-runtime-recovery.ts（復旧時の診断ファクト）。
 // 関連: ./hosted-skill-catalog.ts（HostedSkillCatalog）。
 import { createHash } from 'node:crypto';
 import type { ManagedInvocationObservation } from '@qwen-code/qwen-code-core/managed-runtime/managed-execution-diagnostics.js';
@@ -17,7 +17,8 @@ import type { HostedSkillCatalog } from './hosted-skill-catalog.js';
 // 【補足】引数:
 // - catalog: セッションに公開されている Skill / 拡張コマンドの一覧
 // - args: skill ツール呼び出しの引数（args['skill'] に名前が入る）
-// - origin: 呼び出し起点。ユーザーの /コマンド なら 'user'、モデルの Tool Calling なら 'model'
+// - origin: 呼び出し起点。ユーザーの /コマンド なら 'user'、モデルの Tool Calling なら 'model'、
+//   判別できなければ 'unknown'
 // - revision: 拡張設定のリビジョン（任意）。pin のハッシュ材料に含める
 // 戻り値: 該当リソースが見つかれば診断オブジェクト、見つからなければ null。
 // pin は [revision, リソース定義全体] の JSON を SHA-256 したもので、内容やリビジョンが

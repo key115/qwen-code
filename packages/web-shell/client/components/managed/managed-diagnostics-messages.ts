@@ -1,5 +1,13 @@
+// 【補足】このファイルの役割: セッション診断パネル（ManagedDiagnosticsPanel.tsx 等）の UI 文言辞書と、
+// 現在の言語に応じた文言を返すフック useManagedDiagnosticsText() を提供する。
+// メインの i18n 辞書（client/i18n.tsx）とは独立した、ローカルな 4 言語タプル方式で管理している。
 import { useI18n } from '../../i18n';
 
+// 【補足】各キーの値は [英語, 簡体字中国語, 繁体字中国語, ロシア語] の 4 要素タプル。
+// 末尾の `as const satisfies Record<...>` は、
+// - `as const`: 値を読み取り専用のリテラル型として固定し、キー名を keyof で取り出せるようにする。
+// - `satisfies`: 推論された型を保ったまま「全キーが 4 要素の文字列タプルであること」を検査する
+//   （Java には無い構文。型注釈と違い、型を広げずに検証だけ行う）。
 const messages = {
   title: ['Session diagnostics', '会话诊断', '會話診斷', 'Диагностика сессии'],
   partialState: ['Partial', '部分', '部分', 'Частично'],
@@ -589,6 +597,8 @@ const messages = {
   ],
 } as const satisfies Record<string, readonly [string, string, string, string]>;
 
+// 【補足】React フック。useI18n() の現在言語から添字（zh-TW=2, zh-CN=1, ru=3, それ以外=0 の英語）を決め、
+// キーを受け取って文言を返す関数を返す。key は keyof typeof messages なので存在しないキーは型エラーになる。
 export function useManagedDiagnosticsText() {
   const { language } = useI18n();
   return (key: keyof typeof messages) =>

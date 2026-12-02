@@ -124,7 +124,6 @@ interface CompressionOptions {
 }
 
 // 【補足】HTTP 応答用の圧縮状態。status は内部の phase/run.state を 5 状態に丸めたもの。
-
 export interface HostedCompressionStatus {
   operationId: string;
   status: 'pending' | 'running' | 'recovery_blocked' | 'completed' | 'failed';

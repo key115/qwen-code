@@ -90,9 +90,11 @@ const SchemaSummary: React.FC<{ schema: object }> = ({ schema }) => {
   const properties = obj['properties'] as Record<string, unknown> | undefined;
   const required = (obj['required'] as string[]) || [];
 
+  // 【補足】JSX 内コメントの訳:
+  // - 参数列表: 引数の一覧。properties が 1 つ以上あるときだけ表示
   return (
     <Box flexDirection="column">
-      {/* 参数列表 （引数の一覧。properties が 1 つ以上あるときだけ表示） */}
+      {/* 参数列表 */}
       {properties && Object.keys(properties).length > 0 && (
         <ParametersList properties={properties} required={required} />
       )}
@@ -123,9 +125,13 @@ export const ToolDetailStep: React.FC<ToolDetailStepProps> = ({
     );
   }
 
+  // 【補足】JSX 内コメントの訳:
+  // - 无效工具警告: 無効なツールの警告
+  // - 工具描述: ツールの説明
+  // - Schema: 入力スキーマ
   return (
     <Box flexDirection="column" gap={1}>
-      {/* 无效工具警告 （無効なツールの警告） */}
+      {/* 无效工具警告 */}
       {!tool.isValid && (
         <Box flexDirection="column" marginBottom={1}>
           <Text color={theme.status.error} bold>
@@ -142,7 +148,7 @@ export const ToolDetailStep: React.FC<ToolDetailStepProps> = ({
         </Box>
       )}
 
-      {/* 工具描述 （ツールの説明） */}
+      {/* 工具描述 */}
       {tool.description && (
         <Box flexDirection="column">
           <Text color={theme.text.primary} bold>
@@ -152,7 +158,7 @@ export const ToolDetailStep: React.FC<ToolDetailStepProps> = ({
         </Box>
       )}
 
-      {/* Schema （入力スキーマ） */}
+      {/* Schema */}
       {tool.schema && (
         <Box flexDirection="column">
           <SchemaSummary schema={tool.schema} />

@@ -65,10 +65,12 @@ export interface HostedRecoverySession {
 // 【補足】判定手順:
 // 1. コミット済みイベントを走査し、input.accepted で受理済み・未決着（pending）に、turn.settled で
 //    決着済みに振り分ける。promptId 未指定なら最後に受理された turnId を対象にする。
+//    指定された promptId が受理済みでなければ original_input_missing（operator_required）。
 // 2. ハーネスの実行許可（harnessRunAuthorization）とファイル履歴を読み、その間にシーケンスが
 //    進んでいれば evidence_changed（awaiting_evidence）。
 // 3. 許可状態とチェックポイントから continuationReady（モデル呼び出し前の、待ちのない継続点か）を計算。
-// 4. 実行中 → blocked → 未決着入力 → 継続不可 → ファイル履歴 → 後始末負債 → 拡張機能 → ブロック
+// 4. 実行中 → クローズ中 → チェックポイントの blocked → 未決着入力 → 継続不可 → ファイル履歴 →
+//    後始末負債 → シーケンス再確認 → 拡張機能 → セッションの blocked / 書き込み停止
 //    の順に優先度の高い理由で返し、何も無ければ ready。
 // 5. 途中で例外が出たら recovery_evidence_unavailable（awaiting_evidence）とする（安全側）。
 export async function inspectHostedRecovery(

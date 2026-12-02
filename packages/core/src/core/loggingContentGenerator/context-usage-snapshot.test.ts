@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: context-usage-snapshot.ts の createContextUsageSnapshot() の単体テスト。
+// この関数は LLM へ送る直前のリクエストを「システムプロンプト / 組み込みツール / MCP ツール /
+// メモリ / スキル / 会話メッセージ」に分解してトークン数を推定し、テレメトリ用の
+// ContextUsageV1 を作る（呼び出し元は loggingContentGenerator.ts）。
+// ここでは主に次を検証する:
+//   - 各カテゴリへの振り分けが正確で、同じ内容を二重計上しないこと
+//   - スキル本文（Skill ツールの出力）を、条件を満たす場合だけ「スキル」側へ付け替えること
+//   - 自動メモリのカタログ / スナップショットを「メモリ」側に正しく計上すること
+//   - 見積もれない入力（CallableTool、不正なウィンドウサイズ）では undefined を返すこと
+// Config は本物を使わず、必要なメソッドだけを持つオブジェクトをキャストした簡易スタブで代用する。
 import { describe, expect, it, vi } from 'vitest';
 import type {
   CallableTool,
@@ -36,6 +46,14 @@ import {
   userText,
 } from '../../test-utils/model-fixtures.js';
 
+// 【補足】テスト用の最小限の Config スタブを作る。createContextUsageSnapshot が参照する
+// getUserMemory / getAutoMemoryPrompt / getAutoMemoryContext / getAutoCompactThreshold /
+// getToolRegistry / getSkillManager だけを実装し、`as unknown as Config` で型を合わせる
+// （TypeScript の二段キャスト。構造が合わない型への強制変換で、Java のダウンキャストより緩い）。
+// Skill ツールのスタブは常にレジストリに登録される。loadedSkillContents を渡したときだけ
+// getLoadedSkillContents() を生やすのは、本体がそのメソッドの有無で処理を切り替える
+// （有れば実出力を使い、無ければスキルキャッシュから再構築する）ため。
+// listSkills はモックで、本体が非同期のスキル一覧取得を呼ばないことの確認に使う。
 function createConfig(options?: {
   userMemory?: string;
   autoMemory?: string;
@@ -84,19 +102,21 @@ function skillConfig(): SkillConfig {
   };
 }
 
-/** The loaded output of `skillConfig()` (same path and body). */
+/** The loaded output of `skillConfig()` (same path and body). （`skillConfig()` を読み込んだときの出力。パスと本文は同じ） */
 const LOADED_OUTPUT = buildSkillLlmContent(
   '/skills/example-skill',
   '# Example body',
 );
 
-/** A user turn of Skill function responses carrying `outputs`. */
+/** A user turn of Skill function responses carrying `outputs`. （`outputs` を持つ Skill の関数応答（functionResponse）からなる user ターン） */
 const skillTurn = (...outputs: unknown[]): Content =>
   content(
     'user',
     ...outputs.map((output) => fnResponse(ToolNames.SKILL, { output })),
   );
 
+// 【補足】contents（と任意の config）から GenerateContentParameters を組み立てるヘルパー。
+// `...(config ? { config } : {})` は config があるときだけプロパティを足すスプレッド構文の定番パターン。
 const requestOf = (
   contents: Content[],
   config?: GenerateContentParameters['config'],
@@ -107,7 +127,12 @@ const requestOf = (
 });
 
 /** Snapshots `contents` in a 200k window and checks the Skill tokens are
- * exactly `skillsTokens` while messages estimate as `messages`. */
+ * exactly `skillsTokens` while messages estimate as `messages`.
+ *
+ * 日本語
+ * `contents` を 200k トークンのウィンドウでスナップショット化し、スキルのトークン数が
+ * ちょうど `skillsTokens` で、メッセージのトークン数が `messages` の推定値と等しいことを確認する。
+ * 【補足】「スキル本文を付け替えた後の会話」を期待値 `messages` として明示的に渡す形にしている。 */
 function expectSplit(
   contents: Content[],
   config: Config,
@@ -126,6 +151,14 @@ function expectSplit(
 }
 
 describe('createContextUsageSnapshot', () => {
+  // 【補足】全カテゴリをまとめて検証する代表テスト。
+  // - systemInstruction からユーザーメモリ・自動メモリの部分を取り除いた残りが system_prompt_tokens
+  // - read_file は組み込み、Skill 宣言はスキル、レジストリ上で DiscoveredMCPTool の宣言は MCP に振り分け
+  // - 会話中の Skill 出力のうち本文と一致する 1 つ目だけをスキル側へ付け替え（output は '' になる）、
+  //   2 つ目の 'Skill already loaded' はメッセージ側に残る
+  // - compaction_reserve_tokens は ウィンドウ − 自動圧縮しきい値
+  // さらに、非同期の listSkills を呼ばないこと、シリアライズ結果にスキルのパスや名前
+  // （個人情報になり得る値）が漏れないことも確認している。
   it('attributes exact memory, tools, and the first loaded Skill body', () => {
     const skill = skillConfig();
     const mcpTool = new DiscoveredMCPTool(
@@ -212,6 +245,8 @@ describe('createContextUsageSnapshot', () => {
     expect(serializeContextUsage(snapshot)).not.toContain('example-skill');
   });
 
+  // 【補足】ツールが CallableTool（宣言を得るのに非同期呼び出しが必要な形式）の場合、
+  // 同期処理の中で await できないので見積もりを諦めて undefined を返し、tool() 自体も呼ばないこと。
   it('omits the snapshot rather than resolving a CallableTool asynchronously', () => {
     const tool = vi.fn().mockResolvedValue({
       functionDeclarations: [{ name: 'callable_decl' }],
@@ -226,6 +261,8 @@ describe('createContextUsageSnapshot', () => {
     expect(tool).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じスキル本文が 2 回出てきても、スキル側に計上するのは 1 回分だけ（二重計上防止）で、
+  // 2 つ目はメッセージ側に残ることを確認する。
   it('keeps unmatched and duplicate Skill outputs in messages', () => {
     const skill = skillConfig();
     const contents = [skillTurn(LOADED_OUTPUT, LOADED_OUTPUT)];
@@ -246,6 +283,8 @@ describe('createContextUsageSnapshot', () => {
     );
   });
 
+  // 【補足】スキルファイルが読み込み後に編集されキャッシュの本文が変わっても、
+  // getLoadedSkillContents() が返す「実際に送った出力」で照合するので正しく付け替えられること。
   it('attributes the immutable loaded output after the Skill cache changes', () => {
     const loadedSkill = skillConfig();
     const editedSkill = { ...loadedSkill, body: '# Edited body' };
@@ -261,6 +300,9 @@ describe('createContextUsageSnapshot', () => {
     );
   });
 
+  // 【補足】フック（toolHookTriggers.ts の appendAdditionalContext）が Skill 出力の末尾に追加の文脈を
+  // 足した場合、先頭の本文部分だけをスキル側に計上し、追記された部分はメッセージ側に残すこと。
+  // 実際のツール応答変換（coreToolScheduler.ts の convertToFunctionResponse）を通して本物の形を作っている。
   it('attributes a retained Skill body while leaving an appended hook suffix in messages', () => {
     const responseParts = convertToFunctionResponse(
       ToolNames.SKILL,
@@ -279,6 +321,9 @@ describe('createContextUsageSnapshot', () => {
     );
   });
 
+  // 【補足】出力が大きすぎて切り詰められた（truncated）場合や、ファイルに退避された（persisted）場合は
+  // 本文と一致しないので、スキルとしては 0 トークン・全量をメッセージ側として扱うこと。
+  // it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）。%s に 1 列目が入る。
   it.each([
     ['truncated', 'Tool output was too large and has been truncated\npreview'],
     ['persisted', '<persisted-output>\npreview\n</persisted-output>'],
@@ -292,6 +337,9 @@ describe('createContextUsageSnapshot', () => {
     );
   });
 
+  // 【補足】スキルキャッシュが未構築（null）なら非同期の listSkills で取得しに行かず、スキル 0 として扱うこと。
+  // また設定上ユーザーメモリがあっても、実際の systemInstruction に含まれていなければメモリ 0 とすること
+  // （「設定」ではなく「実際に送るリクエスト」に基づいて数える）。
   it('uses only committed Skill cache data and exact in-request memory', () => {
     const listSkills = vi.fn();
     const request = requestOf([skillTurn('not indexed on a cold cache')], {
@@ -317,6 +365,7 @@ describe('createContextUsageSnapshot', () => {
     expect(listSkills).not.toHaveBeenCalled();
   });
 
+  // 【補足】ウィンドウサイズが 0 や NaN のような不正値なら undefined を返すこと。
   it('omits an invalid context window', () => {
     const request = requestOf([]);
     expect(
@@ -328,7 +377,13 @@ describe('createContextUsageSnapshot', () => {
   });
 });
 
+// 【補足】自動メモリ（auto memory）関連のトークンを「メモリ」側に正しく振り分けるかを検証するグループ。
+// 自動メモリは memory/request-context.ts の仕組みで、会話中にスナップショット Part
+// （partMetadata で印付け）や、最後のユーザーメッセージ末尾のカタログとして注入される。
 describe('memory attribution', () => {
+  // 【補足】スナップショット Part が複数あっても各 1 回ずつメモリに計上し、ユーザーが偶然同じテキストを
+  // 入力した通常メッセージはメモリ扱いしないこと。また入力 contents を破壊的に変更しないこと
+  // （structuredClone で取った元のコピーと比較）。
   it('counts every retained snapshot once without classifying identical user text as memory', () => {
     const first = getAutoMemorySnapshot([], 'catalog A')!;
     const contents: Content[] = [userText(first.text!)];
@@ -358,6 +413,8 @@ describe('memory attribution', () => {
     );
     expect(contents).toEqual(original);
   });
+  // 【補足】空カタログを表す番兵値（EMPTY_AUTO_MEMORY_CATALOG）と同じテキストは
+  // カタログとみなさず、ユーザーのメッセージとして数えること。
   it('attributes text matching the empty catalog sentinel to the user', () => {
     const contents = [userText(EMPTY_AUTO_MEMORY_CATALOG)];
     const snapshot = createContextUsageSnapshot(
@@ -376,6 +433,9 @@ describe('memory attribution', () => {
     );
   });
 
+  // 【補足】最後のユーザーメッセージ末尾に注入されたカタログだけをメモリとして数え、それより前に
+  // ユーザーが送った同一テキストはメッセージとして残すこと。末尾にカタログが無い場合（withoutTail）は
+  // カタログ分を数えないことも確認する。
   it('counts only the injected final catalog as memory, preserving prior identical user text', () => {
     const catalog = 'current catalog';
     const config = createConfig({

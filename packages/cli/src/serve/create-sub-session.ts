@@ -410,7 +410,9 @@ export interface RemoteSubSessionCaller {
   approvalMode: ApprovalMode;
   /** A person sent this from the caller's page: keep the target's own mode. （人が呼び出し元の画面から送った場合。宛先自身の承認モードを保つ） */
   byPerson?: boolean;
-  // 【補足】呼び出し元ワークスペースがまだ有効（世代が変わっていない）かを確認し、無効なら例外を投げる。
+  // 【補足】起動の前提が崩れていないかを確認し、崩れていれば例外を投げる。呼び出し元ランチャーの
+  // launchAs() が組み立てる assertTargetCurrent で、呼び出し元・宛先ワークスペースがまだ有効か、
+  // （人による送信でなければ）呼び出し元の承認モードが変わっていないかをまとめて検査する。
   assertCurrent(): void;
   /** Hand a `sent` completion to the caller, on the caller's own bridge. （`sent` の完了通知を、呼び出し元自身のブリッジ上で呼び出し元へ渡す） */
   deliverCompletion(notification: BridgeBackgroundNotification): Promise<void>;
@@ -547,8 +549,9 @@ export interface CreateSubSessionLauncherOptions {
  *
  * 【補足】run-qwen-serve.ts で 1 つ作られ、各ワークスペースのランチャー生成時に register() される。
  * WeakMap を使うのは、WorkspaceRuntime が破棄されたら対応エントリも GC で自動的に消えるようにするため
- * （Java の WeakHashMap 相当）。workspaceGeneration はランチャー登録ごとに新しい UUID で、
- * ワークスペースが再登録（再起動）された後に古い解決結果が使われていないかの確認（assertCurrent）に使う。
+ * 【推測】（Java の WeakHashMap 相当）。workspaceGeneration はランチャー登録ごとに新しい UUID で、
+ * resolveDestination() が宛先解決時（承認を求める時点）の値を返し、launchAs() が起動時に現在の値と
+ * 比較する。一致しなければ「宛先が変わった、再度承認を」として拒否する（再登録後に古い承認で走らせない）。
  */
 export function createSubSessionWorkspaceIndex(
   getRegistry: () => WorkspaceRegistry | undefined,
@@ -578,8 +581,9 @@ export function createSubSessionWorkspaceIndex(
     // 【補足】selector（ワークスペース ID または絶対パス）を宛先ランチャーへ解決する。
     // 1) まず workspaceId として検索、2) 絶対パス形式ならパスとして検索、3) 未登録・ランチャー無し・
     // 非信頼なら 'refused'（指定可能な一覧付き）。見つかった場合の assertCurrent() は、実行直前に
-    // 「その runtime がまだ同じパスで登録され、同じランチャー登録のままか」を確認し、変わっていれば
-    // WorkspaceGenerationClosedError を投げる（ワークスペースの削除・再登録との競合対策）。
+    // 世代ガード（generationGuard）が閉じていないこと、「その runtime がまだ同じパスで登録され、
+    // 同じランチャー登録のままか」を確認し、変わっていれば例外（WorkspaceGenerationClosedError 等）を
+    // 投げる（ワークスペースの削除・再登録との競合対策）。
     resolve(selector: string): SubSessionWorkspaceResolution {
       const registry = getRegistry();
       if (!registry) {
@@ -1004,7 +1008,9 @@ async function awaitSentCompletionAcceptance(
   throw stopSignal.reason;
 }
 
-// 【補足】sent モードの完了通知を親セッションへ確実に届ける（Live 会話ランタイムで notifySentCompletion 有効時）。
+// 【補足】sent モードの完了通知を親セッションへ確実に届ける。通知を行うのは notifySentCompletion
+// （Live 会話ランタイム）・別ワークスペースからの起動（remote）・既存セッションへの再送（reusing）・
+// 人による `/send`（byPerson）のいずれかの場合で、run() 内の drain と launchAs() の deliverCompletion から呼ばれる。
 // 手順:
 // 1. まず生きている親へ通常配送（awaitSentCompletionAcceptance）。受理されれば終了。
 // 2. 親が見つからない（'missing'、アイドル回収済みなど）場合は親を復元してから再配送する。
@@ -1533,7 +1539,8 @@ export function createSubSessionLauncher(
   // 1. named（run() 内の `named`: ワークスペースを明示指定した起動＝リモート委譲など）で、
   //    他のクライアントも接続中なら何もしない（他人が使っているものを閉じない）。
   // 2. closeSession を watchdog タイマーと Promise.race で競わせ、ハングしても先へ進めるようにする。
-  // 3. 閉じられなかった新規セッションは killSession（接続ゼロのときのみ）で強制終了。
+  //    （named なら closeIfUnheld、そうでなければ agentCloseTimeoutMs を付けて closeSession する）
+  // 3. named でない起動で閉じられなかった場合は killSession（接続ゼロのときのみ）で強制終了。
   // 4. removeUnusedTranscript 指定時は、セッションが閉じていればトランスクリプトファイルも削除する。
   //    named の場合はアーカイブコーディネーターの排他制御下で、信頼状態・登録状態を再確認しながら消す。
   // エラーはすべてデバッグログに記録して握りつぶす（ロールバック失敗で元のエラーを隠さないため）。
@@ -1985,8 +1992,10 @@ export function createSubSessionLauncher(
           );
         });
     };
-    // 【補足】プロンプトの進行状態フラグ: admitted（キューに受理）→ dispatched（エージェントへ送出）→
-    // writeStarted（子プロセスへの書き込み開始）。失敗時のメッセージやロールバック可否の判断に使う。
+    // 【補足】プロンプトの進行状態フラグ: admitted（保留キューに受理）→ writeStarted（ACP 子プロセスへの
+    // 書き込み開始＝子に届いた可能性がある）→ dispatched（書き込み完了＝送出済み）の順に立つ
+    // （packages/acp-bridge/src/bridgeTypes.ts の onPromptWriteStarted / onPromptDispatched の説明を参照）。
+    // 失敗時のメッセージやロールバック可否の判断に使う。
     let promptAdmitted = false;
     let promptDispatched = false;
     let promptWriteStarted = false;
@@ -2915,8 +2924,9 @@ export function createSubSessionLauncher(
   // 【補足】launch（モデルのツール）と launchForPerson（人の送信）の共通入口。
   // 1. `workspace` 指定が無ければ自ワークスペースで run()
   // 2. 指定があれば getNamedTarget() で宛先を解決し、承認時の workspaceGeneration と一致するか確認
-  // 3. requiresYolo / requiresAutoMode（子側が「承認なしで実行してよい」根拠にしたモード）が、
-  //    呼び出し元の現在の承認モードと一致するか確認（一致しなければ改めて一度きりの承認が必要）
+  // 3. requiresYolo / requiresAutoMode が付いていれば、呼び出し元の現在の承認モードがそれぞれ YOLO / AUTO で
+  //    あることを確認（違えば「一度きりの承認が必要」として拒否）。子側がそのモードを根拠に
+  //    承認確認を省いたことを示すフラグと考えられる【推測】
   // 4. 宛先が自分自身なら run()（assertTargetCurrent 付き＝named 起動）、別ワークスペースなら
   //    宛先ランチャーの launchForRemoteCaller() に委譲。完了通知は呼び出し元のブリッジへ
   //    deliverSentCompletion() で返す。

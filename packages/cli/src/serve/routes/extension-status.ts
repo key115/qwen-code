@@ -14,8 +14,9 @@ import type {
 
 // 【補足】このファイルの役割: コアの拡張機能（Extension）オブジェクトを、デーモンの REST API で
 // 返す公開用の形（ServeExtensionSummary / ServeExtensionEntry）へ変換する純粋関数群。
-// 主な利用元: packages/cli/src/serve/routes/workspace-extensions.ts と
-// workspace-extensions-controller.ts（拡張一覧・インストール結果・イベント通知の整形）。
+// 主な利用元: packages/cli/src/serve/routes/workspace-extensions-controller.ts（拡張一覧・
+// インストール結果・イベント通知の整形）。workspace-extensions.ts は controller が再エクスポートした
+// redactExtensionDisplaySource を使う。
 // 秘匿情報（URL 中の認証情報、クエリ文字列に含まれ得るトークン等）を外部へ出さないことが重要な責務。
 
 // 【補足】表示用にインストール元（source）文字列から秘匿情報を取り除く。

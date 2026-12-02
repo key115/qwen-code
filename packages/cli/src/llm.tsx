@@ -15,7 +15,8 @@
 //   5. シグナルハンドラーや終了時クリーンアップの登録、設定ファイル等のホットリロード
 // ほかに、未捕捉例外ハンドラー、LSP 設定のホットリロード（registerLspHotReload）、非対話用の
 // プロンプト ID 生成（createNonInteractivePromptId）などの補助関数をエクスポートする。
-// 拡張子が .tsx なのは対話 UI の起動時に JSX（<AppContainer> 等）を描画するため。
+// 拡張子は .tsx だが、現在このファイル自体には JSX が無い（対話 UI の描画は ./ui/startInteractiveUI.tsx 等へ
+// 動的 import で委譲している）。.tsx のままなのは過去に JSX を含んでいた名残と思われる【推測】。
 
 import {
   getRelaunchEnvProvenance,
@@ -703,9 +704,11 @@ export async function main() {
         }
       : undefined;
 
-  // 【補足】Electron 製エディター（VS Code 等）から ACP で起動された場合、ELECTRON_RUN_AS_NODE が
-  // 継承されていると、そこから起動される Electron 系の子プロセスが誤って Node として動いてしまう。
-  // 指定があればここで消し、もう再起動しない（NO_RELAUNCH / SANDBOX 内）ならマーカー自体も消す【推測】。
+  // 【補足】VS Code 拡張（packages/vscode-ide-companion の acpConnection.ts 等）は、Electron 本体を Node として
+  // 動かすため ELECTRON_RUN_AS_NODE=1 と QWEN_CODE_SCRUB_ELECTRON_RUN_AS_NODE=1（消去依頼マーカー）を付けて
+  // ACP モードで起動する。マーカーがあれば ELECTRON_RUN_AS_NODE をここで消し、hook・ツール等の子プロセスへ
+  // 継承させない（Electron 系の子が誤って Node として動くのを防ぐ【推測】）。再起動先の子には
+  // utils/relaunch.ts がマーカーを見て付け直す。もう再起動しない（NO_RELAUNCH / SANDBOX 内）ならマーカー自体も消す。
   if (
     (argv.acp || argv.experimentalAcp) &&
     process.env['QWEN_CODE_SCRUB_ELECTRON_RUN_AS_NODE'] === '1'
@@ -875,8 +878,10 @@ export async function main() {
       ? getNodeMemoryArgs(isDebugMode)
       : [];
     const updateProjectRoot = process.cwd();
-    // 【補足】子プロセスが「更新完了」の終了コードで終わったときに呼ばれ、更新処理を行ってから
-    // 再起動すべきなら UPDATE_COMPLETE_EXIT_CODE を返す（relaunch.ts 側がそれを見て再起動する）。
+    // 【補足】子プロセス（またはサンドボックス）が「更新して再起動して」を意味する UPDATE_RELAUNCH_EXIT_CODE で
+    // 終わったとき、または終了時の更新が要求されたまま正常終了したときに utils/relaunch.ts から呼ばれる。
+    // updateBeforeRelaunch() で更新を行い、更新後に再起動すべきなら UPDATE_COMPLETE_EXIT_CODE、不要なら 0 を
+    // 終了コードとして返す。
     const onUpdateRelaunch = async (relaunchOnFailure: boolean) => {
       await initializeI18n(
         resolveLanguageSetting(settings.merged.general?.language as string),
@@ -1016,7 +1021,7 @@ export async function main() {
       // この関数は sandbox.ts にあったもののコピー。
       // sandbox.ts を CLI の引数構造から切り離すためにここへ移した。
       // 【補足】パイプで受け取った stdin の内容を、サンドボックス内 CLI へ `--prompt` 引数として渡す
-      // （サンドボックス側では stdin を既に消費済みのため）。
+      // （stdin はこのホスト側プロセスが既に読み切っており、サンドボックス内 CLI からは読めないため）。
       const injectStdinIntoArgs = (
         args: string[],
         stdinData?: string,
@@ -1406,8 +1411,8 @@ export async function main() {
 
     markAcpStartup('configConstructionStart');
     // 【補足】本番用の Config を構築する。ACP モードではチャット記録を無効化（各 ACP セッションが
-    // 独自に記録するため【推測】）。daemon 配下でない場合のみ、モデルの好み設定とワークフロー祖先の
-    // 信頼判定プロバイダーを渡す。最後の引数は YOLO（全自動承認）モード解除時にプロジェクト hook の
+    // 独自に記録するため【推測】）。daemon 配下でない場合のみ、ワークフロー祖先の信頼判定プロバイダーと
+    // （さらに ACP でも bare でもなければ）モデルの好み設定を渡す。最後の引数は YOLO（全自動承認）モード解除時にプロジェクト hook の
     // 承認状態を再確認するためのコールバック。
     const config = await loadCliConfig(
       settings.merged,

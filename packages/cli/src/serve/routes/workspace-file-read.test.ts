@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./workspace-file-read.ts が登録する読み取り専用ルート
+// （GET /file, /file/bytes, /stat, /list, /glob）と、/capabilities での機能広告、および
+// workspaceRelative() ヘルパーの結合テスト。
+// createServeApp()（../server.ts）で実際の Express アプリを組み立て、supertest で HTTP リクエストを
+// 送って検証する。ファイルシステムは一時ディレクトリ上の実ファイルを使う。
+// 後半は「アーティファクトの workspacePath 契約」: core の write_file / record_artifact ツールが
+// 出力する workspacePath を、このルートがそのまま解決できること（特に worktree セッション）を、
+// 生産側と消費側を実際に往復させて固定している。
+
 import { promises as fsp } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -29,6 +38,7 @@ import type { BridgeEvent } from '@qwen-code/acp-bridge/eventBus';
 import type { ServeOptions } from '../types.js';
 import type { WorkspaceFileSystemFactory } from '../fs/workspace-file-system.js';
 
+// 【補足】テスト用の共通サーバー設定。実際に listen はしない（supertest がアプリを直接呼ぶ）。
 const baseOpts: ServeOptions = {
   hostname: '127.0.0.1',
   port: 4180,
@@ -42,6 +52,11 @@ interface Harness {
   app: ReturnType<typeof createServeApp>;
 }
 
+// 【補足】テストハーネスの生成: 一時ディレクトリ（scratch）の下に ws/ を作ってワークスペースとし、
+// canonicalizeWorkspace で正規化（シンボリックリンク解決など）したパスにバインドした
+// WorkspaceFileSystemFactory を作る。emit で発行される監査イベント（fs.access 等）は events 配列に
+// 溜めて後で検証できるようにする。trusted（信頼状態）と ignore（無視ルール）は差し替え可能。
+// scratch はワークスペースの「外」の領域として、シンボリックリンク脱出テストにも使う。
 async function makeHarness(opts?: {
   trusted?: boolean;
   ignore?: Ignore;
@@ -69,14 +84,20 @@ async function teardown(h: Harness): Promise<void> {
   await fsp.rm(h.scratch, { recursive: true, force: true });
 }
 
+// 【補足】リクエストの Host ヘッダー値。サーバーはホスト許可リスト（host-allowlist）ミドルウェアで
+// DNS リバインディング対策をしているため、ループバックのホスト名:ポートを明示して通過させる。
 function loopbackHost(): string {
   return `127.0.0.1:${baseOpts.port}`;
 }
 
+// 【補足】レスポンスの hash と比較するための期待値（`sha256:<hex>` 形式）。
+// 戻り値の型はテンプレートリテラル型で、"sha256:" で始まる文字列だけを表す（Java には無い型表現）。
 function rawHash(data: string | Buffer): `sha256:${string}` {
   return `sha256:${createHash('sha256').update(data).digest('hex')}`;
 }
 
+// 【補足】workspaceRelative(req, absPath) は絶対パスをワークスペース相対に変換するヘルパー。
+// 正規化後もワークスペース外にあるパスは path_outside_workspace エラーで拒否されることを検証する。
 describe('workspaceRelative', () => {
   let scratch: string;
 
@@ -106,6 +127,9 @@ describe('workspaceRelative', () => {
   });
 });
 
+// 【補足】GET /file（テキスト読み取り）の検証。正常系のメタ情報（改行種別・サイズ・ハッシュ）、
+// 行ウィンドウ（line/limit）、カーソルによるページング、サイズ上限（MAX_READ_BYTES = 256KiB）、
+// セキュリティヘッダー、各種エラー（パス脱出・不存在・バイナリ・不正パラメータ）、監査イベントを確認する。
 describe('GET /file', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -113,6 +137,7 @@ describe('GET /file', () => {
   });
   afterEach(async () => teardown(h));
 
+  // 【補足】ファイル全体を読んだ場合は truncated=false で、hash（全体の SHA-256）も返る。
   it('returns content + meta for a UTF-8 text file', async () => {
     await fsp.writeFile(path.join(h.workspace, 'a.txt'), 'hello\nworld\n');
     const res = await request(h.app)
@@ -132,6 +157,8 @@ describe('GET /file', () => {
     expect(res.body.hash).toBe(rawHash('hello\nworld\n'));
   });
 
+  // 【補足】line=2&limit=1 で 2 行目だけを返す。末尾改行の後の空行も数えるので originalLineCount は 4。
+  // 一部だけ返したので truncated=true。
   it('returns the requested line window', async () => {
     await fsp.writeFile(
       path.join(h.workspace, 'multiline.txt'),
@@ -150,6 +177,8 @@ describe('GET /file', () => {
     });
   });
 
+  // 【補足】4,000 行のファイルを limit=500 ずつ nextCursor で辿って全ページを取得し、連結すると元の
+  // 内容に一致すること。guard は無限ループ防止の安全弁。
   it('pages a large file over HTTP with nextCursor', async () => {
     const lines = Array.from(
       { length: 4_000 },
@@ -191,6 +220,7 @@ describe('GET /file', () => {
     expect(res.body.errorKind).toBe('parse_error');
   });
 
+  // 【補足】cursor（続きの位置）と line（開始行）は意味が衝突するので、同時指定は 400 で拒否する。
   it('rejects cursor combined with line', async () => {
     await fsp.writeFile(path.join(h.workspace, 'cl.txt'), 'a\nb\nc\n');
     const first = await request(h.app)
@@ -205,6 +235,8 @@ describe('GET /file', () => {
     expect(res.body.errorKind).toBe('parse_error');
   });
 
+  // 【補足】MAX_READ_BYTES を超える大きなファイルでも、行ウィンドウを指定すればその範囲だけ返せる。
+  // ただし全体を読んでいないので originalLineCount は null、hash は付かない。
   it('returns a bounded line window for text above MAX_READ_BYTES', async () => {
     const { MAX_READ_BYTES } = await import('../fs/policy.js');
     const lines = Array.from(
@@ -231,6 +263,7 @@ describe('GET /file', () => {
     expect(res.body.hash).toBeUndefined();
   });
 
+  // 【補足】ウィンドウ指定なしで上限超えのファイルを丸ごと読もうとすると 413 file_too_large。
   it('keeps an oversized read without a window behind the snapshot cap', async () => {
     const { MAX_READ_BYTES } = await import('../fs/policy.js');
     await fsp.writeFile(
@@ -246,6 +279,8 @@ describe('GET /file', () => {
     expect(res.body.errorKind).toBe('file_too_large');
   });
 
+  // 【補足】ファイル内容をブラウザ等にキャッシュさせない（no-store）、Content-Type の推測による
+  // スクリプト実行を防ぐ（nosniff）ためのセキュリティヘッダーが付くこと。
   it('attaches Cache-Control: no-store and X-Content-Type-Options: nosniff', async () => {
     await fsp.writeFile(path.join(h.workspace, 'a.txt'), 'x');
     const res = await request(h.app)
@@ -275,6 +310,7 @@ describe('GET /file', () => {
     expect(res.body.errorKind).toBe('path_not_found');
   });
 
+  // 【補足】NUL バイトを含むファイル（ここでは GIF ヘッダー風）はバイナリと判定し、テキストとしては返さない。
   it('returns 422 binary_file when target contains NULs', async () => {
     const buf = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x00, 0x61, 0x01]);
     await fsp.writeFile(path.join(h.workspace, 'bin.dat'), buf);
@@ -285,6 +321,8 @@ describe('GET /file', () => {
     expect(res.body.errorKind).toBe('binary_file');
   });
 
+  // 【補足】BOM 付き UTF-16LE の大きなファイルは UTF-8 テキストではないので、行ウィンドウ指定があっても
+  // binary_file として拒否される（大きいファイルの行ウィンドウ経路でも判定が効いていることの確認）。
   it('returns 422 binary_file for large non-UTF-8 text even with a finite limit', async () => {
     const { MAX_READ_BYTES } = await import('../fs/policy.js');
     const body = Buffer.concat([
@@ -302,6 +340,7 @@ describe('GET /file', () => {
     expect(res.body.errorKind).toBe('binary_file');
   });
 
+  // 【補足】maxBytes を指定すると返す量をそのバイト数以内に切り詰め、sizeBytes は元のサイズのまま。
   it('truncates content above maxBytes and reports truncated=true', async () => {
     await fsp.writeFile(path.join(h.workspace, 'big.txt'), 'a'.repeat(2048));
     const res = await request(h.app)
@@ -336,6 +375,7 @@ describe('GET /file', () => {
     expect(res.body.errorKind).toBe('parse_error');
   });
 
+  // 【補足】読み取り成功ごとに監査イベント fs.access がちょうど 1 件、intent/route 付きで発行されること。
   it('emits one fs.access audit event per successful read', async () => {
     await fsp.writeFile(path.join(h.workspace, 'a.txt'), 'x');
     await request(h.app).get('/file?path=a.txt').set('Host', loopbackHost());
@@ -348,6 +388,9 @@ describe('GET /file', () => {
   });
 });
 
+// 【補足】GET /file/bytes（バイナリ対応のバイト範囲読み取り、内容は base64）の検証。
+// 全体を返したときだけ hash が付き、部分ウィンドウ（offset/maxBytes）では付かない。
+// 不正な offset や上限超えの maxBytes は 400 parse_error。
 describe('GET /file/bytes', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -407,6 +450,9 @@ describe('GET /file/bytes', () => {
   });
 });
 
+// 【補足】GET /stat（ファイル/ディレクトリのメタ情報）の検証。boundWorkspace が欠けた異常構成でも
+// 500 を返して絶対パスを漏らさないこと、ワークスペース外を指すシンボリックリンクを
+// symlink_escape で拒否することも確認する。
 describe('GET /stat', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -469,6 +515,8 @@ describe('GET /stat', () => {
   });
 });
 
+// 【補足】GET /list（ディレクトリ一覧）の検証。各エントリは name / kind / ignored を持ち、path は
+// 持たない。無視ルールに該当するエントリは既定で除外され、includeIgnored=1 で含まれる。
 describe('GET /list', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -503,6 +551,11 @@ describe('GET /list', () => {
     // is invoked at factory construction time — writing a .gitignore
     // file post-construction would be ignored. The test harness
     // resets between specs, so we get a fresh factory here.
+    //
+    // 日本語
+    // `loadIgnoreRules` はファクトリ生成時に呼ばれるので、Ignore インスタンスは手動で組み立てる —
+    // 生成後に .gitignore を書いても反映されない。テストハーネスはテストごとに作り直されるので、
+    // ここで新しいファクトリを得る（beforeEach で作ったものは破棄して作り直す）。
     await teardown(h);
     h = await makeHarness({ ignore: new Ignore().add(['secret.txt']) });
     await fsp.writeFile(path.join(h.workspace, 'public.txt'), 'p');
@@ -533,11 +586,14 @@ describe('GET /list', () => {
       .get('/list?path=a.txt')
       .set('Host', loopbackHost());
     // ENOTDIR maps to parse_error per fs/errors.ts
+    // （fs/errors.ts の対応表により、ENOTDIR（ディレクトリでない）は parse_error に変換される。）
     expect(res.status).toBe(400);
     expect(res.body.errorKind).toBe('parse_error');
   });
 });
 
+// 【補足】GET /glob（パターン検索）の検証。結果はワークスペース相対パスで返り、truncated は
+// 「本当に上限を超える一致があったか」を正しく表すこと、無視ルール・cwd の扱い、不正入力の拒否を確認する。
 describe('GET /glob', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -545,6 +601,9 @@ describe('GET /glob', () => {
   });
   afterEach(async () => teardown(h));
 
+  // 【補足】下層のファイルシステム（境界層）の glob が「探索が不完全だった」（truncated: true）と
+  // 報告した場合、件数が上限未満でもレスポンスの truncated が true になること。
+  // factory.forRequest をスパイし、glob だけを差し替えたオブジェクトを返させて模擬している。
   it('reports an incomplete boundary search even below the result cap', async () => {
     await fsp.writeFile(path.join(h.workspace, 'visible.ts'), '');
     const factory = h.app.locals['fsFactory'] as WorkspaceFileSystemFactory;
@@ -604,6 +663,11 @@ describe('GET /glob', () => {
     // happens to hold exactly N matches. After the fixup the
     // boundary probes `cap + 1` so `truncated` is only true when
     // there really were more matches.
+    //
+    // 日本語
+    // 「1 件多く探してから切り詰める」方式: 修正前のルートは `length === maxResults` から `truncated` を
+    // 推定しており、ワークスペースにちょうど N 件の一致がある場合に誤って true になっていた。修正後は
+    // 境界層が `cap + 1` 件まで探すので、`truncated` は実際にそれ以上の一致があったときだけ true になる。
     await fsp.writeFile(path.join(h.workspace, 'a.ts'), '');
     await fsp.writeFile(path.join(h.workspace, 'b.ts'), '');
     await fsp.writeFile(path.join(h.workspace, 'c.ts'), '');
@@ -632,6 +696,11 @@ describe('GET /glob', () => {
     // returns "" but the response shape expects "." (matches
     // /file/list/stat). The route uses the shared
     // `workspaceRelative` helper to normalize.
+    //
+    // 日本語
+    // `pattern=.` はワークスペース自体に解決される。`path.relative` は "" を返すが、レスポンス形式では
+    // "." が期待される（/file・/list・/stat と同じ）。ルートは共通の `workspaceRelative` ヘルパーで
+    // 正規化している。
     const res = await request(h.app)
       .get('/glob?pattern=.')
       .set('Host', loopbackHost());
@@ -663,6 +732,8 @@ describe('GET /glob', () => {
     expect(all.body.matches.sort()).toEqual(['public.ts', 'secret.ts']);
   });
 
+  // 【補足】cwd=sub を指定すると検索範囲がそのサブディレクトリに限定されるが、返るパスは
+  // ワークスペースルートからの相対（sub/inside.ts）であること。
   it('scopes glob matches to cwd', async () => {
     await fsp.mkdir(path.join(h.workspace, 'sub'));
     await fsp.writeFile(path.join(h.workspace, 'root.ts'), '');
@@ -684,6 +755,8 @@ describe('GET /glob', () => {
   });
 });
 
+// 【補足】クライアントが機能の有無を判断できるよう、/capabilities の features にファイル系機能が
+// 並び、limits にアップロード上限（MAX_UPLOAD_BYTES = 50MiB）が載ることを検証する。
 describe('capability advertisement', () => {
   it('advertises workspace file capabilities on /capabilities', async () => {
     const h = await makeHarness();
@@ -697,6 +770,7 @@ describe('capability advertisement', () => {
       expect(res.body.features).toContain('workspace_file_write');
       expect(res.body.features).toContain('workspace_file_upload');
       // The upload byte cap is advertised alongside the feature.
+      // （アップロードのバイト上限も、機能と一緒に広告される。）
       expect(res.body.limits?.maxWorkspaceFileUploadBytes).toBe(
         50 * 1024 * 1024,
       );
@@ -714,10 +788,22 @@ describe('capability advertisement', () => {
 // drifted apart for a worktree one, where every artifact preview 404'd. Neither
 // side's unit tests could catch that: both were internally consistent. These pin
 // the round trip instead, over real HTTP.
+//
+// 日本語
+// `write_file` が書き込み成功時に返すアーティファクトのメタデータには `workspacePath` が含まれ、
+// このルートは後でその文字列をそのまま解決する。生産側と消費側は別パッケージにあり、パスが何に対する
+// 相対かの考え方がそれぞれ異なる — `write_file` はセッションの cwd を起点にし、ルートはバインドされた
+// ワークスペースのルートに対して解決する。通常のセッションでは両者が一致するが、worktree セッションでは
+// ずれてしまい、すべてのアーティファクトのプレビューが 404 になっていた。どちらの単体テストもそれを
+// 検出できなかった（それぞれ内部的には一貫していたため）。そこでここでは、実際の HTTP 越しに往復
+// （round trip）を固定する。
 describe('artifact workspacePath contract (write_file ⇄ GET /file)', () => {
   const ARTIFACT = '<!doctype html><h1>Quarterly Chart</h1>';
 
-  /** The workspacePath emitted by the real producer. */
+  /** The workspacePath emitted by the real producer. （本物の生産側（core）が出力する workspacePath を得る） */
+  // 【補足】core の buildRecordArtifactReminder()（LLM へのリマインダー文字列）から workspacePath を
+  // 正規表現で取り出し、buildWorkspaceArtifactMetadata() のメタデータと一致することも確認してから返す。
+  // Config は必要な 2 メソッドだけを持つ最小スタブ。
   function emittedWorkspacePath(sessionCwd: string, filePath: string): string {
     const config = {
       isRecordArtifactEnabled: () => true,
@@ -760,6 +846,9 @@ describe('artifact workspacePath contract (write_file ⇄ GET /file)', () => {
       // route only ever resolves against <workspace>. A path relative to the
       // session cwd ("report.html") would resolve to <workspace>/report.html —
       // a different file, or none at all.
+      // （worktree セッションの cwd は <workspace>/.qwen/worktrees/<slug> だが、ルートは常に <workspace>
+      // に対して解決する。セッション cwd からの相対パス（"report.html"）だと <workspace>/report.html に
+      // 解決されてしまい、別のファイルを指すか、何も無い。）
       const sessionCwd = path.join(
         h.workspace,
         '.qwen',
@@ -790,6 +879,8 @@ describe('artifact workspacePath contract (write_file ⇄ GET /file)', () => {
       // The failure this guards is worse than a 404: with an unrelated
       // report.html sitting at the root, a session-cwd-relative path resolves
       // to it and the preview shows the WRONG artifact with a 200.
+      // （ここで防ぎたい失敗は 404 より悪い: ルートに無関係な report.html があると、セッション cwd 相対の
+      // パスがそれに解決され、プレビューが「間違った」アーティファクトを 200 で表示してしまう。）
       await fsp.writeFile(
         path.join(h.workspace, 'report.html'),
         '<!doctype html><h1>UNRELATED ROOT FILE</h1>',
@@ -817,10 +908,15 @@ describe('artifact workspacePath contract (write_file ⇄ GET /file)', () => {
   });
 });
 
+// 【補足】上と同じ契約を record_artifact ツール（RecordArtifactTool）側でも検証する。こちらは
+// ツールを実際に build().execute() して、返された artifacts[0].workspacePath を GET /file で読む。
+// cwd 相対・worktree 内・ワークスペース絶対パスの各入力が、すべてワークスペースルート相対に
+// 変換されることを確認する。
 describe('artifact workspacePath contract (record_artifact ⇄ GET /file)', () => {
   const ARTIFACT = 'name,value\norders,12\n';
   const signal = new AbortController().signal;
 
+  // 【補足】指定 cwd のセッションとして record_artifact を実行し、記録された workspacePath を返すヘルパー。
   async function recordedWorkspacePath(
     sessionCwd: string,
     workspacePath: string,

@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: 拡張機能・スキル・MCP 接続のインストール/管理画面
+// （ManagedExtensionsManagerPage.tsx、ManagedExtensionInstaller.tsx、ManagedRuntimeSkillsImporter.tsx 等）の
+// UI 文言を英語・中国語・ロシア語で定義する i18n 辞書。client/i18n.tsx が各言語の辞書へ合成する。
+
+// 【補足】英語版は `as const` で宣言し、そのキー集合（keyof typeof ...）を他言語版の Record の
+// キー型に使う。これにより、他言語でキーの過不足があるとコンパイルエラーになる。
 export const MANAGED_EXTENSION_MESSAGES_EN = {
   'managed.install.skillsTitle': 'Managed Skills',
   'managed.extensions.title': 'Managed extensions',
@@ -114,6 +120,7 @@ export const MANAGED_EXTENSION_MESSAGES_EN = {
   'managed.install.discarded':
     'The draft was discarded. Any saved package or settings revisions remain available in this workspace.',
 } as const;
+// 【補足】簡体字中国語版。キー型は英語版から導出されるので、英語版と同じキーをすべて持つ必要がある。
 export const MANAGED_EXTENSION_MESSAGES_ZH: Record<
   keyof typeof MANAGED_EXTENSION_MESSAGES_EN,
   string
@@ -228,6 +235,7 @@ export const MANAGED_EXTENSION_MESSAGES_ZH: Record<
     '已放弃草稿。已保存的包或 settings revisions 仍保留在此 Workspace。',
 };
 
+// 【補足】ロシア語版。中国語版と同様にキー集合は英語版と一致させる。
 export const MANAGED_EXTENSION_MESSAGES_RU: Record<
   keyof typeof MANAGED_EXTENSION_MESSAGES_EN,
   string

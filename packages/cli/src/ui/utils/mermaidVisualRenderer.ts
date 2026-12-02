@@ -7,6 +7,19 @@
 import stringWidth from 'string-width';
 import stripAnsi from 'strip-ansi';
 
+// 【補足】このファイルの役割: Mermaid 図のソースを、外部ツールを使わず純粋な文字列処理だけで
+// 端末向けのテキスト図（罫線で描いたフローチャートや、要素の一覧）に変換する。
+// 画像レンダリング（./mermaidImageRenderer.ts）が無効・失敗した場合のフォールバック表示として、
+// ./MermaidDiagram.tsx から renderMermaidVisual() が呼ばれる。
+// 対応状況:
+//   - flowchart / graph: ノードと矢印を解析し、層（rank）ごとに並べて罫線で描画する本格的なレイアウト
+//   - sequenceDiagram / classDiagram / stateDiagram / erDiagram / pie / gantt / journey: 要素を箇条書きで要約
+//   - mindmap / gitGraph / requirementDiagram: インデントを保った箇条書き
+//   - 未対応・解析不能: ソースをそのまま ```mermaid で表示（読めてコピーできる状態を保つ）
+// 【補足】入力は LLM の出力（信頼できない文字列）なので、ANSI エスケープや制御文字を除去してから扱い、
+// 行数・辺の数・1 行の長さにも上限を設けている。
+
+// 【補足】フローチャートのノード。id は Mermaid 上の識別子、label は表示文字列、shape は枠の形。
 interface FlowNode {
   id: string;
   label: string;
@@ -19,14 +32,18 @@ interface FlowEdge {
   label?: string;
 }
 
+// 【補足】変換結果。title は見出し、lines は表示する各行、warning は切り詰めやフォールバックの注意書き。
 interface MermaidVisualResult {
   title: string;
   lines: string[];
   warning?: string;
 }
 
+// 【補足】ノードの枠の形。Mermaid の A[...]→rect、A{...}→diamond（分岐）、A(...)/A((...))→round。
 type FlowNodeShape = 'rect' | 'diamond' | 'round';
 
+// 【補足】有向グラフの表現。outgoing はノード ID → 出ていく辺の一覧、incomingCount は入ってくる辺の数、
+// roots は入次数 0 のノード（レイアウトの起点）。
 interface FlowGraph {
   nodes: Map<string, FlowNode>;
   outgoing: Map<string, FlowEdge[]>;
@@ -34,6 +51,8 @@ interface FlowGraph {
   roots: FlowNode[];
 }
 
+// 【補足】キャンバス上に配置済みのノード。lines は描画済みの枠の各行、x/y は左上の座標（列・行）、
+// centerX/centerY は矢印の接続に使う中心座標、rank は起点からの層の深さ。
 interface PositionedNode {
   node: FlowNode;
   lines: string[];
@@ -46,6 +65,8 @@ interface PositionedNode {
   rank: number;
 }
 
+// 【補足】図の種類を判定する、先頭行用の正規表現群。flowchart は方向（TD/LR 等）をキャプチャする。
+// LINE_COMMENT_RE は Mermaid の行コメント（%%）。
 const FLOW_START_RE = /^(?:flowchart|graph)\s+([A-Za-z]{2})/i;
 const SEQUENCE_START_RE = /^sequenceDiagram\b/i;
 const CLASS_START_RE = /^classDiagram(?:-v2)?\b/i;
@@ -58,7 +79,12 @@ const GIT_GRAPH_START_RE = /^gitGraph\b/i;
 const MINDMAP_START_RE = /^mindmap\b/i;
 const REQUIREMENT_START_RE = /^requirementDiagram\b/i;
 const LINE_COMMENT_RE = /^%%/;
+// 【補足】文字コード 45,45,62 は "-->"（Mermaid の矢印）。
+// 【推測】ソース中に "-->" をリテラルで書くと別のツール（HTML コメント扱い等）に誤解釈されるのを避けるため、
+// 文字コードから組み立てている。
 const FLOW_ARROW_OPERATOR = String.fromCharCode(45, 45, 62);
+// 【補足】プレビューの各種上限（出力行数、フローチャート／シーケンスの入力行数・辺/メッセージ数、
+// ソース表示時の行数、1 行の最大長）と、フローチャートのレイアウト定数（最小キャンバス幅、ノード間隔）。
 const MAX_RENDERED_LINES = 80;
 const MAX_FLOWCHART_PREVIEW_LINES = 120;
 const MAX_FLOWCHART_PREVIEW_EDGES = 80;
@@ -70,6 +96,11 @@ const MAX_PREVIEW_SOURCE_LINE_LENGTH = 1000;
 const MIN_CANVAS_WIDTH = 24;
 const NODE_GAP_X = 4;
 const NODE_GAP_Y = 4;
+// 【補足】1 行内の「すべての」矢印演算子を探すためのグローバル正規表現（'g' フラグ）。
+// A --> B --> C のような連鎖を分割するために parseFlowEdges() で使う。マッチする形:
+//   - -->|ラベル|      （キャプチャ 1 がラベル）
+//   - -- ラベル -->    （キャプチャ 2 がラベル）
+//   - -->, ---, ==>, -.->, --x, --o （ラベル無し）
 const FLOW_EDGE_OPERATOR_RE = new RegExp(
   String.raw`\s*(?:` +
     `${escapeRegExp(FLOW_ARROW_OPERATOR)}\\|([^|]+)\\|` +
@@ -86,6 +117,8 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// 【補足】表示幅（全角文字は 2 列として数える。string-width ライブラリ）が width を超えるなら
+// 末尾を「…」にして切り詰める。文字数（length）ではなく端末上の列数で判定するのがポイント。
 function truncateToWidth(text: string, width: number): string {
   if (width <= 0 || stringWidth(text) <= width) return text;
   let result = '';
@@ -102,6 +135,9 @@ function center(text: string, width: number): string {
   return ' '.repeat(left) + text + ' '.repeat(padding - left);
 }
 
+// 【補足】端末に危険な文字を除去する。ANSI エスケープを取り除いた上で、改行（10）以外の C0 制御文字、
+// DEL（127）、C1 制御文字（128〜159）を捨てる。LLM 出力に紛れた制御シーケンスで端末表示が
+// 乗っ取られるのを防ぐセキュリティ対策。
 function sanitizeTerminalText(text: string): string {
   let result = '';
   for (const char of stripAnsi(text)) {
@@ -139,6 +175,8 @@ function sanitizePreviewSourceLine(line: string): string {
     : sanitized;
 }
 
+// 【補足】ノードラベルの正規化: 前後の引用符を外し、<br> や "\n" を実際の改行に変換する
+// （複数行ラベルとして nodeLabelLines() で分割される）。
 function normalizeNodeLabel(label: string): string {
   return sanitizeTerminalText(label)
     .replace(/^["']|["']$/g, '')
@@ -157,6 +195,8 @@ function singleLineLabel(label: string): string {
   return nodeLabelLines(label).join(' ');
 }
 
+// 【補足】図として描けないときのフォールバック。サニタイズ済みのソースを最大 80 行まで
+// ```mermaid フェンス付きで返し、理由（warning）と切り詰めの有無を注意書きに入れる。
 function previewSourceFallback(
   source: string,
   contentWidth: number,
@@ -189,6 +229,8 @@ function previewSourceFallback(
   };
 }
 
+// 【補足】汎用の前処理: 行に分割・正規化し、空行・%% コメント・先頭の図種別宣言行を除いて、
+// 上限 maxLines までに切り詰める。truncated は切り詰めが起きたか（budgetWarning で注意書きにする）。
 function diagramLines(
   source: string,
   startRe: RegExp,
@@ -214,6 +256,10 @@ function budgetWarning(
   return truncated ? `Preview limited to ${maxLines} source lines.` : undefined;
 }
 
+// 【補足】矢印の左右にある 1 つのノード記述（例: `A[開始]`, `B{条件?}`, `C((丸))`）を FlowNode にする。
+// 先頭の |ラベル| は取り除き、subgraph / end は図の構造用キーワードなのでノードではない（null）。
+// ラベルの括弧の種類から shape を決める: {} → diamond、() / (()) → round、それ以外 → rect。
+// ラベルが無ければ id をそのままラベルにする。
 function parseNodeToken(rawToken: string): FlowNode | null {
   const token = stripMermaidPunctuation(rawToken)
     .replace(/^\|.*?\|/, '')
@@ -251,6 +297,11 @@ function parseNodeToken(rawToken: string): FlowNode | null {
   };
 }
 
+// 【補足】1 つの文（statement）から辺を 1 本だけ解析する。上から順に試すパターン:
+//   1. `A -- ラベル --> B`
+//   2. `A -->|ラベル| B`
+//   3. `A --> B`（---, ==>, -.->, --x, --o も同様。ラベル無し）
+// 最初にマッチしたものを採用。どれにもマッチしなければ null。
 function parseFlowEdge(line: string): FlowEdge | null {
   const patterns: Array<{
     re: RegExp;
@@ -293,6 +344,9 @@ function parseFlowEdge(line: string): FlowEdge | null {
   return null;
 }
 
+// 【補足】`A --> B --> C` のような連鎖記述に対応した辺の解析。矢印演算子が 1 個以下なら
+// parseFlowEdge() の結果をそのまま使う。複数あれば演算子の位置で「ノード・演算子・ノード…」に分割し、
+// 隣り合うノード同士を辺で結ぶ（A→B、B→C）。1 つでも解析できないノードがあれば全体を捨てる（[]）。
 function parseFlowEdges(line: string): FlowEdge[] {
   const singleEdge = parseFlowEdge(line);
   const operators = [...line.matchAll(FLOW_EDGE_OPERATOR_RE)];
@@ -329,6 +383,9 @@ function parseFlowEdges(line: string): FlowEdge[] {
   return edges;
 }
 
+// 【補足】Mermaid では `A[開始] --> B` の後に `A --> C` と、2 回目以降はラベルを省略して書ける。
+// そこで同じ id のノードについて、最初に見つかった明示ラベル・形状を全出現箇所に反映させる。
+// `{ ...edge }` はスプレッド構文によるオブジェクトの浅いコピー（元の配列は変更しない）。
 function normalizeFlowNodeLabels(edges: FlowEdge[]): FlowEdge[] {
   const labelById = new Map<string, string>();
   const shapeById = new Map<string, FlowNodeShape>();
@@ -359,6 +416,8 @@ function normalizeFlowNodeLabels(edges: FlowEdge[]): FlowEdge[] {
   }));
 }
 
+// 【補足】ノードを罫線の枠で囲んだ文字列の行配列にする。shape ごとに枠の文字が異なる:
+// diamond は ╱─╲ と ◇、round は角丸 ╭╮╰╯、rect は ┌┐└┘。ラベルは各行を中央寄せし、幅を超えれば切り詰める。
 function boxNode(node: FlowNode, width: number): string[] {
   const labels = nodeLabelLines(node.label).map((line) =>
     truncateToWidth(line, Math.max(3, width - 4)),
@@ -387,6 +446,8 @@ function boxNode(node: FlowNode, width: number): string[] {
   ];
 }
 
+// 【補足】辺の一覧からグラフ構造（ノード表・隣接リスト・入次数）を作る。入次数 0 のノードを root とし、
+// 全ノードが閉路の中にあって root が無い場合は、最初の辺の始点を root とみなす。
 function buildFlowGraph(edges: FlowEdge[]): FlowGraph {
   const nodes = new Map<string, FlowNode>();
   const outgoing = new Map<string, FlowEdge[]>();
@@ -422,6 +483,8 @@ function lineWidth(line: string): number {
   return stringWidth(line);
 }
 
+// 【補足】root からの幅優先探索（BFS）で各ノードの層番号（rank = 最短の深さ）を決める。
+// 一度 rank が付いたノードは再訪しないので、閉路があっても無限ループしない。到達できなかったノードは 0。
 function computeRanks(graph: FlowGraph): Map<string, number> {
   const ranks = new Map<string, number>();
   const queue = [...graph.roots];
@@ -447,6 +510,8 @@ function computeRanks(graph: FlowGraph): Map<string, number> {
   return ranks;
 }
 
+// 【補足】分岐ラベルから左右の並び順の希望を返す。No / false / 失败 等の否定系は -1（左へ）、
+// Yes / true / 成功 等の肯定系は 1（右へ）、それ以外は 0。中国語のラベルにも対応している。
 function branchPreference(label: string | undefined): number {
   if (!label) return 0;
   const normalized = label.trim().toLowerCase();
@@ -455,6 +520,12 @@ function branchPreference(label: string | undefined): number {
   return 0;
 }
 
+// 【補足】ノードを rank ごとの層（layer）にまとめ、各層内の左右の並び順を決める。並べ替えの基準:
+//   1. 親ノード（前の層）の並び位置の平均（辺の交差を減らすための簡易な重心法）
+//   2. 分岐ラベルの希望（branchPreference）
+//   3. ソース中での出現順
+// 層は上から順に処理し、決まった並び位置を orderById に記録して次の層の基準に使う。
+// `layers[rank] ??= []` は「未定義なら空配列を代入」する論理 null 代入演算子。
 function groupNodesByRank(
   graph: FlowGraph,
   ranks: Map<string, number>,
@@ -506,6 +577,9 @@ function groupNodesByRank(
   return layers.filter((layer) => layer.length > 0);
 }
 
+// 【補足】ノードの「上位層にいる親たちの並び位置の平均」を返す。親がいなければ +∞（層の右端へ）。
+// `(order): order is number => ...` は型ガード（type predicate）で、filter 後の配列を
+// (number | undefined)[] ではなく number[] として扱えるようにする TS 特有の書き方。
 function parentOrder(
   node: FlowNode,
   rank: number,
@@ -523,10 +597,16 @@ function parentOrder(
   return orders.reduce((sum, order) => sum + order, 0) / orders.length;
 }
 
+// 【補足】描画用キャンバス: 空白で埋めた 2 次元の文字配列（canvas[y][x]）。
 function createCanvas(width: number, height: number): string[][] {
   return Array.from({ length: height }, () => Array(width).fill(' '));
 }
 
+// 【補足】既に文字があるセルに別の線を重ねたときの合成ルール:
+//   - '' は全角文字の右半分の目印なので常に保持
+//   - 矢印（▼▲◀▶ 等）は線より優先
+//   - 縦線と横線が交差したら ┼
+//   - 枠の角や菱形の文字は線で上書きしない
 function mergeCanvasChar(existing: string, next: string): string {
   if (existing === '') return existing;
   if (next === '') return existing;
@@ -556,6 +636,8 @@ function putChar(
   canvas[y]![x] = overwrite ? char : mergeCanvasChar(canvas[y]![x]!, char);
 }
 
+// 【補足】文字列をキャンバスに書き込む。全角文字（幅 2）の場合は右隣のセルを '' にして、
+// 行を join したときに表示幅がずれないようにする。範囲外の座標は無視する。
 function putText(
   canvas: string[][],
   x: number,
@@ -609,6 +691,8 @@ function drawNode(canvas: string[][], positioned: PositionedNode): void {
   });
 }
 
+// 【補足】縦方向（TD / TB 等）のレイアウト。層を上から下へ積み、各層のノードは横に並べて中央寄せする。
+// ノード幅は「使える幅 ÷ その層のノード数」と 28 の小さい方。層の間には NODE_GAP_Y 行の隙間（矢印用）。
 function layoutVertical(
   graph: FlowGraph,
   contentWidth: number,
@@ -657,6 +741,9 @@ function layoutVertical(
   return positioned;
 }
 
+// 【補足】横方向（LR / RL）のレイアウト。層を左から右へ列として並べ、各列のノードは縦に積む。
+// 列幅は 10〜24。全列が使える幅に収まらなければ null を返し、呼び出し側は縦レイアウトに切り替える。
+// 【補足】RL（右から左）でも左から右へ並べるため、方向は再現されない。
 function layoutHorizontal(
   graph: FlowGraph,
   contentWidth: number,
@@ -703,6 +790,9 @@ function layoutHorizontal(
   return positioned;
 }
 
+// 【補足】上の層から下の層への 1 本の矢印を描く。始点と終点の中心 X がほぼ同じなら真っすぐ縦線＋▼。
+// ずれていれば「縦 → 横 → 縦」の L 字（途中の bendY で曲がる）にし、曲がり角に └┐ / ┘┌ を置く。
+// ラベルは 14 列までに切り詰め、横線の中央付近（狭ければ始点の右）に書く。
 function drawForwardVerticalEdge(
   canvas: string[][],
   from: PositionedNode,
@@ -751,6 +841,10 @@ function drawForwardVerticalEdge(
   }
 }
 
+// 【補足】1 つのノードから複数の子へ分岐する矢印をまとめて描く（縦レイアウト用）。
+// 親から下へ線を伸ばし、forkY の高さで左右に広がる横線（親の位置に ┴、両端に ┌ ┐、中間に ┬）を引いて、
+// 各子へ ▼ で降ろす。分岐ラベルは [Yes] のように角括弧付きで labelY 行に置く。
+// 子が 1 つだけなら通常の drawForwardVerticalEdge() に任せる。
 function drawVerticalFork(
   canvas: string[][],
   from: PositionedNode,
@@ -815,6 +909,8 @@ function drawVerticalFork(
   }
 }
 
+// 【補足】同じ層または上の層へ戻る辺（ループ）は線で描くと図が崩れるため、
+// 図の下に「Cycles:」として「始点 [ラベル] ↩ to 終点」という文字で注記する。
 function formatLoopNote(
   from: PositionedNode,
   to: PositionedNode,
@@ -826,6 +922,8 @@ function formatLoopNote(
   )}`;
 }
 
+// 【補足】横レイアウト用の矢印。前向き（rank が増える）なら右向き ▶、後ろ向きなら左向き ◀。
+// 始点と終点の高さが違えば中間の X で縦に折れる「横 → 縦 → 横」の線にする。
 function drawHorizontalEdge(
   canvas: string[][],
   from: PositionedNode,
@@ -868,6 +966,8 @@ function drawHorizontalEdge(
   }
 }
 
+// 【補足】キャンバスを行文字列の配列にする（行末の空白を除去し、表示幅に切り詰め）。
+// filter は空行のうち最終行だけを取り除く。
 function canvasToLines(canvas: string[][], contentWidth: number): string[] {
   return canvas
     .map((row) => truncateToWidth(row.join('').trimEnd(), contentWidth))
@@ -876,6 +976,13 @@ function canvasToLines(canvas: string[][], contentWidth: number): string[] {
     );
 }
 
+// 【補足】フローチャート描画の本体。手順:
+//   1. グラフを構築し、横向き指定かつノード 8 個以下なら横レイアウト（収まらなければ縦）、それ以外は縦レイアウト
+//   2. 各辺を描く。縦レイアウトで分岐元（出る辺が 2 本以上）の辺はここでは飛ばし、3. でまとめて描く
+//      後ろ向きの辺はループ注記に回す
+//   3. 縦レイアウトの分岐を drawVerticalFork() で描く
+//   4. 最後にノードの枠を上書きで描く（線がノードに食い込んでも枠が勝つ）
+//   5. 行に変換し、ループがあれば末尾に「Cycles:」として列挙
 function renderLayeredFlowchart(
   edges: FlowEdge[],
   contentWidth: number,
@@ -944,6 +1051,9 @@ function renderLayeredFlowchart(
   return lines;
 }
 
+// 【補足】flowchart / graph の入口。先頭行から方向（既定 TD）を読み取り、残りの行を ';' で文に分割して
+// 辺として解析する（行数・文の数に上限あり）。辺が 1 本も取れなければソース表示にフォールバック。
+// LR / RL なら横レイアウトを試す。上限超過や出力行の切り詰めがあれば warning にまとめる。
 function renderFlowchart(
   source: string,
   contentWidth: number,
@@ -1010,6 +1120,7 @@ function renderFlowchart(
   };
 }
 
+// 【補足】シーケンス図の `participant A as 表示名` / `actor A` 宣言を解析する。
 function parseParticipant(line: string): { id: string; label: string } | null {
   const match = /^(?:participant|actor)\s+(.+?)(?:\s+as\s+(.+))?$/i.exec(line);
   if (!match) return null;
@@ -1020,6 +1131,9 @@ function parseParticipant(line: string): { id: string; label: string } | null {
   };
 }
 
+// 【補足】シーケンス図を「参加者一覧 + メッセージ 1 行ずつ」の形で要約する。
+// `A->>B: msg` 形式の矢印を解析し、点線系（-- を含む）は ⇢、実線系は → で表す。
+// 未宣言の参加者もメッセージに登場した時点で一覧に加える。loop / alt 等のブロック構文は無視される。
 function renderSequence(
   source: string,
   contentWidth: number,
@@ -1100,6 +1214,8 @@ function renderSequence(
   };
 }
 
+// 【補足】クラス図をクラス名一覧・関連（継承 <|-- や合成 *-- 等）・メンバー（最大 24 行）の
+// 3 セクションに要約する。`class X {` 〜 `}` のブロック内の行はそのクラスのメンバーとして扱う。
 function renderClassDiagram(
   source: string,
   contentWidth: number,
@@ -1196,6 +1312,7 @@ function renderClassDiagram(
   };
 }
 
+// 【補足】状態遷移図を、state 宣言（最大 20 件）と遷移（`A --> B : ラベル` → `A → B: ラベル`）の一覧にする。
 function renderStateDiagram(
   source: string,
   contentWidth: number,
@@ -1255,6 +1372,8 @@ function renderStateDiagram(
   };
 }
 
+// 【補足】ER 図をエンティティ一覧・リレーション（`A ||--o{ B : ラベル` のカーディナリティ表記）・
+// 属性（`ENTITY {` 〜 `}` 内の行。最大 24 行）に要約する。
 function renderErDiagram(
   source: string,
   contentWidth: number,
@@ -1335,6 +1454,8 @@ function renderErDiagram(
   };
 }
 
+// 【補足】円グラフを `"名前" : 数値` の行から「名前: 数値」の一覧にする（title 行があれば先頭に表示）。
+// 割合の計算やグラフ描画はしない。
 function renderPieDiagram(
   source: string,
   contentWidth: number,
@@ -1375,6 +1496,8 @@ function renderPieDiagram(
   };
 }
 
+// 【補足】ガントチャートを Title / Section / タスク（• 箇条書き）の一覧にする。
+// dateFormat 等の書式設定行は表示しない。
 function renderGanttDiagram(
   source: string,
   contentWidth: number,
@@ -1432,6 +1555,7 @@ function renderGanttDiagram(
   };
 }
 
+// 【補足】ユーザージャーニー図を Title / Section / ステップ（• 箇条書き）の一覧にする。
 function renderJourneyDiagram(
   source: string,
   contentWidth: number,
@@ -1482,6 +1606,9 @@ function renderJourneyDiagram(
   };
 }
 
+// 【補足】mindmap / gitGraph / requirementDiagram 用の汎用表示。元の行のインデント（空白 2 つで 1 段）を
+// 保ったまま「• 」付きの箇条書きにする。インデントを使うため、ここでは normalizePreviewLine の
+// trim 済み文字列ではなく元の行をサニタイズして使っている。
 function renderIndentedTreeDiagram(
   source: string,
   contentWidth: number,
@@ -1525,6 +1652,10 @@ function renderIndentedTreeDiagram(
   };
 }
 
+// 【補足】このモジュールの公開入口。ソースをサニタイズし、最初の空でない行で図の種類を判定して
+// 対応する render* 関数へ振り分ける。未知の種類はソース表示（previewSourceFallback）。
+// 呼び出し元: ./MermaidDiagram.tsx（useMemo 内。ソースと幅が変わったときだけ再計算され、
+// 画像が使えない場合の表示やタイトル取得に使われる）。
 export function renderMermaidVisual(
   source: string,
   contentWidth: number,

@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/cli/src/serve/routes/session-catalog.ts の
+// registerSessionCatalogRoutes() が登録する `POST /sessions/catalog`（複数ワークスペースの
+// セッション一覧をまとめて返すバッチ API）の単体テスト。
+// 実物のワークスペースレジストリ（createWorkspaceRegistry）を使い、1 ワークスペース分の一覧取得
+// listWorkspaceSessionsForResponse()（server/session-list.ts）とグループ取得
+// createSessionOrganizationService() をモックして、ルートの次の振る舞いを検証する:
+//   - 要求順の保持、ワークスペースごとのカーソル・ストレージ文脈・テレメトリスパンの分離
+//   - 未登録/内部/停止中/未信頼のワークスペースをメンバー単位のエラーで返す（全体は 200）
+//   - 読み込み中のライフサイクル変化（drain/remove/replace/世代クローズ）で古いページを捨てる
+//   - 不正なリクエストを読み込み前に 400 で拒否、件数・サイズ上限、同時実行数 4、切断時の中断
+// 利用側: packages/sdk-typescript/src/daemon/DaemonClient.ts の listSessionsCatalog()。
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
@@ -27,6 +38,12 @@ import {
 } from '../server/session-list.js';
 import { registerSessionCatalogRoutes } from './session-catalog.js';
 
+// 【補足】vi.mock のファクトリから参照するモック関数群。vi.mock は import より先に巻き上げ
+// （hoist）られるため、vi.hoisted() で同じタイミングに生成しておく。
+// - groups: SessionOrganizationService.listGroups()（グループ定義一覧の取得）
+// - organization: createSessionOrganizationService()（cwd ごとのサービス生成）
+// - span: withDaemonSpan()（テレメトリのスパン）
+// - attribute: addDaemonRequestAttribute()（リクエスト単位のテレメトリ属性）
 const mocks = vi.hoisted(() => ({
   groups: vi.fn<() => Promise<SessionGroupCatalog>>(),
   organization: vi.fn(),
@@ -43,6 +60,10 @@ vi.mock(
     addDaemonRequestAttribute: mocks.attribute,
   }),
 );
+// 【補足】AsyncLocalStorage は非同期処理の流れに沿って値を引き継ぐ仕組み（Java の ThreadLocal に
+// 近いが、スレッドではなく async 呼び出しの連鎖単位）。ここではモックした withDaemonSpan が
+// 「どのメンバー（ワークスペース）のスパン内で実行中か」をワークスペースハッシュとして記録し、
+// テレメトリ属性がどのスパンに書かれたかを判定するのに使う。
 const memberScope = new AsyncLocalStorage<string>();
 vi.mock('../server/session-list.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../server/session-list.js')>()),
@@ -61,6 +82,10 @@ vi.mock(
   }),
 );
 
+// 【補足】テスト用のレジストリと express アプリを作るヘルパー。count 個のワークスペースを登録する。
+// 既定（3 個）の構成: workspace-0 はプライマリかつ信頼済み、workspace-1 は非プライマリで信頼済み、
+// workspace-2 は非プライマリで未信頼（index !== 2 が trusted）。bridge は空オブジェクトで、
+// 同一性（toBe）の確認にだけ使う。
 function setup(count = 3) {
   const runtimes = Array.from(
     { length: count },
@@ -81,7 +106,11 @@ function setup(count = 3) {
   return { app, registry, runtimes };
 }
 
+// 【補足】vi.mocked() は型だけをモック型に変換するヘルパー（実行時は同じ関数）。
 const list = vi.mocked(listWorkspaceSessionsForResponse);
+// 【補足】各テスト前にモックの呼び出し記録を消し、既定の実装を設定し直す。
+// span のモックは、渡された属性のワークスペースハッシュを memberScope に入れてから read を実行する。
+// 既定では一覧は空ページ、グループ一覧も空を返す。
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.span.mockImplementation(
@@ -98,6 +127,12 @@ beforeEach(() => {
 });
 
 describe('POST /sessions/catalog', () => {
+  // 【補足】正常系の総合テスト。workspaces: 'all' で 3 ワークスペースを読み、次を確認する:
+  // - 一覧取得に各ワークスペース自身の bridge・runtimeBaseDir（ストレージ文脈）・共有オプションが渡る
+  // - mergeLive は信頼済みのときだけ true（未信頼の workspace-2 は false）
+  // - グループ取得も各ワークスペースのストレージ文脈内で行われる（Storage の基底ディレクトリで確認）
+  // - 応答は要求順で、各メンバーにカーソル・truncated・groups が付く
+  // - 未信頼メンバーの読み込みだけが runWithoutDebugLogSession で包まれる（1 回だけ呼ばれる）
   it('returns three ordered, independently owned pages and groups in their runtime storage contexts', async () => {
     const h = setup();
     const catalogs = h.runtimes.map((runtime) => ({
@@ -160,6 +195,9 @@ describe('POST /sessions/catalog', () => {
     expect(runWithoutDebugLogSession).toHaveBeenCalledOnce();
   });
 
+  // 【補足】テレメトリの分離を検証する。各メンバーの読み込みは別々のスパン（3 個）内で実行され、
+  // 一覧取得中に書かれた属性はそれぞれのスパン（memberScope）に入ること。一方、バッチ全体の
+  // メンバー数（3）と truncated（1 件でも打ち切りがあれば true）はスパン外（リクエスト単位）に書かれる。
   it('isolates each member scan span and reports batch count and truncation', async () => {
     const h = setup();
     const writes: Array<{ scope?: string; key: string; value: unknown }> = [];
@@ -201,6 +239,8 @@ describe('POST /sessions/catalog', () => {
     ).toBe(3);
   });
 
+  // 【補足】organized ビューでは一覧ページ自体に groups が含まれるため、それを再利用し、
+  // 組織化サービスを生成して再度ストアを読むことがないことを確認する（無駄な I/O の回避）。
   it('reuses the organized page group catalog without another store read', async () => {
     const h = setup(1);
     const groups: SessionGroupCatalog = { groups: [], colorOptions: ['blue'] };
@@ -217,6 +257,9 @@ describe('POST /sessions/catalog', () => {
     expect(mocks.organization).not.toHaveBeenCalled();
   });
 
+  // 【補足】配列で指定したワークスペースだけを読み、それぞれのカーソルと共通フィルタを
+  // 合成して一覧取得に渡すこと、応答の workspace にはリクエストのセレクタ文字列
+  // （ID 指定・パス指定のどちらでも）がそのまま返ることを確認する。includeGroups 無しならグループは読まない。
   it('reads only selected workspaces and preserves each cursor and shared filters', async () => {
     const h = setup();
     const options = {
@@ -249,6 +292,8 @@ describe('POST /sessions/catalog', () => {
     expect(mocks.groups).not.toHaveBeenCalled();
   });
 
+  // 【補足】保存済みセッション行が古い別名パス（/old-alias）を持っていても、応答では
+  // 所有ワークスペースの正規 cwd で workspaceCwd が上書きされることを確認する。
   it('qualifies stored session rows with their canonical owning workspace', async () => {
     const h = setup();
     list.mockResolvedValueOnce({
@@ -273,6 +318,9 @@ describe('POST /sessions/catalog', () => {
     expect(member.sessions[0].workspaceCwd).toBe(member.cwd);
   });
 
+  // 【補足】内部用ワークスペース（provenance: 'live-conversation'）は 'all' の列挙から除外され、
+  // 明示指定しても未知のセレクタと同じく 404 workspace_not_found になること。
+  // さらに、未知のセレクタをプライマリワークスペースで代替（フォールバック）せず、一覧取得を一切呼ばないこと。
   it('excludes internal workspaces and reports unknown selectors without primary fallback', async () => {
     const h = setup();
     h.registry.add({
@@ -309,6 +357,9 @@ describe('POST /sessions/catalog', () => {
     expect(list).not.toHaveBeenCalled();
   });
 
+  // 【補足】it.each は同じテストを引数を変えて繰り返す（JUnit の @ParameterizedTest に相当）。
+  // workspace-1 のエントリ状態が draining/transitioning/blocked のとき、そのメンバーだけが
+  // 503 workspace_runtime_unavailable になり、他の健全なメンバーのページは返ること（部分失敗の分離）。
   it.each(['draining', 'transitioning', 'blocked'] as const)(
     'reports %s entries while retaining healthy pages',
     async (state) => {
@@ -327,6 +378,9 @@ describe('POST /sessions/catalog', () => {
     },
   );
 
+  // 【補足】ページ間（1 ページ目と 2 ページ目のリクエストの間）でワークスペースが
+  // drain → 登録解除された場合、次のリクエストは 404 になり、別のワークスペースで
+  // 代わりに読むようなことはしない（フェイルクローズ）ことを確認する。
   it('fails closed when a workspace is removed between pages', async () => {
     const h = setup();
     const body = { workspaces: [{ workspace: 'workspace-1' }] };
@@ -342,9 +396,14 @@ describe('POST /sessions/catalog', () => {
     expect(list).toHaveBeenCalledOnce();
   });
 
+  // 【補足】一覧読み込み中（sessions）とグループ読み込み中（groups）の各フェーズで
+  // ワークスペースのライフサイクルが変わった場合の扱いを検証する。
   describe.each(['sessions', 'groups'] as const)(
     'lifecycle changes during %s reads',
     (phase) => {
+      // 【補足】ポリシーのリビジョン（設定の改訂番号）が進んだだけなら、世代 ID・ランタイム・
+      // ガードは同じまま（current オブジェクトだけ差し替わる）なので、読んだページは有効として返すこと。
+      // 世代の同一性を「オブジェクトの同一性」ではなく generationId で判定していることの確認。
       it('retains the page when only the policy revision advances', async () => {
         const h = setup();
         const entry = h.registry.getEntryByWorkspaceId('workspace-1')!;
@@ -388,6 +447,11 @@ describe('POST /sessions/catalog', () => {
         expect(mocks.groups).toHaveBeenCalledOnce();
       });
 
+      // 【補足】読み込み中に drain 開始 / 登録解除 / ランタイム置き換えが起きたら、
+      // 読んだページは捨てて 503 workspace_runtime_unavailable にすること。
+      // observed は「変化の時点でガードはまだ閉じていない」「置き換えで世代 ID が変わった」ことを記録し、
+      // ガードが閉じたことではなく isCurrent() の再確認によって検出されていることを示す。
+      // グループ取得は一覧フェーズで変化した場合は呼ばれない（早期に打ち切られる）。
       it.each(['drain', 'remove', 'replace'] as const)(
         'discards the page on %s',
         async (change) => {
@@ -450,6 +514,8 @@ describe('POST /sessions/catalog', () => {
     },
   );
 
+  // 【補足】読み込み中に世代のガードが閉じられた（close()）場合もページを捨て、
+  // 503 を返してグループ取得に進まないことを確認する。
   it('discards a page when its generation closes during the read', async () => {
     const h = setup();
     list.mockImplementation(async () => {
@@ -469,6 +535,9 @@ describe('POST /sessions/catalog', () => {
     expect(mocks.groups).not.toHaveBeenCalled();
   });
 
+  // 【補足】プライマリが未信頼のランタイムに置き換えられた場合はそのメンバーを 403 untrusted_workspace に
+  // する一方、非プライマリの未信頼ワークスペース（workspace-2）はディスク上の一覧を読み取り専用で返せること。
+  // 一覧取得はプライマリを除いた 2 回だけ呼ばれる。
   it('rejects untrusted primary while allowing persisted secondary inspection', async () => {
     const h = setup();
     const entry = h.registry.primaryEntry;
@@ -489,6 +558,9 @@ describe('POST /sessions/catalog', () => {
     expect(list).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】メンバー単位の例外の分類を検証する（カーソル不正 → 400、グループ未存在 → 404、
+  // 想定外の例外 → 500 session_catalog_failed）。他メンバーは正常に返り、想定外の例外の
+  // 内部メッセージ（ストレージパス等）が応答に漏れないことも確認する。
   it.each([
     [new InvalidCursorError('bad'), 'invalid_cursor', 400],
     [
@@ -510,6 +582,10 @@ describe('POST /sessions/catalog', () => {
     expect(JSON.stringify(res.body)).not.toContain('private storage path');
   });
 
+  // 【補足】不正なリクエストボディの網羅。zod スキーマ違反（必須欠落・空配列・未知キー・
+  // 上限超過の件数/文字列長/size・型違い）と、組み合わせ違反（organized 以外での group 指定、
+  // organized と parentSessionId の併用、sourceType 無しの sourceId、不正な sourceType）を、
+  // ストレージを一切読む前に 400 で拒否することを確認する。`%j` はテスト名に引数を JSON で埋め込む指定。
   it.each([
     {},
     { workspaces: [] },
@@ -553,6 +629,8 @@ describe('POST /sessions/catalog', () => {
     },
   );
 
+  // 【補足】'all' で列挙した結果が上限（20）を超える場合、黙って先頭 20 件に切り詰めず、
+  // 400 too_many_workspaces で拒否することを確認する。
   it('rejects all selections over the workspace bound without silently truncating', async () => {
     const h = setup(21);
     const res = await request(h.app)
@@ -563,6 +641,8 @@ describe('POST /sessions/catalog', () => {
     expect(list).not.toHaveBeenCalled();
   });
 
+  // 【補足】1 メンバーの JSON が 512 KiB を超えたら、そのメンバーだけを 413
+  // catalog_response_too_large として明示し、他の健全なメンバーは返すことを確認する。
   it('reports oversized pages explicitly without dropping healthy members', async () => {
     const h = setup();
     list.mockResolvedValueOnce({
@@ -580,6 +660,8 @@ describe('POST /sessions/catalog', () => {
     expect(res.body.workspaces[1].sessions).toEqual([]);
   });
 
+  // 【補足】9 ワークスペースを読む際、同時実行中の読み込み数（active）の最大値がちょうど 4
+  // （READ_CONCURRENCY）であること、完了順に関係なく応答が要求順に並ぶことを確認する。
   it('limits simultaneous reads to four and keeps request ordering', async () => {
     const h = setup(9);
     let active = 0;
@@ -601,6 +683,11 @@ describe('POST /sessions/catalog', () => {
     ).toEqual(h.runtimes.map((runtime) => runtime.workspaceCwd));
   });
 
+  // 【補足】クライアント切断時の中断を検証する。実ポートで listen し、一覧取得モックは
+  // 中断シグナル（AbortSignal）の abort を待つまで終わらないようにする。
+  // 手順: 1) 4 件の読み込みが始まるのを待つ 2) リクエストを abort（切断）
+  //       3) 4 件すべてが abort で終わることを待つ 4) 待機中の残り 4 件は読まれず、
+  //          グループ取得も行われないことを確認する。finally でサーバーを必ず閉じる。
   it('aborts active reads and leaves queued workspaces unread on disconnect', async () => {
     const h = setup(8);
     const server = h.app.listen(0);

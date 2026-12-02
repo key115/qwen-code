@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed 版の「リモートワークスペース登録」ダイアログで使う
+// UI 文字列（i18n メッセージ）の英語・簡体中国語・ロシア語版。
+// client/i18n.tsx で各言語の辞書にスプレッド（...WORKSPACE_REGISTRATION_MESSAGES_EN）して統合される。
+// transcript ビルドでは vite.lib.config.ts の TRANSCRIPT_STUBS により
+// managed-workspace-messages.transcript-stub.ts（空）に差し替えられる。
+// 【補足】Record<string, string> はキーも値も文字列の辞書型（Java の Map<String, String> に相当）。
+// キー 'managed.remoteWorkspace*' はコンポーネント側から t('...') のように参照される。
 export const WORKSPACE_REGISTRATION_MESSAGES_EN: Record<string, string> = {
   'managed.remoteWorkspaceAdd': 'Add Workspace',
   'managed.remoteWorkspaceDescription':

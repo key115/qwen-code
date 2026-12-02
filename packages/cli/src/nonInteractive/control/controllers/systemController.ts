@@ -336,7 +336,7 @@ export class SystemController extends BaseController {
           undefined, // url （SSE の URL）
           undefined, // httpUrl （Streamable HTTP の URL）
           undefined, // headers （HTTP ヘッダー）
-          undefined, // tcp （TCP の接続先）
+          undefined, // tcp （WebSocket トランスポートの接続先）
           undefined, // timeout （タイムアウト）
           true, // trust - SDK servers are trusted （信頼フラグ — SDK サーバーは信頼済みとして扱う）
           undefined, // description （サーバーの説明）
@@ -846,7 +846,6 @@ export class SystemController extends BaseController {
 
   /**
    * Load slash command names using getAvailableCommands
-   *
    *
    * 日本語
    * getAvailableCommands を使ってスラッシュコマンド名を読み込む。

@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: 成果物パネル（ArtifactPanel.tsx）の「ファイル」タブに表示する、
+// ワークスペースのファイルブラウザー。ファイルツリー（右側）と、選択したファイルのプレビュー（左側）を分割表示する。
+// 主な機能:
+// - ディレクトリを展開したときだけ中身を遅延読み込み（actions.listDirectory）し、ツリーへ追加する。
+// - ツリー描画は外部ライブラリ @pierre/trees の FileTree（Shadow DOM 内に描画・仮想スクロール対応）を使う。
+// - 右クリック／ボタンのコンテキストメニュー（プレビュー・参照・パスのコピー・ダウンロード・削除・新規作成）。
+// - ドラッグ＆ドロップによるファイルアップロード（useFileUpload）と進捗表示。
+// - 絞り込み検索、ツリー／プレビューのリサイズ可能な分割表示（react-resizable-panels）。
+// ワークスペース操作（actions）は artifact-workspace-target.ts で解決され、権限が無い操作は undefined になる。
+// ArtifactPanel.tsx から <WorkspaceFileBrowser ... renderPreview={...} /> として使われる。
+
 import { formatFileName } from './file-name-display';
 import { safeDisplayText } from '../../hooks/useAtMentionSources';
 import { usePanelRef } from 'react-resizable-panels';
@@ -70,6 +81,8 @@ import {
 } from '../ui/resizable';
 import styles from './WorkspaceFileBrowser.module.css';
 
+// 【補足】読み込み済みディレクトリごとの状態。ツリーの下に「空」「件数上限で切り詰め」「エラー（再試行）」を
+// 通知として表示するのに使う。path は '' がワークスペースのルート。
 interface DirectoryState {
   path: string;
   error?: string;
@@ -77,6 +90,11 @@ interface DirectoryState {
   truncated?: boolean;
 }
 
+// 【補足】props:
+// - workspaceCwd: ワークスペースの絶対パス（絶対パスのコピーや表示に使う）。
+// - actions: ワークスペースのファイル操作群（読み取り・作成・削除・アップロード等。権限に応じて一部欠ける）。
+// - onOpenPreview: プレビュー用のタブで開く。onReferenceFile: チャット入力にファイル参照を挿入する。
+// - renderPreview: 選択ファイルのプレビュー描画を親に委ねる（source は「ソース表示」か、version は再読み込み番号）。
 interface WorkspaceFileBrowserProps {
   workspaceCwd: string;
   actions: ArtifactWorkspaceActions;
@@ -85,6 +103,7 @@ interface WorkspaceFileBrowserProps {
   renderPreview: (path: string, source: boolean, version: number) => ReactNode;
 }
 
+// 【補足】'a/b/c'（末尾スラッシュ可）から親ディレクトリ 'a/b' を返す。ルート直下なら ''。
 function parentDirectory(path: string): string {
   const normalized = path.replace(/\/$/, '');
   return normalized.slice(0, Math.max(0, normalized.lastIndexOf('/')));
@@ -101,6 +120,9 @@ export function WorkspaceFileBrowser({
   const theme = useTheme();
   const workspace = useWorkspace();
   const { fileUploadEnabled } = useWebShellCustomization();
+  // 【補足】アップロード機能は「ホストのカスタマイズで無効化されていない」かつ「権限がある」ときだけ有効。
+  // 上限サイズは daemon が広告する値を優先し、無ければ 50 MiB。targetKey はワークスペースや可否が変わったら
+  // アップロード状態をリセットするためのキー（hooks/useFileUpload.ts 参照）。
   const uploadClient = useMemo(
     () =>
       fileUploadEnabled !== false && actions.uploadWorkspaceFile
@@ -116,6 +138,12 @@ export function WorkspaceFileBrowser({
     maxBytes: maxUploadBytes,
     targetKey: `${workspaceCwd}:${uploadClient ? 'enabled' : 'disabled'}`,
   });
+  // 【補足】以下は多数の ref/state。ref（useRef）は再描画を起こさない可変の入れ物で、Java のフィールドに近い。
+  // - progressRef / previousDoneRef: アップロード全体の進捗計算用。
+  // - uploadedRef / createdRef / deletedRef / retryRef: ツリー構築エフェクト内のクロージャ（内部の Map を
+  //   参照する関数）を、エフェクト外のイベントハンドラから呼ぶための差し込み口。
+  // - lifetimeRef: ツリーの「世代」を表すトークン。非同期処理の完了時に世代が変わっていたら結果を捨てる。
+  // - treeRef: FileTree インスタンス。dialogRestoreFocusRef: ダイアログを閉じた後のフォーカス復帰処理。
   const progressRef = useRef(
     new Map<string, { size: number; progress: number }>(),
   );
@@ -166,10 +194,14 @@ export function WorkspaceFileBrowser({
   const [actionError, setActionError] = useState<string>();
   const lifetimeRef = useRef<object | undefined>(undefined);
   // Pierre restores focus synchronously and can reenter Radix dismissal.
+  // Pierre（FileTree）はフォーカスを同期的に復元するため、Radix のメニューを閉じる処理に再入し得る。
+  // 【補足】そのため「閉じ処理中」フラグで二重に閉じる処理を防いでいる。
   const closingMenuRef = useRef(false);
 
   useEffect(() => {
     // Wait for the group to register the nonzero preview constraints.
+    // パネルグループが（プレビュー表示時の）0 でないサイズ制約を登録するのを待つ。
+    // 【補足】プレビューの有無に応じて、次フレームでプレビュー 70% / ツリー 100% にリサイズする。
     const frame = requestAnimationFrame(() => {
       if (hasPreview) contentPanelRef.current?.resize('70%');
       else treePanelRef.current?.resize('100%');
@@ -177,6 +209,7 @@ export function WorkspaceFileBrowser({
     return () => cancelAnimationFrame(frame);
   }, [hasPreview, contentPanelRef, treePanelRef]);
 
+  // 【補足】プレビューを閉じた後、絞り込み入力欄にフォーカスを戻す（閉じるボタンで要求された場合のみ）。
   useEffect(() => {
     if (hasPreview || !treeVisible || !restoreFilterFocusRef.current) return;
     restoreFilterFocusRef.current = false;
@@ -186,6 +219,16 @@ export function WorkspaceFileBrowser({
     return () => cancelAnimationFrame(frame);
   }, [hasPreview, treeVisible]);
 
+  // 【補足】ファイルツリー本体の構築エフェクト（actions か version＝再読み込み番号が変わるたびに作り直す）。
+  // 処理の流れ:
+  // 1. 世代トークン（lifetime）を作り、メニュー・ダイアログの状態をリセットする。
+  // 2. FileTree を生成してホスト要素に描画する。ツリー内のパスはディレクトリなら末尾 '/' 付き。
+  // 3. load(path): ディレクトリの一覧を取得し、未登録の子をツリーへ一括追加する（キャッシュ済みなら何もしない）。
+  // 4. ツリーの状態変化を購読し、展開されたディレクトリの中身を load する（遅延読み込み）。
+  // 5. 作成・削除・アップロード完了時にツリーとキャッシュを局所的に更新する関数を ref に登録する。
+  // 6. ルート（''）を読み込む。クリーンアップで購読解除・ツリー破棄・ref の解除を行う。
+  // 内部の Map: entries（パス → エントリ）、cache（ディレクトリ状態）、loads（進行中リクエスト識別）、
+  // createdEntries（作成済みだが一覧にまだ出ないもの）、deletedPaths（削除済みで一覧から除外するもの）。
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return undefined;
@@ -225,6 +268,10 @@ export function WorkspaceFileBrowser({
         [data-truncate-content] { white-space: pre; }
       `,
       // The host supplies the visible filter instead of Pierre's search input.
+      // Pierre 組み込みの検索入力ではなく、ホスト側（このコンポーネント）が表示上の絞り込み欄を提供する。
+      // 【補足】unsafeCSS は Shadow DOM 内に注入する CSS で、長いファイル名を折り返さず横スクロールさせる。
+      // contextMenu.onOpen では、ファイル・シンボリックリンク、または操作可能なディレクトリのときだけ
+      // 自前のメニュー（下の DropdownMenu）を開く。
       search: false,
       searchFakeFocus: true,
       searchBlurBehavior: 'retain',
@@ -257,6 +304,8 @@ export function WorkspaceFileBrowser({
       },
       onSearchChange(value) {
         // Selection and Escape close search; normalized queries must not edit input.
+        // 選択や Escape で検索は閉じる。正規化されたクエリで入力欄の文字を書き換えてはならない。
+        // 【補足】そのため null（検索終了）のときだけ絞り込み文字列を空にする。
         if (value === null) setFilter('');
       },
       onSelectionChange(paths) {
@@ -268,6 +317,8 @@ export function WorkspaceFileBrowser({
         }
       },
     });
+    // 【補足】ツリーを描画し、Shadow DOM 内の role="tree" 要素に aria-label を付ける。
+    // FileTree が DOM を作り直すことがあるため、MutationObserver で変化を監視して付け直す。
     treeRef.current = tree;
     setDirectories([]);
     setNoMatches(false);
@@ -284,6 +335,10 @@ export function WorkspaceFileBrowser({
     const publish = () => {
       if (!disposed) setDirectories([...cache.values()]);
     };
+    // 【補足】ディレクトリ読み込み。request（空オブジェクト）を識別子として loads に登録し、
+    // 完了時に「自分が最新のリクエストか」を確認する（再試行・削除で古い応答を捨てるため）。
+    // 一覧には、作成済みだがまだ一覧に出ていないエントリを足し、削除済みのものを除外してから、
+    // ツリーに無い子だけを batch で追加する。
     const load = async (path: string) => {
       if (disposed || cache.has(path)) return;
       const request = {};
@@ -334,6 +389,8 @@ export function WorkspaceFileBrowser({
       const searching = Boolean(tree.getSearchValue());
       setNoMatches(searching && tree.getSearchMatchingPaths().length === 0);
       // Search expands matching ancestors without requesting their contents.
+      // 検索は一致したものの祖先ディレクトリを展開するが、その中身の取得は要求しない。
+      // 【補足】検索中に展開状態を見て読み込むと大量の一覧取得が走るため、検索中はスキップする。
       if (searching) return;
       for (const [path, entry] of entries) {
         if (entry.kind !== 'directory') continue;
@@ -343,6 +400,12 @@ export function WorkspaceFileBrowser({
         }
       }
     });
+    // 【補足】以下はエフェクト外から呼ばれる局所更新関数:
+    // - retryRef: エラーになったディレクトリのキャッシュを消して読み直す。
+    // - createdRef: 新規作成したファイル／フォルダーをツリーへ追加し、親を展開する。
+    //   同名フォルダーが既にあれば一旦削除扱いにして作り直す。
+    // - deletedRef: 削除したパスと配下をツリー・キャッシュから取り除き、親が空になったか更新する。
+    // - uploadedRef: アップロード完了したファイルをツリーへ追加する（削除済みフォルダー配下なら無視）。
     retryRef.current = (path) => {
       cache.delete(path);
       void load(path);
@@ -436,10 +499,12 @@ export function WorkspaceFileBrowser({
     };
   }, [actions, version]);
 
+  // 【補足】絞り込み文字列をツリーの検索に反映する（空なら null で検索解除）。ツリー再生成後にも再適用する。
   useEffect(() => {
     treeRef.current?.setSearch(filter || null);
   }, [filter, version, actions]);
 
+  // 【補足】言語切替時にツリーの aria-label を更新する。
   useEffect(() => {
     treeRef.current
       ?.getFileTreeContainer()
@@ -447,6 +512,8 @@ export function WorkspaceFileBrowser({
       ?.setAttribute('aria-label', t('files.title'));
   }, [t]);
 
+  // 【補足】ドロップ先ディレクトリの決定。イベントの composedPath()（Shadow DOM の内側も含む経路）から
+  // ツリー行を探し、ディレクトリ行ならそこ、ファイル行ならその親、行以外ならルート（'.'）にする。
   const dropTarget = (event: DragEvent<HTMLDivElement>) => {
     const row = event.nativeEvent
       .composedPath()
@@ -471,6 +538,8 @@ export function WorkspaceFileBrowser({
     event.dataTransfer.dropEffect = uploadClient && !deleting ? 'copy' : 'none';
     if (uploadClient && !deleting) setDropDirectory(dropTarget(event));
   };
+  // 【補足】ドロップされたファイルをアップロードする。フォルダーのドロップは対象外
+  // （webkitGetAsEntry で判定して除外）。削除処理中やアップロード不可の場合は何もしない。
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     if (!event.dataTransfer.types.includes('Files')) return;
     event.preventDefault();
@@ -492,6 +561,9 @@ export function WorkspaceFileBrowser({
   };
   const failedUploads = uploads.filter((upload) => upload.status === 'error');
   // Success notices expire after three seconds; byte accounting lasts until idle.
+  // 成功通知は 3 秒で消えるが、バイト数の集計はアップロードが全部終わる（アイドルになる）まで保持する。
+  // 【補足】レンダー中に ref を更新して、進行中アップロードのサイズで重み付けした全体進捗（0〜1）を計算する。
+  // アイドル時は集計をクリアし、その時点で完了済みのものを記録して次回の集計から除外する。
   if (!isBusy) {
     progressRef.current.clear();
     previousDoneRef.current = new Set(
@@ -540,6 +612,8 @@ export function WorkspaceFileBrowser({
       <div style={{ width: `${Math.max(2, progress * 100)}%` }} />
     </div>
   );
+  // 【補足】ツリー以外の領域にファイルがドロップされても、ブラウザーがファイルを開いて
+  // ページ遷移しないよう既定動作を止める。
   const preventFileDrop = (event: DragEvent<HTMLElement>) => {
     if (event.dataTransfer.types.includes('Files')) {
       event.preventDefault();
@@ -548,6 +622,9 @@ export function WorkspaceFileBrowser({
     }
   };
 
+  // 【補足】コンテキストメニュー項目の共通実行処理。メニューを閉じてから action を実行し、
+  // 失敗したらエラーを表示する（ツリーの世代が変わっていれば表示しない）。
+  // transferFocus が true なら、閉じた後のフォーカスをツリーに戻さない（ダイアログ等に移すため）。
   const runMenuAction = async (
     action: () => void | Promise<void>,
     transferFocus = false,
@@ -566,6 +643,8 @@ export function WorkspaceFileBrowser({
     }
   };
 
+  // 【補足】ダイアログを閉じた後のフォーカス復帰先を記録する。メニューから開いた場合は
+  // そのツリー行（無ければツリー内の既定行・ツリー自体）、そうでなければ開く前にフォーカスしていた要素。
   const captureDialogFocus = () => {
     const focused = document.activeElement;
     const menuPath = menu?.path;
@@ -595,6 +674,9 @@ export function WorkspaceFileBrowser({
     setCreateError(undefined);
     setCreateTarget({ kind, parent: parent.replace(/\/$/, '') });
   };
+  // 【補足】新規作成の確定。名前の検証（空・'.'・'..'・パス区切り文字や制御文字 \p{Cc} を含むものを拒否）
+  // を行い、パストラバーサル（親ディレクトリへの脱出）や不正なファイル名を防ぐ。
+  // 成功したらツリーへ追加してダイアログを閉じる。世代が変わっていれば結果を反映しない。
   const confirmCreate = async () => {
     if (!createTarget || creating) return;
     if (
@@ -627,6 +709,8 @@ export function WorkspaceFileBrowser({
     }
   };
 
+  // 【補足】削除の確定。アップロード中（isBusy）は削除しない。成功したらツリーから除去し、
+  // 削除したパス（またはその配下）を選択中ならプレビューを閉じる。
   const confirmDelete = async () => {
     const remove =
       deleteKind === 'directory'
@@ -655,6 +739,8 @@ export function WorkspaceFileBrowser({
     }
   };
 
+  // 【補足】ワークスペースが Windows パス（'C:\' やネットワークパス '\\'）なら区切り文字を '\' にして、
+  // 相対パスから表示・コピー用の絶対パスを組み立てる。
   const separator = /^(?:[a-z]:[\\/]|\\\\)/i.test(workspaceCwd) ? '\\' : '/';
   const absolutePath = (path: string) =>
     path
@@ -669,6 +755,19 @@ export function WorkspaceFileBrowser({
   const notices = directories.filter(
     (directory) => directory.error || directory.empty || directory.truncated,
   );
+  // 【補足】描画構成（JSX 内にコメントを書かない方針のためここで説明）:
+  // 1. コンテキストメニュー: FileTree が渡す anchorRect の位置に 0 サイズの透明要素を置き、それを
+  //    トリガーとして Radix の DropdownMenu を開く。ディレクトリなら新規ファイル／フォルダー・削除、
+  //    ファイルならプレビュー（対応形式のみ）・参照・相対／絶対パスのコピー・ダウンロード・削除。
+  // 2. 新規作成ダイアログ、削除確認ダイアログ（処理中は Escape や外側クリックで閉じない）。
+  // 3. ツールバー: パス表示、ソース／プレビュー切替、新規作成、再読み込み（version を増やしてツリー再構築）、
+  //    ツリー表示切替、プレビューを閉じる。
+  // 4. 通知（操作エラー・スクリーンリーダー向けアップロード結果・アップロード失敗一覧）。
+  // 5. 分割パネル: プレビュー（左）とツリー（右）。ツリー側でドラッグ＆ドロップ、絞り込み、ディレクトリ通知、
+  //    アップロード進捗を表示する。
+  // 6. ツリー行クリック時、FileTree が行の DOM を再利用することがあるため、次フレームでパスから行を探し直して
+  //    フォーカスする。マウスダウン時の既定フォーカスは仮想スクロールをずらすため止める。
+  // 7. 絞り込み欄の Escape は、IME 変換中（isComposing / keyCode 229）を除いて絞り込みを解除する。
   return (
     <section
       className={styles.browser}
@@ -1100,6 +1199,7 @@ export function WorkspaceFileBrowser({
         className={styles.columns}
         orientation="horizontal"
         // Drawer pointer capture would retarget clicks out of Pierre's shadow DOM.
+        // （訳）ドロワーのポインターキャプチャがクリックを Pierre の Shadow DOM の外へ付け替えてしまうため、伝播を止める。
         onPointerDown={(event) => event.stopPropagation()}
       >
         <ResizablePanel
@@ -1194,6 +1294,7 @@ export function WorkspaceFileBrowser({
                 const lifetime = lifetimeRef.current;
                 if (!path || !(root instanceof ShadowRoot)) return;
                 // Pierre can reuse the clicked DOM row before bubbling finishes.
+                // Pierre はイベントのバブリングが終わる前に、クリックされた行の DOM を再利用することがある。
                 requestAnimationFrame(() => {
                   if (lifetimeRef.current !== lifetime) return;
                   root
@@ -1205,6 +1306,7 @@ export function WorkspaceFileBrowser({
               }}
               onMouseDownCapture={(event) => {
                 // Native focus can scroll virtual rows before the click lands.
+                // ブラウザー標準のフォーカス処理は、クリックが届く前に仮想スクロールの行をずらしてしまうことがある。
                 if (
                   event.button === 0 &&
                   event.nativeEvent

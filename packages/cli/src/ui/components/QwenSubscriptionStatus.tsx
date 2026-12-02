@@ -11,6 +11,17 @@ import { useKeypress } from '../hooks/useKeypress.js';
 import { theme } from '../semantic-colors.js';
 import { DescriptiveRadioButtonSelect } from './shared/DescriptiveRadioButtonSelect.js';
 
+// 【補足】このファイルの役割: Qwen サブスクリプションでのサインイン後の状態を表示する画面。
+// - 'purchase-required': サインインできたが、そのプランに Qwen Code が含まれない（Plus / Pro が必要）。
+//   プラン表示・再確認・プロバイダー切り替え・別アカウント利用の選択肢を出す。
+// - 'error': サブスクリプション確認自体に失敗した。再接続（Retry Connection）だけを出す。
+// 呼び出し元: packages/cli/src/ui/auth/SubscriptionDialog.tsx。
+// 実際の確認処理やブラウザ起動は呼び出し側のコールバック（onOpenPlans 等）が担う。
+
+// 【補足】props の型。共通の onCancel と、status の値で中身が切り替わる判別可能ユニオン型
+// （discriminated union）の交差型（`&`）になっている。`props.status === 'error'` と比較すると、
+// TypeScript はその分岐内で props を 'error' 側の型に自動的に絞り込む（Java の instanceof による
+// キャストに近いが、文字列のタグで判定する）。
 type QwenSubscriptionStatusProps = { onCancel?: () => void } & (
   | {
       status: 'purchase-required';
@@ -35,6 +46,7 @@ type QwenSubscriptionStatusProps = { onCancel?: () => void } & (
 export function QwenSubscriptionStatus(
   props: QwenSubscriptionStatusProps,
 ): React.JSX.Element | null {
+  // 【補足】Esc / Ctrl+C で onCancel を呼ぶ。`?.()` は onCancel が未指定なら何もしない呼び出し。
   useKeypress(
     (key) => {
       if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
@@ -44,6 +56,8 @@ export function QwenSubscriptionStatus(
     { isActive: true },
   );
 
+  // 【補足】エラー時: 確認中（checking）は「確認中…」、それ以外はエラーメッセージを表示し、
+  // 確認中は再接続項目を無効化（disabled）して二重実行を防ぐ。
   if (props.status === 'error') {
     return (
       <Box flexDirection="column">
@@ -66,6 +80,10 @@ export function QwenSubscriptionStatus(
     );
   }
 
+  // 【補足】purchase-required 時の選択肢。項目の value に実行すべきコールバック関数そのものを入れ、
+  // onSelect で `action()` として呼ぶ設計。
+  // canCheckAgain が真なら「再接続」のみ、偽なら「プランを見る」「プロバイダー切り替え」を出し、
+  // どちらの場合も末尾に「別アカウントを使う」を付ける。
   const actions = [
     ...(props.canCheckAgain
       ? [

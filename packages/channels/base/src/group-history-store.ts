@@ -9,6 +9,19 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+// 【補足】このファイルの役割: グループチャットで「ボット宛てではない（メンションされていない）」発言を
+// 一時的に保存しておき、次にボットが呼ばれたときに直前の会話の流れとしてプロンプトに添えるための
+// 永続ストア。キー（グループ/スレッド単位）ごとに直近 N 件だけを保持する。
+// 呼び出し元: packages/channels/base/src/ChannelBase.ts
+//   - recordPendingGroupHistory() → record()（未メンション発言を記録）
+//   - drainPendingGroupHistory() → drain()（プロンプトに取り込んで消費）
+//   - peekPendingGroupHistory() → peek()、forgetPendingGroupHistory() → forget()、再送時の recordFront()
+// 保存形式: JSON Lines の追記ログ（イベントソーシング風）。'message' レコードで追加、'clear' レコードで
+// キーを消去し、読み込み時に先頭から再生して現在状態を復元する。レコードが増えたら compact() で
+// 現在状態だけを書き直す。既定パスは ~/.qwen/channels/<チャネル名>-group-history.jsonl。
+// 【補足】メモリ上にキャッシュを持たず、操作のたびにファイルを読み直す（複数プロセスやクラッシュ後でも
+// ファイルが唯一の正本になる設計【推測】）。I/O は同期 API。
+
 export interface GroupHistoryEntry {
   senderId: string;
   senderName: string;
@@ -22,6 +35,8 @@ export interface GroupHistoryStoreOptions {
   compactAfterRecords?: number;
 }
 
+// 【補足】ファイルに 1 行ずつ書かれるレコードの型。`type` で判別するユニオン型。
+// limit は記録時点の保持上限で、再生時にこの件数を超えた古いエントリを捨てるのに使う。
 interface MessageRecord {
   type: 'message';
   key: string;
@@ -38,9 +53,11 @@ interface ClearRecord {
 
 type GroupHistoryRecord = MessageRecord | ClearRecord;
 
+// 【補足】保持するキー（グループ）数の上限と、何レコード溜まったら圧縮（compaction）するかの閾値。
 const DEFAULT_MAX_KEYS = 1000;
 const DEFAULT_COMPACT_AFTER_RECORDS = 1000;
 
+// 【補足】ファイルを再生して得た現在状態。recordCount と hadInvalidRecords は圧縮が必要かの判断に使う。
 interface LoadedState {
   entries: Map<string, GroupHistoryEntry[]>;
   limits: Map<string, number>;
@@ -53,6 +70,8 @@ interface ReadRecordsResult {
   hadInvalidRecords: boolean;
 }
 
+// 【補足】`constructor(private readonly filePath: string, ...)` はパラメータプロパティ構文で、
+// 引数宣言と同時に private な読み取り専用フィールドを定義する。
 export class GroupHistoryStore {
   private maxKeys: number;
   private compactAfterRecords: number;
@@ -66,6 +85,14 @@ export class GroupHistoryStore {
       options.compactAfterRecords ?? DEFAULT_COMPACT_AFTER_RECORDS;
   }
 
+  // 【補足】エントリを 1 件末尾に追加する。手順:
+  //   1. limit が 0 以下なら何もしない（履歴機能が無効）。
+  //   2. ファイルから現在状態を読み込み、同じ messageId が既にあれば重複として無視（再配信対策）。
+  //   3. 末尾に追加して limit 件に切り詰め、Map から一度消して入れ直すことで「最近使ったキー」を
+  //      Map の末尾に移す（Map は挿入順を保持するので、先頭が最も古いキー = LRU 的な追い出し対象）。
+  //   4. キー数上限を超えたら古いキーを追い出し、'message' レコードを追記する。
+  //   5. 追い出しが起きた／不正行があった／レコード数が閾値に達した場合はファイル全体を圧縮し直す
+  //      （追記ログには追い出しが記録されないため、圧縮しないと次回読み込みで状態がずれる）。
   record(key: string, entry: GroupHistoryEntry, limit: number): void {
     const normalizedLimit = normalizeLimit(limit);
     if (normalizedLimit <= 0) {
@@ -112,6 +139,14 @@ export class GroupHistoryStore {
    * Insert entries ahead of whatever the key holds now. Used to hand a message
    * that is replayed after its backfill was already consumed the entries it
    * carried, without disturbing messages recorded since the acceptance.
+   *
+   * 日本語
+   * キーが現在保持している内容の前に（古い側に）エントリを挿入する。バックフィル（溜まっていた履歴）を
+   * 既に消費した後でメッセージが再処理されるとき、そのメッセージが持っていたエントリを渡し直すために使う。
+   * 受け付け以降に記録されたメッセージはそのまま保つ。
+   *
+   * 【補足】既に存在する messageId は除外し、結合後に limit を超えた分は古い側（= 先頭）から捨てる。
+   * 挿入位置が先頭なので追記ログでは表現できず、常に compact() でファイル全体を書き直す。
    */
   recordFront(key: string, entries: GroupHistoryEntry[], limit: number): void {
     const normalizedLimit = normalizeLimit(limit);
@@ -142,6 +177,7 @@ export class GroupHistoryStore {
     this.compact(loaded.entries, loaded.limits);
   }
 
+  // 【補足】キーの直近 limit 件を返し、そのキーの履歴を消去する（取り出して消費）。消去は 'clear' レコードの追記で表す。
   drain(key: string, limit: number): GroupHistoryEntry[] {
     const normalizedLimit = normalizeLimit(limit);
     const loaded = this.loadState();
@@ -162,6 +198,10 @@ export class GroupHistoryStore {
    * Read the same slice `drain` would return without consuming it. Used when
    * composing a prompt that may still be refused: the caller drains only once
    * the text is actually delivered.
+   *
+   * 日本語
+   * `drain` が返すのと同じ部分を、消費せずに読み取る。まだ拒否される可能性があるプロンプトを組み立てる
+   * ときに使う: 呼び出し側は、テキストが実際に配信されてから初めて drain する。
    */
   peek(key: string, limit: number): GroupHistoryEntry[] {
     const normalizedLimit = normalizeLimit(limit);
@@ -172,6 +212,8 @@ export class GroupHistoryStore {
     return entries.slice(-normalizedLimit);
   }
 
+  // 【補足】特定の messageId のエントリだけを削除する（例: 元メッセージが撤回・処理済みになった場合）。
+  // 途中要素の削除は追記ログで表現できないので compact() で書き直す。
   forget(key: string, messageId: string): void {
     const loaded = this.loadState();
     const current = loaded.entries.get(key);
@@ -201,6 +243,7 @@ export class GroupHistoryStore {
     this.compact(state, loaded.limits);
   }
 
+  // 【補足】全キーを消去する。clear レコードを追記した後で空状態に圧縮する（結果的にファイルは空になる）。
   clearAll(): void {
     const loaded = this.loadState();
     if (loaded.entries.size === 0) {
@@ -214,6 +257,7 @@ export class GroupHistoryStore {
     this.compact(new Map(), new Map());
   }
 
+  // 【補足】key 指定時はそのキーのエントリ数、省略時は保持しているキー数を返す。
   size(key?: string): number {
     const state = this.loadState().entries;
     if (key !== undefined) {
@@ -222,6 +266,8 @@ export class GroupHistoryStore {
     return state.size;
   }
 
+  // 【補足】ファイルの全レコードを先頭から再生して現在状態を組み立てる（イベントソーシングのリプレイ）。
+  // record() と同じ規則（重複除外、limit 切り詰め、LRU 順の更新、キー数上限）を適用する。
   private loadState(): LoadedState {
     const state = new Map<string, GroupHistoryEntry[]>();
     const limits = new Map<string, number>();
@@ -259,6 +305,8 @@ export class GroupHistoryStore {
     };
   }
 
+  // 【補足】ファイルを行単位で JSON パースし、型ガードで形式を検証する。壊れた行は捨てて
+  // hadInvalidRecords を立て、次の record() で圧縮させる。
   private readRecords(): ReadRecordsResult {
     if (!existsSync(this.filePath)) {
       return { records: [], hadInvalidRecords: false };
@@ -289,12 +337,14 @@ export class GroupHistoryStore {
         }
       } catch {
         // Ignore corrupt lines. The next compaction will rewrite valid state.
+        // 壊れた行は無視する。次の圧縮で有効な状態だけが書き直される。
         hadInvalidRecords = true;
       }
     }
     return { records, hadInvalidRecords };
   }
 
+  // 【補足】1 レコードを追記する。会話内容を含むため、ディレクトリは 0o700、ファイルは 0o600（所有者のみ）にする。
   private append(record: GroupHistoryRecord): void {
     const dir = dirname(this.filePath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -306,6 +356,8 @@ export class GroupHistoryStore {
     chmodPrivate(this.filePath, 0o600);
   }
 
+  // 【補足】現在状態だけを 'message' レコードとして一時ファイルに書き出し、rename でアトミックに置き換える。
+  // 書き込み途中でクラッシュしても元ファイルが壊れないようにするための定番手法（書き込み→リネーム）。
   private compact(
     state: Map<string, GroupHistoryEntry[]>,
     limits: Map<string, number>,
@@ -341,6 +393,7 @@ export class GroupHistoryStore {
   }
 }
 
+// 【補足】NaN/Infinity/0 以下は 0（無効）、それ以外は小数を切り捨てた整数にする。
 function normalizeLimit(limit: number): number {
   if (!Number.isFinite(limit) || limit <= 0) {
     return 0;
@@ -348,6 +401,8 @@ function normalizeLimit(limit: number): number {
   return Math.floor(limit);
 }
 
+// 【補足】キー数が maxKeys を超える間、Map の先頭（最も長く更新されていないキー）を削除する。
+// 1 件でも削除したら true を返し、呼び出し側が圧縮の要否を判断する。
 function evictOldKeys(
   state: Map<string, GroupHistoryEntry[]>,
   maxKeys: number,
@@ -366,6 +421,8 @@ function evictOldKeys(
   return evicted;
 }
 
+// 【補足】`value is T` を返す関数は型ガード（type predicate）。true を返した後は value が T として扱われる。
+// ファイル（信頼できない入力）から読んだ JSON の実行時検証に使う。
 function isGroupHistoryRecord(value: unknown): value is GroupHistoryRecord {
   if (!isRecord(value)) {
     return false;
@@ -410,5 +467,6 @@ function chmodPrivate(path: string, mode: number): void {
     chmodSync(path, mode);
   } catch {
     // Best effort: some filesystems/platforms do not support POSIX modes.
+    // ベストエフォート: POSIX のパーミッションをサポートしないファイルシステム/プラットフォームもある。
   }
 }

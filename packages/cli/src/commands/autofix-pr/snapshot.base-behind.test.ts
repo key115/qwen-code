@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: snapshot.ts の「ベースが古い（stale base）」ヒントのテスト。
+// CI チェックが失敗していて、PR ブランチがベースブランチより遅れている（compare API が behind/diverged）場合、
+// runSnapshot() はスナップショットに baseBehind: true を付け、修正ラウンドに「まずベースをマージせよ」と伝える。
+// - baseIsBehind(): GitHub の compare API を 1 回呼び、エラー時は false（ヒントでラウンドを失敗させない）
+// - runSnapshot(): 失敗チェックがあり action が fix のラウンドでだけ compare を呼ぶこと
+//   （チェックなし・起動失敗・API 反映待ち・gate モード・resync・競合のみ・コメントのみでは呼ばない）
+// gh CLI 呼び出しはモック（mockGh）で、GraphQL 応答（PrData）と compare 応答を順に返して再現する。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +19,12 @@ import { setGhHost } from '../review/lib/gh.js';
 import { baseIsBehind, runSnapshot, type PrData } from './snapshot.js';
 import { autofixPrPaths, writeState, type AutofixPrState } from './state.js';
 
+// 【補足】vi.hoisted() はモック用の値を vi.mock() より先に（import の巻き上げ前に）作るための仕組み。
+// vi.mock() のファクトリはモジュール読み込み時に実行されるため、通常の const はまだ初期化されていない。
+// - mockGh: gh CLI 呼び出し（GraphQL / REST）の代役
+// - mocks.root: 監視の作業ルート（一時ディレクトリ）。watchRoot / resolveWatchRoot がこれを返す
+// - mocks.stdout: 1 行出力（writeStdoutLine）を捕まえて検証する
+// - mocks.remoteRef: プッシュ先ブランチの実際の先端 SHA（null は取得できたが無し、undefined は読めない）
 const mockGh = vi.hoisted(() => vi.fn());
 const mocks = vi.hoisted(() => ({
   root: '',
@@ -40,6 +53,13 @@ const HEAD = 'a'.repeat(40);
 const NEXT_HEAD = 'b'.repeat(40);
 const COMPARE_PATH = `repos/o/r/compare/main...${HEAD}`;
 
+// 【補足】以下はテスト用データのビルダー。
+// - state(): 監視の状態ファイルの既定値（PR #7、先端 HEAD）
+// - pr(): GraphQL が返す PR 情報（PrData）。contexts に CI チェックの結果を渡す
+// - failed(): 失敗した CheckRun 1 件
+// - startupFailurePr(): ワークフローが起動すらできなかった（STARTUP_FAILURE）PR
+// Contexts 型は PrData の深い位置にある配列型を、インデックスアクセス型（T['a'][number]）と
+// NonNullable<T>（null/undefined を除く）で取り出している。
 function state(overrides: Partial<AutofixPrState> = {}): AutofixPrState {
   return {
     version: 1,
@@ -136,6 +156,8 @@ function startupFailurePr(): PrData {
   return data;
 }
 
+// 【補足】respond(): 次の gh 呼び出し 1 回分（runSnapshot の GraphQL 取得）に PR データを返させる。
+// compareCalls(): これまでの gh 呼び出しのうち compare API へのものだけを数える（呼ばれていないことの検証用）。
 const respond = (data: PrData) =>
   mockGh.mockReturnValueOnce(
     JSON.stringify({
@@ -153,6 +175,7 @@ describe('baseIsBehind', () => {
     mockGh.mockReset();
   });
 
+  // 【補足】compare API を `ベース...先端` の向きで呼び、status が behind / diverged なら true を返すことを確認する。
   it('asks compare for the base against the head, and trusts behind/diverged', () => {
     for (const status of ['behind', 'diverged']) {
       mockGh.mockReturnValueOnce(`${status}\n`);
@@ -166,6 +189,7 @@ describe('baseIsBehind', () => {
     }
   });
 
+  // 【補足】先端がベースを含む（ahead / identical）ならベースのマージは不要なので false。
   it('answers false for a head that contains its base', () => {
     for (const status of ['ahead', 'identical']) {
       mockGh.mockReturnValueOnce(status);
@@ -173,6 +197,7 @@ describe('baseIsBehind', () => {
     }
   });
 
+  // 【補足】gh がエラー（ネットワークタイムアウト等）を投げても例外を外に出さず false を返すことを確認する。
   it('answers false when GitHub does not answer: a hint never fails a round', () => {
     mockGh.mockImplementationOnce(() => {
       throw new Error('gh: network timeout');
@@ -184,6 +209,8 @@ describe('baseIsBehind', () => {
 describe('runSnapshot: the stale-base hint', () => {
   let savedHost: string | undefined;
   let savedSession: string | undefined;
+  // 【補足】written(): ラウンドが読むスナップショットファイルの内容。printed(): 標準出力の 1 行目（ツール出力）。
+  // ヒントは両方に同じく現れる（または現れない）ことを各テストで確認する。
   const paths = () => autofixPrPaths(mocks.root, 7);
   const written = () =>
     JSON.parse(readFileSync(paths().snapshotPath, 'utf8')) as {
@@ -195,6 +222,8 @@ describe('runSnapshot: the stale-base hint', () => {
       baseBehind?: boolean;
     };
 
+  // 【補足】毎回一時ルートと状態ファイルを作り、モックと GH_HOST / セッション ID を初期化する。
+  // setGhHost(undefined) は gh.ts がモジュール内に保持するホスト指定をリセットする（テスト間の漏れ防止）。
   beforeEach(() => {
     mocks.root = mkdtempSync(join(tmpdir(), 'autofix-base-behind-'));
     mockGh.mockReset();
@@ -219,6 +248,8 @@ describe('runSnapshot: the stale-base hint', () => {
     else process.env['QWEN_CODE_SESSION_ID'] = savedSession;
   });
 
+  // 【補足】失敗チェックがあり、ブランチがベースと分岐（diverged）していれば compare を 1 回だけ呼び、
+  // ファイルと出力行の両方に baseBehind: true が付くことを確認する。
   it('flags a failed check on a behind branch, in the file and on the line', () => {
     respond(pr({}, [failed('Test')]));
     mockGh.mockReturnValueOnce('diverged');
@@ -234,6 +265,7 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(printed().baseBehind).toBe(true);
   });
 
+  // 【補足】compare は呼ぶが結果が ahead ならフラグは付けない（プロパティ自体を出さない）ことを確認する。
   it('leaves a head that contains its base unflagged', () => {
     respond(pr({}, [failed('Test')]));
     mockGh.mockReturnValueOnce('ahead');
@@ -243,6 +275,7 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(printed().baseBehind).toBeUndefined();
   });
 
+  // 【補足】compare が失敗してもスナップショットは通常どおり（action: fix）書かれ、フラグだけが付かないことを確認する。
   it('writes the snapshot without the flag when compare fails', () => {
     respond(pr({}, [failed('Test')]));
     mockGh.mockImplementationOnce(() => {
@@ -254,6 +287,8 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(printed().baseBehind).toBeUndefined();
   });
 
+  // 【補足】以降は「compare を呼ばない」条件の検証。余計な API 呼び出しを避けるため、
+  // 失敗チェックがなければ問い合わせない。
   it('does not ask compare when no check failed', () => {
     respond(pr());
     runSnapshot({ pr: 7 });
@@ -261,6 +296,8 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(written().baseBehind).toBeUndefined();
   });
 
+  // 【補足】ワークフローが起動失敗（startupFailure）した場合はログがなくベース起因とも言えないため compare しない。
+  // イベント自体は ci_failed として記録されていることも確かめ、「失敗がないから呼ばなかった」誤検証を防ぐ。
   it('does not ask compare for a workflow that never started', () => {
     respond(startupFailurePr());
     runSnapshot({ pr: 7 });
@@ -279,6 +316,9 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(written().baseBehind).toBeUndefined();
   });
 
+  // 【補足】リモートの実ブランチはまだ既知の先端（remoteRef = HEAD）を指すのに、API は別の先端（NEXT_HEAD）を返す
+  // ＝API の情報が実ブランチとずれている（lagging）場合、action は wait になりチェックを載せないため compare もしない
+  // （snapshot.ts の buildSnapshot() の lagging 判定）。
   it('does not ask compare while the API lags the branch', () => {
     mocks.remoteRef.mockReturnValue(HEAD);
     // The checks describe the new head, so only `lagging` keeps them out:
@@ -294,6 +334,7 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(written().baseBehind).toBeUndefined();
   });
 
+  // 【補足】gate モード（定期タスクの発火ごとに LLM なしで走る軽量判定）では API 呼び出しを増やさないため compare しない。
   it('never asks compare in gate mode', () => {
     respond(pr({}, [failed('Test')]));
     runSnapshot({ pr: 7, repo: 'o/r', gate: true });
@@ -310,6 +351,8 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(compareCalls()).toHaveLength(0);
   });
 
+  // 【補足】他者のプッシュで先端が動いた（remoteRef = NEXT_HEAD で外部プッシュ）ラウンドは action が resync になり、
+  // まず同期が先なので、失敗チェックがあっても compare しない。
   it('does not ask compare on a resync round, even with a failed check', () => {
     mocks.remoteRef.mockReturnValue(NEXT_HEAD);
     const moved = pr({ headRefOid: NEXT_HEAD }, [failed('Test')]);
@@ -331,6 +374,7 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(snapshot.baseBehind).toBeUndefined();
   });
 
+  // 【補足】対応項目がマージ競合（CONFLICTING）だけなら、ヒントは CI 失敗向けなので compare しない。
   it('does not ask compare when the only item is a conflict', () => {
     respond(pr({ mergeable: 'CONFLICTING' }));
     runSnapshot({ pr: 7 });
@@ -345,6 +389,7 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(snapshot.baseBehind).toBeUndefined();
   });
 
+  // 【補足】対応項目が信頼できる（MEMBER の）PR コメントだけの場合も compare しない。
   it('does not ask compare when the only item is a trusted comment', () => {
     respond(
       pr({
@@ -376,6 +421,8 @@ describe('runSnapshot: the stale-base hint', () => {
     expect(snapshot.baseBehind).toBeUndefined();
   });
 
+  // 【補足】監視自身がプッシュした新しい先端（pushedShas に記録済み）は外部プッシュ扱いにならず、
+  // compare は古い lastKnownHeadSha ではなく PR の現在の先端（NEXT_HEAD）に対して行うことを確認する。
   it('compares the head the watch itself pushed, not the old known head', () => {
     writeState(
       paths().statePath,

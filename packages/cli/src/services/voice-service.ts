@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークスペース単位の音声入力機能（Web Shell / デーモン向け HTTP API）の
+// サービス層。音声設定の状態取得・検証・書き込み内容の組み立て、利用可能な音声モデル一覧の作成、
+// 録音済み音声の文字起こし（バッチ方式のみ）を提供する。
+// 主な呼び出し元: packages/cli/src/serve/routes/workspace-voice.ts（HTTP ルート）、
+// packages/cli/src/serve/workspace-service/index.ts、packages/cli/src/serve/server/serve-features.ts、
+// packages/cli/src/serve/acp-http/dispatch.ts（WorkspaceVoiceError を HTTP エラーに変換）。
+// 実際の API 通信は services/voice-transcriber.ts、設定値の読み取りは services/voice-settings.ts に委譲する。
 import {
   createDebugLogger,
   ModelsConfig,
@@ -38,6 +45,8 @@ const debugLogger = createDebugLogger('VOICE_SERVICE');
 export const EMPTY_WORKSPACE_VOICE_UPDATE_ERROR =
   'At least one of `enabled`, `mode`, `language`, or `voiceModel` must be provided';
 
+// 【補足】クライアントへ返す音声モデル情報。`Exclude<VoiceTransport, 'unsupported'>` は
+// ユニオン型から 'unsupported' を取り除いたユーティリティ型（利用可能な方式だけを表す）。
 export interface WorkspaceVoiceModelDescriptor {
   name?: string;
   baseUrl?: string;
@@ -46,6 +55,7 @@ export interface WorkspaceVoiceModelDescriptor {
   transport: Exclude<VoiceTransport, 'unsupported'>;
 }
 
+// 【補足】GET 系 API が返す音声設定の状態。`v: 1` はリテラル型で、レスポンス形式のバージョン番号。
 export interface WorkspaceVoiceStatus {
   v: 1;
   workspaceCwd: string;
@@ -56,6 +66,8 @@ export interface WorkspaceVoiceStatus {
   availableVoiceModels: WorkspaceVoiceModelDescriptor[];
 }
 
+// 【補足】文字起こし要求の入力。RecordedVoiceAudio（音声データと MIME タイプ）を継承し、
+// 使用モデル・設定・中断シグナル（AbortSignal）などを加えたもの。
 export interface WorkspaceVoiceTranscriptionInput extends RecordedVoiceAudio {
   voiceModel: string;
   settings: LoadedSettings;
@@ -70,6 +82,7 @@ export interface WorkspaceVoiceTranscriptionResult {
   transport: Exclude<VoiceTransport, 'unsupported'>;
 }
 
+// 【補足】設定更新要求。すべて省略可能で、指定されたキーだけを書き換える（部分更新）。
 export interface WorkspaceVoiceStateUpdate {
   enabled?: boolean;
   mode?: VoiceMode;
@@ -79,12 +92,16 @@ export interface WorkspaceVoiceStateUpdate {
 
 export type WorkspaceVoiceSettingsWireScope = 'user' | 'workspace';
 
+// 【補足】settings への 1 件の書き込み指示（スコープ・ドット区切りのキー・値）。
+// このファイルでは書き込み内容を組み立てるだけで、実際の書き込みは呼び出し側が行う。
 export interface WorkspaceVoiceSettingsWrite {
   scope: SettingScope;
   key: string;
   value: unknown;
 }
 
+// 【補足】HTTP ステータスコードと機械可読なエラーコード（例: 'unknown_voice_model'）を持つ例外。
+// serve/acp-http/dispatch.ts などでこの情報を使って HTTP レスポンスに変換される。
 export class WorkspaceVoiceError extends Error {
   readonly status: number;
   readonly code: string;
@@ -103,6 +120,10 @@ export function voiceSettingsScopeToWire(
   return scope === SettingScope.Workspace ? 'workspace' : 'user';
 }
 
+// 【補足】更新要求を settings 書き込み指示の配列へ変換する。
+// - voiceModel は「モデル選択」と同じ永続化スコープ規則（getPersistScopeForModelSelection）に従う。
+// - mode / language / enabled は getVoiceSettingsScope() で決めたスコープへ書く。
+// - opts.scopeOverride があれば全項目そのスコープに書く（`??` は null/undefined のときだけ右辺を使う演算子）。
 export function buildWorkspaceVoiceSettingsWrites(
   settings: LoadedSettings,
   update: WorkspaceVoiceStateUpdate,
@@ -143,6 +164,8 @@ export function buildWorkspaceVoiceSettingsWrites(
   return writes;
 }
 
+// 【補足】settings の modelProviders 設定から ModelsConfig（core のモデル設定管理クラス）を作る。
+// 音声モデルの候補・API キー・baseUrl の解決元として使う。
 export function createVoiceModelSource(
   settings: LoadedSettings,
 ): VoiceModelSource {
@@ -154,6 +177,13 @@ export function createVoiceModelSource(
   });
 }
 
+// 【補足】音声モデルとして選択できるモデル一覧を作る。
+// 1. 設定済みモデルの id 出現回数を数え、重複 id（どれを指すか曖昧）は除外してデバッグログに出す。
+// 2. isSelectableVoiceModel で ASR として使えるものに絞る。
+// 3. 表示用の記述子へ変換する。baseUrl は publicProviderBaseUrl() で公開可能な形に変換
+//    【推測】（URL 内の認証情報やクエリを除去する目的）。条件付きスプレッド `...(cond ? {...} : {})`
+//    で値があるプロパティだけを含める。
+// 4. 型ガード付き filter で 'unsupported' を除き、戻り値の型を WorkspaceVoiceModelDescriptor[] に絞り込む。
 export function listAvailableVoiceModels(
   settings: LoadedSettings,
 ): WorkspaceVoiceModelDescriptor[] {
@@ -191,6 +221,9 @@ export function listAvailableVoiceModels(
     );
 }
 
+// 【補足】バッチ方式（'qwen-asr-chat'）で実際に使える音声モデルが 1 つでもあるかを返す。
+// serve/server/serve-features.ts で、デーモンが音声機能を提供できるかの判定に使われる。
+// 設定検証（API キー等）に失敗したモデルはスキップする。
 export function hasConfiguredBatchVoiceTranscriptionModel(
   settings: LoadedSettings,
   opts: { env?: Readonly<Record<string, string | undefined>> } = {},
@@ -213,6 +246,7 @@ export function hasConfiguredBatchVoiceTranscriptionModel(
   return false;
 }
 
+// 【補足】現在の音声設定と利用可能モデル一覧をまとめて WorkspaceVoiceStatus を作る。
 export function buildWorkspaceVoiceStatus(
   workspaceCwd: string,
   settings: LoadedSettings,
@@ -228,6 +262,8 @@ export function buildWorkspaceVoiceStatus(
   };
 }
 
+// 【補足】指定された音声モデル名が「設定済み・一意・ASR として選択可能」であることを検証する。
+// 該当なし / 複数一致 / 非対応のそれぞれで、異なるエラーコードの WorkspaceVoiceError（400）を投げる。
 export function validateWorkspaceVoiceModel(
   settings: LoadedSettings,
   voiceModel: string,
@@ -267,6 +303,9 @@ export function validateWorkspaceVoiceModel(
   return { id: model.id, transport };
 }
 
+// 【補足】モデル検証に加え、実際の接続設定（baseUrl・API キーなど）が解決できるかを確認する。
+// バッチ方式なら resolveVoiceTranscriptionConfig、リアルタイム方式なら resolveVoiceStreamConfig を試し、
+// 失敗したら 'invalid_voice_model' として包み直す。
 export function validateWorkspaceVoiceConfig(
   settings: LoadedSettings,
   voiceModel: string,
@@ -302,6 +341,11 @@ export function validateWorkspaceVoiceConfig(
   return descriptor;
 }
 
+// 【補足】設定更新要求の妥当性を検証する（書き込み前に呼ぶ想定）。
+// 1. 何も指定されていなければエラー。
+// 2. 更新後の enabled / voiceModel を「更新値 ?? 現在値」で求める。
+// 3. voiceModel が指定されていればそのモデルを検証する。
+// 4. 更新後に無効なら以降の検証は不要。有効なら、モデルが必須で、その接続設定まで検証する。
 export function validateWorkspaceVoiceState(
   settings: LoadedSettings,
   update: WorkspaceVoiceStateUpdate,
@@ -337,6 +381,10 @@ export function validateWorkspaceVoiceState(
   validateWorkspaceVoiceConfig(settings, nextVoiceModel, opts);
 }
 
+// 【補足】録音済み音声を文字起こしする非同期関数（async は Promise を返す。Java の CompletableFuture に近い）。
+// この HTTP エンドポイントはバッチ方式のみ対応で、リアルタイム方式のモデルは 400 エラーにする
+// （リアルタイムは serve/voice/voice-ws.ts の WebSocket 経由【推測】）。
+// abortSignal はクライアント切断時などに API 通信を中断するために転送される。
 export async function transcribeWorkspaceVoiceAudio(
   input: WorkspaceVoiceTranscriptionInput,
 ): Promise<WorkspaceVoiceTranscriptionResult> {

@@ -25,6 +25,16 @@ export { MUST_TRANSLATE_KEYS } from './mustTranslateKeys.js';
 export type { SupportedLanguage };
 export { SUPPORTED_LANGUAGES, getLanguageNameFromLocale };
 
+// 【補足】このファイルの役割: CLI 全体の多言語化（i18n）の中核モジュール。
+// - 表示言語の決定（環境変数 QWEN_CODE_LANG / LANG、設定、OS ロケールからの自動判定）
+// - 辞書（翻訳テーブル）の非同期読み込みとキャッシュ
+//   読み込み優先順: ① ~/.qwen/locales/<lang>.js（ユーザー辞書）→ ② dist/locales/<lang>.js（同梱辞書）
+//   → ③ ソース横の ./locales/<lang>.js（動的 import）
+// - 翻訳関数 t()（英語の原文そのものをキーにし、訳が無ければキーをそのまま返す）
+// 起動時は packages/cli/src/core/initializer.ts の initializeApp() が initializeI18n() を呼んで辞書を読み込み、
+// 以降は UI・コマンド・エラーメッセージなど CLI 内のあらゆる箇所から t() が呼ばれる。
+// 状態（現在の言語・辞書）はモジュールスコープの変数に保持する（Java の static フィールド相当のシングルトン）。
+
 // State
 //
 // 日本語
@@ -32,9 +42,14 @@ export { SUPPORTED_LANGUAGES, getLanguageNameFromLocale };
 let currentLanguage: SupportedLanguage = 'en';
 let translations: TranslationDict = {};
 
+// 【補足】translationCache: 言語ごとの読み込み済み辞書。loadingPromises: 読み込み中の Promise。
+// 同じ言語の読み込みが並行して要求されたとき、二重に import しないよう進行中の Promise を共有する。
 const translationCache: Record<string, TranslationDict> = {};
 const loadingPromises: Record<string, Promise<TranslationDict>> = {};
 
+// 【補足】読み込み結果の判別可能なユニオン型（discriminated union）。
+// 成功なら translations だけ、失敗なら error だけを持つ。片方を `?: undefined` にすることで、
+// `if (result.translations)` の分岐後に TS が「else 側では error が必ずある」と型を絞り込める。
 type TranslationLoadResult =
   | { translations: TranslationDict; error?: undefined }
   | { translations?: undefined; error: Error };
@@ -85,6 +100,10 @@ const getLocalePath = (
 };
 
 // Language detection
+// 言語の自動判定
+// 【補足】優先順: 環境変数 QWEN_CODE_LANG → LANG → Intl API が返す OS ロケール → 'en'。
+// resolveSupportedLanguage()（./languages.ts）が 'ja_JP.UTF-8' のような値を対応言語コードに変換し、
+// 未対応なら undefined を返すので次の候補へ進む。
 export function detectSystemLanguage(): SupportedLanguage {
   const envLang = process.env['QWEN_CODE_LANG'] || process.env['LANG'];
   if (envLang) {
@@ -102,6 +121,7 @@ export function detectSystemLanguage(): SupportedLanguage {
     }
   } catch {
     // Fallback to default
+    // 既定値（'en'）にフォールバックする。
   }
 
   return 'en';
@@ -111,6 +131,9 @@ export function detectSystemLanguage(): SupportedLanguage {
 //
 // 日本語
 // 辞書の読み込み
+// 【補足】指定のモジュール（file:// URL）を動的 import（`await import()`）し、辞書として妥当かを検証する。
+// 辞書ファイルは JSON ではなく JS モジュールなので、関数型の訳文（パラメータで文言を変える）も持てる。
+// 例外は投げず、結果を TranslationLoadResult で返す。
 async function tryImportTranslations(
   moduleSpecifier: string,
 ): Promise<TranslationLoadResult> {
@@ -131,6 +154,9 @@ async function tryImportTranslations(
   }
 }
 
+// 【補足】このモジュールからの相対パス `./locales/<lang>.js` で辞書を import する最終手段。
+// ソースには packages/cli/src/i18n/locales/*.js があるため、開発時（npm run dev で tsx から実行）など
+// dist/locales が無い環境で、このファイルの隣の辞書を読むために使われる【推測】。
 async function tryImportBundledTranslations(
   lang: SupportedLanguage,
 ): Promise<TranslationLoadResult> {
@@ -151,6 +177,11 @@ async function tryImportBundledTranslations(
   }
 }
 
+// 【補足】辞書を非同期に読み込む本体。
+// 1. キャッシュ済みならそれを返す
+// 2. 同じ言語を読み込み中ならその Promise を共有する（重複読み込み防止）
+// 3. ユーザー辞書 → 同梱辞書（dist/locales）→ 相対 import の順に試す
+// 4. すべて失敗したら空の辞書をキャッシュする（t() は英語のキーをそのまま返すので英語表示になる）
 async function loadTranslationsAsync(
   lang: SupportedLanguage,
 ): Promise<TranslationDict> {
@@ -163,7 +194,11 @@ async function loadTranslationsAsync(
     return existingPromise;
   }
 
+  // 【補足】`(async () => { ... })()` は即時実行の async 関数（IIFE）。中身はすぐ走り始め、
+  // 戻り値の Promise を loadingPromises に登録して後続の呼び出しと共有する。
   const loadPromise = (async () => {
+    // 【補足】① ユーザー辞書（~/.qwen/locales/<lang>.js）。読み込めれば最優先で使い、
+    // 失敗時は stderr に警告を出して同梱辞書へフォールバックする。
     const userJsPath = getLocalePath(lang, true);
     if (fs.existsSync(getUserLocalesDir()) && fs.existsSync(userJsPath)) {
       const userResult = await tryImportTranslations(
@@ -179,6 +214,7 @@ async function loadTranslationsAsync(
       );
     }
 
+    // 【補足】② 同梱辞書（dist/locales/<lang>.js）。ファイルが存在する場合だけ候補に加える。
     const builtinJsPath = getLocalePath(lang, false);
     const builtinModuleSpecifiers: string[] = [];
     if (fs.existsSync(getBuiltinLocalesDir()) && fs.existsSync(builtinJsPath)) {
@@ -196,6 +232,7 @@ async function loadTranslationsAsync(
       lastBuiltinError = builtinResult.error;
     }
 
+    // 【補足】③ 相対パスでの import（最終手段）。
     const bundledBuiltinResult = await tryImportBundledTranslations(lang);
     if (bundledBuiltinResult.translations) {
       translationCache[lang] = bundledBuiltinResult.translations;
@@ -249,6 +286,8 @@ function interpolate(
   template: string,
   params?: Record<string, string>,
 ): string {
+  // 【補足】'Theme "{{themeName}}" not found.' のような `{{名前}}` を params の値で置き換える。
+  // params に該当キーが無ければ `{{名前}}` をそのまま残す（`??` は null/undefined のときだけ右辺を使う）。
   if (!params) return template;
   return template.replace(
     /\{\{(\w+)\}\}/g,
@@ -274,6 +313,8 @@ export function resolveLanguage(
 //
 // 日本語
 // 公開 API
+// 【補足】ここから下が外部から呼ばれる関数群。setLanguage() はキャッシュのみを見る同期版で、
+// 未読み込みの言語を指定すると辞書が空になる（その場合は警告を出す）。通常は setLanguageAsync() を使う。
 export function setLanguage(lang: SupportedLanguage | 'auto'): void {
   const resolvedLang = resolveLanguage(lang);
   currentLanguage = resolvedLang;
@@ -322,6 +363,11 @@ export function getCurrentLanguage(): SupportedLanguage {
   return currentLanguage;
 }
 
+// 【補足】翻訳関数。key は英語の原文そのもの（例: t('Theme "{{themeName}}" not found.', {...})）。
+// 1. 現在の辞書に訳があればそれを、無ければ key（英語）をそのまま使う
+// 2. 訳が配列（ta() 用の値）なら誤用なので key を返す
+// 3. 訳が関数ならパラメータを渡して文言を生成する（複数形などの言語ごとの差異に対応するため【推測】）
+// 4. 最後に `{{name}}` のプレースホルダーを埋める
 export function t(key: string, params?: Record<string, string>): string {
   const translation = translations[key] ?? key;
   if (Array.isArray(translation)) {
@@ -370,6 +416,8 @@ export function ta(key: string): string[] {
   return [];
 }
 
+// 【補足】起動時の i18n 初期化。packages/cli/src/core/initializer.ts の initializeApp() から呼ばれる。
+// lang 省略時は 'auto'（システム言語の自動判定）。
 export async function initializeI18n(
   lang?: SupportedLanguage | 'auto',
 ): Promise<void> {
@@ -387,6 +435,9 @@ export async function initializeI18n(
 export function resolveLanguageSetting(
   settingsLanguage?: string,
 ): SupportedLanguage | 'auto' {
+  // 【補足】優先順: 環境変数 QWEN_CODE_LANG → 設定（general.language）→ 'auto'。
+  // `||` なので空文字列も「未指定」として次の候補に進む。`as` は型アサーション（検証はしない。
+  // 不正な値は後段の resolveLanguage() / resolveSupportedLanguage() で吸収される）。
   return (process.env['QWEN_CODE_LANG'] || settingsLanguage || 'auto') as
     | SupportedLanguage
     | 'auto';

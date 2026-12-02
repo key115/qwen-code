@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: Java 製 managed-agent-server 向けの ManagedAgentProvider 実装を作る。
+// ManagedAgentProvider（managed-agent-provider.ts で定義されたインターフェース）は Web Shell の Managed UI が
+// バックエンドに依存せず使う抽象 API で、ここではそれを JavaManagedAgentClient（HTTP クライアント）への
+// 委譲で実装し、さらに次の「アダプター層の責務」を担う:
+//   - 応答の同一性検査（sessionId / operationId などが要求と一致するか。不一致なら例外でフェイルクローズド）
+//   - Java の DTO を UI 側の型へ変換（セッション要約・保留アクション・イベント射影など）
+//   - 承認回答のポーリング確定、SSE イベントの購読と再同期
+// 主な呼び出し元: packages/web-shell/client/ManagedAgentWebShell.tsx、ManagedStandaloneApp.tsx、main.tsx が
+// createJavaManagedAgentProvider() を呼んでプロバイダーを生成する。
 import { requireExtensionSnapshot } from './managed-extension-types';
 import type { components } from './generated/managed-agent-api';
 import {
@@ -34,14 +43,16 @@ import type {
 export interface JavaManagedAgentProviderOptions
   extends JavaManagedAgentClientOptions {
   agentId?: string;
-  /** Include tenant and actor identity; replace this scope/provider when either changes. Token refresh alone can use getHeaders. */
+  /** Include tenant and actor identity; replace this scope/provider when either changes. Token refresh alone can use getHeaders. （テナントと操作者の識別情報を含める。どちらかが変わったらこのスコープ/プロバイダーを作り直すこと。トークン更新だけなら getHeaders で対応できる） */
   productScope?: string;
   enableWorkspaceBinding?: boolean;
   modelPresets?: readonly ManagedModelPreset[];
-  /** Acquire a streaming save target during the user gesture, then call openStream. */
+  /** Acquire a streaming save target during the user gesture, then call openStream. （ユーザー操作（クリック等）の最中にストリーミング保存先を確保し、その後 openStream を呼ぶ） */
   saveArtifact?: ManagedArtifactSave;
 }
 
+// 【補足】診断 API の応答が想定スキーマ（schemaVersion 1）かつ要求したセッションのものかを検査する。
+// ジェネリクス `T extends {...}` は「少なくともこの 2 フィールドを持つ型」という上限境界（Java の <T extends X> 相当）。
 function requireDiagnosticSnapshot<
   T extends { schemaVersion: 1; sessionId: string },
 >(snapshot: T, sessionId: string): T {
@@ -51,6 +62,7 @@ function requireDiagnosticSnapshot<
   return snapshot;
 }
 
+// 【補足】Awaited<ReturnType<...>> で「respondAction メソッドが返す Promise の中身の型」を取り出している。
 type JavaCommandOperation = Awaited<
   ReturnType<JavaManagedAgentClient['respondAction']>
 >;
@@ -58,6 +70,11 @@ type JavaCommandOperation = Awaited<
 // Waits between reads of an accepted approval answer's operation. The service
 // forwards the answer to the Harness right away and retries a failed delivery
 // with its own backoff, so a few reads over half a minute see it settle.
+//
+// 日本語
+// 受理された承認回答の operation を読み直す間隔。サービスは回答を即座に Harness へ転送し、
+// 配信に失敗したら独自のバックオフで再試行するので、30 秒ほどの間に数回読めば確定が見える。
+// 【補足】合計は約 30 秒（250ms〜8s の段階的な待ち）。
 const ACTION_RESPONSE_POLL_DELAYS_MS = [
   250, 500, 1_000, 2_000, 2_000, 4_000, 4_000, 8_000, 8_000,
 ];
@@ -70,6 +87,14 @@ const ACTION_RESPONSE_POLL_DELAYS_MS = [
  * keeps the original attempt and its idempotency key (#12867 D6). An answer
  * still unsettled after the polling budget is reported as unconfirmed; the
  * same key replays this operation when the user answers again.
+ *
+ * 日本語
+ * 受理された承認回答を、その operation が終わるまで追跡する。`202` は回答が受け付けられたことを
+ * 意味するだけで、配信はまだ失敗し得る（例: Workspace が受け付けを止めた場合）。セッションがブロック
+ * されている間 operation は `running` のままになる。再回答せず同じ operation を読み直すことで、
+ * 元の試行とその冪等性キー（idempotency key）を保てる（#12867 D6）。ポーリング予算を使い切っても
+ * 未確定なら「未確認」として報告する。ユーザーが再度回答すると、同じキーでこの operation が再生される。
+ * 【補足】operation の種別（action_response）・sessionId・operationId が一致しない応答は例外にする。
  */
 async function settleActionResponse(
   client: JavaManagedAgentClient,
@@ -110,6 +135,10 @@ async function settleActionResponse(
   );
 }
 
+// 【補足】プロバイダーのファクトリ。ManagedAgentProvider の各メンバー（sideQueries, lifecycle, extensions,
+// mcpManagement, diagnostics, tasks, ...）をオブジェクトリテラルで組み立てて返す。
+// Workspace バインディングを有効にする場合、localStorage 等の保存領域を利用者ごとに分離するため
+// productScope の明示指定が必須（無ければ生成時に例外）。
 export function createJavaManagedAgentProvider(
   options: JavaManagedAgentProviderOptions,
 ): ManagedAgentProvider {
@@ -136,6 +165,9 @@ export function createJavaManagedAgentProvider(
     },
     command: ManagedAgentCommandOptions,
   ) {
+    // 【補足】Workspace 上にセッションを作成する内部関数。'auto' 承認モードは作成時には指定できず、
+    // 作成後に変更する必要がある。未指定の任意項目は `...(cond ? {} : {key})` のスプレッドでキーごと省く
+    // （undefined を送らないため）。初期テキストがあればターンも同時に開始されるので turnId を必須とする。
     const approvalMode = request.approvalMode;
     if (approvalMode === 'auto')
       throw new Error('Select Auto after creating the Managed Session.');
@@ -157,6 +189,8 @@ export function createJavaManagedAgentProvider(
           : { extensionPins: request.extensionPins }),
         // Without a title the Session list and header fall back to a UUID
         // prefix, unlike the standard shell's prompt-derived title.
+        // タイトルが無いとセッション一覧やヘッダーは UUID の先頭部分で代用表示してしまう
+        // （標準シェルがプロンプトからタイトルを作るのとは異なる）。そのためプロンプトからタイトルを付ける。
         ...(request.text === undefined
           ? {}
           : { title: titleFor(request.text) }),
@@ -183,6 +217,8 @@ export function createJavaManagedAgentProvider(
       );
     return { sessionId: result.sessionId };
   }
+  // 【補足】ここから ManagedAgentProvider の実体。多くのメンバーは client の対応メソッドへそのまま委譲し、
+  // 一部は応答の同一性検査（require* 関数）を挟む。
   return {
     sideQueries: {
       context: (sessionId, options) =>
@@ -434,6 +470,8 @@ export function createJavaManagedAgentProvider(
       package: (workspaceId, pin, request) =>
         client.getExtensionPackage(workspaceId, pin, request.signal),
     },
+    // 【補足】MCP サーバー管理。submit では応答の operation が送ったコマンド（action/serverId）と一致し、
+    // revision が expectedRevision + 1 になっていること（楽観的ロックで 1 つだけ進んだこと）を検査する。
     mcpManagement: {
       storageScope: options.productScope?.trim()
         ? storageKey(options)
@@ -582,6 +620,10 @@ export function createJavaManagedAgentProvider(
         },
       },
     },
+    // 【補足】承認モード（ツール実行時に毎回確認するか等）の取得・変更。サーバー応答の各フィールドを
+    // 実行時に型検査し、不正なら例外にする。変更時は revision が期待値より進んでいること、
+    // replayed（冪等キーによる再生か）が boolean であることを確認する。
+    // 権限ルール（allow/ask/deny）は core の parseManagedPermissionRules で検証・正規化する。
     approvalChange: {
       async queryOptions(sessionId, request) {
         const result = await client.getSessionApproval(
@@ -670,6 +712,7 @@ export function createJavaManagedAgentProvider(
         };
       },
     },
+    // 【補足】セッションで使う LLM モデルの一覧取得と切り替え。モデル ID の重複や空ラベルは不正として拒否する。
     modelChange: {
       async queryOptions(sessionId, request) {
         const result = await client.getSessionModels(sessionId, request.signal);
@@ -751,6 +794,11 @@ export function createJavaManagedAgentProvider(
         return operation;
       },
     },
+    // 【補足】保留アクション（権限確認・質問）の取得と回答。
+    //   listPending: カーソルページングで全件取得（同じカーソルが繰り返されたら無限ループ防止で例外）、
+    //     toPendingAction で UI 型に変換し、"sessionId:actionId" で重複除去する。
+    //   respond: 送信 → 受理（onAccepted 通知）→ settleActionResponse でポーリング確定（onSettlement 通知）。
+    //     最終的に失敗系ステータスなら code 付きの例外を投げる。
     actions: {
       async listPending(sessionId, request) {
         const actions: ManagedAgentPendingAction[] = [];
@@ -782,6 +830,8 @@ export function createJavaManagedAgentProvider(
         ];
       },
       async respond(action, response, command) {
+        // 【補足】権限アクションには optionId 文字列、質問アクションには回答オブジェクトが渡るはず。
+        // その対応が崩れていたら送信前に拒否する。
         if ((action.kind === 'question') !== (typeof response !== 'string')) {
           throw new Error('Action response kind does not match the request');
         }
@@ -828,6 +878,12 @@ export function createJavaManagedAgentProvider(
         // so the card must stay rather than hide as if it had. The failure
         // code rides the error so the hook can tell an ended Action (no
         // retry can succeed) from a delivery failure worth retrying.
+        //
+        // 日本語
+        // cancelled や recovery_blocked の operation は回答を適用していないので、適用されたかのように
+        // カードを隠さず残す必要がある。失敗コードをエラーに載せ、フック側が「終了したアクション
+        // （再試行しても成功しない）」と「再試行の価値がある配信失敗」を区別できるようにする。
+        // 【補足】Object.assign で Error オブジェクトに code プロパティを後付けしている。
         if (
           result.status === 'failed' ||
           result.status === 'cancelled' ||
@@ -882,6 +938,8 @@ export function createJavaManagedAgentProvider(
           request.signal,
         ),
     },
+    // 【補足】Workspace バインディングが有効なときだけ workspaceBinding / sessionWorktrees メンバーを追加する
+    // （条件付きスプレッド）。UI はメンバーの有無で機能の表示を切り替える。
     ...(options.enableWorkspaceBinding
       ? {
           workspaceBinding: {
@@ -1036,6 +1094,9 @@ export function createJavaManagedAgentProvider(
         await client.getSession(sessionId, request.signal),
       );
     },
+    // 【補足】トランスクリプト取得。永続アイテム（items）から再構成したイベントと、
+    // まだアイテムに畳み込まれていない末尾イベント（events）を合わせ、sequence（id）順に並べて返す。
+    // coveredSequence はこのスナップショットがどこまでのイベントを含むかを示し、SSE 再接続の起点になる。
     async getTranscript(sessionId, request) {
       const transcript = await client.getTranscript(
         {
@@ -1065,6 +1126,8 @@ export function createJavaManagedAgentProvider(
         history: 'items',
       };
     },
+    // 【補足】Workspace に紐付かない通常セッションの作成。最初のプロンプトでターンも開始されるので turnId を必須とする。
+    // idempotencyKey により、ネットワーク再送で同じセッションが二重作成されるのを防ぐ。
     async createSession(request, command) {
       const result = await client.createSession(
         {
@@ -1085,6 +1148,8 @@ export function createJavaManagedAgentProvider(
       }
       return { sessionId: result.sessionId, turnId: result.turnId };
     },
+    // 【補足】既存セッションへのプロンプト送信。応答の turnId / operationId は chat-controller.ts が
+    // settlement イベントとの照合に使うため、欠けていれば例外にする。
     async submitPrompt(sessionId, request, command) {
       const result = await client.submitTurn(
         {
@@ -1130,6 +1195,9 @@ export function createJavaManagedAgentProvider(
       }
       return { sessionId, turnId, operationId: result.operationId };
     },
+    // 【補足】SSE イベントの購読（非同期ジェネレーター）。lastEventId 以降のイベントを要求し、
+    // Java イベントを projectJavaAgentEvent で内部イベントに変換して yield する。
+    // resync が必要と通知されたら 'stream_gap' イベントを 1 件出して終了し、呼び出し側にトランスクリプトの再読込を促す。
     async *subscribeEvents(sessionId, request) {
       for await (const event of client.streamEvents(
         { sessionId, afterSequence: request.lastEventId },
@@ -1139,6 +1207,7 @@ export function createJavaManagedAgentProvider(
       )) {
         if (isJavaAgentResyncRequired(event)) {
           // Events after the cursor are gone: reload the transcript.
+          // カーソル以降のイベントは既に失われている。トランスクリプトを読み直すこと。
           yield {
             id: request.lastEventId ?? 0,
             at: Date.now(),
@@ -1156,6 +1225,12 @@ export function createJavaManagedAgentProvider(
   };
 }
 
+// 【補足】Java のセッション DTO を UI 用のセッション要約に変換する。主な導出:
+//   - phase: アクティブターンのステータスとランタイム状態から toPhase で決める
+//   - active: ターンが終端状態（completed/failed/cancelled/recovery_blocked）でなければ実行中
+//   - capabilities: サーバーが true と明示した機能だけを載せる（未知/false はキーごと省略）
+//   - canSend / canCancel: 送信・取消ボタンを有効にできるかをクライアント側で計算する
+// 承認モードや revision などは実行時に値を検査し、不正値は載せない。
 function toSessionSummary(
   session: JavaAgentSession,
 ): ManagedAgentSessionSummary {
@@ -1171,6 +1246,8 @@ function toSessionSummary(
   const sessionActive = session.status.toLowerCase() === 'active';
   // A bound Session takes later Turns only from the caller the service
   // allows; everything else about a bound Session stays read-only.
+  // Workspace に紐付いたセッションは、サービスが許可した呼び出し元からのみ後続ターンを受け付ける。
+  // それ以外の点では、紐付いたセッションは読み取り専用のままとなる。
   const workspaceTurns =
     Boolean(session.workspace) && session.capabilities?.workspaceTurns === true;
   const errorCode =
@@ -1243,6 +1320,8 @@ function toSessionSummary(
       ...(session.capabilities?.clientFiles === true
         ? { clientFiles: true }
         : {}),
+      // 【補足】送信可能条件: セッションが active、実行中ターンが無い、文脈圧縮中でない、回復ブロック中でない、
+      // 回復情報が次ターンを禁止していない、Workspace 紐付きなら workspaceTurns 権限があり前景シェルが禁止されていない。
       canSend:
         sessionActive &&
         !active &&
@@ -1254,6 +1333,10 @@ function toSessionSummary(
       // The creator may cancel a running bound Turn after the Workspace stops
       // admitting new work, so cancel is not tied to workspaceTurns; the
       // server refuses anyone else.
+      //
+      // 日本語
+      // Workspace が新しい作業の受け付けを止めた後でも、作成者は実行中の紐付きターンを取り消せる。
+      // そのため取消は workspaceTurns に依存させない（作成者以外はサーバーが拒否する）。
       canCancel:
         sessionActive &&
         (active || recoveryBlocked) &&
@@ -1281,6 +1364,8 @@ function toSessionSummary(
   };
 }
 
+// 【補足】有効なモデル ID かを判定する型ガード: 空白のみでない、UTF-8 で 512 バイト以下、
+// C0/C1 制御文字（0x00-0x1F, 0x7F-0x9F）を含まない。
 function modelId(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -1293,6 +1378,8 @@ function modelId(value: unknown): value is string {
   );
 }
 
+// 【補足】モデル選択状態（revision と選択中 modelId）を検証して取り出す。revision 0 はまだ選択されていない初期状態で、
+// revision > 0 なのに modelId が無いのは不整合として undefined を返す。
 function modelSelection(value: unknown): ManagedModelSelection | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const data = value as Record<string, unknown>;
@@ -1309,6 +1396,8 @@ function modelSelection(value: unknown): ManagedModelSelection | undefined {
   };
 }
 
+// 【補足】直近に観測されたモデルの文脈情報（入力トークン数・コンテキストウィンドウサイズ）を検証して取り出す。
+// UI のコンテキスト使用率表示に使われる。不正な数値フィールドは個別に省く。
 function modelContext(value: unknown): ManagedModelContext | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const data = value as Record<string, unknown>;
@@ -1356,6 +1445,9 @@ function requireContextCompressionOperation(
   return operation;
 }
 
+// 【補足】Java のアクション DTO を保留アクションに変換する。'requested'（回答待ち）以外は空配列で除外する
+// （flatMap と組み合わせて filter + map を 1 度に行うための配列返し）。
+// 質問アクションは questions を、権限アクションは選択肢（id/label のみ）と入力プレビューを持つ。
 function toPendingAction(action: JavaAgentAction): ManagedAgentPendingAction[] {
   if (action.state !== 'requested') return [];
   return [
@@ -1390,6 +1482,8 @@ function toRuntimeState(value: string | undefined): ManagedAgentRuntimeState {
     : 'unknown';
 }
 
+// 【補足】ターンのステータス（小文字化済み）とランタイム状態から、セッションのフェーズを決める。
+// recovery_blocked は failed 扱い、受理/キュー中はランタイム起動中なら runtime_starting、ターンが無ければ created。
 function toPhase(
   turnStatus: string | undefined,
   runtimeState: ManagedAgentRuntimeState,
@@ -1413,10 +1507,15 @@ function toPhase(
   return turnStatus === undefined ? 'created' : 'admitted';
 }
 
+// 【補足】最初のプロンプトからセッションタイトルを作る（制御文字除去 → 空白圧縮 → 80 文字で切り詰め）。
 function titleFor(text: string): string {
   // The server refuses C0 control characters and DEL in a title; pasted
   // terminal output carries ANSI escapes verbatim, so fold them to spaces
   // beside the whitespace collapse instead of failing the Session create.
+  //
+  // 日本語
+  // サーバーはタイトル中の C0 制御文字と DEL を拒否する。貼り付けられた端末出力は ANSI エスケープを
+  // そのまま含むので、セッション作成を失敗させる代わりに、空白の圧縮と合わせてそれらを空白に置き換える。
   const title = text
     // eslint-disable-next-line no-control-regex
     .replace(/[\x00-\x1f\x7f]/g, ' ')
@@ -1424,10 +1523,16 @@ function titleFor(text: string): string {
     .replace(/\s+/g, ' ');
   // Slice by code point: a code-unit cut can leave a lone high surrogate, which
   // no store column keeps, so the server would persist it as '?'.
+  //
+  // 日本語
+  // コードポイント単位で切る。コードユニット（UTF-16）単位で切ると上位サロゲートが単独で残ることがあり、
+  // どの保存カラムもそれを保持できないため、サーバーは '?' として保存してしまう。
+  // 【補足】Array.from(文字列) はサロゲートペア（絵文字など）を 1 要素として分割する。最大 80 文字、超えたら 77 文字 + "..."。
   const units = Array.from(title);
   return units.length <= 80 ? title : `${units.slice(0, 77).join('')}...`;
 }
 
+// 【補足】タスク取消 operation の同一性検査。operation 自体が cancelled になっているのは想定外として拒否する。
 function requireTaskCancelOperation(
   operation: Awaited<ReturnType<JavaManagedAgentClient['queryOperation']>>,
   sessionId: string,
@@ -1460,6 +1565,9 @@ function requireMcpManagementSnapshot(
   return snapshot;
 }
 
+// 【補足】ブラウザ保存領域（localStorage 等）のキー接頭辞を作る。接続先 URL・productScope（テナント/利用者）・
+// agentId で分離し、別環境や別ユーザーの保存データが混ざらないようにする。
+// Workspace バインディング有効時は区切り文字衝突を避けるため JSON 配列文字列をキーにし、末尾にバージョン名を含める。
 function storageKey(options: JavaManagedAgentProviderOptions): string {
   const base = new URL(
     options.baseUrl,

@@ -14,6 +14,18 @@ import {
   validateAgentPluginStdioRuntimePaths,
 } from './mcp.js';
 
+// 【補足】このファイルの役割: Agent Plugins v1 プラグインが同梱する mcp.json を読み込み、
+// Qwen Code の MCP サーバー設定（MCPServerConfig）へ変換する
+// packages/core/src/extension/agent-plugins-v1/mcp.ts の単体テスト。
+// 第三者プラグインが任意のコマンド・URL を指定できるため、検証の中心はセキュリティ:
+//   - stdio の command/cwd がプラグインルート（またはデータルート）外へ出ないこと
+//   - 外部ホストへの HTTP は HTTPS 強制、危険なヘッダーの除去、予約環境変数の上書き禁止
+//   - 変数展開（${PLUGIN_ROOT}/${PLUGIN_DATA}）が 1 回だけで再帰しないこと
+// loadAgentPluginMcpServers() は packages/core/src/extension/extensionManager.ts から、
+// validateAgentPluginStdioRuntimePaths() は packages/core/src/tools/mcp-client.ts の起動直前に呼ばれる。
+
+// 【補足】streamable-http 形式の mcp.json エントリ（入力）と、変換後の期待値（出力）を作るヘルパー。
+// 変換後は httpUrl に URL が入り、agentPluginV1: true が付く。
 const http = (url: string) => ({ type: 'streamable-http', url });
 const loadedHttp = (httpUrl: string) => ({ httpUrl, agentPluginV1: true });
 
@@ -21,6 +33,9 @@ describe('Agent Plugins v1 MCP', () => {
   let pluginRoot: string;
   let pluginDataRoot: string;
 
+  // 【補足】一時ディレクトリにプラグインルート（bin/server と work/ を含む）を用意する。
+  // データルート（PLUGIN_DATA）は別の一時ディレクトリ配下の未作成パス 'data' とし、
+  // createDataDir: true のときに作成されるかを検証できるようにしている。
   beforeEach(() => {
     pluginRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-plugin-'));
     pluginDataRoot = path.join(
@@ -37,6 +52,8 @@ describe('Agent Plugins v1 MCP', () => {
     fs.rmSync(path.dirname(pluginDataRoot), { recursive: true, force: true });
   });
 
+  // 【補足】$schema 付きの mcp.json を書き出すヘルパー。file で出力先、extra で追加のトップレベル
+  // フィールドを指定できる（分割代入の既定値 `= {}` で省略可能にしている）。
   function writeMcp(
     mcpServers: Record<string, unknown>,
     { file = path.join(pluginRoot, 'mcp.json'), extra = {} } = {},
@@ -51,11 +68,20 @@ describe('Agent Plugins v1 MCP', () => {
     );
   }
 
+  // 【補足】テスト対象 loadAgentPluginMcpServers() の呼び出しを短く書くためのラッパー。
   const load = (
     options?: { createDataDir?: boolean },
     dataRoot = pluginDataRoot,
   ) => loadAgentPluginMcpServers(pluginRoot, dataRoot, options);
 
+  // 【補足】正常系と、エントリ単位でのスキップを同時に検証する。
+  //   - local（stdio）: './bin/server' が実パス（realpath）に解決され、args/env/cwd の変数が展開され、
+  //     env に PLUGIN_ROOT/PLUGIN_DATA が自動で追加される
+  //   - remote（HTTP）: Authorization・Content-Type はクライアント管理ヘッダーとして除去される
+  //   - unsupported（sse）と invalid（'../escape'）はそのエントリだけ除外され、他は残る
+  //   - createDataDir: true でデータディレクトリが作成される
+  // realpathSync.native を使うのは、macOS の /tmp → /private/tmp のようなシンボリックリンクを解決した
+  // 実パスで比較するため。
   it('maps valid stdio and Streamable HTTP entries independently', async () => {
     const resolvedPluginRoot = fs.realpathSync.native(pluginRoot);
     const resolvedDataRoot = path.join(
@@ -104,6 +130,8 @@ describe('Agent Plugins v1 MCP', () => {
     expect(fs.statSync(pluginDataRoot).isDirectory()).toBe(true);
   });
 
+  // 【補足】cwd が PLUGIN_DATA 配下を指す場合、そのディレクトリも作成され、起動直前の再検証も通ること。
+  // `server!` の `!` は非 null アサーション（undefined でないとコンパイラに伝える）。
   it('creates stdio cwd directories inside PLUGIN_DATA', async () => {
     writeMcp({
       local: {
@@ -120,11 +148,14 @@ describe('Agent Plugins v1 MCP', () => {
     expect(() => validateAgentPluginStdioRuntimePaths(server!)).not.toThrow();
   });
 
+  // 【補足】トップレベルに未知フィールドがあるなど mcp.json 全体が不正なら、全サーバーを無効化（空）する。
   it('disables all MCP on a top-level error', async () => {
     writeMcp({}, { extra: { unknown: true } });
     expect(await load()).toEqual({});
   });
 
+  // 【補足】外部ホストへの平文 http と、予約環境変数 PLUGIN_ROOT の上書きはエントリごと拒否される。
+  // ループバック（127.0.0.1）宛ての http はローカル開発用として許可される。
   it('rejects unsafe HTTP endpoints and reserved environment variables', async () => {
     writeMcp({
       insecure: http('http://example.com/mcp'),
@@ -140,6 +171,10 @@ describe('Agent Plugins v1 MCP', () => {
     });
   });
 
+  // 【補足】変数展開が 1 回だけ（single pass）であることを検証する。データルートのパス自体に
+  // '${PLUGIN_ROOT}' という文字列が含まれていても、展開後に再展開されずリテラルのまま残る。
+  // 未知の変数 ${UNKNOWN} も展開しない。あわせて、'./../escape'・Windows のドライブ相対 'C:escape'・
+  // ルート外を指す cwd を持つエントリは除外されることを確認する。
   it('expands variables once and isolates escaping package paths', async () => {
     const resolvedPluginRoot = fs.realpathSync.native(pluginRoot);
     const literalDataRoot = path.join(
@@ -176,6 +211,8 @@ describe('Agent Plugins v1 MCP', () => {
     );
   });
 
+  // 【補足】データディレクトリの親が通常ファイルで mkdir に失敗する状況を作る。
+  // その場合は stdio サーバーだけ除外し、データディレクトリ不要の HTTP サーバーは残すことを確認する。
   it('keeps HTTP servers when the stdio data directory cannot be created', async () => {
     const fileParent = path.join(path.dirname(pluginDataRoot), 'file');
     fs.writeFileSync(fileParent, 'not a directory');
@@ -189,6 +226,10 @@ describe('Agent Plugins v1 MCP', () => {
     ).toEqual({ remote: loadedHttp('https://example.com/mcp') });
   });
 
+  // 【補足】URL とヘッダーの検証をエントリ単位で行うことを確認する。
+  //   - URL にユーザー情報（user@）やフラグメント（#）を含むものは拒否
+  //   - 大文字小文字違いの重複ヘッダー、改行を含むヘッダー値（ヘッダーインジェクション）は拒否
+  //   - IPv6 ループバック [::1] 宛ての http は許可
   it('validates remote URL and headers per entry', async () => {
     writeMcp({
       credentials: http('https://user@example.com/mcp'),
@@ -209,6 +250,9 @@ describe('Agent Plugins v1 MCP', () => {
     });
   });
 
+  // 【補足】プロトタイプ汚染（prototype pollution）対策の検証。サーバー名やヘッダー名が '__proto__' でも
+  // オブジェクトのプロトタイプを書き換えず、通常の自身のプロパティ（own property）として保持される。
+  // テスト側でも Object.defineProperty で '__proto__' を通常プロパティとして作って入力している。
   it('retains valid prototype-named servers and headers as own fields', async () => {
     const headers: Record<string, unknown> = {};
     Object.defineProperty(headers, '__proto__', {
@@ -230,6 +274,7 @@ describe('Agent Plugins v1 MCP', () => {
     ).toBe(true);
   });
 
+  // 【補足】プラグイン内を指すシンボリックリンクの mcp.json は読み込める（Windows ではスキップ）。
   it.runIf(process.platform !== 'win32')(
     'loads an mcp.json symlink contained in the plugin',
     async () => {
@@ -243,6 +288,7 @@ describe('Agent Plugins v1 MCP', () => {
     },
   );
 
+  // 【補足】プラグイン外を指すシンボリックリンクの mcp.json は読まず、MCP 全体を無効化する。
   it.runIf(process.platform !== 'win32')(
     'disables MCP when mcp.json is a symlink escape',
     async () => {
@@ -254,6 +300,9 @@ describe('Agent Plugins v1 MCP', () => {
     },
   );
 
+  // 【補足】TOCTOU（検査時と使用時の差）対策の検証。読み込み時に検証を通った後で bin/server が
+  // プラグイン外を指すシンボリックリンクに差し替えられた場合、起動直前の
+  // validateAgentPluginStdioRuntimePaths() が再検証して例外を投げることを確認する。
   it.runIf(process.platform !== 'win32')(
     'revalidates linked stdio paths immediately before launch',
     async () => {

@@ -345,8 +345,8 @@ function deriveIconTone(taskState: AgentViewTaskState): AgentViewIconTone {
 // - canReply: 完了/停止/失敗、または soft な質問待ちの時に返信（追加指示）可能
 // - canStop: 実行中のみ
 // - canRespawn: 再起動で再開できる（restartable）時のみ
-// - canHibernate: ピン留めされておらず、待機中でプロセスが生きている時に休止（プロセス停止で
-//   リソース節約）可能
+// - canHibernate: ピン留めされておらず、taskState が ready（または soft な質問待ち）で
+//   プロセスが生きている時に休止（プロセス停止でリソース節約）可能
 function deriveActions(
   state: AgentViewSessionStateFile,
   taskState: AgentViewTaskState,

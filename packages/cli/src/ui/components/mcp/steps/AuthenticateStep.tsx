@@ -290,16 +290,21 @@ export const AuthenticateStep: React.FC<AuthenticateStepProps> = ({
   }
 
   // 【補足】認可 URL は、端末が OSC 8 ハイパーリンクに対応していればクリック可能なリンクとして表示する。
+  // 【補足】JSX 内コメントの訳:
+  // - Server info: サーバー情報
+  // - Progress messages: 進捗メッセージ
+  // - Error message: エラーメッセージ
+  // - Action hints: 操作ヒント
   return (
     <Box flexDirection="column" gap={1}>
-      {/* Server info （サーバー情報） */}
+      {/* Server info */}
       <Box>
         <Text color={theme.text.secondary}>
           {t('Server:')} {server.name}
         </Text>
       </Box>
 
-      {/* Progress messages （進捗メッセージ） */}
+      {/* Progress messages */}
       {messages.length > 0 && (
         <Box flexDirection="column">
           {messages.map((msg, i) => (
@@ -310,7 +315,7 @@ export const AuthenticateStep: React.FC<AuthenticateStepProps> = ({
         </Box>
       )}
 
-      {/* Error message （エラーメッセージ） */}
+      {/* Error message */}
       {authState === 'error' && errorMessage && (
         <Box>
           <Text color={theme.status.error}>{errorMessage}</Text>
@@ -325,7 +330,7 @@ export const AuthenticateStep: React.FC<AuthenticateStepProps> = ({
         </Box>
       )}
 
-      {/* Action hints （操作ヒント） */}
+      {/* Action hints */}
       <Box flexDirection="column">
         {authState === 'authenticating' && (
           <Text color={theme.text.secondary}>

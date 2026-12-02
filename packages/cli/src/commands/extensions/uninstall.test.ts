@@ -8,6 +8,16 @@ import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { handleUninstall, uninstallCommand } from './uninstall.js';
 import yargs from 'yargs';
 
+// 【補足】このファイルの役割: uninstall.ts（`qwen extensions uninstall <name>`）のテスト。
+// uninstall.ts は install.ts と同様に ExtensionManager を自前で new するため、core の ExtensionManager
+// コンストラクタだけをモックに差し替え（他の core 関数は本物）、次を検証する:
+// - 名前が必須であること（yargs の検証）
+// - アンインストール確定後の後片付けの警告を stderr に出すこと
+// - 利用統計の送信可否とプロキシ設定を、本物の resolve* 関数（core）で環境変数も考慮して決め、ExtensionManager に渡すこと
+// install.test.ts では resolve* をモックして「経由すること」だけを確認しているのに対し、
+// ここでは本物を使い、環境変数との優先順位まで含めた結果を確認している点が異なる。
+
+// 【補足】vi.mock() のファクトリから参照するモックを vi.hoisted() で先に用意する。
 const mockRefreshCache = vi.hoisted(() => vi.fn());
 const mockUninstallExtension = vi.hoisted(() =>
   vi.fn().mockResolvedValue({ warnings: [] }),
@@ -16,6 +26,8 @@ const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 const mockLoadSettings = vi.hoisted(() => vi.fn());
 
+// 【補足】core の部分モック。ExtensionManager を「new されると偽オブジェクトを返す関数」に置き換える。
+// vi.fn(() => ({...})) をコンストラクタとして new すると、返したオブジェクトがインスタンスとして使われる（JavaScript の仕様）。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -59,6 +71,8 @@ describe('extensions uninstall command', () => {
     );
   });
 
+  // 【補足】アンインストール自体は確定したが、設定（preferences）の後片付けに失敗した場合、
+  // 成功メッセージに加えて警告を「コード: 内容」の形で stderr に出す。
   it('prints committed uninstall warnings', async () => {
     mockUninstallExtension.mockResolvedValueOnce({
       warnings: [
@@ -79,6 +93,8 @@ describe('extensions uninstall command', () => {
     );
   });
 
+  // 【補足】環境変数を一時的に削除した状態で、設定ファイルの値（利用統計オフ・プロキシ指定）がそのまま渡ることを確認。
+  // 環境変数は saved に退避し、finally で必ず元に戻す（他テストやランナー環境を汚さないため）。
   it('forwards the resolved telemetry opt-out and proxy to the ExtensionManager', async () => {
     const { ExtensionManager } = await import('@qwen-code/qwen-code-core');
     mockLoadSettings.mockReturnValue({
@@ -119,6 +135,8 @@ describe('extensions uninstall command', () => {
     }
   });
 
+  // 【補足】設定では利用統計オフ・プロキシなしだが、環境変数で利用統計オン・HTTPS_PROXY を与える。
+  // 利用統計は環境変数が優先されて true、プロキシは設定が無いので環境変数にフォールバックして env-proxy になることを確認。
   it('resolves consent from the env term and the proxy from the env fallback at this call site', async () => {
     const { ExtensionManager } = await import('@qwen-code/qwen-code-core');
     // Settings alone would opt out and declare no proxy, so only the env terms

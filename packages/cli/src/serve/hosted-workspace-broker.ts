@@ -361,7 +361,8 @@ export class HostedWorkspaceBroker {
   }
 
   // 【補足】ファイル履歴（チェックポイント）の操作を Runtime の control ルートに送る。
-  // 下の 3 つはオーバーロードシグネチャ（Java のメソッドオーバーロードに近いが、実装は最後の 1 つだけ）。
+  // 下の最初の 3 つはオーバーロードシグネチャ（宣言のみ。Java のメソッドオーバーロードに近いが、
+  // 実装本体は 4 つ目の 1 つだけ）。
   // Exclude/Extract はユニオン型から条件に合う要素を除く/取り出すユーティリティ型で、
   // action が 'rewind' の操作だけ戻り値に変更ファイル一覧や競合フラグを含む形になる。
   async fileHistory(
@@ -545,7 +546,8 @@ export class HostedWorkspaceBroker {
   // 2. 能力ダイジェストが既知のもの（resident は isolationClass が 'workspace' の場合のみ）であること
   // 3. 既に能力を解決済みなら、同じダイジェストであること（途中で Runtime の種類が変わるのを防ぐ）
   // 4. runtime があれば bindingId と世代（1〜19 桁の正整数文字列）を検証して this.runtime に保存
-  // いずれかに違反すると「セッションと一致しない」として例外を投げる（別テナントへの誤接続防止）。
+  // 1〜3 に違反すると「セッションと一致しない」として例外を投げる（別テナントへの誤接続防止）。
+  // 4 やプロビジョナー種類（provisionerKind）が不正な場合は、それぞれ別のメッセージで例外を投げる。
   private readRuntime(response: Record<string, unknown>): void {
     const scope = object(response['scope']);
     if (
@@ -885,7 +887,7 @@ export class HostedWorkspaceBroker {
   //    それ以外の失敗は「開始されたか不明（startUncertain）」として扱う
   // 2. 最大 30 分、100ms 間隔で状態をポーリングする。中断シグナルが立ったら一度だけ `:cancel` を送る
   // 3. 'settled' なら結果を検証して返す
-  // 4. 開始が不明なまま 'prepared' を 10 回観測したら `:start` を再送する（最大 3 回まで）
+  // 4. 開始が不明なまま 'prepared' を 10 回観測したら `:start` を再送する（初回を含め開始試行は合計 3 回まで）
   // 5. 生存状態以外（unknown 等）なら例外
   async executeV3(
     id: string,
@@ -1750,7 +1752,7 @@ function settledResult(
  * 安定したパス安全なダイジェストに対応付けられる。対応付け後の形自体もパス安全なので、既に対応付け済みの
  * ID にこれを重ねて適用しても結果は変わらない（冪等）。
  * 【補足】例: 'abc-1' はそのまま、'arun_x:input' は 'wake-<SHA-256 16 進>' になる。
- * '.' や '..' を含む ID はパストラバーサル防止のため必ずハッシュ化する。
+ * ID が '.' そのもの、または '..' を含む場合は、パストラバーサル防止のため必ずハッシュ化する。
  */
 export function hostedRuntimeSessionId(promptId: string): string {
   return /^[A-Za-z0-9._-]{1,512}$/.test(promptId) &&

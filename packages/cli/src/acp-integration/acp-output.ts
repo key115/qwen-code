@@ -9,7 +9,8 @@
 // WritableStream としてラップし、「安全に閉じる」ための close() を提供する。
 // - 呼び出し元: packages/cli/src/acp-integration/acpAgent.ts で
 //   createAcpOutput(process.stdout) を作り、output.stream を ndJsonStream() に渡す。
-//   終了時（シャットダウン処理）に output.close() を await して未送信データを吐き出す。
+//   接続終了時の finally 節で、シグナル（SIGTERM/SIGINT）による shutdown 中でなければ
+//   output.close() を await して未送信データを吐き出す。
 // - ポイント: stdout への書き込みが滞留したまま終了すると応答が欠けるため、
 //   close() で排出（drain）を待ちつつ、相手が読まない場合に備えてタイムアウトを設ける。
 

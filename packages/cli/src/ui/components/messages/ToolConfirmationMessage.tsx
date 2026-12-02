@@ -638,6 +638,8 @@ export const ToolConfirmationMessage: React.FC<
       : availableBodyContentHeight();
     const planHeight =
       rawPlanHeight === undefined ? undefined : Math.max(rawPlanHeight - 1, 1);
+    // 【補足】下の JSX 内の英語コメント（See #7001）の訳: プランは上で高さにより切り詰められている可能性があり、
+    // しかもユーザーはそれを承認しようとしている — だから常に全文を読む手段（o キー）を提示する。
     bodyContent = (
       <Box flexDirection="column" paddingX={1} marginLeft={1}>
         <MarkdownDisplay
@@ -658,9 +660,7 @@ export const ToolConfirmationMessage: React.FC<
           enforceHeightBudget
         />
         {/* The plan can be height-truncated above, and the user is about to
-            approve it — always offer a way to read the WHOLE thing. See #7001.
-            プランは上で高さにより切り詰められている可能性があり、しかもユーザーはそれを承認しようとしている —
-            だから常に全文を読む手段を提示する。#7001 を参照。 */}
+            approve it — always offer a way to read the WHOLE thing. See #7001. */}
         {planViewError ? (
           <Text color={theme.status.error} wrap="truncate">
             {planViewError}

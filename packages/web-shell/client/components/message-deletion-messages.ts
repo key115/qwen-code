@@ -4,8 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「メッセージ削除」機能（会話履歴から選んだメッセージグループを
+// 完全に削除する UI）で使う表示文言の辞書を、英語（EN）・簡体中国語（ZH）・ロシア語（RU）で定義する。
+// - packages/web-shell/client/i18n.tsx が EN を、i18n-zh-cn.ts が ZH を、i18n-ru.ts が RU を
+//   import して、それぞれの言語辞書にマージする。
+// - キーは 'messageDelete.xxx' 形式で、コンポーネント側は useI18n() の t('messageDelete.xxx', { count }) で参照する。
+// - トランスクリプト用ビルド（`--mode transcript`）では vite.lib.config.ts の TRANSCRIPT_STUBS により
+//   message-deletion-messages.transcript-stub.ts（空オブジェクト）へ差し替えられる。
 import { plural, ruPlural } from '../utils/plural.js';
 
+// 【補足】値の型は「固定文字列」または「変数（vars）を受け取って文字列を返す関数」のユニオン型。
+// 件数などで文言が変わるキー（selected, confirmTitle）だけ関数にしている。
+// Record<K, V> は Java の Map<K, V> に近いが、実体は普通のオブジェクトリテラル。
+// vars?.['count'] は vars が undefined のときも例外にならないオプショナルチェーン（Java の null チェック相当）。
+// plural() は英語の単数/複数形（例: 1 group / 2 groups）を作るヘルパー（../utils/plural.ts）。
 export const MESSAGE_DELETION_MESSAGES_EN: Record<
   string,
   string | ((vars?: Record<string, string | number>) => string)
@@ -40,6 +52,7 @@ export const MESSAGE_DELETION_MESSAGES_EN: Record<
     'Messages were deleted, but history could not be reloaded. Reload the session to refresh the remaining messages.',
 };
 
+// 【補足】中国語版。中国語には複数形がないので plural() を使わず、`?? 0`（null/undefined なら 0）で件数を埋め込むだけ。
 export const MESSAGE_DELETION_MESSAGES_ZH: Record<
   string,
   string | ((vars?: Record<string, string | number>) => string)
@@ -68,6 +81,8 @@ export const MESSAGE_DELETION_MESSAGES_ZH: Record<
     '消息已删除，但历史重载失败。请重新加载会话以刷新其余消息。',
 };
 
+// 【補足】ロシア語版。ロシア語は数によって 3 通りの語形（1 / 2〜4 / 5 以上など）に変化するため、
+// ruPlural(count, 単数形, 少数形, 多数形) で語形を選んでいる（../utils/plural.ts）。
 export const MESSAGE_DELETION_MESSAGES_RU: Record<
   string,
   string | ((vars?: Record<string, string | number>) => string)

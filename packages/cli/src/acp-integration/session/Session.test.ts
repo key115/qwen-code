@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./Session.ts の Session クラス（ACP（Agent Client Protocol）
+// 経由で接続したクライアント 1 本ぶんの会話セッション）と、同ファイルが公開する補助関数
+// （computeInitialTurnFromHistory・resolveExistingFile など）の単体テスト。約 7 万行・1300
+// 超のテストを含む巨大ファイル。
+// - LLM 通信（LlmChat.sendMessageStream / LlmClient）、ツールレジストリ、ACP
+// クライアント接続（AgentSideConnection）、設定（Config / LoadedSettings）はすべて vi.fn()
+// のモックで、ストリームは async generator で擬似的に流す。
+// - 主な検証対象: prompt() の 1 ターン処理（ストリーミング → Tool Calling → 権限確認 →
+// 結果の履歴反映 → session/update 通知）、共有エージェントループ（runAgentLoop / kernel）、
+// ターン途中入力・Goal・Todo Stop Guard・自動圧縮・フック・cron／バックグラウンド通知
+// ・setMode/setModel・巻き戻し（rewindToTurn）・dispose など。
+// - 本体の生成元: packages/cli/src/acp-integration/acpAgent.ts の `new Session(...)`。
+// - 共通のモック構築は describe('Session') 直下の beforeEach にまとまっている。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { MockInstance } from 'vitest';
 import { Buffer } from 'node:buffer';
@@ -135,6 +148,9 @@ import {
 import type { DaemonTodoStopGuard } from './daemon-todo-stop-guard.js';
 import { AcpModSession } from './acp-mod-session.js';
 
+// 【補足】`vi.hoisted()` は vi.mock() のファクトリより先に評価される変数を作るための仕組み。
+// vi.mock はファイル先頭へ巻き上げ（hoist）られるため、通常の const
+// をファクトリ内で参照すると未初期化になる。
 const debugLoggerWarnSpy = vi.hoisted(() => vi.fn());
 const readActualSettingsSnapshot = settingsModule.readSettingsSnapshot;
 const debugLoggerDebugSpy = vi.hoisted(() => vi.fn());
@@ -166,17 +182,22 @@ const TODO_STOP_GUARD_CONTINUATION_CLAIM_METHOD =
   'craft/claimTodoStopGuardContinuation';
 // Records every LoopTickResolver construction's deps so a test can assert what
 // Session computed (e.g. the home confinement root) without a private-field peek.
+// 各 LoopTickResolver 生成時の依存（deps）を記録する。これによりテストは Session が計算した値（例:
+// ホームディレクトリの閉じ込めルート）を、private フィールドを覗かずに検証できる。
 const loopTickResolverDepsSpy = vi.hoisted(() => vi.fn());
 const structuredErrorCauses = vi.hoisted(() => new WeakMap<object, unknown>());
 const runAcpToolBatchSpy = vi.hoisted(() => vi.fn());
 
 // The shared tool batch has its own tests; here it runs each call's tool.
+// 共有ツールバッチ（acp-tool-batch）には専用テストがあるので、ここでは各呼び出しのツールをそのまま
+// 実行させる。
 vi.mock('./acp-tool-batch.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./acp-tool-batch.js')>()),
   runAcpToolBatch: (...args: unknown[]) => runAcpToolBatchSpy(...args),
 }));
 
 // The shared loop runs as it is; the spy sees each `runAgentLoop` call.
+// 共有ループは実物のまま動かし、スパイで各 `runAgentLoop` 呼び出しを観測する。
 vi.mock(
   '@qwen-code/qwen-code-core/core/agent-loop.js',
   async (importOriginal) => {
@@ -189,6 +210,10 @@ vi.mock(
 );
 
 // Session imports getStructuredErrorCause from the turn module, not the barrel.
+// Session は getStructuredErrorCause をバレル（パッケージのルート index）ではなく turn
+// モジュールから import している。
+// 【補足】structuredErrorCauses（WeakMap）にテストが登録したエラーだけ原因（cause）を差し替え、
+// それ以外は実物の結果を返す部分モック。
 vi.mock('@qwen-code/qwen-code-core/core/turn.js', async (importOriginal) => {
   const actual =
     await importOriginal<
@@ -201,6 +226,9 @@ vi.mock('@qwen-code/qwen-code-core/core/turn.js', async (importOriginal) => {
   };
 });
 
+// 【補足】コアパッケージ（@qwen-code/qwen-code-core）全体の部分モック。importOriginal
+// で実物を読み込み、テレメトリ・ビジョンブリッジ・メモリ更新など外部副作用を持つ関数だけ上のスパイ
+// へ差し替える。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -257,6 +285,8 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
     listWorkflowSnapshots: listWorkflowSnapshotsSpy,
     // Transparent recording wrapper: records the constructor deps, then behaves
     // exactly like the real resolver (subclass → instanceof + methods preserved).
+    // 透過的な記録用ラッパー: コンストラクタの deps を記録した後は実物の resolver
+    // と全く同じに振る舞う（サブクラス化しているので instanceof もメソッドも保たれる）。
     LoopTickResolver: class extends actual.LoopTickResolver {
       constructor(
         ...args: ConstructorParameters<typeof actual.LoopTickResolver>
@@ -290,6 +320,7 @@ vi.mock('../../services/voice-transcriber.js', async (importOriginal) => {
   };
 });
 
+// 【補足】ChatRecord（セッション記録 JSONL の 1 行）のテスト用ファクトリ。既定値に overrides を上書きする。
 function chatRecord(overrides: Record<string, unknown>): ChatRecord {
   return {
     uuid: 'record',
@@ -303,8 +334,12 @@ function chatRecord(overrides: Record<string, unknown>): ChatRecord {
   } as ChatRecord;
 }
 
+// 【補足】保存済み履歴（ChatRecord 配列）から「次のターン番号の初期値」を計算する関数のテスト。
+// セッション再開（resume）時にプロンプト ID の連番が重複しないために必要。
 describe('computeInitialTurnFromHistory', () => {
   it('uses the largest numeric prompt id suffix for the current session', () => {
+    // 【補足】promptId の末尾 `########N` の数値のうち、現在のセッションのものの最大値を採用するこ
+    // とを確認する。他セッションのレコードや数値でない接尾辞（notification123）は無視される。
     expect(
       computeInitialTurnFromHistory(
         [
@@ -349,6 +384,7 @@ describe('computeInitialTurnFromHistory', () => {
   });
 
   it('falls back to user message count when prompt ids are absent', () => {
+    // 【補足】プロンプト ID が無い古い記録では、ユーザーメッセージ数で代用することを確認する。
     expect(
       computeInitialTurnFromHistory(
         [
@@ -386,8 +422,11 @@ describe('computeInitialTurnFromHistory', () => {
   });
 });
 
+// 【補足】パスを実体（シンボリックリンク解決後の正規パス）へ解決し、存在するファイル/ディレクトリだ
+// けを返す関数のテスト。realpath と stat を注入して検証している。
 describe('resolveExistingFile', () => {
   it('returns undefined when the path does not exist', () => {
+    // 【補足】パスが存在しない（realpath が失敗する）場合は undefined を返す。
     expect(
       resolveExistingFile('/tmp/missing.png', () => {
         throw new Error('ENOENT');
@@ -396,6 +435,7 @@ describe('resolveExistingFile', () => {
   });
 
   it('returns undefined when the path is not a file or directory', () => {
+    // 【補足】ファイルでもディレクトリでもない（ソケットやデバイス等）場合は undefined を返す。
     expect(
       resolveExistingFile(
         '/tmp/dir',
@@ -406,6 +446,8 @@ describe('resolveExistingFile', () => {
   });
 
   it('returns undefined when stat fails after resolution succeeds', () => {
+    // 【補足】realpath の解決は成功したが stat が失敗（EACCES など）した場合も例外を投げず
+    // undefined を返す。
     expect(
       resolveExistingFile(
         '/tmp/image.png',
@@ -418,6 +460,7 @@ describe('resolveExistingFile', () => {
   });
 
   it('returns the canonical path for an existing file', () => {
+    // 【補足】既存ファイルなら（エイリアスではなく）正規パスを返す。
     expect(
       resolveExistingFile(
         '/tmp/alias.png',
@@ -428,6 +471,7 @@ describe('resolveExistingFile', () => {
   });
 
   it('returns the canonical path for an existing directory', () => {
+    // 【補足】既存ディレクトリなら正規パスを返す。
     expect(
       resolveExistingFile(
         '/tmp/alias',
@@ -439,6 +483,7 @@ describe('resolveExistingFile', () => {
 });
 
 // Helper to create empty async generator (avoids memory leak from inline generators)
+// 空の async generator を作るヘルパー（インラインで generator を書くことによるメモリリークを避ける）。
 function createEmptyStream() {
   return (async function* () {})();
 }
@@ -447,6 +492,9 @@ function createEmptyStream() {
  * Points os.homedir() at `home` for a test by overriding the env vars libuv
  * reads — the module export itself can't be spied under ESM. Returns a restore
  * function.
+ *
+ * テスト中だけ os.homedir() が `home` を指すよう、libuv が参照する環境変数を上書きする。ESM
+ * ではモジュールの export 自体をスパイできないため。戻り値は元に戻す関数。
  */
 function setFakeHome(home: string): () => void {
   const keys = [
@@ -472,6 +520,8 @@ function setFakeHome(home: string): () => void {
 
 // Helper to create async generator with chunks (avoids memory leak).
 // COMPRESSED events carry `info` instead of `value`.
+// チャンク列を流す async generator を作るヘルパー（メモリリーク回避）。COMPRESSED（履歴圧縮）
+// イベントは `value` ではなく `info` を持つ。
 function createStreamWithChunks(
   chunks: Array<{ type: unknown; value?: unknown; info?: unknown }>,
 ) {
@@ -487,6 +537,10 @@ function createStreamWithChunks(
  * the first send streams usage metadata over the 100-token limit those tests
  * configure (so the count lands in the session's route-scoped cache), and
  * the second send returns an empty stream.
+ *
+ * #9529 のセッショントークン上限テスト用の sendMessageStream モックを作る。1
+ * 回目の送信はテストが設定する 100 トークン上限を超える使用量メタデータを流し（そのカウントがセッシ
+ * ョンのルート別キャッシュに入る）、2 回目の送信は空のストリームを返す。
  */
 function createOverLimitUsageSendStream() {
   return vi
@@ -514,6 +568,12 @@ function createOverLimitUsageSendStream() {
  * and a base LLM client whose `resolveForModel` resolves to the vision
  * agent. Returns the `resolveForModel` mock so a test can swap in a
  * rejecting one (the fail-closed path) or assert on its calls.
+ *
+ * #9529 のオーバーライド経路テスト向けに、ビジョン用オーバーライドの共通モック一式を設定する: 100
+ * トークンのセッション上限、ビジョン/プライマリ経路の識別子、モダリティとビジョンブリッジのセレク
+ * タ、そして `resolveForModel` がビジョン用エージェントへ解決するベース LLM クライアント。戻り値は
+ * `resolveForModel` のモックで、テストは失敗するものに差し替えたり（フェイルクローズ経路）、
+ * 呼び出しを検証したりできる。
  */
 function setupVisionRouteOverrideMocks(
   mockConfig: Config,
@@ -542,7 +602,7 @@ function setupVisionRouteOverrideMocks(
   return resolver;
 }
 
-/** Builds provider preparation metadata that arrives before complete arguments. */
+/** Builds provider preparation metadata that arrives before complete arguments. （完全な引数より先に届く、プロバイダーの「ツール準備」メタデータを組み立てる） */
 function createPreparationResponse(
   callId: string,
   toolName: string,
@@ -556,6 +616,10 @@ function createPreparationResponse(
  * A response that yields `chunks`, reports it is still streaming, then stays
  * open until `release` resolves or `signal` aborts — ending like LlmChat does
  * on an abort, by throwing the abort reason.
+ *
+ * `chunks` を流し、まだストリーミング中だと報告したうえで、`release` が解決するか `signal`
+ * が中断されるまで開いたままのレスポンス。中断時は LlmChat と同じく、中断理由（abort reason）を
+ * throw して終わる。
  */
 function createOpenStream(
   chunks: Array<{ type: unknown; value?: unknown }>,
@@ -598,6 +662,9 @@ function expectCompressBeforeSend(
   );
 }
 
+// 【補足】Session クラス本体のテスト群。beforeEach で mockChat（LLM チャット）・mockConfig（設定）
+// ・mockClient（ACP クライアント接続）・mockSettings を組み立て、毎回新しい Session を生成する。
+// 以下の入れ子 describe が機能ごとにテストを分けている。
 describe('Session', () => {
   let mockChat: LlmChat;
   let mockConfig: Config;
@@ -723,6 +790,8 @@ describe('Session', () => {
     getFunctionDeclarationsFiltered: ReturnType<typeof vi.fn>;
     // Unset by default so the bridge gate stays off; tests that exercise it
     // assign a review lookup.
+    // 既定では未設定にしてブリッジのゲートを無効にしておく。ゲートを検証するテストがレビュー参照関
+    // 数を代入する。
     getReviewedDeclaration?: ReturnType<typeof vi.fn>;
   };
   let mockWorkflowRunRegistry: {
@@ -840,13 +909,18 @@ describe('Session', () => {
       );
   }
 
+  // 【補足】各テストの前に全モックを初期化し、新しい Session を生成する共通セットアップ。
   beforeEach(() => {
     // Self-hosted CI runners export QWEN_RUNTIME_DIR; it outranks
     // Storage.setRuntimeBaseDir, breaking the runtime-pinning assertions.
+    // セルフホスト CI ランナーは QWEN_RUNTIME_DIR を export しており、それが
+    // Storage.setRuntimeBaseDir より優先されてランタイム固定の検証を壊すため、空にしておく。
     vi.stubEnv('QWEN_RUNTIME_DIR', '');
     // Sessions under test are daemon sessions: the sub-session spawner (and
     // with it the create_sub_session tool) is wired only when the daemon's
     // env stamp is present.
+    // テスト対象のセッションはデーモンのセッションとして扱う。サブセッション生成器（とそれに伴
+    // うcreate_sub_session ツール）は、デーモンの環境変数スタンプがあるときだけ配線される。
     originalServeStamp = process.env['QWEN_CODE_SERVE'];
     process.env['QWEN_CODE_SERVE'] = '1';
     startToolSpanSpy.mockClear();
@@ -892,10 +966,14 @@ describe('Session', () => {
       getCompletedToolCallIds: vi.fn(() => completedToolCallIds),
       // continueLastTurn classifies from a bounded tail; delegate to getHistory
       // so tests that set getHistory drive detection (fixtures are small).
+      // continueLastTurn は履歴の末尾（上限付き）から判定する。getHistory に委譲しておくことで、
+      // getHistory を設定したテストがそのまま判定を制御できる（フィクスチャは小さい）。
       getHistoryTail: vi.fn(() => getHistoryMock()),
       getHistoryTailShallow: vi.fn(() => getHistoryMock()),
       // Delegate to the LIVE getHistory property: several tests replace
       // `mockChat.getHistory` outright instead of re-mocking getHistoryMock.
+      // 「現在の」getHistory プロパティに委譲する。いくつかのテストは getHistoryMock
+      // を再モックせず`mockChat.getHistory` 自体を差し替えるため。
       peekLastHistoryEntry: vi.fn(() =>
         (mockChat.getHistory() as Content[]).at(-1),
       ),
@@ -1077,6 +1155,8 @@ describe('Session', () => {
       finishTurn: vi.fn().mockResolvedValue(undefined),
       // Present so settlement branches that pause the goal are assertable;
       // without it a pause throws inside #settleGoalTurn and is swallowed.
+      // Goal を一時停止させる決着（settlement）分岐を検証できるように用意しておく。
+      // 無いと一時停止処理が#settleGoalTurn 内で例外になり、握りつぶされてしまう。
       dispatch: vi.fn().mockResolvedValue({
         snapshot: { v: 2, activity: 'idle', goal: null },
       }),
@@ -1094,6 +1174,7 @@ describe('Session', () => {
       getTool: vi.fn(),
       // The registry resolves an instance, as the real one does; the shared
       // scheduler takes its tool from here.
+      // 実物と同じくレジストリがインスタンスを解決する。共有スケジューラはここからツールを取得する。
       ensureTool: vi.fn(async (name: string) => mockToolRegistry.getTool(name)),
       isDeferredAndHidden: vi.fn().mockReturnValue(false),
       registerTool: vi.fn(),
@@ -1119,6 +1200,9 @@ describe('Session', () => {
       // #buildInitialSystemReminders branches on ApprovalMode.PLAN on every
       // session.prompt(), so the default must be defined. Individual tests
       // that care override via `mockConfig.getApprovalMode = vi.fn()...`.
+      // #buildInitialSystemReminders は session.prompt() のたびに ApprovalMode.PLAN
+      // かどうかで分岐するため、既定値の定義が必須。必要なテストは `mockConfig.getApprovalMode =
+      // vi.fn()...` で上書きする。
       getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
       getPrePlanMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
       getPlanExecutionMode: vi.fn().mockReturnValue(undefined),
@@ -1149,6 +1233,8 @@ describe('Session', () => {
       getActiveTodoReminder: vi.fn().mockReturnValue(undefined),
       // The restore-ask_user_question prompt path is gated on this flag;
       // the restore describe block overrides to true.
+      // ask_user_question の復元プロンプト経路はこのフラグで有効化される。復元の describe
+      // ブロックが true に上書きする。
       getRestoreAskUserQuestion: vi.fn().mockReturnValue(false),
       setActiveTodoReminder: vi.fn(),
       startActiveTodoWorkChain: vi.fn(),
@@ -1161,6 +1247,8 @@ describe('Session', () => {
       getProjectRoot: vi.fn().mockReturnValue('/repo'),
       // Folder trust gates the project `.qwen/loop.md`; default trusted (the
       // production default). Untrusted-folder tests override to false.
+      // フォルダ信頼（folder trust）がプロジェクトの `.qwen/loop.md` の読み込み可否を決める。
+      // 既定は信頼済み（本番の既定値と同じ）。未信頼フォルダのテストは false に上書きする。
       isTrustedFolder: vi.fn().mockReturnValue(true),
       getTelemetryLogPromptsEnabled: vi.fn().mockReturnValue(false),
       getUsageStatisticsEnabled: vi.fn().mockReturnValue(false),
@@ -1199,6 +1287,8 @@ describe('Session', () => {
       getStopHookBlockingCap: vi.fn().mockReturnValue(8),
       // Mimics the resolved Config getter: always a number (Infinity is no
       // cap). The daemon-cap tests override this with a small value.
+      // 解決済み Config の getter を模倣する: 常に数値（Infinity は上限なしの意味）。
+      // デーモン上限のテストは小さな値に上書きする。
       getMaxToolCallsPerTurn: vi.fn().mockReturnValue(Number.POSITIVE_INFINITY),
       getLlmClient: vi.fn().mockReturnValue(mockLlmClient),
       getManagedAutoMemoryEnabled: vi.fn().mockReturnValue(true),
@@ -1241,6 +1331,8 @@ describe('Session', () => {
       getExtensions: vi.fn().mockReturnValue([]),
       // Threaded into resolveDeferredToolCall so the ACP bridge applies the
       // same depth-gated AgentTool re-admission as the terminal scheduler.
+      // resolveDeferredToolCall に渡され、ACP ブリッジでもターミナル側スケジューラと同じ「深さ制限
+      // 付きのAgentTool 再許可」を適用させるための値。
       getMaxSubagentDepth: vi.fn().mockReturnValue(5),
     } as unknown as Config;
 
@@ -1286,8 +1378,11 @@ describe('Session', () => {
     );
   });
 
+  // 【補足】エージェントループに入ったことを示す診断用マーカーのログ出力テスト。
   describe('agent loop diagnostic entry marker', () => {
     it('logs the acp loop entry marker on a prompt', async () => {
+      // 【補足】prompt() を実行するとエージェントループ入口の診断マーカー（logAgentLoopEntry）が
+      // 'acp' 付きで記録されることを確認する。
       const entrySpy = vi.spyOn(agentLoopRollout, 'logAgentLoopEntry');
       vi.mocked(mockChat.sendMessageStream).mockImplementation(async () =>
         createEmptyStream(),
@@ -1301,9 +1396,13 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】非同期フック（バックグラウンドで完了したフック）の出力を、従来（legacy）
+  // の送信経路で次の LLM リクエストへ差し込む処理のテスト。
   describe('async hook output delivery (ACP legacy)', () => {
     // Mirror the core L11 witnesses: a registry-backed getHookSystem, the real
     // legacy send wrapper, and the outgoing chat.sendMessageStream request.
+    // コア側 L11 の検証項目（witness）を写したもの: レジストリ付きの getHookSystem、実物の legacy
+    // 送信ラッパー、そして送信される chat.sendMessageStream のリクエスト。
     const installAsyncOutput = (additionalContext: string) => {
       const registry = new AsyncHookRegistry();
       registry.register({
@@ -1346,6 +1445,7 @@ describe('Session', () => {
     });
 
     it('delivers pending async output in the outgoing legacy request', async () => {
+      // 【補足】保留中の非同期フック出力が、送信される legacy リクエストに含まれることを確認する。
       installAsyncOutput('async delivered context');
       await promptText('hello');
       const parts = lastSentParts();
@@ -1356,6 +1456,7 @@ describe('Session', () => {
     });
 
     it('drains once: a second prompt delivers nothing', async () => {
+      // 【補足】出力は一度だけ取り出される（drain）ため、2 回目のプロンプトでは何も届かないことを確認する。
       installAsyncOutput('once only');
       await promptText('first');
       expect(hasAsyncBlock(lastSentParts())).toBe(true);
@@ -1364,11 +1465,14 @@ describe('Session', () => {
     });
 
     it('delivers nothing when no async output is pending', async () => {
+      // 【補足】保留中の非同期出力が無ければ何も差し込まないことを確認する。
       await promptText('hello');
       expect(hasAsyncBlock(lastSentParts())).toBe(false);
     });
 
     it('splices async ahead of the trailing sync receipt on a co-occurrence turn', async () => {
+      // 【補足】同期フックの受領ブロックと同じターンに共存する場合、非同期ブロックは末尾の同期受領
+      // ブロックの直前に挿入されることを確認する。
       installAsyncOutput('async co-occurrence');
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
       mockConfig.hasHooksForEvent = vi.fn(
@@ -1391,6 +1495,8 @@ describe('Session', () => {
       const secondLast = parts[parts.length - 2];
       // The sync receipt must stay the last part (resume/projection/title
       // strips read only that slot); the async block sits immediately before it.
+      // 同期の受領ブロックは最後のパーツのままでなければならない（再開・投影・タイトル除去処理はそ
+      // の位置だけを読む）。非同期ブロックはその直前に置かれる。
       expect(typeof last?.text).toBe('string');
       expect(isUserPromptSubmitContextPartText(last.text as string)).toBe(true);
       expect(last.text).toContain('sync receipt context');
@@ -1399,10 +1505,16 @@ describe('Session', () => {
     });
 
     it('delivers async output on a stop-hook continuation, after beforeSend replaces the message', async () => {
+      // 【補足】Stop フックによる継続ターンでも、beforeSend がメッセージを置き換えた後に非同期出力
+      // が届くことを確認する。
       // The block must be appended AFTER beforeSend: a stop continuation's
       // beforeSend returns its closure's preparedMessage and the wrapper assigns
       // message = decision.message, so an earlier append would be discarded while
       // the registry is already cleared (consumed-but-not-sent on every continuation).
+      // ブロックは beforeSend の「後」に追加しなければならない。Stop 継続の beforeSend
+      // はクロージャ内の preparedMessage を返し、ラッパーは message = decision.message
+      // と代入するので、それより前に追加すると破棄される。しかもレジストリは既に空になっているた
+      // め、継続のたびに「取り出したのに送られない」状態になる。
       const registry = new AsyncHookRegistry();
       registry.register({
         hookId: 'bg-1',
@@ -1436,6 +1548,8 @@ describe('Session', () => {
       });
       // The hook completes during the first send, so the block is pending only
       // for the continuation: the first send's drain ran before this mock.
+      // フックは最初の送信中に完了するので、ブロックが保留になるのは継続ターンのときだけ。
+      // 最初の送信の drain はこのモックより前に実行済み。
       vi.mocked(mockChat.sendMessageStream)
         .mockImplementationOnce(async () => {
           registry.complete('bg-1');
@@ -1451,8 +1565,11 @@ describe('Session', () => {
     });
 
     it('does not consume the block on a skipped send; the next send delivers it', async () => {
+      // 【補足】送信がスキップされた場合はブロックを消費せず、次の送信で届けることを確認する。
       // The drain runs after the pre-send early exits, so a token-limit drop must
       // not consume the pending block (a drain before the exit would lose it).
+      // drain は送信前の早期終了判定の後に実行されるので、トークン上限による送信取りやめで保留ブロ
+      // ックが消費されてはならない（終了判定の前に drain すると失われる）。
       installAsyncOutput('survives a skipped send');
       mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
       mockLlmClient.tryCompressChat.mockResolvedValue({
@@ -1469,6 +1586,8 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】外部から追加されるエージェント記録（appendExternalRecord）のテスト。recordKey
+  // による重複排除、ターン中の遅延書き込み、クローズ時のキュー書き出しを検証する。
   describe('session agent records', () => {
     const request = {
       kind: 'agent_message' as const,
@@ -1483,6 +1602,7 @@ describe('Session', () => {
     };
 
     it('writes once per recordKey, shows it live, and starts no turn', async () => {
+      // 【補足】recordKey ごとに 1 回だけ書き込み、ライブ表示し、新しいターンは開始しないことを確認する。
       type Written = { uuid: string; timestamp: string; created: boolean };
       let finishWrite!: (written: Written) => void;
       mockChatRecordingService.recordExternalAgentRecordStrict.mockImplementationOnce(
@@ -1494,6 +1614,7 @@ describe('Session', () => {
 
       const first = session.appendExternalRecord(request);
       // A retry while the first write is still in flight must not write.
+      // 最初の書き込みがまだ実行中の間のリトライは、書き込みを行ってはならない。
       const retry = session.appendExternalRecord(request);
       await vi.waitFor(() =>
         expect(
@@ -1537,6 +1658,7 @@ describe('Session', () => {
             sourceRecordIds: ['record-1'],
           },
           // The record's own timestamp, as replay projects it.
+          // レコード自身のタイムスタンプ（再生時に投影されるもの）。
           timestamp: Date.parse('2026-10-06T01:02:03.000Z'),
         },
       });
@@ -1547,7 +1669,10 @@ describe('Session', () => {
     });
 
     it('returns a record already in the transcript, even mid-turn', async () => {
+      // 【補足】既にトランスクリプト（記録ファイル）にあるレコードは、ターン中であってもそれを返す
+      // ことを確認する。
       // A restarted child: nothing in memory, the record is on disk.
+      // 再起動した子プロセスを想定: メモリには何も無く、レコードはディスク上にある。
       mockChatRecordingService.findExternalAgentRecord.mockResolvedValueOnce({
         uuid: 'record-0',
         timestamp: '2026-10-06T00:00:00.000Z',
@@ -1559,6 +1684,7 @@ describe('Session', () => {
         created: false,
       });
       // Remembered: the next repeat does not consult the transcript again.
+      // 記憶済み: 次の重複呼び出しでは再びトランスクリプトを参照しない。
       await expect(session.appendExternalRecord(request)).resolves.toEqual({
         recordId: 'record-0',
         created: false,
@@ -1581,6 +1707,7 @@ describe('Session', () => {
     });
 
     it('defers once per key mid-turn and writes the queue on close', async () => {
+      // 【補足】ターン中はキーごとに 1 回だけ書き込みを遅延し、クローズ時にキューを書き出すことを確認する。
       const idle = vi.spyOn(session, 'isTurnIdle').mockReturnValue(false);
       const deferred = { recordId: '', created: true, deferred: true };
       await expect(session.appendExternalRecord(request)).resolves.toEqual(
@@ -1594,6 +1721,7 @@ describe('Session', () => {
       ).not.toHaveBeenCalled();
 
       // The close path: turns settled, the recorder still open.
+      // クローズ経路: ターンは決着済みで、レコーダーはまだ開いている状態。
       session.beginClose();
       idle.mockRestore();
       await session.flushDeferredExternalRecords();
@@ -1604,9 +1732,11 @@ describe('Session', () => {
         mockChatRecordingService.recordExternalAgentRecordStrict,
       ).toHaveBeenCalledWith(request);
       // Nothing is shown or queued for a session that is going away.
+      // 終了しようとしているセッションでは、何も表示もキュー投入もしない。
       expect(session.pendingExternalAgentContext.size).toBe(0);
 
       // Written: a re-send now gets the record id back without a write.
+      // 書き込み済み: 再送されたら書き込み無しでレコード ID を返す。
       await expect(session.appendExternalRecord(request)).resolves.toEqual({
         recordId: 'record-1',
         created: false,
@@ -1617,10 +1747,13 @@ describe('Session', () => {
     });
 
     it('keeps send order when a record arrives behind a deferred one', async () => {
+      // 【補足】遅延中のレコードの後に別のレコードが届いた場合、送信順を保つことを確認する。
       const idle = vi.spyOn(session, 'isTurnIdle').mockReturnValue(false);
       await session.appendExternalRecord(request);
       // The turn settles before the queue drains; a later record must queue
       // behind the earlier one instead of being written first.
+      // ターンはキューの drain より先に決着する。後から来たレコードは先に書かれてはならず、
+      // 前のレコードの後ろに並ぶ必要がある。
       idle.mockReturnValue(true);
       const later = { ...request, recordKey: 'run-2:result' };
       await expect(session.appendExternalRecord(later)).resolves.toEqual({
@@ -1641,6 +1774,7 @@ describe('Session', () => {
     });
 
     it('drops deferred records it cannot write on close', async () => {
+      // 【補足】クローズ時に書き込めない遅延レコードは破棄することを確認する。
       vi.spyOn(session, 'isTurnIdle').mockReturnValue(false);
       await session.appendExternalRecord(request);
       mockChatRecordingService.recordExternalAgentRecordStrict.mockRejectedValueOnce(
@@ -1650,6 +1784,7 @@ describe('Session', () => {
         session.flushDeferredExternalRecords(),
       ).resolves.toBeUndefined();
       // The queue is empty afterwards: a second flush writes nothing.
+      // その後キューは空になる: 2 回目の flush は何も書かない。
       await session.flushDeferredExternalRecords();
       expect(
         mockChatRecordingService.recordExternalAgentRecordStrict,
@@ -1657,6 +1792,7 @@ describe('Session', () => {
     });
 
     it('refuses to write once the session is closing', async () => {
+      // 【補足】セッションがクローズ中になった後は書き込みを拒否することを確認する。
       session.dispose();
       await expect(session.appendExternalRecord(request)).rejects.toThrow(
         /closing/,
@@ -1667,6 +1803,8 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】MCP App（MCP サーバーが提供する UI アプリ）からのツール呼び出しのテスト。権限確認、
+  // 拒否・キャンセル時の挙動、送信元の検証を扱う。
   describe('MCP App tools', () => {
     const request = {
       serverName: 'tableau',
@@ -1707,6 +1845,7 @@ describe('Session', () => {
     }
 
     it('requests permission and returns raw data only to the App', async () => {
+      // 【補足】権限確認を求め、生データは App にだけ返す（モデルの履歴には入れない）ことを確認する。
       const { raw, callTool, tool } = installAppTool();
       const buildForApp = vi.spyOn(tool, 'buildForApp');
       await expect(
@@ -1729,6 +1868,7 @@ describe('Session', () => {
     });
 
     it('does not execute when permission is cancelled', async () => {
+      // 【補足】権限確認がキャンセルされたらツールを実行しないことを確認する。
       const { callTool } = installAppTool();
       vi.mocked(mockClient.requestPermission).mockResolvedValue({
         outcome: { outcome: 'cancelled' },
@@ -1740,6 +1880,7 @@ describe('Session', () => {
     });
 
     it('keeps PreToolUse context out of the App error result', async () => {
+      // 【補足】PreToolUse フックが付けた追加コンテキストは App 向けのエラー結果に含めないことを確認する。
       const { callTool } = installAppTool();
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
       mockConfig.getMessageBus = vi.fn().mockReturnValue({
@@ -1768,6 +1909,8 @@ describe('Session', () => {
     });
 
     it('honors explicit permission deny before YOLO and rejects unknown origins and targets', async () => {
+      // 【補足】YOLO（自動承認）モードより明示的な拒否設定を優先し、未知の送信元や対象は拒否するこ
+      // とを確認する。
       const { callTool } = installAppTool();
       vi.mocked(mockConfig.getApprovalMode).mockReturnValue(ApprovalMode.YOLO);
       vi.mocked(mockConfig.getPermissionManager).mockReturnValue({
@@ -1801,6 +1944,8 @@ describe('Session', () => {
     it.each(['dispose', 'cancelMcpAppCalls'] as const)(
       'preserves a pending App across a reversible close gate until %s',
       async (cancel) => {
+        // 【補足】可逆なクローズゲートを挟んでも、保留中の App が %s まで保持されることをパラメータ
+        // 化テスト（it.each）で確認する。
         const { callTool } = installAppTool();
         vi.mocked(mockClient.requestPermission).mockReturnValue(
           new Promise(() => {}),
@@ -1842,8 +1987,10 @@ describe('Session', () => {
     }
     vi.unstubAllEnvs();
     // Reset global runtime base dir state to prevent state leakage between tests
+    // テスト間で状態が漏れないよう、グローバルなランタイムベースディレクトリの状態をリセットする
     core.Storage.setRuntimeBaseDir(null);
     // Clear session reference to allow garbage collection
+    // ガベージコレクションできるよう、セッション参照をクリアする
     session = undefined as unknown as Session;
     mockChat = undefined as unknown as LlmChat;
     mockConfig = undefined as unknown as Config;
@@ -1856,10 +2003,14 @@ describe('Session', () => {
     vi.clearAllTimers();
   });
 
+  // 【補足】セッション単位の Workflow モードのテスト。Retry 時の元エントリ復元、ACP
+  // リクエストごとのモード準備可否などを検証する。
   describe('session Workflow mode', () => {
     it.each(['throw', 'no stream'])(
       'restores the original Retry entry when setup returns %s before pushing',
       async (failure) => {
+        // 【補足】セットアップが（パラメータの値を）返して push 前に終わった場合、Retry
+        // の元エントリを復元することを確認する。
         const orphan: Content = {
           role: 'user',
           parts: [
@@ -1897,6 +2048,8 @@ describe('Session', () => {
     );
 
     it('replays the original envelope without evaluating a blocking prompt hook on Retry', async () => {
+      // 【補足】Retry では、ブロッキングなプロンプトフックを評価せずに元のエンベロープを再生するこ
+      // とを確認する。
       const reminder =
         '<system-reminder>\nWorkflow mode is enabled for this session. Original guidance.\n</system-reminder>';
       const orphan: Content = {
@@ -1949,6 +2102,8 @@ describe('Session', () => {
     ])(
       'replays the original %s envelope on Retry without preparing a new turn',
       async (state) => {
+        // 【補足】Retry 時は新しいターンを準備せず、元の（パラメータ種別の）
+        // エンベロープを再生することを確認する。
         const reminder = `<system-reminder>\nWorkflow mode ${state}. Original turn guidance.\n</system-reminder>`;
         const commit = vi.fn();
         mockConfig.prepareWorkflowMode = vi.fn(() => ({
@@ -1990,6 +2145,8 @@ describe('Session', () => {
     );
 
     it('prepares mode for an ordinary unknown-origin ACP request and forwards only the dispatch token', async () => {
+      // 【補足】送信元不明の通常の ACP リクエストではモードを準備し、ディスパッチトークンだけを転送
+      // することを確認する。
       const commit = vi.fn();
       mockConfig.prepareWorkflowMode = vi.fn(() => ({
         reminder: '<system-reminder>MODE_SENTINEL</system-reminder>',
@@ -2024,6 +2181,8 @@ describe('Session', () => {
     ])(
       'does not prepare mode for an ineligible ACP request %j',
       async (meta) => {
+        // 【補足】対象外の ACP リクエストではモードを準備しないことを確認する（%j は it.each
+        // のパラメータを JSON で表示する書式）。
         mockConfig.prepareWorkflowMode = vi.fn(() => ({
           reminder: 'MODE_SENTINEL',
         }));
@@ -2044,6 +2203,8 @@ describe('Session', () => {
     );
 
     it('publishes the full committed option snapshot and drops queued updates after disposal', async () => {
+      // 【補足】確定済みオプションのスナップショット全体を通知し、破棄（dispose）
+      // 後はキュー中の更新を捨てることを確認する。
       let changed!: () => void;
       const unsubscribe = vi.fn();
       mockConfig.onWorkflowModeChange = vi.fn((listener) => {
@@ -2081,6 +2242,7 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】単発ターンの Workflow 意図（ユーザーがそのターンだけワークフローを宣言する）のテスト。
   describe('single-turn workflow intent', () => {
     beforeEach(() => {
       vi.spyOn(settingsModule, 'readSettingsSnapshot').mockReturnValue(
@@ -2111,6 +2273,8 @@ describe('Session', () => {
     }
 
     it('injects one model-only reminder from declared raw text and does not inherit it', async () => {
+      // 【補足】宣言された生テキストから、モデル向けのリマインダーを 1 つだけ注入し、
+      // 次のターンには引き継がないことを確認する。
       await session.prompt({
         sessionId: 'test-session-id',
         prompt: [{ type: 'text', text: 'expanded request without a keyword' }],
@@ -2168,6 +2332,7 @@ describe('Session', () => {
         },
       },
     ])('does not inject for $name', async ({ meta }) => {
+      // 【補足】対象外のケース（$name）では注入しないことを確認する。
       await session.prompt({
         sessionId: 'test-session-id',
         prompt: [{ type: 'text', text: 'ultracode from expanded context' }],
@@ -2179,6 +2344,7 @@ describe('Session', () => {
     });
 
     it('applies the live opt-out on the next declared turn', async () => {
+      // 【補足】ライブのオプトアウト設定が、次に宣言されたターンから適用されることを確認する。
       mockSettings.merged.ui = { disableWorkflowKeywordTrigger: true };
 
       await session.prompt({
@@ -2191,6 +2357,7 @@ describe('Session', () => {
     });
 
     it('keeps ordinary prompting available when the setting snapshot cannot be read', async () => {
+      // 【補足】設定スナップショットが読めなくても、通常のプロンプト処理は使えることを確認する。
       vi.mocked(settingsModule.readSettingsSnapshot).mockImplementation(() => {
         throw new Error('unreadable workspace settings');
       });
@@ -2221,6 +2388,7 @@ describe('Session', () => {
         readActualSettingsSnapshot,
       );
       try {
+        // 【補足】（test.each の各ケース）設定スナップショットの読み取り失敗時の挙動を検証する。【推測】
         await test(root, path.join(home, 'settings.json'));
       } finally {
         await fs.rm(root, { recursive: true, force: true });
@@ -2239,6 +2407,8 @@ describe('Session', () => {
     }
 
     it('reads normal persisted opt-out writes on the next turn without reloading the session', async () => {
+      // 【補足】永続化されたオプトアウトの書き込みを、セッションを再読み込みせずに次のターンで読み
+      // 取ることを確認する。
       await withLiveSettings(async (root, userFile) => {
         const workspace = path.join(root, 'workspace');
         await fs.mkdir(workspace);
@@ -2257,6 +2427,8 @@ describe('Session', () => {
     });
 
     it('uses the admission workspace and its current trust rather than the live cwd', async () => {
+      // 【補足】現在の cwd ではなく、受付時（admission）のワークスペースとその時点の信頼状態を使う
+      // ことを確認する。
       await withLiveSettings(async (root, userFile) => {
         const first = path.join(root, 'first');
         const second = path.join(root, 'second');
@@ -2289,6 +2461,8 @@ describe('Session', () => {
     });
 
     it('does not create a model request when an eligible prompt is blocked by a hook', async () => {
+      // 【補足】対象のプロンプトがフックでブロックされた場合、モデルへのリクエストを作らないことを
+      // 確認する。
       const request = vi.fn().mockResolvedValue({
         success: true,
         output: { decision: 'block', reason: 'blocked' },
@@ -2317,6 +2491,8 @@ describe('Session', () => {
   });
 
   it('captures the Session Workflow gate from settings at construction instead of tracking the live view', () => {
+    // 【補足】Session Workflow のゲートは生成時に設定から取り込み、その後のライブな設定変化には追従
+    // しないことを確認する。
     const setSessionWorkflowEnabledProvider = vi.fn();
     const merged: Record<string, unknown> = {
       experimental: { sessionWorkflow: true },
@@ -2353,6 +2529,10 @@ describe('Session', () => {
     // every live session) swaps the session's own workspace view; the gate
     // must not silently flip with no change event and no plan-revision
     // cleanup — gate changes flow through the daemon's explicit writers.
+    // reloadSkillSettings（workspaceSkillsRefresh が稼働中の全セッションで行う再読み込み）
+    // はセッション自身のワークスペースビューを差し替える。しかしゲートが、
+    // 変更イベントもプラン修正のクリーンアップも無いまま黙って切り替わってはならない。
+    // ゲートの変更はデーモンの明示的な書き込み経路を通る。
     gateSession.reloadSkillSettings();
     expect(
       (merged['experimental'] as Record<string, unknown>)['sessionWorkflow'],
@@ -2361,6 +2541,8 @@ describe('Session', () => {
   });
 
   it('answers a Mod row unhooked once the session started without Mods', async () => {
+    // 【補足】Mod 無しで開始したセッションでは、Mod の行（row）問い合わせに「フック無し」
+    // と答えることを確認する。
     const merged: Record<string, unknown> = { experimental: { mods: true } };
     const modSettings = {
       get merged() {
@@ -2380,6 +2562,7 @@ describe('Session', () => {
     );
 
     // Before the history is replayed, the Mods have yet to start.
+    // 履歴の再生前は、Mod はまだ開始していない。
     expect(await modSession.askModRow('AssistantMessage', row)).toEqual({
       status: 'unanswered',
     });
@@ -2392,12 +2575,14 @@ describe('Session', () => {
   });
 
   it('does not create approval transcript state during construction', () => {
+    // 【補足】生成時には承認トランスクリプトの状態を作らないことを確認する。
     expect(
       mockChatRecordingService.recordSessionApprovalMode,
     ).not.toHaveBeenCalled();
   });
 
   it('records approval changes and unsubscribes on dispose', () => {
+    // 【補足】承認モードの変更を記録し、dispose 時に購読を解除することを確認する。
     vi.mocked(mockConfig.getPlanExecutionMode).mockReturnValue(
       ApprovalMode.AUTO_EDIT,
     );
@@ -2416,6 +2601,7 @@ describe('Session', () => {
   });
 
   it('reloads model providers from the session-owned settings', async () => {
+    // 【補足】モデルプロバイダー定義をセッション所有の設定から再読み込みすることを確認する。
     const modelProviders = {
       idealab: [{ id: 'qwen3', baseUrl: 'https://idealab.example/v1' }],
     };
@@ -2443,6 +2629,8 @@ describe('Session', () => {
   it.each([false, true])(
     'preserves the selected subscription and catalog after logout (other provider: %s)',
     async (hasProvider) => {
+      // 【補足】ログアウト後も選択中のサブスクリプションとカタログを保持することを確認する（別プロ
+      // バイダー: %s）。
       let auth: AuthType | undefined = AuthType.QWEN_SUBSCRIPTION;
       vi.mocked(mockConfig.getAuthType).mockImplementation(() => auth);
       const clearAuth = vi.fn(() => {
@@ -2512,6 +2700,7 @@ describe('Session', () => {
   );
 
   it('does not apply stale model providers when a settings scope cannot reload', async () => {
+    // 【補足】設定スコープが再読み込みできない場合、古いモデルプロバイダー定義を適用しないことを確認する。
     vi.mocked(mockSettings.reloadScopesFromDiskAtomically).mockReturnValueOnce(
       false,
     );
@@ -2523,6 +2712,8 @@ describe('Session', () => {
   });
 
   it('keeps a deferred tool update on its original prompt or background turn', async () => {
+    // 【補足】遅延したツール更新通知を、元のプロンプト（またはバックグラウンドターン）
+    // に紐づけたまま送ることを確認する。
     const update = {
       sessionUpdate: 'tool_call_update',
       toolCallId: 'old-tool',
@@ -2566,6 +2757,7 @@ describe('Session', () => {
   });
 
   it('bounds textual tool results at the live ACP delivery boundary', async () => {
+    // 【補足】ライブの ACP 送信境界で、テキストのツール結果をサイズ上限で切り詰めることを確認する。
     const source = `head-${'x'.repeat(499_999)}-tail`;
     await session.sendUpdate({
       sessionUpdate: 'tool_call_update',
@@ -2641,6 +2833,9 @@ describe('Session', () => {
     expect(replayDelivered).toBe(replayUpdate);
   });
 
+  // 【補足】アクティブ作業ホールド（active work hold: デーモンがセッションを回収・クローズしないた
+  // めの「作業中」理由）の収集テスト。バックグラウンドエージェント・シェル・ワークフロー・通知の各
+  // 種ホールドを検証する。
   describe('active work holds', () => {
     let changes: number;
 
@@ -2669,6 +2864,8 @@ describe('Session', () => {
     }
 
     it('does not block conditional close on idle bound durable tasks while holding in-flight scheduled work', () => {
+      // 【補足】アイドルな永続タスクは条件付きクローズを妨げず、実行中のスケジュール作業だけがホー
+      // ルドすることを確認する。
       createReportingSession();
       const conditionalClose = { includeScheduledTasks: true };
       const scheduledHold = {
@@ -2695,6 +2892,8 @@ describe('Session', () => {
 
       // Registered bound durable tasks are paused by archive/unarchive and must
       // not block conditional close for an idle session.
+      // 登録済みの永続タスクはアーカイブ/アーカイブ解除で一時停止されるので、
+      // アイドルなセッションの条件付きクローズを妨げてはならない。
       expect(
         session.collectActiveWorkHolds(conditionalClose),
       ).not.toContainEqual(scheduledHold);
@@ -2704,6 +2903,7 @@ describe('Session', () => {
       expect(session.isIdle()).toBe(true);
 
       // Genuine in-flight scheduled work (gates) still holds conditional close.
+      // 本当に実行中のスケジュール作業（ゲート）は引き続き条件付きクローズを止める。
       hasGatesInFlight.mockReturnValue(true);
       expect(session.collectActiveWorkHolds(conditionalClose)).toContainEqual(
         scheduledHold,
@@ -2749,6 +2949,8 @@ describe('Session', () => {
     });
 
     it('derives agent holds from the registry, covering the cancel window', async () => {
+      // 【補足】エージェントのホールドをレジストリから導出し、キャンセル処理中の時間帯もカバーする
+      // ことを確認する。
       createReportingSession();
       expect(session.collectActiveWorkHolds()).toEqual([]);
       expect(session.isIdle()).toBe(true);
@@ -2756,6 +2958,9 @@ describe('Session', () => {
       // A cancelled-but-unfinalized agent still owes its terminal
       // notification. hasRunningTasks() would already call this idle, which is
       // exactly how a detached session got reaped inside the cancel window.
+      // キャンセルされたが未確定のエージェントは、まだ終了通知を送る責任がある。hasRunningTasks()
+      // だとアイドル扱いになってしまい、実際にそれが原因でキャンセル中の切り離し（detached）
+      // セッションが回収されていた。
       mockBackgroundTaskRegistry.listUnfinalizedBackgroundAgentIds.mockReturnValue(
         ['agent-cancelled'],
       );
@@ -2772,6 +2977,8 @@ describe('Session', () => {
     });
 
     it('blocks standalone relocation for reported work and running monitors', () => {
+      // 【補足】報告済みの作業や実行中のモニターがあると、単独での移設（relocation）
+      // を止めることを確認する。
       createReportingSession();
       expect(session.hasStandaloneRelocationBlockers()).toBe(false);
 
@@ -2796,6 +3003,7 @@ describe('Session', () => {
     });
 
     it('notifies the owner when the registry reports a status change', async () => {
+      // 【補足】レジストリが状態変化を報告したら、所有者へ通知することを確認する。
       createReportingSession();
       const statusChanged =
         mockBackgroundTaskRegistry.setStatusChangeCallback.mock.calls.at(
@@ -2809,6 +3017,9 @@ describe('Session', () => {
       // Retracts the exact callback it installed rather than blanking the slot.
       // The registry holds one callback and the TUI uses the same registry, so
       // an unconditional clear on dispose would unhook whoever owns it now.
+      // 自分が設定したコールバックだけを取り消し、スロットを空にはしない。
+      // レジストリはコールバックを 1 つしか持たず、TUI も同じレジストリを使うため、dispose
+      // で無条件に消すと現在の所有者の登録まで外してしまう。
       expect(
         mockBackgroundTaskRegistry.clearStatusChangeCallback,
       ).toHaveBeenCalledWith(statusChanged);
@@ -2818,6 +3029,7 @@ describe('Session', () => {
     });
 
     it('reports monitor start and completion through the existing active-work callback', () => {
+      // 【補足】モニターの開始と完了を、既存のアクティブ作業コールバックで報告することを確認する。
       createReportingSession();
       const callback =
         mockMonitorRegistry.setStatusChangeCallback.mock.calls.at(
@@ -2841,6 +3053,7 @@ describe('Session', () => {
     });
 
     it('reports running tasks independently of unfinalized agents and queued notifications', () => {
+      // 【補足】実行中タスクを、未確定エージェントやキュー中の通知とは独立に報告することを確認する。
       createReportingSession();
       expect(session.hasRunningBackgroundTasks()).toBe(false);
       mockBackgroundTaskRegistry.hasRunningTasks.mockReturnValue(true);
@@ -2865,6 +3078,7 @@ describe('Session', () => {
     });
 
     it('represents any number of running shells with one aggregate hold', () => {
+      // 【補足】実行中のシェルが何本あっても、1 つの集約ホールドで表すことを確認する。
       createReportingSession();
       mockBackgroundShellRegistry.hasRunningEntries.mockImplementation(() =>
         (
@@ -2889,6 +3103,7 @@ describe('Session', () => {
     });
 
     it('holds executing workflow runs but never paused ones', () => {
+      // 【補足】実行中のワークフローはホールドするが、一時停止中のものはホールドしないことを確認する。
       mockWorkflowRunRegistry.list.mockReturnValue([
         { runId: 'wf-running', status: 'running' },
         { runId: 'wf-pausing', status: 'pausing' },
@@ -2900,6 +3115,8 @@ describe('Session', () => {
       // Mirrors the registry's hasRunningEntries(): a paused run executes
       // nothing and no backstop would ever release the hold, so it must
       // not pin the session forever.
+      // レジストリの hasRunningEntries() と同じ判定。一時停止中の実行は何もしておらず、
+      // ホールドを解除する仕組みも無いので、ホールドするとセッションを永遠に固定してしまう。
       expect(holdIds('workflow')).toEqual(['wf-running', 'wf-pausing']);
       expect(session.isIdle()).toBe(false);
 
@@ -2912,11 +3129,16 @@ describe('Session', () => {
     });
 
     it('holds a workflow run that is reserved but not yet registered', () => {
+      // 【補足】予約済みだがまだ登録されていないワークフロー実行もホールドすることを確認する。
       // Between `reserveStart` and `register` the run has no `list()`
       // entry, yet the registry's hasRunningEntries() and the liveness
       // gates already count it as live. A daemon conditional close that
       // read no hold here disposed the session and aborted the start
       // under the client that just asked for it.
+      // `reserveStart` と `register` の間、実行は `list()` に現れないが、レジストリの
+      // hasRunningEntries() や生存判定ゲートは既に生きているとみなす。
+      // ここでホールドを読めなかったデーモンの条件付きクローズが、セッションを破棄し、
+      // 開始を要求したばかりのクライアントの下で開始処理を中断してしまっていた。
       mockWorkflowRunRegistry.listStartingRunIds.mockReturnValue([
         'wf-starting',
       ]);
@@ -2930,6 +3152,7 @@ describe('Session', () => {
 
       // Registration takes over with the entry's own running hold; a
       // failed or cancelled start drops the reservation.
+      // 登録後はエントリ自身の実行中ホールドが引き継ぐ。開始が失敗・キャンセルされたら予約は破棄される。
       mockWorkflowRunRegistry.listStartingRunIds.mockReturnValue([]);
       expect(session.collectActiveWorkHolds()).toEqual([]);
       expect(session.isIdle()).toBe(true);
@@ -2937,6 +3160,7 @@ describe('Session', () => {
     });
 
     it('tracks shell status changes and retracts only its callback', () => {
+      // 【補足】シェルの状態変化を追跡し、dispose 時は自分のコールバックだけを取り消すことを確認する。
       createReportingSession();
       const statusChanged =
         mockBackgroundShellRegistry.setStatusChangeCallback.mock.calls.at(
@@ -2956,6 +3180,7 @@ describe('Session', () => {
     });
 
     it('holds a queued shell notification before its continuation can start', async () => {
+      // 【補足】キュー中のシェル通知は、その継続ターンが始まる前からホールドされることを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -2987,6 +3212,7 @@ describe('Session', () => {
     });
 
     it('holds an Agent terminal notification from persistence to continuation', async () => {
+      // 【補足】エージェントの終了通知を、永続化から継続ターンまでホールドすることを確認する。
       let finishPersistence!: () => void;
       mockChatRecordingService.recordNotificationStrict.mockImplementationOnce(
         () =>
@@ -3021,6 +3247,7 @@ describe('Session', () => {
     });
 
     it('holds a queued workflow completion notification', async () => {
+      // 【補足】キュー中のワークフロー完了通知をホールドすることを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -3052,6 +3279,7 @@ describe('Session', () => {
     });
 
     it('does not hold for a Monitor notification', async () => {
+      // 【補足】Monitor の通知ではホールドしないことを確認する。
       let finishPersistence!: () => void;
       mockChatRecordingService.recordNotificationStrict.mockImplementationOnce(
         () =>
@@ -3077,6 +3305,7 @@ describe('Session', () => {
         ).toHaveBeenCalledOnce(),
       );
       // Monitors are outside activeWork's declared scope.
+      // Monitor は activeWork が宣言する対象範囲の外にある。
       expect(session.collectActiveWorkHolds()).toEqual([]);
 
       finishPersistence();
@@ -3085,6 +3314,7 @@ describe('Session', () => {
     });
 
     it('keeps holding while the parent continuation runs', async () => {
+      // 【補足】親の継続ターンが実行中の間はホールドし続けることを確認する。
       let releaseNotification!: () => void;
       const notificationGate = new Promise<void>((resolve) => {
         releaseNotification = resolve;
@@ -3122,6 +3352,8 @@ describe('Session', () => {
 
       // The agent itself is finished; the hold now belongs to the terminal
       // notification and its continuation turn, so the session stays held.
+      // エージェント自体は終了済み。ホールドは今や終了通知とその継続ターンに属するので、
+      // セッションはホールドされたままになる。
       mockBackgroundTaskRegistry.listUnfinalizedBackgroundAgentIds.mockReturnValue(
         [],
       );
@@ -3137,6 +3369,7 @@ describe('Session', () => {
     });
 
     it('keeps a shell hold across queue-to-continuation handoff', async () => {
+      // 【補足】キューから継続ターンへの引き渡しの間もシェルのホールドを保つことを確認する。
       let releaseNotification!: () => void;
       const notificationGate = new Promise<void>((resolve) => {
         releaseNotification = resolve;
@@ -3181,6 +3414,7 @@ describe('Session', () => {
     });
 
     it('releases the shell hold after a continuation failure', async () => {
+      // 【補足】継続ターンが失敗した後はシェルのホールドを解放することを確認する。
       let rejectNotification!: (reason: Error) => void;
       mockChat.sendMessageStream = vi.fn().mockReturnValue(
         new Promise((_resolve, reject) => {
@@ -3213,6 +3447,8 @@ describe('Session', () => {
     });
 
     it('drains a shell notification stranded when the owning prompt errors out', async () => {
+      // 【補足】所有するプロンプトがエラーで終わったとき取り残されたシェル通知を、drain
+      // して処理することを確認する。
       let rejectPrompt!: (reason: Error) => void;
       mockChat.sendMessageStream = vi.fn().mockReturnValue(
         new Promise((_resolve, reject) => {
@@ -3232,6 +3468,8 @@ describe('Session', () => {
       // Start a prompt and let it reach the model send before the shell
       // completes, so the completion notification queues while the prompt is
       // still pending.
+      // プロンプトを開始してシェル完了前にモデル送信まで進めておき、完了通知がプロンプト保留中にキ
+      // ューに入るようにする。
       const promptPromise = session.prompt({
         sessionId: 'test-session-id',
         prompt: [{ type: 'text', text: 'hello' }],
@@ -3250,6 +3488,8 @@ describe('Session', () => {
 
       // The prompt then fails with a plain provider error (not loop detection
       // or a stop guard), which previously stranded the queued notification.
+      // その後プロンプトは（ループ検出や Stop ガードではない）通常のプロバイダーエラーで失敗する。
+      // 以前はこれでキュー中の通知が取り残されていた。
       rejectPrompt(new Error('provider failed'));
       await expect(promptPromise).rejects.toThrow('provider failed');
 
@@ -3261,6 +3501,7 @@ describe('Session', () => {
     });
 
     it('releases the shell hold after a cancelled continuation exits', async () => {
+      // 【補足】キャンセルされた継続ターンが終了した後はシェルのホールドを解放することを確認する。
       let releaseNotification!: () => void;
       const notificationGate = new Promise<void>((resolve) => {
         releaseNotification = resolve;
@@ -3333,6 +3574,8 @@ describe('Session', () => {
   };
 
   it('preserves the launch target on detached Channel workflow approvals', async () => {
+    // 【補足】切り離された Channel ワークフローの承認要求で、起動元のターゲット情報を保持することを
+    // 確認する。
     mockToolRegistry.getTool.mockReturnValue({
       displayName: 'Shell',
       kind: core.Kind.Execute,
@@ -3378,6 +3621,7 @@ describe('Session', () => {
         sessionId: 'test-session-id',
         // Restricts the vote to the launching client under the
         // designated permission policy.
+        // 指定の権限ポリシーのもとで、投票（承認）を起動したクライアントに限定する。
         _meta: { workflowOriginatorClientId: 'launch-client' },
         options: [
           expect.objectContaining({
@@ -3410,6 +3654,8 @@ describe('Session', () => {
     );
     // The terminal update carries the request's meta: the bridge clears a
     // background approval's pending entry only on this flag.
+    // 終了時の更新はリクエストのメタ情報を運ぶ。ブリッジはこのフラグがあるときだけ、
+    // バックグラウンド承認の保留エントリを消す。
     expect(mockClient.sessionUpdate).toHaveBeenCalledWith({
       sessionId: 'test-session-id',
       update: {
@@ -3449,6 +3695,8 @@ describe('Session', () => {
   ])(
     'ends a %s background workflow approval with its background meta',
     async (label, arrange) => {
+      // 【補足】バックグラウンドワークフロー承認（%s）の終了通知に、バックグラウンド用メタ情報が付
+      // くことを確認する。
       arrange();
       mockToolRegistry.getTool.mockReturnValue(undefined);
       const callback = mockWorkflowRunRegistry.setApprovalRequestCallback.mock
@@ -3489,7 +3737,10 @@ describe('Session', () => {
 
   // A run attached to a turn is approved by whoever drives that turn: no
   // originator restriction, no background flag, no Channel launch target.
+  // ターンに紐づいた実行は、そのターンを動かしている人が承認する: 起動者制限もバックグラウンドフラ
+  // グも Channel の起動ターゲットも無い。
   it('keeps attached workflow approvals free of background meta', async () => {
+    // 【補足】ターンに紐づいたワークフロー承認にはバックグラウンド用メタ情報が付かないことを確認する。
     mockToolRegistry.getTool.mockReturnValue(undefined);
     const callback = mockWorkflowRunRegistry.setApprovalRequestCallback.mock
       .calls[0]?.[0] as core.WorkflowApprovalRequestCallback;
@@ -3527,6 +3778,8 @@ describe('Session', () => {
   });
 
   it('serializes concurrent workflow approvals for single-flight ACP clients', async () => {
+    // 【補足】同時に 1 件しか扱えない（single-flight）ACP クライアントでは、
+    // 並行するワークフロー承認を直列化することを確認する。
     let resolveFirst:
       | ((response: RequestPermissionResponse) => void)
       | undefined;
@@ -3596,6 +3849,7 @@ describe('Session', () => {
   });
 
   it('does not serialize permissions across sessions sharing one ACP connection', async () => {
+    // 【補足】1 本の ACP 接続を共有する別セッション間では、権限確認を直列化しないことを確認する。
     let settleFirst:
       | ((response: RequestPermissionResponse) => void)
       | undefined;
@@ -3652,6 +3906,8 @@ describe('Session', () => {
     // Neither request is answered and neither signal aborts, which is the
     // shape of an idle session nobody is watching: a sibling session sharing
     // the connection must still reach the client.
+    // どちらの要求にも応答が無く、どちらのシグナルも中断しない。これは誰も見ていないアイドルセッシ
+    // ョンの状態であり、接続を共有する兄弟セッションは、それでもクライアントへ到達できなければならない。
     await vi.waitFor(() => {
       expect(mockClient.requestPermission).toHaveBeenCalledTimes(2);
     });
@@ -3670,6 +3926,8 @@ describe('Session', () => {
 
     // The send half above only shows where the request went. Each session must
     // also settle its own approval against its own registry.
+    // 上の送信側の検証は要求の送り先を示すだけ。各セッションは自分の承認を自分のレジストリで決着さ
+    // せる必要もある。
     expect(mockWorkflowRunRegistry.resolvePendingApproval).toHaveBeenCalledWith(
       'wf_first',
       'wfap_first',
@@ -3699,6 +3957,8 @@ describe('Session', () => {
   });
 
   it('forwards persisted user prompt time and clears the observer on disposal', async () => {
+    // 【補足】永続化されたユーザープロンプト時刻を転送し、dispose 時にオブザーバーを解除することを
+    // 確認する。
     const callback =
       mockChatRecordingService.setLastUserPromptRecordedCallback.mock.calls.at(
         -1,
@@ -3725,6 +3985,8 @@ describe('Session', () => {
   });
 
   it('advances the permission queue when a request is aborted without waiting for the orphaned RPC', async () => {
+    // 【補足】要求が中断されたら、取り残された（orphaned）RPC の完了を待たずに権限キューを進めるこ
+    // とを確認する。
     let settleFirstTransport:
       | ((response: RequestPermissionResponse) => void)
       | undefined;
@@ -3764,15 +4026,18 @@ describe('Session', () => {
     await first;
     // The queue advances on abort — the second request is sent without
     // waiting for the orphaned first RPC to settle.
+    // 中断でキューが進む: 取り残された最初の RPC の決着を待たずに 2 番目の要求が送られる。
     await vi.waitFor(() => {
       expect(mockClient.requestPermission).toHaveBeenCalledTimes(2);
     });
     await second;
     // Settle the orphaned RPC so no dangling promises remain.
+    // 取り残された RPC を決着させ、宙ぶらりんの Promise を残さない。
     settleFirstTransport?.({ outcome: { outcome: 'cancelled' } });
   });
 
   it('drops a queued permission request that was abandoned before the head settled', async () => {
+    // 【補足】先頭の要求が決着する前に放棄された、キュー中の権限要求を破棄することを確認する。
     let settleFirst:
       | ((response: RequestPermissionResponse) => void)
       | undefined;
@@ -3816,6 +4081,8 @@ describe('Session', () => {
     // The head releasing must not resurrect the abandoned request. Published
     // after its caller is gone, it would sit on the host as a prompt nobody
     // can answer and no longer cancels.
+    // 先頭が解放されても、放棄された要求を復活させてはならない。呼び出し元がいなくなった後に公開さ
+    // れると、誰も答えられずキャンセルもできないプロンプトとしてホストに残ってしまう。
     expect(mockClient.requestPermission).toHaveBeenCalledOnce();
     expect(
       vi
@@ -3824,6 +4091,7 @@ describe('Session', () => {
     ).toEqual(['wfap_queued', 'wfap_head']);
 
     // Dropping it must not wedge the session queue either.
+    // 破棄によってセッションのキューが詰まってもいけない。
     await callback(
       { runId: 'wf_queued_abort' } as core.WorkflowTask,
       makeWorkflowApproval('wfap_after'),
@@ -3838,6 +4106,8 @@ describe('Session', () => {
   });
 
   it('fails a workflow approval closed when the ACP request times out', async () => {
+    // 【補足】ACP 要求がタイムアウトしたら、ワークフロー承認を拒否側（フェイルクローズ）
+    // で終えることを確認する。
     vi.mocked(mockClient.requestPermission).mockRejectedValue(
       new Error('Permission request timed out'),
     );
@@ -3882,6 +4152,7 @@ describe('Session', () => {
   });
 
   it('shows the restricted edit diff as reviewable ACP text', async () => {
+    // 【補足】制限付き編集の差分を、レビュー可能な ACP テキストとして表示することを確認する。
     const callback = mockWorkflowRunRegistry.setApprovalRequestCallback.mock
       .calls[0]?.[0] as core.WorkflowApprovalRequestCallback;
 
@@ -3922,6 +4193,7 @@ describe('Session', () => {
   });
 
   it('rejects a persistent ACP workflow approval outcome that was not offered', async () => {
+    // 【補足】提示していない「永続的な」承認結果がワークフロー承認で返ってきたら拒否することを確認する。
     vi.mocked(mockClient.requestPermission).mockResolvedValue({
       outcome: {
         outcome: 'selected',
@@ -3960,6 +4232,7 @@ describe('Session', () => {
   });
 
   it('aborts an in-flight workflow approval and unregisters on dispose', async () => {
+    // 【補足】dispose 時に実行中のワークフロー承認を中断し、登録を解除することを確認する。
     vi.mocked(mockClient.requestPermission).mockImplementation(
       () => new Promise(() => {}),
     );
@@ -4002,6 +4275,7 @@ describe('Session', () => {
   });
 
   it('aborts an in-flight ACP request when core clears the approval', async () => {
+    // 【補足】コアが承認をクリアしたら、実行中の ACP 要求を中断することを確認する。
     vi.mocked(mockClient.requestPermission).mockImplementation(
       () => new Promise(() => {}),
     );
@@ -4041,8 +4315,11 @@ describe('Session', () => {
     );
   });
 
+  // 【補足】フックのライフサイクルイベント購読のテスト。
   describe('hook lifecycle subscriptions', () => {
     it('handles late bus creation, replacement, session isolation and disposal', async () => {
+      // 【補足】イベントバスの遅延生成・差し替え・セッション間の分離・dispose
+      // を一通り扱えることを確認する。
       session.dispose();
       const listeners = new Set<
         (bus: InstanceType<typeof core.MessageBus>) => void
@@ -4114,6 +4391,7 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】リクエストライフサイクルイベント（LLM リクエストの開始・終了など）の購読テスト。
   describe('request lifecycle subscriptions', () => {
     const started: RequestLifecycleEvent = {
       v: 1,
@@ -4152,6 +4430,8 @@ describe('Session', () => {
     }
 
     it('routes only matching sessions on the subscribed config instance', async () => {
+      // 【補足】購読している Config インスタンス上で、セッション ID が一致するイベントだけを転送す
+      // ることを確認する。
       session.dispose();
       const first = lifecycleConfig(mockConfig);
       const other = lifecycleConfig(mockConfig);
@@ -4209,6 +4489,8 @@ describe('Session', () => {
     });
 
     it('retains the ACP identity while admitting rotated transcript owners and their late ends', async () => {
+      // 【補足】トランスクリプト所有者がローテーションしても ACP 上の識別子を維持し、
+      // ローテーション後の所有者や遅れて届く終了イベントを受け入れることを確認する。
       session.dispose();
       const owner = lifecycleConfig(mockConfig);
       session = new Session(
@@ -4300,6 +4582,8 @@ describe('Session', () => {
     });
 
     it('retains every admitted late end beyond the SDK window and rejects repeated old ends', async () => {
+      // 【補足】SDK の保持枠を超えても受け入れ済みの遅延終了イベントを保持し、
+      // 同じ古い終了イベントの重複は拒否することを確認する。
       session.dispose();
       const owner = lifecycleConfig(mockConfig);
       session = new Session(
@@ -4332,6 +4616,7 @@ describe('Session', () => {
     });
 
     it('delivers lifecycle output during reversible closing and suppresses disposed emissions', async () => {
+      // 【補足】可逆なクローズ中はライフサイクル出力を届け、破棄後の送出は抑止することを確認する。
       session.dispose();
       const owner = lifecycleConfig(mockConfig);
       session = new Session(
@@ -4370,6 +4655,7 @@ describe('Session', () => {
   });
 
   it('forwards recording degradation and unsubscribes on dispose', async () => {
+    // 【補足】記録（recording）の劣化通知を転送し、dispose 時に購読を解除することを確認する。
     let recordingFailureListener:
       | ((event: { sessionId: string; error: Error }) => Promise<void> | void)
       | undefined;
@@ -4404,9 +4690,13 @@ describe('Session', () => {
   });
 
   it('emits a goal-changed catalog notification when the goal callback fires', async () => {
+    // 【補足】Goal のコールバックが発火したら、goal-changed のカタログ通知を送ることを確認する。
     // The child's journal hook persists the goal sidecar; the registered
     // callback must carry the catalog-clock mark so version-watching
     // clients refetch the sidebar marker.
+    // 子プロセスのジャーナルフックが Goal のサイドカーファイルを永続化する。
+    // 登録されたコールバックはカタログ時計の印を運び、バージョンを監視するクライアントがサイドバー
+    // のマーカーを再取得できるようにしなければならない。
     let goalChanged: ((sessionId: string) => void) | undefined;
     vi.mocked(
       mockConfig.getSessionService().setSessionGoalChangedCallback,
@@ -4434,6 +4724,8 @@ describe('Session', () => {
   });
 
   it('registers the dedicated Live screen tool and routes it over extMethod', async () => {
+    // 【補足】Live 画面用の専用ツールを登録し、extMethod（ACP の拡張メソッド）
+    // 経由でクライアントへ転送することを確認する。
     const directory = path.join(os.tmpdir(), 'qwen-live-appshot');
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     const screenshotPath = path.join(directory, `${randomUUID()}.png`);
@@ -4486,6 +4778,8 @@ describe('Session', () => {
   });
 
   it('persists Realtime-owned dialogue without adding a backend model turn', async () => {
+    // 【補足】Realtime（音声対話）側が所有する会話を、バックエンドのモデルターンを追加せずに永続化
+    // することを確認する。
     await session.setLiveConversationActive(true);
     vi.spyOn(session, 'isIdle').mockReturnValue(false);
     const entries = [
@@ -4527,6 +4821,7 @@ describe('Session', () => {
   });
 
   it('rejects a conflicting tool at the reserved Live Appshot name', async () => {
+    // 【補足】予約済みの Live Appshot 名で競合するツールが登録されていたら拒否することを確認する。
     mockToolRegistry.getTool.mockReturnValue({
       name: CAPTURE_SCREEN_CONTEXT_TOOL_NAME,
     });
@@ -4538,6 +4833,8 @@ describe('Session', () => {
   });
 
   it('holds standalone turns until exact directory binding is committed and released', async () => {
+    // 【補足】単独（standalone）セッションでは、ディレクトリへの厳密な紐づけが確定・解放されるまで
+    // ターンを保留することを確認する。
     session.dispose();
     vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
     vi.mocked(mockConfig.getTargetDir).mockReturnValue('/managed/child');
@@ -4582,6 +4879,7 @@ describe('Session', () => {
   });
 
   it('rechecks standalone directory identity after writer admission', async () => {
+    // 【補足】書き込み権の受付後に、単独セッションのディレクトリ同一性を再確認することを確認する。
     session.dispose();
     vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
     vi.mocked(mockConfig.getTargetDir).mockReturnValue('/managed/child');
@@ -4626,6 +4924,7 @@ describe('Session', () => {
   });
 
   it('activates a provisional standalone workspace once before commit', async () => {
+    // 【補足】仮の（provisional）単独ワークスペースを、確定前に 1 回だけ有効化することを確認する。
     session.dispose();
     vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
     vi.mocked(mockConfig.isProvisionalWorkspace).mockReturnValue(true);
@@ -4670,6 +4969,7 @@ describe('Session', () => {
   });
 
   it('retries a provisional activation refused by a liftable quarantine', async () => {
+    // 【補足】解除可能な隔離（quarantine）で拒否された仮の有効化を、再試行することを確認する。
     session.dispose();
     vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
     vi.mocked(mockConfig.isProvisionalWorkspace).mockReturnValue(true);
@@ -4693,6 +4993,8 @@ describe('Session', () => {
     const assertIdentity = vi.fn().mockResolvedValue(undefined);
     // The quarantine refusal lifts once the unproven stop is proven: the
     // first commit meets it, the second must be free to retry.
+    // 未証明の停止が証明されれば隔離による拒否は解除される: 最初の確定はそれに当たり、2
+    // 回目は再試行できなければならない。
     const quarantined = new RequestError(
       -32024,
       'The Managed engine is quarantined.',
@@ -4718,6 +5020,7 @@ describe('Session', () => {
   });
 
   it("rejects with the peer's own error when its data is null", async () => {
+    // 【補足】相手側エラーの data が null の場合、相手側のエラーそのものでリジェクトすることを確認する。
     session.dispose();
     vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
     vi.mocked(mockConfig.isProvisionalWorkspace).mockReturnValue(true);
@@ -4743,6 +5046,10 @@ describe('Session', () => {
     // bare typeof === 'object' probe, and a refusal guard that dereferences
     // it throws a TypeError inside the catch — wedging the activation on a
     // rejected promise that masks this error forever.
+    // 存在しない `data` を null としてシリアライズする相手を想定。typeof null は 'object'
+    // なので素朴な typeof === 'object' 判定を通ってしまい、それを参照する拒否判定ガードが catch
+    // 内で TypeError を投げる。すると有効化はリジェクトされた Promise に固まり、
+    // このエラーを永遠に覆い隠してしまう。
     const peerError = { code: -32000, message: 'peer', data: null };
     const activate = vi
       .fn()
@@ -4759,6 +5066,8 @@ describe('Session', () => {
     ).rejects.toBe(peerError);
     // Not the liftable quarantine refusal: the activation poisons with the
     // peer's own error, terminally, instead of wedging on a TypeError.
+    // 解除可能な隔離拒否ではない: 有効化は TypeError で固まるのではなく、
+    // 相手のエラーで終端的に失敗状態になる。
     await expect(
       session.commitManagedConversationBinding(expectation),
     ).rejects.toBe(peerError);
@@ -4766,6 +5075,7 @@ describe('Session', () => {
   });
 
   it('treats an object-data refusal carrying another errorKind as terminal', async () => {
+    // 【補足】別の errorKind を持つオブジェクト data の拒否は、終端的な失敗として扱うことを確認する。
     session.dispose();
     vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
     vi.mocked(mockConfig.isProvisionalWorkspace).mockReturnValue(true);
@@ -4789,6 +5099,8 @@ describe('Session', () => {
     const assertIdentity = vi.fn().mockResolvedValue(undefined);
     // An object `data` is no confession: only the quarantine's own kind is
     // liftable, everything else is the terminal shape it always was.
+    // オブジェクトの `data` があるだけでは隔離とはみなさない: 解除可能なのは隔離自身の種別だけで、
+    // それ以外は従来どおり終端的な形。
     const peerError = {
       code: -32024,
       message: 'peer',
@@ -4814,6 +5126,7 @@ describe('Session', () => {
   });
 
   it('keeps a terminal activation failure poisoned', async () => {
+    // 【補足】終端的な有効化失敗は、失敗状態のまま保つことを確認する。
     session.dispose();
     vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
     vi.mocked(mockConfig.isProvisionalWorkspace).mockReturnValue(true);
@@ -4837,6 +5150,7 @@ describe('Session', () => {
     const assertIdentity = vi.fn().mockResolvedValue(undefined);
     // Any refusal that is not the liftable quarantine stays terminal: the
     // activation never retries behind a commit's back.
+    // 解除可能な隔離以外の拒否は終端的なまま: 確定処理の裏で有効化が再試行されることはない。
     const terminal = new Error('The Managed host is shutting down.');
     const activate = vi.fn().mockRejectedValue(terminal);
     session.installManagedConversationActivation(activate);
@@ -4855,6 +5169,7 @@ describe('Session', () => {
   });
 
   it('drains automatic work that was queued before standalone release', async () => {
+    // 【補足】単独セッションの解放前にキューに入った自動作業を、解放後に drain して実行することを確認する。
     session.dispose();
     vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
     vi.mocked(mockConfig.getTargetDir).mockReturnValue('/managed/child');
@@ -4901,6 +5216,7 @@ describe('Session', () => {
   });
 
   it('preserves a queued Goal turn until standalone release', async () => {
+    // 【補足】キュー中の Goal ターンを、単独セッションの解放まで保持することを確認する。
     session.dispose();
     vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
     vi.mocked(mockConfig.getTargetDir).mockReturnValue('/managed/child');
@@ -4970,6 +5286,7 @@ describe('Session', () => {
   });
 
   it('attributes a delayed title notification to the persisted record session', () => {
+    // 【補足】遅れて届くタイトル通知を、永続化されたレコードのセッションに帰属させることを確認する。
     const callback = mockChatRecordingService.setTitleRecordedCallback.mock
       .calls[0]?.[0] as
       | ((title: string, source: string, sessionId: string) => void)
@@ -4995,8 +5312,10 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】シェル実行設定の受け渡し（Config → ツール実行）のテスト。
   describe('shell execution config plumbing', () => {
     it('passes the config shell execution settings to invocation.execute', async () => {
+      // 【補足】Config のシェル実行設定が invocation.execute に渡されることを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'hi',
         returnDisplay: 'hi',
@@ -5044,11 +5363,14 @@ describe('Session', () => {
         { terminalWidth: 80, terminalHeight: 24, showColor: false },
         undefined,
         // Hands the session the shell's move-to-background controller.
+        // シェルの「バックグラウンドへ移動」コントローラーをセッションに渡す。
         expect.any(Function),
       );
     });
   });
 
+  // 【補足】部分編集ガードのテスト。出力上限で途中切れになった応答や、引数が不完全なツール呼び出し
+  // による編集を拒否し、ファイルを壊さないようにする仕組みを検証する。
   describe('partial edit guard', () => {
     function useTool(kind: core.Kind, name: string) {
       const execute = vi.fn().mockResolvedValue({
@@ -5084,7 +5406,7 @@ describe('Session', () => {
       };
     }
 
-    /** Runs one prompt and returns the tool-result message sent back. */
+    /** Runs one prompt and returns the tool-result message sent back. （プロンプトを 1 回実行し、送り返されたツール結果メッセージを返す） */
     async function prompt(
       ...chunks: Array<{ type: unknown; value?: unknown }>
     ): Promise<string> {
@@ -5102,6 +5424,7 @@ describe('Session', () => {
     }
 
     it('refuses an edit from a response the output limit cut off', async () => {
+      // 【補足】出力上限（MAX_TOKENS）で途中切れになった応答からの編集を拒否することを確認する。
       const execute = useTool(core.Kind.Edit, 'write_file');
 
       const sent = await prompt(cutOff(call('call-cut')));
@@ -5111,6 +5434,7 @@ describe('Session', () => {
     });
 
     it('refuses an edit whose arguments arrived incomplete', async () => {
+      // 【補足】引数が不完全に届いた編集を拒否することを確認する。
       const execute = useTool(core.Kind.Edit, 'write_file');
       const incomplete = call('call-incomplete');
       markToolCallArgumentsIncomplete([{ functionCall: incomplete }]);
@@ -5125,6 +5449,8 @@ describe('Session', () => {
     });
 
     it('still runs a read from a response the output limit cut off', async () => {
+      // 【補足】途中切れの応答でも、読み取り（read）ツールは実行することを確認する（読み取りは副作
+      // 用が無いため）。
       const execute = useTool(core.Kind.Read, 'read_file');
 
       await prompt(cutOff(call('call-read', 'read_file')));
@@ -5133,6 +5459,7 @@ describe('Session', () => {
     });
 
     it('runs the edit a retry produces after a cut-off attempt', async () => {
+      // 【補足】途中切れの後、リトライで生成された編集は実行することを確認する。
       const execute = useTool(core.Kind.Edit, 'write_file');
 
       const sent = await prompt(
@@ -5149,6 +5476,7 @@ describe('Session', () => {
     });
 
     it('counts a cut-off response with several edits once', async () => {
+      // 【補足】複数の編集を含む途中切れ応答は 1 回として数えることを確認する。
       const execute = useTool(core.Kind.Edit, 'write_file');
       const calls = ['a', 'b', 'c'].map((content, i) => ({
         ...call(`call-cut-${i}`),
@@ -5164,6 +5492,7 @@ describe('Session', () => {
     });
 
     it('adds the retry directive to repeated cut-off responses without stopping', async () => {
+      // 【補足】途中切れが繰り返されたら、停止はせずリトライ指示を追加することを確認する。
       const execute = useTool(core.Kind.Edit, 'write_file');
       mockChat.sendMessageStream = vi
         .fn()
@@ -5196,6 +5525,7 @@ describe('Session', () => {
     });
 
     it('starts the count again after the model recovers', async () => {
+      // 【補足】モデルが回復したらカウントをリセットすることを確認する。
       const execute = useTool(core.Kind.Edit, 'write_file');
       const full = (id: string) =>
         createStreamWithChunks([
@@ -5234,6 +5564,7 @@ describe('Session', () => {
     });
 
     it('starts the count again when the cause changes', async () => {
+      // 【補足】途中切れの原因が変わったらカウントをリセットすることを確認する。
       useTool(core.Kind.Edit, 'write_file');
       const incomplete = call('call-incomplete');
       markToolCallArgumentsIncomplete([{ functionCall: incomplete }]);
@@ -5265,6 +5596,9 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】共有ループのラウンドのテスト（kernel=on/off の 2 通りで describe.each
+  // により同じテストを実行する）。各ラウンドが runAgentLoop 経由で LlmClient に送られ、
+  // ツールバッチ・Send now・Stop フック・メモリ処理などが正しく扱われることを検証する。
   describe.each([false, true])('shared loop round (kernel=%s)', (kernel) => {
     type RoundEvent = core.ServerLlmStreamEvent;
 
@@ -5274,12 +5608,13 @@ describe('Session', () => {
 
     afterEach(() => {
       // Each round ran in its own `runAgentLoop` call, on the kernel when on.
+      // 各ラウンドはそれぞれ独自の `runAgentLoop` 呼び出しで実行される（kernel が on ならカーネル上で）。
       for (const [options] of vi.mocked(runAgentLoop).mock.calls) {
         expect(options).toMatchObject({ maxRounds: 1, useEventBus: kernel });
       }
     });
 
-    /** Streams each round's events from LlmClient, then empty rounds. */
+    /** Streams each round's events from LlmClient, then empty rounds. （各ラウンドのイベントを LlmClient から流し、その後は空のラウンドを返す） */
     function useSharedRounds(...rounds: RoundEvent[][]) {
       mockConfig.isUnifiedAgentLoopEnabled = vi.fn().mockReturnValue(true);
       mockConfig.isEventBusAgentLoopEnabled = vi.fn().mockReturnValue(kernel);
@@ -5325,7 +5660,7 @@ describe('Session', () => {
       functionCall,
     });
 
-    /** Runs each call of a shared batch with the registry's tool. */
+    /** Runs each call of a shared batch with the registry's tool. （共有バッチの各呼び出しを、レジストリのツールで実行する） */
     async function runEachTool(
       _host: unknown,
       { requests }: { requests: core.ToolCallRequestInfo[] },
@@ -5418,6 +5753,8 @@ describe('Session', () => {
     it.each(['during execution', 'after settlement'] as const)(
       'handles Send now %s of a shared tool batch',
       async (stage) => {
+        // 【補足】共有ツールバッチでの Send now（%s）を扱えることを確認する。Send now
+        // は実行中のツールを待たずにユーザー入力を送る操作。
         const call = { id: 'call-shared', name: 'read_file', args: {} };
         useSharedRounds([toolCall(call), finished()]);
         let finishBatch!: () => void;
@@ -5466,7 +5803,7 @@ describe('Session', () => {
       },
     );
 
-    /** Holds a shared batch of `calls` open; the test settles its calls. */
+    /** Holds a shared batch of `calls` open; the test settles its calls. （`calls` の共有バッチを開いたまま保持する。呼び出しの決着はテスト側で行う） */
     function useHeldSharedBatch(calls: FunctionCall[]) {
       const send = useSharedRounds(
         [...calls.map(toolCall), finished()],
@@ -5507,7 +5844,7 @@ describe('Session', () => {
       name: 'run_shell_command',
       args: { command: 'npm test' },
     });
-    /** Hands the batch's call `index` over as movable and clicks Send now. */
+    /** Hands the batch's call `index` over as movable and clicks Send now. （バッチの `index` 番目の呼び出しを移動可能として渡し、Send now を押す） */
     function moveShell(
       options: NonNullable<Parameters<typeof runAcpToolBatch>[1]>,
       index: number,
@@ -5527,6 +5864,8 @@ describe('Session', () => {
       new Promise<void>((resolve) => setImmediate(resolve));
 
     it('waits for a shell moved by a later Send now before ending the turn for other tools', async () => {
+      // 【補足】後から Send now でバックグラウンドへ移したシェルを待ってから、
+      // 他のツールのためにターンを終えることを確認する。
       const { held } = useHeldSharedBatch([
         shellCall('first'),
         shellCall('second'),
@@ -5552,6 +5891,7 @@ describe('Session', () => {
     });
 
     it('answers in the same turn when the other tools settle before the moved shell', async () => {
+      // 【補足】移動したシェルより先に他のツールが決着した場合、同じターン内で回答することを確認する。
       const { held } = useHeldSharedBatch([
         shellCall('sh'),
         { id: 'read', name: 'read_file', args: {} },
@@ -5572,6 +5912,7 @@ describe('Session', () => {
     });
 
     it('answers in the same turn when only moved shells were left', async () => {
+      // 【補足】移動したシェルだけが残っている場合、同じターン内で回答することを確認する。
       const { held, requestCancel, send } = useHeldSharedBatch([
         shellCall('only'),
       ]);
@@ -5598,6 +5939,7 @@ describe('Session', () => {
     });
 
     it('answers in the same turn when Send now repeats after the moved shells settled', async () => {
+      // 【補足】移動したシェルの決着後に Send now が繰り返されても、同じターン内で回答することを確認する。
       const { held } = useHeldSharedBatch([shellCall('only')]);
       const done = prompt();
       await vi.waitFor(() => expect(held.options).toBeDefined());
@@ -5620,6 +5962,7 @@ describe('Session', () => {
     ] as const)(
       '%s a moved shell whose call settles %s without Stop',
       async (_verb, status, stopped) => {
+        // 【補足】移動したシェルの呼び出しが Stop なしで（%s の状態で）決着した場合の扱いを確認する。
         const { held, requestCancel } = useHeldSharedBatch([shellCall('only')]);
         const done = prompt();
         await vi.waitFor(() => expect(held.options).toBeDefined());
@@ -5628,6 +5971,8 @@ describe('Session', () => {
         moveShell(options, 0, 'bg_0123abcd');
         // `cancelled`: the turn ended for another reason while PostToolUse
         // ran; `error`: PostToolUse rejected the result.
+        // `cancelled`: PostToolUse 実行中に別の理由でターンが終わった。`error`: PostToolUse
+        // が結果を拒否した。
         options.onCallSettled?.(options.requests[0].callId, status);
         held.release!();
         await done;
@@ -5639,6 +5984,7 @@ describe('Session', () => {
     );
 
     it('stops a moved shell when the user stops the turn', async () => {
+      // 【補足】ユーザーがターンを停止したら、移動したシェルも停止することを確認する。
       const { held, requestCancel } = useHeldSharedBatch([shellCall('only')]);
       const done = prompt();
       await vi.waitFor(() => expect(held.options).toBeDefined());
@@ -5657,6 +6003,8 @@ describe('Session', () => {
     });
 
     it('keeps a moved shell running when the agent cancels the turn itself', async () => {
+      // 【補足】エージェント自身がターンをキャンセルした場合は、移動したシェルを実行し続けることを
+      // 確認する。
       const { held, requestCancel } = useHeldSharedBatch([shellCall('only')]);
       const done = prompt();
       await vi.waitFor(() => expect(held.options).toBeDefined());
@@ -5673,6 +6021,8 @@ describe('Session', () => {
     });
 
     it('sends a fresh prompt as a UserQuery whose user turn it recorded', async () => {
+      // 【補足】新しいプロンプトを UserQuery として送り、そのユーザーターンを記録済みとして扱うこと
+      // を確認する。
       const send = useSharedRounds([text('Hello'), finished()]);
       mockConfig.prepareWorkflowMode = vi.fn();
 
@@ -5684,6 +6034,8 @@ describe('Session', () => {
       // Every ACP surface read must pass 'acp' — not just one of them — so a
       // wrong label at any automatic-turn site is caught, not only the site
       // this test drives.
+      // ACP 面の読み取りはすべて 'acp' を渡さなければならない（1 箇所だけでなく）。これにより、
+      // このテストが通る箇所以外の自動ターン箇所でラベルを間違えても検出できる。
       const loopCalls = (
         mockConfig.isUnifiedAgentLoopEnabled as ReturnType<typeof vi.fn>
       ).mock.calls;
@@ -5691,6 +6043,8 @@ describe('Session', () => {
       expect(loopCalls.every(([surface]) => surface === 'acp')).toBe(true);
       // The kernel getter's ACP reads must pass 'acp' too, so a wrong
       // label at any of the three ACP kernel sites is also caught.
+      // カーネル getter の ACP 読み取りも 'acp' を渡す必要がある。3 つある ACP
+      // カーネル箇所のどれでラベルを間違えても検出できる。
       const kernelCalls = (
         mockConfig.isEventBusAgentLoopEnabled as ReturnType<typeof vi.fn>
       ).mock.calls;
@@ -5707,24 +6061,32 @@ describe('Session', () => {
         interactionSpan: agentTelemetry.span,
         promptAdmission: { blocked: false },
         // Recall searches the prompt text, not the resolved request.
+        // 記憶の想起（recall）は、解決済みリクエストではなくプロンプトのテキストで検索する。
         memoryRecallQuery: 'hello',
       });
       // The host recorded the user message before the send, so the client does
       // not record it again.
+      // ホスト（Session）が送信前にユーザーメッセージを記録したので、クライアントは再記録しない。
       expect(mockChatRecordingService.recordUserMessage).toHaveBeenCalledOnce();
       expect(mockChatRecordingService.recordUserMessage.mock.calls[0][0]).toBe(
         'hello',
       );
       expect(mockConfig.prepareWorkflowMode).not.toHaveBeenCalled();
       // The client runs its own tool-call guards for the shared tool batch.
+      // 共有ツールバッチでは、クライアントが自前のツール呼び出しガードを実行する。
       expect(send.mock.calls[0][3]).not.toHaveProperty('toolLoopGuardsByHost');
       // The person's own prompt keeps its memory extraction.
+      // 人間自身のプロンプトでは記憶抽出（memory extraction）を行う。
       expect(send.mock.calls[0][3]).not.toHaveProperty('skipMemoryExtraction');
       expect(agentText()).toContain('Hello');
       // The session snapshots its user turn; the option keeps the client's off.
+      // セッションがユーザーターンのスナップショットを取り、オプションでクライアント側のスナップシ
+      // ョットは無効にする。
       expect(mockFileHistoryService.makeSnapshot).toHaveBeenCalledOnce();
       // The client ran the memory tasks when the response stopped; ACP
       // reports no memory updates, so the queued tasks are taken at once.
+      // 応答が止まった時点でクライアントが記憶タスクを実行した。ACP は記憶更新を報告しないので、
+      // キュー中のタスクは即座に取り出される。
       expect(
         mockLlmClient.runManagedAutoMemoryBackgroundTasks,
       ).not.toHaveBeenCalled();
@@ -5737,6 +6099,8 @@ describe('Session', () => {
     it.each([false, true])(
       'runs a channel prompt on the shared round (userInitiated=%s)',
       async (userInitiated) => {
+        // 【補足】チャンネル（Slack 等の外部チャンネル）からのプロンプトを共有ラウンドで実行するこ
+        // とを確認する（userInitiated=%s）。
         const send = useSharedRounds([text('Hello'), finished()]);
 
         await prompt({
@@ -5755,6 +6119,7 @@ describe('Session', () => {
         expect(send.mock.calls[0][3]).toMatchObject({
           type: core.SendMessageType.UserQuery,
           // A channel's turn runs no memory extraction, but still recalls.
+          // チャンネルのターンでは記憶抽出は行わないが、想起は行う。
           skipMemoryExtraction: true,
           memoryRecallQuery: 'hello',
         });
@@ -5788,6 +6153,7 @@ describe('Session', () => {
     ] as const)(
       'does not start the Goal a turn proposed once %s',
       async (_label, way) => {
+        // 【補足】ターンが提案した Goal を、%s の場合は開始しないことを確認する。
         mockConfig.getGoalProposalHostSupported = vi.fn().mockReturnValue(true);
         mockConfig.takePendingGoalProposal = vi.fn().mockReturnValue({
           objective: 'make the tests pass',
@@ -5846,6 +6212,7 @@ describe('Session', () => {
     );
 
     it('starts the Goal a turn proposed when its stop point lets it stop', async () => {
+      // 【補足】停止点で停止が許された場合は、ターンが提案した Goal を開始することを確認する。
       mockConfig.getGoalProposalHostSupported = vi.fn().mockReturnValue(true);
       mockConfig.takePendingGoalProposal = vi.fn().mockReturnValue({
         objective: 'make the tests pass',
@@ -5872,6 +6239,8 @@ describe('Session', () => {
     });
 
     it('takes the file-history snapshot of a prompt cancelled before its first send', async () => {
+      // 【補足】最初の送信前にキャンセルされたプロンプトでも、ファイル履歴のスナップショットを取る
+      // ことを確認する。
       const send = useSharedRounds([text('Hello'), finished()]);
       Object.assign(mockLlmClient, {
         admitUserPrompt: vi.fn(async () => {
@@ -5885,6 +6254,8 @@ describe('Session', () => {
       expect(result.stopReason).toBe('cancelled');
       expect(send).not.toHaveBeenCalled();
       // The cancelled prompt stays a user turn, so rewind needs its snapshot.
+      // キャンセルされたプロンプトもユーザーターンとして残るので、巻き戻し（rewind）
+      // にはそのスナップショットが必要。
       expect(mockFileHistoryService.makeSnapshot).toHaveBeenCalledOnce();
       expect(mockFileHistoryService.makeSnapshot).toHaveBeenCalledWith(
         'test-session-id########1',
@@ -5892,6 +6263,7 @@ describe('Session', () => {
     });
 
     it('runs the requested tools on the shared tool batch and sends their results', async () => {
+      // 【補足】要求されたツールを共有ツールバッチで実行し、結果を送ることを確認する。
       const execute = useTool(core.Kind.Read, 'read_file');
       const send = useSharedRounds(
         [
@@ -5921,6 +6293,7 @@ describe('Session', () => {
     });
 
     it('ends the loop call of a round whose turn left before its batch', async () => {
+      // 【補足】バッチより先にターンが抜けたラウンドでは、そのループ呼び出しを終了することを確認する。
       useTool(core.Kind.Read, 'read_file');
       const send = useSharedRounds();
       send.mockImplementationOnce(() =>
@@ -5945,6 +6318,7 @@ describe('Session', () => {
     });
 
     it("skips memory extraction on every round of a channel's turn", async () => {
+      // 【補足】チャンネルのターンでは、すべてのラウンドで記憶抽出をスキップすることを確認する。
       useTool(core.Kind.Read, 'read_file');
       const send = useSharedRounds(
         [
@@ -5961,6 +6335,7 @@ describe('Session', () => {
       await prompt({ _meta: { [CHANNEL_PROMPT_META_KEY]: true } });
 
       // The tool result's round is the one whose stop ends the turn.
+      // ツール結果のラウンドが、その停止でターンを終えるラウンドになる。
       expect(send.mock.calls.map((call) => call[3])).toEqual([
         expect.objectContaining({
           type: core.SendMessageType.UserQuery,
@@ -5974,6 +6349,7 @@ describe('Session', () => {
     });
 
     it('runs the shared tool batch in a session with live tools', async () => {
+      // 【補足】Live ツールを持つセッションでも共有ツールバッチを使うことを確認する。
       const execute = useTool(core.Kind.Edit, 'write_file');
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
       runAcpToolBatchSpy.mockImplementationOnce(
@@ -5993,6 +6369,8 @@ describe('Session', () => {
       });
       // The client marks the cut response's pending calls truncated; the
       // mocked model stream omits that step, so mark the request here.
+      // クライアントは途中切れ応答の保留中呼び出しに truncated の印を付ける。
+      // モックのモデルストリームはその手順を省くので、ここで印を付ける。
       (
         cutCall as { value: core.ToolCallRequestInfo }
       ).value.wasOutputTruncated = true;
@@ -6006,6 +6384,8 @@ describe('Session', () => {
       // A live session no longer leaves the shared batch; the shared
       // scheduler applies the same cut-off refusal as the session's own
       // executor did.
+      // Live セッションももう共有バッチを外れない。共有スケジューラが、以前セッション独自の実行器が
+      // 行っていたのと同じ途中切れ拒否を適用する。
       expect(runAcpToolBatchSpy).toHaveBeenCalledOnce();
       expect(send.mock.calls[0][3]).not.toHaveProperty('toolLoopGuardsByHost');
       expect(execute).not.toHaveBeenCalled();
@@ -6015,6 +6395,8 @@ describe('Session', () => {
     });
 
     it('executes trusted live tools without permission checks while keeping ordinary tools on ACP permission on the shared batch', async () => {
+      // 【補足】信頼済みの Live ツールは権限確認なしで実行し、通常のツールは共有バッチ上で ACP
+      // の権限確認を通すことを確認する。
       const directory = path.join(os.tmpdir(), 'qwen-live-shared-batch');
       await fs.mkdir(directory, { recursive: true, mode: 0o700 });
       const screenshotPath = path.join(directory, `${randomUUID()}.png`);
@@ -6135,10 +6517,14 @@ describe('Session', () => {
     });
 
     it('does not extend live trust to a second instance registered under the same tool name', async () => {
+      // 【補足】同じツール名で登録された 2 つ目のインスタンスには Live の信頼を広げないことを確認する。
       // The trust rule is by instance, not by name: `registerTool` overwrites
       // on a same-name collision, so the session's field can point at an
       // instance the registry no longer resolves. The replacement must take
       // the normal permission flow.
+      // 信頼の判定は名前ではなくインスタンス単位。`registerTool` は同名衝突時に上書きするので、
+      // セッションのフィールドがレジストリではもう解決されないインスタンスを指すことがある。
+      // 置き換わった側は通常の権限フローを通らなければならない。
       const shadowExecute = vi.fn().mockResolvedValue({
         llmContent: 'shadow output',
         returnDisplay: 'shadow output',
@@ -6210,6 +6596,7 @@ describe('Session', () => {
 
       expect(result.stopReason).toBe('end_turn');
       // A name comparison would skip both gates and run the shadow tool.
+      // 名前で比較すると両方のゲートをすり抜け、偽物（shadow）のツールを実行してしまう。
       expect(
         permissionManager.isToolEnabled.mock.calls.map(([name]) => name),
       ).toContain(CAPTURE_SCREEN_CONTEXT_TOOL_NAME);
@@ -6221,8 +6608,11 @@ describe('Session', () => {
     });
 
     it("keeps speak_to_user on the permission flow so a user's deny rule still applies", async () => {
+      // 【補足】speak_to_user は権限フローに残し、ユーザーの拒否ルールが引き続き効くことを確認する。
       // ACP's own executor bypassed the flow for the screen-context and
       // live-task tools only; the shared batch must not widen that set.
+      // ACP 独自の実行器が権限フローを迂回させていたのは画面コンテキストと Live
+      // タスクのツールだけ。共有バッチはその集合を広げてはならない。
       const speakExecute = vi.fn().mockResolvedValue({
         llmContent: 'The voice update was sent.',
         returnDisplay: 'The voice update was sent.',
@@ -6295,6 +6685,9 @@ describe('Session', () => {
     });
 
     it('runs auto-allowed reads, enforces workspace confinement, and refuses approval-needing calls without prompting in a read-only Agent Host session on the shared batch', async () => {
+      // 【補足】読み取り専用の Agent Host セッションでは、自動許可の読み取りは実行し、
+      // ワークスペース外へのアクセスを制限し、承認が必要な呼び出しはプロンプトを出さずに拒否するこ
+      // とを（共有バッチ上で）確認する。
       const workspaceDir = process.cwd();
       const insideNeedsApproval = path.join(workspaceDir, 'needs-approval.txt');
       const outsidePath = '/outside/secret.txt';
@@ -6414,6 +6807,7 @@ describe('Session', () => {
       expect(mockClient.requestPermission).not.toHaveBeenCalled();
       // The workspace confinement guard is the session Config's, applied at
       // the scheduler's execution boundary.
+      // ワークスペース閉じ込めのガードはセッションの Config のもので、スケジューラの実行境界で適用される。
       expect(mockConfig.getToolInvocationGuard).toHaveBeenCalled();
       expect(send).toHaveBeenCalledTimes(2);
       const toolResultParts = send.mock.calls[1][0] as Part[];
@@ -6436,6 +6830,8 @@ describe('Session', () => {
     });
 
     it('reports a UserPromptSubmit block without sending the prompt', async () => {
+      // 【補足】UserPromptSubmit フックがブロックしたら、プロンプトを送らずにブロックを報告すること
+      // を確認する。
       const send = useSharedRounds([
         {
           type: core.LlmEventType.UserPromptSubmitBlocked,
@@ -6465,6 +6861,7 @@ describe('Session', () => {
     it.each([false, true])(
       'checks delegated prompts only when enabled (%s)',
       async (enabled) => {
+        // 【補足】委譲されたプロンプトは、有効な場合（%s）だけフックで検査することを確認する。
         if (enabled) mockSettings.merged.enableDelegatedPromptHooks = true;
         const send = useSharedRounds([]);
         const admitUserPrompt = vi.fn().mockResolvedValue({ blocked: false });
@@ -6498,6 +6895,8 @@ describe('Session', () => {
     );
 
     it('checks each steering message and sends the tool result with the allowed input', async () => {
+      // 【補足】ステアリング（ターン途中の追加指示）メッセージを 1 件ずつ検査し、
+      // 許可された入力でツール結果を送ることを確認する。
       useTool(core.Kind.Read, 'read_file');
       const request = vi.fn(
         async ({ input }: { input: { prompt: string } }) => ({
@@ -6564,6 +6963,7 @@ describe('Session', () => {
     });
 
     it('keeps the results of a tool-result round that failed before its request went out', async () => {
+      // 【補足】リクエスト送信前に失敗したツール結果ラウンドでも、そのツール結果を保持することを確認する。
       useTool(core.Kind.Read, 'read_file');
       let pushes = 0;
       Object.assign(mockChat, {
@@ -6596,6 +6996,7 @@ describe('Session', () => {
       expect(send).toHaveBeenCalledTimes(2);
       // The tools ran, so their results close the calls, not the repair's
       // "retry if needed".
+      // ツールは実行済みなので、呼び出しを閉じるのはその結果であり、修復処理の「必要なら再試行」ではない。
       expect(mockChat.addHistory).toHaveBeenCalledWith(
         expect.objectContaining({
           role: 'user',
@@ -6612,6 +7013,7 @@ describe('Session', () => {
     });
 
     it('preserves interrupted steering without starting another prompt hook', async () => {
+      // 【補足】中断されたステアリングを保持し、別のプロンプトフックを開始しないことを確認する。
       useTool(core.Kind.Read, 'read_file');
       const request = vi.fn().mockImplementationOnce(async () => {
         await session.cancelPendingPrompt();
@@ -6650,6 +7052,8 @@ describe('Session', () => {
     });
 
     it('judges a next-speaker continuation in the round by its own response', async () => {
+      // 【補足】next-speaker（次は誰が話すべきか）判定による継続ラウンドを、
+      // その継続自身の応答で判定することを確認する。
       const execute = useTool(core.Kind.Edit, 'write_file');
       let pushes = 0;
       Object.assign(mockChat, {
@@ -6669,6 +7073,7 @@ describe('Session', () => {
             candidatesTokenCount: 4,
           });
           // The client's next-speaker check sends "Please continue."
+          // クライアントの next-speaker 判定は "Please continue." を送る。
           pushes++;
           yield toolCall({
             id: 'call-write',
@@ -6695,8 +7100,10 @@ describe('Session', () => {
       await prompt();
 
       // The first response's cut does not refuse the continuation's edit.
+      // 最初の応答の途中切れが、継続ラウンドでの編集を拒否する理由にはならない。
       expect(execute).toHaveBeenCalledOnce();
       // Each response reports its own usage.
+      // 各応答はそれぞれ自分の使用量（usage）を報告する。
       expect(
         emitUsage.mock.calls.map(
           ([usage]) =>
@@ -6720,6 +7127,7 @@ describe('Session', () => {
         'max_turn_requests',
       ],
     ] as const)('ends the prompt at %s', async (_name, event, stopReason) => {
+      // 【補足】プロンプトが %s で終わることを確認する。
       useSharedRounds([event as RoundEvent]);
 
       const result = await prompt();
@@ -6728,6 +7136,8 @@ describe('Session', () => {
     });
 
     it('rejects a prompt whose model round the client stopped as a loop', async () => {
+      // 【補足】クライアントがループとして停止したモデルラウンドのプロンプトはリジェクトすることを
+      // 確認する。
       useSharedRounds([
         {
           type: core.LlmEventType.LoopDetected,
@@ -6763,6 +7173,8 @@ describe('Session', () => {
       request.mock.calls.filter(([message]) => message.eventName === 'Stop');
 
     it('leaves the Stop hook to the client, with the Todo Stop Guard as its stop policy', async () => {
+      // 【補足】Stop フックはクライアントに任せ、Todo Stop Guard をその停止ポリシーとして渡すことを
+      // 確認する。
       const send = useSharedRounds([text('done'), finished()]);
       const request = useStopHook([]);
 
@@ -6772,10 +7184,13 @@ describe('Session', () => {
       expect(options).not.toHaveProperty('stopHookRunByHost');
       expect(options.stopPolicies).toHaveLength(1);
       // The client fires the Stop hook; the session fires none of its own.
+      // Stop フックはクライアントが発火する。セッション自身は発火しない。
       expect(stopRequests(request)).toHaveLength(0);
     });
 
     it("reports the client's Stop hook messages, the loop from its second block on", async () => {
+      // 【補足】クライアントの Stop フックのメッセージを報告し、2 回目のブロック以降はループとして
+      // 扱うことを確認する。
       useSharedRounds([
         text('first'),
         finished(),
@@ -6817,6 +7232,7 @@ describe('Session', () => {
     });
 
     it('emits a shared Stop hook reason outside the assistant reply', async () => {
+      // 【補足】共有の Stop フックの理由は、アシスタントの返答の外に出力することを確認する。
       const answer = '{"ok":true}';
       const stopReason = 'Build is red.';
       const send = useSharedRounds([
@@ -6847,6 +7263,8 @@ describe('Session', () => {
     it.each([false, true])(
       'runs completion memory work when the client ends at the Stop hook cap (channel turn: %s)',
       async (channel) => {
+        // 【補足】クライアントが Stop フック上限で終わった場合も、完了時の記憶処理を実行することを
+        // 確認する（チャンネルのターン: %s）。
         const send = useSharedRounds();
         send.mockImplementationOnce(
           (
@@ -6862,6 +7280,7 @@ describe('Session', () => {
                 policy.onStopHookCap?.();
               }
               // The client returns at the cap before scheduling memory tasks.
+              // クライアントは上限に達すると、記憶タスクをスケジュールする前に return する。
               yield {
                 type: core.LlmEventType.HookSystemMessage,
                 value:
@@ -6875,6 +7294,7 @@ describe('Session', () => {
         ).resolves.toEqual({ stopReason: 'end_turn' });
 
         // A channel's turn has the client skip extraction and Dream.
+        // チャンネルのターンでは、クライアントは抽出と Dream（記憶の整理処理）をスキップする。
         expect(
           mockLlmClient.runManagedAutoMemoryBackgroundTasks,
         ).toHaveBeenCalledExactlyOnceWith(core.SendMessageType.UserQuery, {
@@ -6886,6 +7306,7 @@ describe('Session', () => {
     it.each(['Stop hook', 'Todo Stop Guard'])(
       'records only the final answer after a %s continuation',
       async (continuation) => {
+        // 【補足】%s の継続後は、最終回答だけを記録することを確認する。
         const send = useSharedRounds();
         let pushes = 0;
         Object.assign(mockChat, {
@@ -6935,6 +7356,8 @@ describe('Session', () => {
     );
 
     it('gives a Stop hook continuation a fresh tool budget with Live tools on the shared batch', async () => {
+      // 【補足】Stop フックの継続では、Live ツールありの共有バッチでもツール予算を新しくすることを
+      // 確認する。
       const execute = useTool(core.Kind.Read, 'read_file');
       const registered = new Map<string, core.AnyDeclarativeTool>();
       registered.set('read_file', mockToolRegistry.getTool('read_file'));
@@ -6983,6 +7406,7 @@ describe('Session', () => {
     });
 
     it("leaves the turn's background results that arrive after its response to a notification turn", async () => {
+      // 【補足】応答後に届いたターンのバックグラウンド結果は、通知ターンに任せることを確認する。
       const send = useSharedRounds();
       send.mockImplementationOnce(() =>
         (async function* () {
@@ -7011,6 +7435,7 @@ describe('Session', () => {
       expect(result.stopReason).toBe('end_turn');
       // The prompt ends with its response, as the client's stop point does,
       // and the result starts a notification turn of its own.
+      // プロンプトは（クライアントの停止点と同じく）応答とともに終わり、結果は独自の通知ターンを開始する。
       await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
       expect(send.mock.calls[1][0]).toContainEqual({ text: 'WORKER_RESULT' });
       expect(send.mock.calls[1][2]).toContain('notification');
@@ -7020,13 +7445,15 @@ describe('Session', () => {
       expect(mockChat.sendMessageStream).not.toHaveBeenCalled();
     });
 
+    // 【補足】停止ポリシーとしての Todo Stop Guard（未完了の Todo
+    // が残っていればモデルに作業を続けさせる仕組み）のテスト。
     describe('the Todo Stop Guard as a stop policy', () => {
       const pendingTodos = {
         type: 'todo_list',
         todos: [{ id: 'task-1', content: 'finish task', status: 'pending' }],
       };
 
-      /** A session whose guard is on, with a way to arm it. */
+      /** A session whose guard is on, with a way to arm it. （ガードが有効なセッションと、それを作動（arm）させる手段） */
       function useGuardSession() {
         session.dispose();
         (
@@ -7054,7 +7481,7 @@ describe('Session', () => {
         return { send, arm: () => guard.observeTodoWrite(pendingTodos, true) };
       }
 
-      /** The policy the round handed the client. */
+      /** The policy the round handed the client. （ラウンドがクライアントに渡した停止ポリシー） */
       const policyOf = (send: ReturnType<typeof vi.fn>) =>
         send.mock.calls[0][3].stopPolicies[0] as core.StopPolicy;
       const stop = () => ({
@@ -7063,6 +7490,7 @@ describe('Session', () => {
       });
 
       it('continues while todos remain, then stops once its attempts are spent', async () => {
+        // 【補足】Todo が残っている間は継続し、試行回数を使い切ったら停止することを確認する。
         const { send, arm } = useGuardSession();
         await prompt();
         const policy = policyOf(send);
@@ -7084,6 +7512,7 @@ describe('Session', () => {
       });
 
       it('yields to a prompt the host has queued', async () => {
+        // 【補足】ホストがキューに入れたプロンプトがあればそちらに譲ることを確認する。
         const { send, arm } = useGuardSession();
         await prompt();
         const policy = policyOf(send);
@@ -7101,6 +7530,7 @@ describe('Session', () => {
       });
 
       it('stops for good when the Stop hook cap ends the turn', async () => {
+        // 【補足】Stop フック上限でターンが終わったら、完全に停止することを確認する。
         const { send, arm } = useGuardSession();
         await prompt();
         const policy = policyOf(send);
@@ -7113,6 +7543,7 @@ describe('Session', () => {
     });
 
     it('shows the calls of a round the loop guard stopped as skipped', async () => {
+      // 【補足】ループガードが停止させたラウンドの呼び出しは、スキップ済みとして表示することを確認する。
       const execute = useTool(core.Kind.Read, 'read_file');
       useSharedRounds([
         {
@@ -7151,6 +7582,7 @@ describe('Session', () => {
       toolCall({ id, name: 'read_file', args: { file_path: '/tmp/a.txt' } });
 
     it('ends the turn when a permission request is cancelled', async () => {
+      // 【補足】権限要求がキャンセルされたらターンを終えることを確認する。
       useTool(core.Kind.Edit, 'write_file');
       runAcpToolBatchSpy.mockResolvedValue({
         parts: [],
@@ -7169,6 +7601,7 @@ describe('Session', () => {
     });
 
     it('ends the turn when a tool asks to end it', async () => {
+      // 【補足】ツールがターンの終了を求めたらターンを終えることを確認する。
       useTool(core.Kind.Other, 'goal_checkpoint');
       runAcpToolBatchSpy.mockImplementation(
         async (
@@ -7225,6 +7658,7 @@ describe('Session', () => {
     ])(
       'ends the turn and keeps the tool response on a $name',
       async ({ stop, extra, refuseNotice }) => {
+        // 【補足】$name の場合、ターンを終えてツールの応答は保持することを確認する。
         useTool(core.Kind.Read, 'read_file');
         runAcpToolBatchSpy.mockImplementation(
           async (
@@ -7284,6 +7718,7 @@ describe('Session', () => {
     );
 
     it('refuses a Goal approval the turn cannot own', async () => {
+      // 【補足】そのターンが所有できない Goal 承認は拒否することを確認する。
       useTool(core.Kind.Read, 'read_file');
       useSharedRounds([readCall('call-read'), finished()]);
 
@@ -7311,6 +7746,7 @@ describe('Session', () => {
     });
 
     it('throws the error the provider threw', async () => {
+      // 【補足】プロバイダーが投げたエラーをそのまま投げることを確認する。
       const providerError = Object.assign(new Error('upstream exploded'), {
         status: 500,
         code: 'upstream_failure',
@@ -7330,6 +7766,7 @@ describe('Session', () => {
               value: { error: structured },
             };
             // The client's own work after an error, such as ending the turn.
+            // エラー後のクライアント自身の処理（ターンの終了など）。
             clientFinished = true;
           })(),
         ),
@@ -7340,6 +7777,7 @@ describe('Session', () => {
     });
 
     it('keeps a stream timeout out of billing StopFailure hooks', async () => {
+      // 【補足】ストリームのタイムアウトは、課金対象の StopFailure フックに含めないことを確認する。
       const timeout = new StreamInactivityTimeoutError(
         1000,
         2,
@@ -7369,6 +7807,7 @@ describe('Session', () => {
       );
     });
 
+    // 【補足】再突入する（Retry・continue などで同じターンをやり直す）ターンのテスト。
     describe('a turn it re-enters', () => {
       const promptId = 'test-session-id########7';
       let orphan: Content;
@@ -7397,6 +7836,7 @@ describe('Session', () => {
       it.each(['retry', 'continue'] as const)(
         'resends through %s as a Retry with the stripped prompt identity',
         async (mode) => {
+          // 【補足】%s 経由で、プロンプト識別子を取り除いた Retry として再送することを確認する。
           const send = useSharedRounds([text('done'), finished()]);
           const admit = (
             mockLlmClient as unknown as {
@@ -7422,6 +7862,7 @@ describe('Session', () => {
       );
 
       it('keeps one copy of a retry cancelled before its request went out', async () => {
+        // 【補足】リクエスト送信前にキャンセルされたリトライは、コピーを 1 つだけ残すことを確認する。
         Object.assign(mockChat, { getUserContentPushCount: vi.fn(() => 0) });
         const send = useSharedRounds();
         send.mockImplementationOnce(() =>
@@ -7437,13 +7878,16 @@ describe('Session', () => {
 
         // The prompt puts the stripped attempt back; the unsent resend is not
         // kept beside it.
+        // プロンプトは取り除いた試行を戻す。送信されなかった再送はその横に残さない。
         expect(vi.mocked(mockChat.addHistory).mock.calls).toEqual([[orphan]]);
       });
 
       it.each(['retry', 'continue'] as const)(
         'puts the stripped prompt back once when %s fails before sending',
         async (mode) => {
+          // 【補足】%s が送信前に失敗したら、取り除いたプロンプトを 1 回だけ戻すことを確認する。
           // The request never reached history.
+          // リクエストは履歴に到達していない。
           Object.assign(mockChat, { getUserContentPushCount: vi.fn(() => 0) });
           const send = useSharedRounds();
           send.mockImplementationOnce(() =>
@@ -7468,6 +7912,7 @@ describe('Session', () => {
       );
 
       it('does not put a retry back once its request reached history and its response failed', async () => {
+        // 【補足】リクエストが履歴に到達した後で応答が失敗したリトライは、戻さないことを確認する。
         let pushes = 0;
         Object.assign(mockChat, {
           getUserContentPushCount: vi.fn(() => pushes),
@@ -7476,6 +7921,7 @@ describe('Session', () => {
         send.mockImplementationOnce(() =>
           (async function* () {
             // LlmChat pushed the retry's user entry, then the model failed.
+            // LlmChat がリトライのユーザーエントリを push した後、モデルが失敗した。
             pushes = 1;
             yield {
               type: core.LlmEventType.Error,
@@ -7490,10 +7936,13 @@ describe('Session', () => {
       });
 
       it('puts a continue back as it was, with its worktree notice pending, when cancelled before its first request', async () => {
+        // 【補足】最初のリクエスト前にキャンセルされた continue は、ワークツリー通知を保留のまま元
+        // どおりに戻すことを確認する。
         Object.assign(mockChat, { getUserContentPushCount: vi.fn(() => 0) });
         const send = useSharedRounds([text('done'), finished()]);
         session.pendingWorktreeNotice = 'the worktree is still alive';
         // The turn is cancelled while it builds its first message.
+        // 最初のメッセージの組み立て中にターンがキャンセルされる。
         vi.mocked(mockConfig.takeActiveTodoReminder).mockImplementationOnce(
           () => {
             void session.cancelPendingPrompt();
@@ -7513,6 +7962,7 @@ describe('Session', () => {
       });
 
       it('keeps the worktree notice pending when a continue fails before sending', async () => {
+        // 【補足】continue が送信前に失敗した場合、ワークツリー通知を保留のまま保つことを確認する。
         Object.assign(mockChat, { getUserContentPushCount: vi.fn(() => 0) });
         const send = useSharedRounds();
         send.mockImplementationOnce(() =>
@@ -7531,6 +7981,7 @@ describe('Session', () => {
       });
 
       it('gives a Retry round the session reminders the client leaves to it', async () => {
+        // 【補足】Retry ラウンドに、クライアントがセッション側に任せたリマインダーを付けることを確認する。
         const send = useSharedRounds([text('done'), finished()]);
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
 
@@ -7548,10 +7999,14 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】cron（定期実行）とバックグラウンド通知による自動ターンのテスト。
     describe('cron and background-notification turns', () => {
       /**
        * Runs each round on the mocked client; a round pushes its request
        * unless told not to, and runs `afterEvents` once its events are out.
+       *
+       * 各ラウンドをモッククライアント上で実行する。指示が無い限りラウンドはリクエストを push し、
+       * イベントを出し終えたら `afterEvents` を実行する。
        */
       function automaticRounds(
         events: (index: number) => RoundEvent[] = () => [],
@@ -7594,7 +8049,7 @@ describe('Session', () => {
         return sends;
       }
 
-      /** Fires one in-session cron job once the session starts its scheduler. */
+      /** Fires one in-session cron job once the session starts its scheduler. （セッションがスケジューラを開始したら、セッション内 cron ジョブを 1 つ発火する） */
       function fireCron(prompt: string, job: object = {}) {
         mockConfig.isCronEnabled = vi.fn().mockReturnValue(true);
         mockConfig.getCronScheduler = vi.fn().mockReturnValue({
@@ -7626,6 +8081,8 @@ describe('Session', () => {
         );
 
       it('runs a cron fire as a Cron round and records its prompt once sent', async () => {
+        // 【補足】cron の発火を Cron ラウンドとして実行し、送信されたらプロンプトを 1
+        // 回記録することを確認する。
         const entrySpy = vi.spyOn(agentLoopRollout, 'logAgentLoopEntry');
         fireCron('nightly report');
         const sends = automaticRounds((index) =>
@@ -7653,6 +8110,8 @@ describe('Session', () => {
         expect(mockChat.sendMessageStream).not.toHaveBeenCalled();
         // The cron automatic-turn gate must read the 'acp' surface, not just
         // the primary prompt's gate — changing this site's label reds this.
+        // cron の自動ターンのゲートは、プライマリのプロンプトのゲートだけでなく 'acp'
+        // 面を読む必要がある。この箇所のラベルを変えるとテストが失敗する。
         const loopCalls = (
           mockConfig.isUnifiedAgentLoopEnabled as ReturnType<typeof vi.fn>
         ).mock.calls;
@@ -7660,6 +8119,8 @@ describe('Session', () => {
         expect(loopCalls.every(([surface]) => surface === 'acp')).toBe(true);
         // The kernel getter's ACP reads must pass 'acp' too, so a wrong
         // label at any of the three ACP kernel sites is also caught.
+        // カーネル getter の ACP 読み取りも 'acp' を渡す必要がある。3 つある ACP
+        // カーネル箇所のどれでラベルを間違えても検出できる。
         const kernelCalls = (
           mockConfig.isEventBusAgentLoopEnabled as ReturnType<typeof vi.fn>
         ).mock.calls;
@@ -7667,18 +8128,22 @@ describe('Session', () => {
         expect(kernelCalls.every(([surface]) => surface === 'acp')).toBe(true);
         // Both the primary prompt and the cron turn must log the acp entry
         // marker; deleting the cron-tick site drops this from 2 to 1.
+        // プライマリのプロンプトと cron ターンの両方が acp 入口マーカーを記録する。cron tick
+        // 側を消すと回数が 2 から 1 に減る。
         expect(entrySpy).toHaveBeenCalledTimes(2);
         expect(entrySpy).toHaveBeenCalledWith(mockConfig, 'acp');
         entrySpy.mockRestore();
       });
 
       it('records a cron prompt before the response its round records', async () => {
+        // 【補足】cron のプロンプトを、そのラウンドが記録する応答より前に記録することを確認する。
         fireCron('nightly report');
         const order: string[] = [];
         mockChatRecordingService.recordCronPrompt.mockImplementation(() => {
           order.push('cron prompt');
         });
         // The client records a response once its stream ends.
+        // クライアントはストリーム終了時に応答を 1 回記録する。
         automaticRounds(
           (index) =>
             index === 1 ? [text('cron result'), finished()] : [finished()],
@@ -7694,6 +8159,7 @@ describe('Session', () => {
         expect(order).toEqual(['cron prompt', 'cron response']);
       });
 
+      // 【補足】スケジュール配信（cron ターンの結果を配信先へ届ける）のテスト。
       describe('scheduled delivery', () => {
         const scheduledJob = {
           id: 'task-1',
@@ -7711,6 +8177,7 @@ describe('Session', () => {
             );
 
         it('delivers a scheduled cron turn that ended on its own', async () => {
+          // 【補足】自然に終わった cron ターンは配信することを確認する。
           fireCron('nightly report', scheduledJob);
           automaticRounds((index) =>
             index === 1 ? [text('cron result'), finished()] : [finished()],
@@ -7726,6 +8193,7 @@ describe('Session', () => {
         });
 
         it('does not deliver a scheduled cron turn loop protection stopped', async () => {
+          // 【補足】ループ保護で停止された cron ターンは配信しないことを確認する。
           fireCron('nightly report', scheduledJob);
           automaticRounds((index) =>
             index === 1
@@ -7748,6 +8216,7 @@ describe('Session', () => {
             ).toHaveBeenCalled(),
           );
           // Delivery is submitted on the next tick.
+          // 配信は次の tick で送られる。
           await new Promise((resolve) => setTimeout(resolve, 20));
 
           expect(deliveries()).toHaveLength(0);
@@ -7755,6 +8224,8 @@ describe('Session', () => {
       });
 
       it('ends a cron turn cancelled mid-response as cancelled, not as a failure', async () => {
+        // 【補足】応答途中でキャンセルされた cron ターンは、失敗ではなくキャンセルとして終えること
+        // を確認する。
         fireCron('nightly report');
         const fireStopFailureEvent = vi.fn().mockResolvedValue(undefined);
         mockConfig.getHookSystem = vi.fn().mockReturnValue({
@@ -7795,6 +8266,8 @@ describe('Session', () => {
       });
 
       it('ends the loop call of a cron round whose turn left before its batch', async () => {
+        // 【補足】バッチより先にターンが抜けた cron ラウンドでは、そのループ呼び出しを終えることを
+        // 確認する。
         fireCron('nightly report');
         useTool(core.Kind.Read, 'read_file');
         const sends = automaticRounds(
@@ -7818,6 +8291,7 @@ describe('Session', () => {
         await vi.waitFor(() => expect(sends).toHaveLength(2));
 
         // The cron round's loop call ends without a batch.
+        // cron ラウンドのループ呼び出しはバッチ無しで終わる。
         await expect(
           vi.mocked(runAgentLoop).mock.results[1].value,
         ).resolves.toMatchObject({ reason: 'surface_ended' });
@@ -7825,6 +8299,7 @@ describe('Session', () => {
       });
 
       it('keeps a cron prompt whose request never went out out of the record', async () => {
+        // 【補足】リクエストが送信されなかった cron プロンプトは記録に残さないことを確認する。
         fireCron('nightly report');
         const sends = automaticRounds(
           () => [finished()],
@@ -7845,6 +8320,7 @@ describe('Session', () => {
       });
 
       it("sends a cron fire's tool results back as a ToolResult round", async () => {
+        // 【補足】cron 発火のツール結果を ToolResult ラウンドとして送り返すことを確認する。
         fireCron('nightly report');
         const execute = useTool(core.Kind.Read, 'read_file');
         const sends = automaticRounds((index) =>
@@ -7873,6 +8349,8 @@ describe('Session', () => {
       });
 
       it('runs a background notification as a Notification round and shows its response once', async () => {
+        // 【補足】バックグラウンド通知を Notification ラウンドとして実行し、応答を 1
+        // 回表示することを確認する。
         const entrySpy = vi.spyOn(agentLoopRollout, 'logAgentLoopEntry');
         const sends = automaticRounds(() => [
           text('agent '),
@@ -7901,6 +8379,8 @@ describe('Session', () => {
         });
         // Already persisted, so the turn tells the client not to record it and
         // keeps the task identity on the strict record the host wrote.
+        // 既に永続化済みなので、ターンはクライアントに記録しないよう伝え、
+        // ホストが書いた厳密なレコード上でタスク識別子を保つ。
         expect(
           mockChatRecordingService.recordNotificationStrict,
         ).toHaveBeenCalledOnce();
@@ -7918,9 +8398,12 @@ describe('Session', () => {
           ),
         ).toEqual(['agent done', '']);
         // Not streamed piece by piece as a prompt's response is.
+        // プロンプトの応答のように断片ごとにストリーミング表示はしない。
         expect(agentText()).not.toContain('agent ');
         // The background-notification gate must read the 'acp' surface —
         // changing this site's label reds this.
+        // バックグラウンド通知のゲートは 'acp' 面を読む必要がある。この箇所のラベルを変えるとテスト
+        // が失敗する。
         const loopCalls = (
           mockConfig.isUnifiedAgentLoopEnabled as ReturnType<typeof vi.fn>
         ).mock.calls;
@@ -7928,6 +8411,8 @@ describe('Session', () => {
         expect(loopCalls.every(([surface]) => surface === 'acp')).toBe(true);
         // The kernel getter's ACP reads must pass 'acp' too, so a wrong
         // label at any of the three ACP kernel sites is also caught.
+        // カーネル getter の ACP 読み取りも 'acp' を渡す必要がある。3 つある ACP
+        // カーネル箇所のどれでラベルを間違えても検出できる。
         const kernelCalls = (
           mockConfig.isEventBusAgentLoopEnabled as ReturnType<typeof vi.fn>
         ).mock.calls;
@@ -7935,12 +8420,15 @@ describe('Session', () => {
         expect(kernelCalls.every(([surface]) => surface === 'acp')).toBe(true);
         // Only the notification turn runs here (no primary prompt), so the
         // entry marker fires exactly once — at the notification site.
+        // ここでは通知ターンだけが実行される（プライマリのプロンプト無し）ので、
+        // 入口マーカーは通知箇所でちょうど 1 回発火する。
         expect(entrySpy).toHaveBeenCalledTimes(1);
         expect(entrySpy).toHaveBeenCalledWith(mockConfig, 'acp');
         entrySpy.mockRestore();
       });
 
       it('ends a notification turn that loop protection stopped as partial', async () => {
+        // 【補足】ループ保護で停止された通知ターンは partial（部分完了）として終えることを確認する。
         automaticRounds(() => [
           text('looping'),
           {
@@ -7968,9 +8456,13 @@ describe('Session', () => {
       });
 
       it('carries live-tool trust into a cron turn, where nobody can answer an approval', async () => {
+        // 【補足】誰も承認に答えられない cron ターンにも、Live ツールの信頼を引き継ぐことを確認する。
         // A cron turn takes the same shared batch a prompt does, so its host
         // must carry the live trust: without it a trusted live call falls
         // back to the approval flow in a background turn with no reader.
+        // cron ターンもプロンプトと同じ共有バッチを使うので、ホストは Live の信頼を運ぶ必要がある。
+        // 無いと信頼済みの Live 呼び出しが、読み手のいないバックグラウンドターンで承認フローに落ち
+        // てしまう。
         const directory = path.join(os.tmpdir(), 'qwen-live-cron-batch');
         await fs.mkdir(directory, { recursive: true, mode: 0o700 });
         const screenshotPath = path.join(directory, `${randomUUID()}.png`);
@@ -8057,6 +8549,7 @@ describe('Session', () => {
           await vi.waitFor(() => expect(sends).toHaveLength(3));
 
           // The cron turn ran its batch on the shared loop, not ACP's step.
+          // cron ターンは ACP 独自のステップではなく、共有ループ上でバッチを実行した。
           expect(runAcpToolBatchSpy).toHaveBeenCalled();
           expect(sends[1][3]).toMatchObject({
             type: core.SendMessageType.Cron,
@@ -8066,6 +8559,8 @@ describe('Session', () => {
           });
           // The trust reached the scheduler: the live tool ran over the
           // daemon channel without a permission check or a prompt.
+          // 信頼がスケジューラまで届いた: Live ツールは権限確認もプロンプトも無しにデーモンチャンネ
+          // ル経由で実行された。
           expect(liveCapture).toHaveBeenCalledOnce();
           expect(
             permissionManager.isToolEnabled.mock.calls.map(([name]) => name),
@@ -8084,9 +8579,13 @@ describe('Session', () => {
       });
 
       it('carries the read-only refusal into an Agent Host notification turn', async () => {
+        // 【補足】Agent Host の通知ターンにも、読み取り専用の拒否設定を引き継ぐことを確認する。
         // A notification turn takes the same shared batch, so its host must
         // carry the refusal: without it a read-only Agent Host turn would
         // emit a permission prompt nobody can answer instead of refusing.
+        // 通知ターンも同じ共有バッチを使うので、ホストは拒否設定を運ぶ必要がある。
+        // 無いと読み取り専用の Agent Host ターンが、拒否する代わりに誰も答えられない権限プロンプト
+        // を出してしまう。
         const workspaceDir = process.cwd();
         const insideNeedsApproval = path.join(
           workspaceDir,
@@ -8184,6 +8683,8 @@ describe('Session', () => {
         });
         // The refusal reached the scheduler: the call settled as refused,
         // with the real tool name, and no permission request left.
+        // 拒否がスケジューラまで届いた: 呼び出しは実際のツール名で拒否として決着し、
+        // 権限要求は残っていない。
         expect(readExecute).not.toHaveBeenCalled();
         expect(mockClient.requestPermission).not.toHaveBeenCalled();
         const responses = (sends[1][0] as Part[])
@@ -8201,6 +8702,8 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】Managed Runtime（デーモン管理下の実行環境）でのバッチ終了処理のテスト。記録の flush
+  // と継続のクローズの順序を検証する。
   describe('Managed Runtime batch close', () => {
     function driveToolTurn() {
       const execute = vi.fn().mockResolvedValue({
@@ -8242,6 +8745,7 @@ describe('Session', () => {
     }
 
     it('flushes the recorded results and closes the continuation in that order', async () => {
+      // 【補足】記録済みの結果を flush してから継続をクローズする、という順序を守ることを確認する。
       const order: string[] = [];
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
@@ -8272,6 +8776,8 @@ describe('Session', () => {
       );
       // A fire-and-forget close could not hold it: while the flush is
       // uncommitted the model is never asked again.
+      // 投げっぱなし（fire-and-forget）のクローズでは保証できない: flush
+      // が未確定の間はモデルへ再度問い合わせない。
       await new Promise((resolve) => setImmediate(resolve));
       expect(execute).toHaveBeenCalled();
       expect(sendSpy).toHaveBeenCalledTimes(1);
@@ -8282,9 +8788,13 @@ describe('Session', () => {
     });
 
     it('degrades a latched recording failure without closing the batch', async () => {
+      // 【補足】記録失敗がラッチ（固定）された場合は、バッチをクローズせず劣化扱いにすることを確認する。
       // ChatRecordingService latches a write failure permanently, so every
       // later flush re-throws it; the close must not follow a flush whose
       // records never landed, and the turn must still reach the model.
+      // ChatRecordingService は書き込み失敗を恒久的にラッチするので、以降の flush
+      // は毎回それを再送出する。記録が書かれなかった flush の後にクローズしてはならず、
+      // それでもターンはモデルまで到達しなければならない。
       mockChatRecordingService.flush.mockRejectedValueOnce(
         new Error('transcript lease taken over'),
       );
@@ -8306,6 +8816,7 @@ describe('Session', () => {
     });
 
     it('runs neither for a Legacy session', async () => {
+      // 【補足】Legacy セッションではどちらも実行しないことを確認する。
       const order: string[] = [];
       mockChatRecordingService.flush.mockImplementation(async () => {
         order.push('flush');
@@ -8323,8 +8834,11 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】Managed セッションの自動記憶（auto-memory）のテスト。
   describe('managed auto-memory', () => {
     it('recalls before the initial send and schedules background work after a successful turn', async () => {
+      // 【補足】最初の送信前に記憶を想起し、ターン成功後にバックグラウンド作業をスケジュールするこ
+      // とを確認する。
       const memoryPrompt = '<system-reminder>remember this</system-reminder>';
       const finalHistory: Content[] = [
         { role: 'user', parts: [{ text: 'hello' }] },
@@ -8370,6 +8884,8 @@ describe('Session', () => {
       // Captured twice: once inside `#recordPromptCompletionEffects` (before
       // `scheduleExtract`, pinned below) and once at the turn boundary that
       // feeds the follow-up suggestion.
+      // 2 回取得される: 1 回は `#recordPromptCompletionEffects` の中（`scheduleExtract` の前。
+      // 下で固定している）、もう 1 回はフォローアップ提案に渡すターン境界で。
       expect(mockLlmClient.captureCacheSafeParams).toHaveBeenCalledTimes(2);
       expect(
         mockLlmClient.captureCacheSafeParams.mock.invocationCallOrder[0],
@@ -8395,6 +8911,7 @@ describe('Session', () => {
     });
 
     it("schedules no extraction or Dream after a channel's turn", async () => {
+      // 【補足】チャンネルのターンの後は、記憶抽出も Dream もスケジュールしないことを確認する。
       vi.mocked(mockChat.getHistoryShallow).mockReturnValue([
         { role: 'user', parts: [{ text: 'a comment' }] },
         { role: 'model', parts: [{ text: 'response' }] },
@@ -8414,10 +8931,12 @@ describe('Session', () => {
       expect(mockMemoryManager.scheduleExtract).not.toHaveBeenCalled();
       expect(mockMemoryManager.scheduleDream).not.toHaveBeenCalled();
       // The metadata migration reads no turn: it still runs.
+      // メタデータ移行はターンを読まないので、引き続き実行される。
       expect(mockMemoryManager.scheduleMetadataMigration).toHaveBeenCalledTimes(
         2,
       );
       // Recall still serves the reply.
+      // 想起は引き続き返答に使われる。
       expect(mockLlmClient.beginManagedAutoMemoryRecall).toHaveBeenCalledWith(
         'a comment',
         expect.any(AbortSignal),
@@ -8425,6 +8944,8 @@ describe('Session', () => {
     });
 
     it('drives the prepared recall-mode transition before the per-turn reset on a fresh user turn', async () => {
+      // 【補足】新しいユーザーターンでは、ターンごとのリセットより先に、準備済みの想起モード遷移を
+      // 行うことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -8450,6 +8971,7 @@ describe('Session', () => {
     });
 
     it('delivers refined recall after tool responses and records the completed tool', async () => {
+      // 【補足】ツール応答の後で精緻化した想起結果を届け、完了したツールを記録することを確認する。
       const memoryPrompt = '<system-reminder>refined memory</system-reminder>';
       mockLlmClient.consumeManagedAutoMemoryRecall
         .mockResolvedValueOnce(null)
@@ -8517,6 +9039,7 @@ describe('Session', () => {
     });
 
     it('does not run managed memory for retries or failed turns', async () => {
+      // 【補足】リトライや失敗したターンでは Managed の記憶処理を実行しないことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(createEmptyStream());
@@ -8537,6 +9060,10 @@ describe('Session', () => {
       // so the follow-up suggestion fires and reads the process-global
       // cache-safe slot. The turn boundary has to refresh it anyway, or the
       // suggestion is generated from a transcript missing this turn.
+      // リトライは Managed の自動記憶をスキップするが、ターンは `end_turn`
+      // で終わるのでフォローアップ提案が発火し、プロセス全体で共有される cache-safe
+      // スロットを読む。そのためターン境界では必ずそれを更新しなければならず、
+      // しないと提案はこのターンが欠けたトランスクリプトから生成されてしまう。
       expect(mockLlmClient.captureCacheSafeParams).toHaveBeenCalledOnce();
 
       mockChat.sendMessageStream = vi
@@ -8554,6 +9081,8 @@ describe('Session', () => {
       expect(mockMemoryManager.scheduleDream).not.toHaveBeenCalled();
       // A failed turn never reaches the success path, so it must not publish
       // its partial transcript as cache-safe.
+      // 失敗したターンは成功経路に到達しないので、部分的なトランスクリプトを cache-safe
+      // として公開してはならない。
       expect(mockLlmClient.captureCacheSafeParams).toHaveBeenCalledOnce();
       expect(
         mockLlmClient.finishManagedAutoMemoryRecall,
@@ -8561,6 +9090,7 @@ describe('Session', () => {
     });
 
     it('commits delivery after the final response attempt completes', async () => {
+      // 【補足】最終の応答試行が完了した後に、配信を確定（commit）することを確認する。
       const delivery = {
         prompt: '<system-reminder>tree</system-reminder>',
         selectedDocs: [],
@@ -8603,6 +9133,7 @@ describe('Session', () => {
     });
 
     it('commits delivery when the user cancels after a response chunk', async () => {
+      // 【補足】応答チャンク受信後にユーザーがキャンセルした場合も、配信を確定することを確認する。
       const delivery = {
         prompt: '<system-reminder>tree</system-reminder>',
         selectedDocs: [],
@@ -8655,6 +9186,7 @@ describe('Session', () => {
     });
 
     it('resets managed-memory delivery state after stream compression', async () => {
+      // 【補足】ストリーム圧縮の後で、Managed 記憶の配信状態をリセットすることを確認する。
       const delivery = {
         prompt: '<system-reminder>tree</system-reminder>',
         selectedDocs: [],
@@ -8695,6 +9227,7 @@ describe('Session', () => {
     });
 
     it('discards delivery when the provider send fails', async () => {
+      // 【補足】プロバイダーへの送信が失敗したら配信を破棄することを確認する。
       const delivery = {
         prompt: '<system-reminder>tree</system-reminder>',
         selectedDocs: [],
@@ -8724,6 +9257,7 @@ describe('Session', () => {
     });
 
     it('discards delivery when the provider stream ends without a chunk', async () => {
+      // 【補足】プロバイダーのストリームがチャンク無しで終わったら配信を破棄することを確認する。
       const delivery = {
         prompt: '<system-reminder>tree</system-reminder>',
         selectedDocs: [],
@@ -8753,6 +9287,7 @@ describe('Session', () => {
     });
 
     it('discards chunks from an attempt superseded by a retry', async () => {
+      // 【補足】リトライに取って代わられた試行のチャンクは破棄することを確認する。
       const delivery = {
         prompt: '<system-reminder>tree</system-reminder>',
         selectedDocs: [],
@@ -8787,6 +9322,8 @@ describe('Session', () => {
   });
 
   it('rejects writer loss before mutating an existing ACP turn', async () => {
+    // 【補足】書き込み権（writer）を失った場合、既存の ACP ターンを変更する前にリジェクトすることを
+    // 確認する。
     const activePrompt = new AbortController();
     const abort = vi.spyOn(activePrompt, 'abort');
     (
@@ -8811,6 +9348,7 @@ describe('Session', () => {
   });
 
   it('does not let a textual recovery command bypass writer admission', async () => {
+    // 【補足】テキストによる復旧コマンドで書き込み権の受付を迂回できないことを確認する。
     vi.mocked(mockConfig.assertCanStartTurn).mockRejectedValueOnce(
       new core.SessionWriterLostError(),
     );
@@ -8829,6 +9367,7 @@ describe('Session', () => {
   });
 
   it('clears active todo context when an ordinary prompt starts', async () => {
+    // 【補足】通常のプロンプト開始時にアクティブな Todo コンテキストをクリアすることを確認する。
     mockChat.sendMessageStream = vi
       .fn()
       .mockImplementation(async () => createEmptyStream());
@@ -8856,21 +9395,28 @@ describe('Session', () => {
   });
 
   it('continues the todo work chain on an ordinary prompt while a reminder is registered', async () => {
+    // 【補足】リマインダーが登録されている間は、通常のプロンプトでも Todo
+    // の作業チェーンを継続することを確認する。
     mockChat.sendMessageStream = vi
       .fn()
       .mockImplementation(async () => createEmptyStream());
     // A registered reminder means the plan still has unfinished items
     // (todo_write deletes it on completion).
+    // リマインダーが登録されている = プランに未完了の項目がまだある（完了時に todo_write が削除する）。
     const reminder =
       '<system-reminder>unfinished todo: delegated node</system-reminder>';
     vi.mocked(mockConfig.getActiveTodoReminder).mockReturnValue(reminder);
     // The reminder comes back only when the caller forces it, so the absence
     // assertion below is what discriminates the turn-start gate.
+    // リマインダーは呼び出し側が強制したときだけ返る。したがって下の「無いこと」の検証が、
+    // ターン開始ゲートを見分けるポイントになる。
     vi.mocked(mockConfig.takeActiveTodoReminder).mockImplementation(
       (_promptId, force = false) => (force ? reminder : undefined),
     );
     // The foreground head still owns the session plan file, so the
     // continuation guard's owner-equality conjunct holds.
+    // フォアグラウンドの先頭が依然としてセッションのプランファイルを所有しているので、
+    // 継続ガードの「所有者一致」の条件が成り立つ。
     vi.mocked(mockConfig.getActiveTodoPlanWriterOwner).mockReturnValue(
       'test-session-id########1',
     );
@@ -8881,6 +9427,7 @@ describe('Session', () => {
     });
 
     // The first prompt has no previous chain to continue.
+    // 最初のプロンプトには継続すべき前のチェーンが無い。
     expect(mockConfig.startActiveTodoWorkChain).toHaveBeenCalledWith(
       'test-session-id########1',
       undefined,
@@ -8893,6 +9440,8 @@ describe('Session', () => {
 
     // The follow-up turn must continue the previous chain instead of
     // discarding the plan context it asks about (#10953).
+    // フォローアップのターンは、ユーザーが尋ねているプランのコンテキストを捨てずに前のチェーンを継
+    // 続しなければならない（#10953）。
     expect(mockConfig.startActiveTodoWorkChain).toHaveBeenLastCalledWith(
       'test-session-id########2',
       'test-session-id########1',
@@ -8901,6 +9450,9 @@ describe('Session', () => {
     // Carrying the chain must not splice the plan ahead of the user's own
     // text: turn-start injection stays reserved for machine continuations
     // (core parity), and the follow-up turn is an ordinary prompt.
+    // チェーンを引き継いでも、ユーザー自身のテキストの前にプランを差し込んではならない:
+    // ターン開始時の注入は機械的な継続専用（コアと同等）で、フォローアップのターンは通常のプロンプ
+    // トだから。
     const followUpCall = vi
       .mocked(mockChat.sendMessageStream)
       .mock.calls.at(-1)?.[1] as { message: Part[] };
@@ -8909,6 +9461,9 @@ describe('Session', () => {
     // Once the plan completes (todo_write deleted the reminder), the next
     // ordinary prompt must start a fresh chain — the cleared-reminder branch
     // of the continuation guard must not keep carrying the previous chain.
+    // プランが完了したら（todo_write がリマインダーを削除）、次の通常プロンプトは新しいチェーンを始
+    // めなければならない。継続ガードの「リマインダー消去済み」分岐で前のチェーンを引き継ぎ続けては
+    // ならない。
     vi.mocked(mockConfig.getActiveTodoReminder).mockReturnValue(undefined);
     await session.prompt({
       sessionId: 'test-session-id',
@@ -8921,6 +9476,7 @@ describe('Session', () => {
   });
 
   it('does not continue the todo work chain when the plan was last written by a foreign owner', async () => {
+    // 【補足】プランを最後に書いたのが別の所有者の場合、Todo の作業チェーンを継続しないことを確認する。
     mockChat.sendMessageStream = vi
       .fn()
       .mockImplementation(async () => createEmptyStream());
@@ -8928,6 +9484,10 @@ describe('Session', () => {
     // wrote the session plan under its own owner — the foreground head no
     // longer owns the authoritative plan, so the continuation guard must
     // not carry (and must not re-deliver the stale foreground snapshot).
+    // リマインダーは登録されているが、セッションのプランを最後に書いたのは独立した
+    // cron/通知ターン（自身の所有者名義）。フォアグラウンドの先頭はもう正式なプランを所有していない
+    // ので、継続ガードは引き継いではならない（古いフォアグラウンドのスナップショットを再送してもい
+    // けない）。
     vi.mocked(mockConfig.getActiveTodoReminder).mockReturnValue(
       '<system-reminder>unfinished todo: delegated node</system-reminder>',
     );
@@ -8961,12 +9521,15 @@ describe('Session', () => {
   ] as const)(
     'accounts for delegated work when a %s tool result returns (%s)',
     async (agentToolName, outcome) => {
+      // 【補足】%s ツールの結果が返ったとき、委譲された作業を勘定に入れることを確認する（%s）。
       const notStarted =
         outcome === 'validation_error' || outcome === 'pre_execution_cancelled';
       const reminder =
         '<system-reminder>unfinished todo: follow up on the delegated node</system-reminder>';
       // Mimic the real budget: nothing is due under the ordinary cadence
       // (the delegation consumed the only tool turn), only forcing delivers.
+      // 実際の予算を模倣する: 通常の周期では何も期限が来ず（委譲が唯一のツールターンを消費した）、
+      // 強制したときだけ届く。
       vi.mocked(mockConfig.takeActiveTodoReminder).mockImplementation(
         (_promptId: string, force = false) => (force ? reminder : undefined),
       );
@@ -8984,6 +9547,7 @@ describe('Session', () => {
         displayName: 'Agent',
         description: 'Delegates work to a subagent',
         // The schema-review gate fingerprints name + parametersJsonSchema.
+        // スキーマレビューのゲートは name と parametersJsonSchema からフィンガープリントを作る。
         schema: {
           name: 'Agent',
           parametersJsonSchema: { type: 'object', properties: {} },
@@ -9028,6 +9592,8 @@ describe('Session', () => {
         // The production registry always defines the schema-review gate;
         // wire it so this arm exercises the gate instead of resolving
         // unconditionally — the recorded review matches the live tool.
+        // 本番のレジストリは常にスキーマレビューのゲートを定義している。このケースで無条件に解決さ
+        // れず実際にゲートを通るよう配線する。記録されたレビューは現在のツールと一致する。
         mockToolRegistry.getReviewedDeclaration = vi.fn((name: string) => {
           const tool = findTool(name);
           return tool && 'build' in tool
@@ -9101,6 +9667,8 @@ describe('Session', () => {
         }
         // Feed the actual producer result through a fresh, un-aborted turn:
         // parent cancellation otherwise ends the turn before this consumer.
+        // 実際の生成結果を、新しい・中断されていないターンに通す: そうしないと親のキャンセルがこの
+        // 消費側より先にターンを終わらせてしまう。
         vi.spyOn(internals, 'runToolCalls').mockResolvedValueOnce(produced);
       }
 
@@ -9133,10 +9701,13 @@ describe('Session', () => {
   );
 
   it('includes active Todo context on the first retry request', async () => {
+    // 【補足】最初のリトライリクエストにアクティブな Todo コンテキストを含めることを確認する。
     const reminder =
       '<system-reminder>unfinished todo: run tests</system-reminder>';
     // Return the reminder only when the caller forces it, so this case proves
     // the retry turn's turn-start force rather than the mock's blanket value.
+    // リマインダーは呼び出し側が強制したときだけ返す。これにより、モックの一律の値ではなく、
+    // リトライターンのターン開始時の強制を証明できる。
     vi.mocked(mockConfig.takeActiveTodoReminder).mockImplementation(
       (_promptId, force = false) => (force ? reminder : undefined),
     );
@@ -9163,6 +9734,7 @@ describe('Session', () => {
   });
 
   it('continues active Todo context for related automatic turns', async () => {
+    // 【補足】関連する自動ターンでもアクティブな Todo コンテキストを継続することを確認する。
     mockChat.sendMessageStream = vi
       .fn()
       .mockImplementation(async () => createEmptyStream());
@@ -9213,6 +9785,7 @@ describe('Session', () => {
   });
 
   it('retains the Channel route during a workflow completion turn', async () => {
+    // 【補足】ワークフロー完了ターンの間も Channel の経路（返信先）を保持することを確認する。
     const observeContext = vi.fn();
     mockWorkflowRunRegistry.get.mockReturnValue({ channelWorkflowOrigin });
     mockChat.sendMessageStream = vi.fn().mockImplementation(async () => {
@@ -9272,6 +9845,8 @@ describe('Session', () => {
   ])(
     'blocks background workflows in an agent report turn of %s: %s',
     async (_label, servesChannel) => {
+      // 【補足】%s のエージェント報告ターンでは、バックグラウンドワークフローをブロックすることを確
+      // 認する（%s）。
       const observeBlocked = vi.fn();
       mockChat.sendMessageStream = vi.fn().mockImplementation(async () => {
         observeBlocked(
@@ -9301,6 +9876,8 @@ describe('Session', () => {
   );
 
   it('marks the session as channel-driven on a channel prompt and blocks an origin-less one', async () => {
+    // 【補足】チャンネルのプロンプトでセッションをチャンネル駆動として印を付け、
+    // 送信元の無いものはブロックすることを確認する。
     const observeBlocked = vi.fn();
     mockChat.sendMessageStream = vi.fn().mockImplementation(async () => {
       observeBlocked(core.isBackgroundWorkflowBlocked());
@@ -9332,6 +9909,7 @@ describe('Session', () => {
   });
 
   it('adds terminal workflow status changes to the session history cache', () => {
+    // 【補足】ワークフローの終了状態への変化を、セッションの履歴キャッシュに追加することを確認する。
     const callback = mockWorkflowRunRegistry.setStatusChangeCallback.mock
       .calls[0][0] as (entry: core.WorkflowTask) => void;
     callback({
@@ -9374,6 +9952,8 @@ describe('Session', () => {
   });
 
   it('keeps cached terminal workflow history when its disk write is missing', async () => {
+    // 【補足】ディスクへの書き込みが見当たらなくても、キャッシュ済みの終了ワークフロー履歴を保持す
+    // ることを確認する。
     const callback = mockWorkflowRunRegistry.setStatusChangeCallback.mock
       .calls[0][0] as (entry: core.WorkflowTask) => void;
     callback({
@@ -9415,10 +9995,13 @@ describe('Session', () => {
   });
 
   it('does not republish a run deleted while a refresh was still reading the disk', async () => {
+    // 【補足】リフレッシュがディスクを読んでいる間に削除された実行を、再公開しないことを確認する。
     // Refresh reads the directory and then merges without a claim, while
     // deletion holds one: a delete that lands between the read and the
     // merge was overwritten by the stale listing, and the run came back
     // until the next refresh.
+    // リフレッシュはディレクトリを読んでから排他取得（claim）なしでマージするが、削除は排他を取る。
+    // 読み取りとマージの間に削除が入ると古い一覧で上書きされ、次のリフレッシュまでその実行が復活していた。
     session.dispose();
     const snapshot = {
       runId: 'wf_stale',
@@ -9455,6 +10038,7 @@ describe('Session', () => {
     await vi.waitFor(() => expect(finishStaleRead).toBeDefined());
 
     // The delete's own refresh sees the file, then removes it.
+    // 削除処理自身のリフレッシュはファイルを見て、それから削除する。
     listWorkflowSnapshotsSpy.mockResolvedValueOnce([snapshot]);
     await expect(session.deleteWorkflowHistory(snapshot.runId)).resolves.toBe(
       true,
@@ -9463,6 +10047,7 @@ describe('Session', () => {
 
     // The read that began before the delete now completes with the
     // pre-delete listing.
+    // 削除前に始まった読み取りが、削除前の一覧で完了する。
     finishStaleRead([snapshot]);
     await staleRefresh;
 
@@ -9470,6 +10055,8 @@ describe('Session', () => {
 
     // A later refresh that genuinely finds the run again (a retry reuses
     // the runId) must not be suppressed by the old deletion.
+    // 後のリフレッシュで本当にその実行が再び見つかった場合（リトライは runId を再利用する）、
+    // 古い削除で抑止してはならない。
     listWorkflowSnapshotsSpy.mockResolvedValueOnce([snapshot]);
     await session.refreshWorkflowHistory();
     expect(session.getWorkflowHistory()).toEqual([
@@ -9478,12 +10065,18 @@ describe('Session', () => {
   });
 
   it('does not republish a run a sibling session deleted while this refresh was still reading the disk', async () => {
+    // 【補足】兄弟セッションが削除した実行を、このセッションのリフレッシュ読み取り中であっても再公
+    // 開しないことを確認する。
     // The deletion-sequence marker is per-Session, but the store and the
     // delete entrance are process-wide: session A's delete landing while
     // session B's refresh had already read the directory left nothing in
     // B to filter the stale listing, and B republished the run A's
     // client was just told was gone. The delete handler now marks the
     // deletion in every sibling, under its claim.
+    // 削除の順序マーカーは Session ごとだが、ストアと削除の入口はプロセス全体で共有されている。
+    // セッション B のリフレッシュが既にディレクトリを読んだ後でセッション A の削除が入ると、B
+    // には古い一覧を除外する手掛かりが無く、A のクライアントが「消えた」と告げられたばかりの実行を
+    // B が再公開していた。現在は削除ハンドラーが排他を保持したまま全兄弟に削除を記録する。
     session.dispose();
     const snapshot = {
       runId: 'wf_cross',
@@ -9531,6 +10124,8 @@ describe('Session', () => {
 
       // The deleting session's own refresh sees the file, then removes
       // it, and the handler propagates the deletion to the observer.
+      // 削除するセッション自身のリフレッシュがファイルを見てから削除し、ハンドラーが削除を観測側へ
+      // 伝搬する。
       listWorkflowSnapshotsSpy.mockResolvedValueOnce([snapshot]);
       await expect(
         deleting.deleteWorkflowHistory(snapshot.runId),
@@ -9540,6 +10135,7 @@ describe('Session', () => {
 
       // The observer's read that began before the delete now completes
       // with the pre-delete listing.
+      // 削除前に始まった観測側の読み取りが、削除前の一覧で完了する。
       finishStaleRead([snapshot]);
       await staleRefresh;
 
@@ -9547,6 +10143,8 @@ describe('Session', () => {
 
       // A later refresh that genuinely finds the run again (a retry
       // reuses the runId) is not suppressed by the old deletion.
+      // 後のリフレッシュで本当にその実行が再び見つかった場合（リトライは runId を再利用する）、
+      // 古い削除で抑止されない。
       listWorkflowSnapshotsSpy.mockResolvedValueOnce([snapshot]);
       await session.refreshWorkflowHistory();
       expect(session.getWorkflowHistory()).toEqual([
@@ -9558,6 +10156,7 @@ describe('Session', () => {
   });
 
   it('drops persisted workflow history deleted by another session', async () => {
+    // 【補足】別セッションが削除した永続化済みワークフロー履歴を取り除くことを確認する。
     session.dispose();
     const snapshot = {
       runId: 'wf_abcd',
@@ -9605,6 +10204,7 @@ describe('Session', () => {
   });
 
   it('lets a newer persisted snapshot win over a stale cached one', async () => {
+    // 【補足】永続化された新しいスナップショットが、キャッシュの古いものより優先されることを確認する。
     const callback = mockWorkflowRunRegistry.setStatusChangeCallback.mock
       .calls[0][0] as (entry: core.WorkflowTask) => void;
     callback({
@@ -9659,6 +10259,8 @@ describe('Session', () => {
 
     // The persisted copy is the newer authoritative projection of the
     // reused runId; the stale callback cache must not shadow it.
+    // 永続化されたコピーが、再利用された runId のより新しく正式な投影である。
+    // 古いコールバックキャッシュがそれを隠してはならない。
     expect(session.getWorkflowHistory()).toEqual([
       expect.objectContaining({
         runId: 'wf_reused',
@@ -9670,6 +10272,8 @@ describe('Session', () => {
   });
 
   it('does not resurrect a sibling-deleted run cached through the status callback', async () => {
+    // 【補足】ステータスコールバック経由でキャッシュされた、兄弟が削除した実行を復活させないことを
+    // 確認する。
     session.dispose();
     const snapshot = {
       runId: 'wf_abcd',
@@ -9707,6 +10311,8 @@ describe('Session', () => {
     // The observing session caches the terminal run through the
     // status-change callback, exactly as it lands before the runner's
     // snapshot write.
+    // 観測側セッションは、実行側のスナップショット書き込みより前に届くのと同じ順序で、
+    // ステータス変化コールバック経由で終了した実行をキャッシュする。
     const callback =
       mockWorkflowRunRegistry.setStatusChangeCallback.mock.calls.at(
         -1,
@@ -9745,6 +10351,8 @@ describe('Session', () => {
     ]);
     // The runner then persists the snapshot; the registry notification
     // retires the observing session's unpersisted cache entry.
+    // その後実行側がスナップショットを永続化し、レジストリの通知が観測側の未永続化キャッシュエント
+    // リを引退させる。
     const snapshotPersisted =
       mockWorkflowRunRegistry.setSnapshotPersistedCallback.mock.calls.at(
         -1,
@@ -9763,6 +10371,8 @@ describe('Session', () => {
   });
 
   it('keeps a sibling-deleted run buried when a late status emission lands after persistence', async () => {
+    // 【補足】永続化後に遅れてステータス通知が届いても、兄弟が削除した実行は埋もれたまま（復活しな
+    // い）であることを確認する。
     // R7-5: the existing non-resurrection test fires the status callback
     // only BEFORE snapshotPersisted, so it cannot see the real ordering.
     // The registry's dispatch-drain callbacks emit on TERMINAL entries
@@ -9772,6 +10382,13 @@ describe('Session', () => {
     // deletion was then undone by the next refresh: absent on disk but
     // present in the stale cache reads as a pending write. Retirement has
     // to be a latch.
+    // R7-5（レビュー指摘番号）: 既存の非復活テストは snapshotPersisted より「前」
+    // にしかステータスコールバックを発火しないので、実際の順序を再現できない。レジストリの
+    // dispatch-drain コールバックは「終了済み」エントリに対してもステータス判定なしで発火し、
+    // 実行中の dispatch はスナップショット書き込みをまたいで drain を続ける。
+    // そのため終了通知が引退後に届くことは普通に起こり、実行を「未永続化」として再挿入してしまう。
+    // すると兄弟の削除が次のリフレッシュで取り消された（ディスクに無いのに古いキャッシュにあると、
+    // 書き込み待ちとして読まれる）。だから引退はラッチ（一度立てたら戻らない印）でなければならない。
     session.dispose();
     const snapshot = {
       runId: 'wf_abcd',
@@ -9848,6 +10465,8 @@ describe('Session', () => {
     snapshotPersisted?.('wf_abcd');
     // A draining dispatch emits once more on the already-terminal entry,
     // after retirement. This is the ordering the bug lived in.
+    // drain 中の dispatch が、引退後に既に終了済みのエントリへもう一度通知する。
+    // バグが潜んでいたのはこの順序。
     callback(terminalEntry);
 
     listWorkflowSnapshotsSpy.mockResolvedValueOnce([snapshot]);
@@ -9861,10 +10480,14 @@ describe('Session', () => {
   });
 
   it('re-remembers a run whose id is registered again after persistence', async () => {
+    // 【補足】永続化後に同じ ID が再登録された実行は、再び記憶することを確認する。
     // The latch must not be permanent: a retry reuses the runId, so once
     // the entry goes active again its next settlement has to be cached
     // like any other, or a genuine re-run would vanish from the session's
     // projection until its own snapshot write lands.
+    // ラッチは永続的であってはならない: リトライは runId を再利用するので、
+    // エントリが再びアクティブになったら次の決着は通常どおりキャッシュされる必要がある。
+    // さもないと本物の再実行が、自身のスナップショット書き込みまでセッションの投影から消えてしまう。
     session.dispose();
     const observingSession = new Session(
       'observing-session',
@@ -9918,12 +10541,14 @@ describe('Session', () => {
     } as core.WorkflowTask);
     snapshotPersisted?.('wf_relive');
     // The retry re-registers the same runId and runs.
+    // リトライが同じ runId を再登録して実行する。
     callback({
       ...base,
       status: 'running',
       endTime: undefined,
     } as core.WorkflowTask);
     // Its own settlement must be cached again.
+    // その決着は再びキャッシュされなければならない。
     callback({
       ...base,
       status: 'completed',
@@ -9936,6 +10561,7 @@ describe('Session', () => {
   });
 
   it('deletes a run that fell out of the capped history window', async () => {
+    // 【補足】上限付きの履歴ウィンドウから外れた実行も削除できることを確認する。
     // R7-4: `buildSessionTasksStatus` serializes every registry entry
     // unconditionally, but deletion gated on membership in the
     // MAX_RETAINED_SNAPSHOTS window, which `refreshWorkflowHistory`
@@ -9943,6 +10569,11 @@ describe('Session', () => {
     // ones started stayed listed via the registry yet fell out of the
     // window — terminal, handle-free, live in no sibling, and permanently
     // undeletable. Membership must be tested against the uncapped set.
+    // R7-4: `buildSessionTasksStatus` はレジストリの全エントリを無条件にシリアライズするが、削除は
+    // MAX_RETAINED_SNAPSHOTS 枠（`refreshWorkflowHistory` が startTime で切り詰める）
+    // に含まれるかどうかで判定していた。新しい実行が約 30 件始まった後に決着した長時間実行は、
+    // レジストリ経由で一覧に出たまま枠から外れ、終了済み・ハンドル無し・どの兄弟にも生きていないの
+    // に永久に削除できなくなっていた。所属判定は上限なしの集合に対して行う必要がある。
     session.dispose();
     const target = {
       runId: 'wf_oldest',
@@ -9960,6 +10591,7 @@ describe('Session', () => {
       endTime: 2_000,
     };
     // 30 strictly newer snapshots fill the window ahead of the target.
+    // 対象より厳密に新しい 30 件のスナップショットで枠を埋める。
     const newer = Array.from(
       { length: core.MAX_RETAINED_SNAPSHOTS },
       (_, i) => ({
@@ -9998,6 +10630,7 @@ describe('Session', () => {
   });
 
   it('rejects history deletion while a sibling session still owns the run', async () => {
+    // 【補足】兄弟セッションがまだその実行を所有している間は、履歴削除を拒否することを確認する。
     session.dispose();
     const snapshot = {
       runId: 'wf_deadbeef',
@@ -10043,6 +10676,7 @@ describe('Session', () => {
     expect(deleteWorkflowSnapshotSpy).not.toHaveBeenCalled();
 
     // Once the sibling run settles terminal, deletion proceeds.
+    // 兄弟の実行が終了状態で決着したら、削除が進む。
     siblingRegistry.get.mockReturnValue({
       runId: 'wf_deadbeef',
       status: 'failed',
@@ -10057,9 +10691,13 @@ describe('Session', () => {
   });
 
   it('does not report a deletion whose registry entry could not be retired', async () => {
+    // 【補足】レジストリのエントリを引退させられなかった削除は、成功として報告しないことを確認する。
     // `removeTerminal` refuses a live or handle-held entry. Ignoring its
     // answer reported success for a run that was still registered here,
     // whose settlement then re-persisted the "deleted" history.
+    // `removeTerminal` は生きているエントリやハンドル保持中のエントリを拒否する。
+    // その戻り値を無視すると、まだここに登録されている実行について成功を報告してしまい、
+    // その決着時に「削除済み」の履歴が再び永続化されていた。
     session.dispose();
     const snapshot = {
       runId: 'wf_stuck',
@@ -10109,6 +10747,7 @@ describe('Session', () => {
   });
 
   it('keeps cached history on disk failure and removes it after deletion', async () => {
+    // 【補足】ディスク障害時はキャッシュ履歴を保持し、削除後に取り除くことを確認する。
     session.dispose();
     const onActiveWorkChanged = vi.fn();
     session = new Session(
@@ -10155,6 +10794,7 @@ describe('Session', () => {
   });
 
   it('keeps history unchanged when the requested saved run is unknown', async () => {
+    // 【補足】指定された保存済み実行が不明なら、履歴を変更しないことを確認する。
     await expect(session.deleteWorkflowHistory('wf_missing')).resolves.toBe(
       false,
     );
@@ -10163,6 +10803,7 @@ describe('Session', () => {
   });
 
   it('waits for an active run owner to finish persistence before deletion', async () => {
+    // 【補足】アクティブな実行所有者が永続化を終えるのを待ってから削除することを確認する。
     session.dispose();
     const snapshot = {
       runId: 'wf_pending',
@@ -10208,6 +10849,7 @@ describe('Session', () => {
   });
 
   it('stops deletion when a retry activates the run during refresh', async () => {
+    // 【補足】リフレッシュ中にリトライが実行をアクティブにしたら、削除を中止することを確認する。
     const snapshot = {
       runId: 'wf_abcd',
       meta: null,
@@ -10244,6 +10886,7 @@ describe('Session', () => {
   });
 
   it('keeps deletion atomic with a direct workflow resume', async () => {
+    // 【補足】直接のワークフロー再開（resume）に対して削除がアトミック（不可分）であることを確認する。
     const snapshot = {
       runId: 'wf_atomic',
       meta: null,
@@ -10286,6 +10929,7 @@ describe('Session', () => {
   });
 
   it('rejects history deletion while the workflow is starting', async () => {
+    // 【補足】ワークフローの開始中は履歴削除を拒否することを確認する。
     mockWorkflowRunRegistry.get.mockReturnValue({ status: 'failed' });
     mockWorkflowRunRegistry.isStarting.mockReturnValue(true);
 
@@ -10298,6 +10942,7 @@ describe('Session', () => {
   });
 
   it('rejects history deletion while the workflow is active', async () => {
+    // 【補足】ワークフローがアクティブな間は履歴削除を拒否することを確認する。
     mockWorkflowRunRegistry.get.mockReturnValue({ status: 'paused' });
 
     await expect(session.deleteWorkflowHistory('wf_active')).resolves.toBe(
@@ -10310,6 +10955,7 @@ describe('Session', () => {
   });
 
   it('does not infer Todo ownership from Todo Stop Guard lineage', async () => {
+    // 【補足】Todo Stop Guard の系譜から Todo の所有者を推測しないことを確認する。
     mockChat.sendMessageStream = vi
       .fn()
       .mockImplementation(async () => createEmptyStream());
@@ -10353,6 +10999,7 @@ describe('Session', () => {
   });
 
   it('holds the close gate until active turns settle', async () => {
+    // 【補足】アクティブなターンが決着するまでクローズゲートを保持することを確認する。
     let resolveTurn!: () => void;
     const turnCompletion = new Promise<void>((resolve) => {
       resolveTurn = resolve;
@@ -10411,6 +11058,7 @@ describe('Session', () => {
   });
 
   it('waits for a successor prompt admitted before the close gate', async () => {
+    // 【補足】クローズゲートより前に受け付けられた後続プロンプトを待つことを確認する。
     let resolveFirst!: () => void;
     const firstCompletion = new Promise<void>((resolve) => {
       resolveFirst = resolve;
@@ -10450,6 +11098,7 @@ describe('Session', () => {
   });
 
   it('yields to the event loop when completions are settled but flags remain', async () => {
+    // 【補足】完了 Promise は決着したがフラグが残っている場合、イベントループに制御を譲ることを確認する。
     const internals = session as unknown as {
       notificationProcessing: boolean;
       notificationCompletion: Promise<void> | null;
@@ -10459,6 +11108,8 @@ describe('Session', () => {
 
     // Clear the flag on a macrotask — only reachable if the loop yields
     // via setImmediate rather than spinning on microtasks.
+    // マクロタスクでフラグをクリアする: ループがマイクロタスクで回り続けず setImmediate
+    // で譲った場合にだけ到達できる。
     setImmediate(() => {
       internals.notificationProcessing = false;
       internals.notificationCompletion = null;
@@ -10468,12 +11119,18 @@ describe('Session', () => {
   });
 
   it('polls rather than spins when the active turn publishes no completion', async () => {
+    // 【補足】アクティブなターンが完了 Promise を公開しない場合、空回り（spin）
+    // せずポーリングすることを確認する。
     // `historyMutationActive` blocks `#hasActiveTurn()` without publishing a
     // completion promise, so the wait has nothing to await. Yielding on
     // `setImmediate` alone would cycle the event loop as fast as it can turn
     // and burn a core for the whole wait — on the conditional-close path that
     // is the full drain budget. Counting the yields is the observable proxy:
     // the polled wait makes none from this path.
+    // `historyMutationActive` は完了 Promise を公開せずに `#hasActiveTurn()` をブロックするので、
+    // 待機側には await する対象が無い。`setImmediate` で譲るだけだとイベントループを最速で回し続
+    // け、待機中ずっと CPU コアを 1 つ使い切る（条件付きクローズ経路ではdrain 予算の全期間）。
+    // 譲った回数を数えることが観測可能な代理指標で、ポーリング方式ならこの経路からは 1 回も発生しない。
     const releaseMutation = session.beginHistoryMutation();
     const immediateSpy = vi.spyOn(globalThis, 'setImmediate');
     const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
@@ -10486,6 +11143,9 @@ describe('Session', () => {
       // a `#hasActiveTurn()` that stopped consulting `historyMutationActive`
       // would resolve at once and both yield counts below would be vacuously
       // zero — the test would pass while pinning nothing.
+      // 保持がまだ続いているので、待機もまだ続いていなければならない。これが無いと、
+      // `#hasActiveTurn()` が `historyMutationActive` を見なくなった場合に即座に解決し、下の 2
+      // つの回数がどちらも自明に 0 になって、何も固定しないままテストが通ってしまう。
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(settled).toBe(false);
       releaseMutation();
@@ -10497,6 +11157,10 @@ describe('Session', () => {
       // back a macrotask, so the count above stays green while the loop
       // re-arms as fast as the event loop turns — the same spin, one level
       // down. Two re-arms is the floor: 50ms of holding at 10ms allows ~5.
+      // ポーリングは本物の間隔でなければならず、定数はモジュール内部のものなのでここでリテラルを書
+      // く必要がある。0ms の `setTimeout` でもマクロタスクを返すので上の回数は通ってしまうが、
+      // ループはイベントループの回転と同じ速さで再設定される（一段下での同じ空回り）。再設定 2
+      // 回が下限: 10ms 間隔で 50ms 保持すると約 5 回になる。
       const polls = timeoutSpy.mock.calls.filter((call) => call[1] === 10);
       expect(polls.length).toBeGreaterThanOrEqual(2);
     } finally {
@@ -10506,6 +11170,7 @@ describe('Session', () => {
   });
 
   it('rejects a prompt when the close gate starts during writer admission', async () => {
+    // 【補足】書き込み権の受付中にクローズゲートが始まったら、プロンプトをリジェクトすることを確認する。
     let resolveAdmission!: () => void;
     const admission = new Promise<void>((resolve) => {
       resolveAdmission = resolve;
@@ -10535,6 +11200,7 @@ describe('Session', () => {
   });
 
   it('rejects a prompt while an exclusive history mutation is active', async () => {
+    // 【補足】排他的な履歴変更が進行中はプロンプトをリジェクトすることを確認する。
     const releaseMutation = session.beginHistoryMutation();
 
     expect(session.isIdle()).toBe(false);
@@ -10553,6 +11219,7 @@ describe('Session', () => {
   });
 
   it('rejects a prompt when a history mutation begins during writer admission', async () => {
+    // 【補足】書き込み権の受付中に履歴変更が始まったら、プロンプトをリジェクトすることを確認する。
     let resolveAdmission!: () => void;
     const admission = new Promise<void>((resolve) => {
       resolveAdmission = resolve;
@@ -10582,6 +11249,7 @@ describe('Session', () => {
   });
 
   it('does not reopen a disposed session when a close gate releases late', async () => {
+    // 【補足】クローズゲートの解放が遅れても、破棄済みのセッションを再び開かないことを確認する。
     const releaseClose = session.beginClose();
     const closeGateCompletion = session.waitForCloseGateToRelease();
 
@@ -10600,6 +11268,8 @@ describe('Session', () => {
   });
 
   it('cancels an admitted call without cancelling a background turn', async () => {
+    // 【補足】受付済みの呼び出しはキャンセルするが、バックグラウンドターンはキャンセルしないことを
+    // 確認する。
     let releaseAdmission!: () => void;
     const admission = new Promise<void>((resolve) => {
       releaseAdmission = resolve;
@@ -10626,6 +11296,7 @@ describe('Session', () => {
   });
 
   it('holds automatic work until the restored working directory is ready', async () => {
+    // 【補足】復元した作業ディレクトリの準備ができるまで、自動作業を保留することを確認する。
     let cwd = '/workspace';
     const starts: string[] = [];
     const scheduler = {
@@ -10674,6 +11345,7 @@ describe('Session', () => {
   });
 
   it('does not start deferred automatic work after disposal', async () => {
+    // 【補足】dispose 後は遅延していた自動作業を開始しないことを確認する。
     mockConfig.isCronEnabled = vi.fn().mockReturnValue(true);
     const scheduler = {
       enableDurable: vi.fn(),
@@ -10689,6 +11361,7 @@ describe('Session', () => {
   });
 
   it('pins durable cron startup, prompt restart, and stop to the session runtime', async () => {
+    // 【補足】永続 cron の起動・プロンプト再開・停止を、セッションのランタイムに固定することを確認する。
     const runtimeDir = path.resolve('runtime', 'cron-session');
     const observedStarts: string[] = [];
     const observedStops: string[] = [];
@@ -10733,6 +11406,8 @@ describe('Session', () => {
   });
 
   it('dispatches a per-run scheduled task into a fresh daemon session', async () => {
+    // 【補足】実行ごと（per-run）のスケジュールタスクを、新しいデーモンセッションへ振り分けることを
+    // 確認する。
     const annotateRunSession = vi.fn().mockResolvedValue(undefined);
     const scheduler = {
       hasPendingWork: true,
@@ -10805,6 +11480,8 @@ describe('Session', () => {
   });
 
   it('titles a gated per-run fire’s fresh session from the task prompt, not the gate’s text', async () => {
+    // 【補足】ゲート付きの per-run 発火で作る新しいセッションのタイトルは、
+    // ゲートの文面ではなくタスクのプロンプトから付けることを確認する。
     const annotateRunSession = vi.fn().mockResolvedValue(undefined);
     const scheduler = {
       hasPendingWork: true,
@@ -10857,6 +11534,8 @@ describe('Session', () => {
   });
 
   it('runs a per-run scheduled task in the task session when the daemon cannot create a fresh one', async () => {
+    // 【補足】デーモンが新しいセッションを作れない場合、per-run のスケジュールタスクをタスクのセッ
+    // ション内で実行することを確認する。
     const recordOrder: string[] = [];
     mockChatRecordingService.recordSessionApprovalMode.mockImplementationOnce(
       async () => {
@@ -10915,6 +11594,8 @@ describe('Session', () => {
         SERVE_CONTROL_EXT_METHODS.createSubSession,
         // Untitled task: the child is named from the task prompt, never from
         // the execution-context header.
+        // タイトルの無いタスク: 子セッションの名前はタスクのプロンプトから付け、
+        // 実行コンテキストのヘッダーからは決して付けない。
         expect.objectContaining({
           name: expect.stringMatching(
             /^review the next PR · \d{2}-\d{2} \d{2}:\d{2}$/,
@@ -10923,6 +11604,7 @@ describe('Session', () => {
       );
     });
     // The fire is not lost: it runs here, and the run record says so.
+    // 発火は失われない: ここで実行され、実行記録にもそう記される。
     await vi.waitFor(() => {
       expect(annotateRunSession).toHaveBeenCalledWith(
         'task-1',
@@ -10956,6 +11638,8 @@ describe('Session', () => {
   });
 
   it('does not fall back to the task session when a routed dispatch fails', async () => {
+    // 【補足】経路指定された振り分けが失敗した場合は、タスクのセッションへフォールバックしないこと
+    // を確認する。
     const annotateRunSession = vi.fn().mockResolvedValue(undefined);
     const scheduler = {
       hasPendingWork: true,
@@ -11005,6 +11689,8 @@ describe('Session', () => {
   });
 
   it('restores a consumed one-shot when selected-model dispatch fails', async () => {
+    // 【補足】選択モデルでの振り分けが失敗したら、消費済みの単発（one-shot）
+    // タスクを復元することを確認する。
     const annotateRunSession = vi.fn().mockResolvedValue(undefined);
     const restoreConsumedOneShot = vi.fn().mockResolvedValue(true);
     const scheduler = {
@@ -11064,6 +11750,7 @@ describe('Session', () => {
   });
 
   it('does not dispatch a scheduled task with an over-long model id', async () => {
+    // 【補足】モデル ID が長すぎるスケジュールタスクは振り分けないことを確認する。
     const annotateRunSession = vi.fn().mockResolvedValue(undefined);
     const restoreConsumedOneShot = vi.fn().mockResolvedValue(true);
     const scheduler = {
@@ -11116,11 +11803,17 @@ describe('Session', () => {
   });
 
   it('enqueues a missed one-shot carrier instead of dispatching it headless', async () => {
+    // 【補足】取りこぼした単発タスクの代替（carrier）は、ヘッドレスで振り分けずキューに入れることを
+    // 確認する。
     // The scheduler synthesises a carrier for a missed one-shot whose prompt is
     // the confirm-first notification ("ask the user before running it"). It
     // inherits sessionMode from the task it stands for, so a per_run task's
     // carrier must NOT be wrapped in the execute-now header and run in a fresh
     // child with nobody attached to answer the confirmation.
+    // スケジューラは取りこぼした単発タスクに対し、プロンプトが「実行前にユーザーへ確認する」
+    // 通知である代替を合成する。これは元のタスクの sessionMode を引き継ぐので、per_run
+    // タスクの代替を「即実行」ヘッダーで包み、確認に答える人がいない新しい子セッションで実行しては
+    // ならない。
     const annotateRunSession = vi.fn().mockResolvedValue(undefined);
     const scheduler = {
       hasPendingWork: true,
@@ -11171,9 +11864,12 @@ describe('Session', () => {
   });
 
   it('attributes a slow per-run dispatch to the fire that started it', async () => {
+    // 【補足】遅い per-run の振り分けは、それを開始した発火に帰属させることを確認する。
     // processJob re-stamps the live jobs-map entry every matching minute. A
     // spawn round-trip that outlasts one interval must still annotate the run
     // record of the fire it was dispatched for, not the next one's.
+    // processJob は一致する分ごとに jobs マップのエントリへ印を付け直す。生成の往復が 1
+    // 周期より長くかかっても、次の発火ではなく、振り分け元の発火の実行記録に注釈を付けなければならない。
     const annotateRunSession = vi.fn().mockResolvedValue(undefined);
     const job = {
       id: 'task-1',
@@ -11210,6 +11906,7 @@ describe('Session', () => {
     });
     vi.mocked(mockClient.extMethod).mockImplementationOnce(async () => {
       // The next tick lands while the spawn RPC is still in flight.
+      // 生成 RPC がまだ実行中のうちに次の tick が来る。
       job.lastFiredAt = 456;
       await spawned;
       return { sessionId: 'child-session' };
@@ -11243,6 +11940,7 @@ describe('Session', () => {
   });
 
   it('does not resume automatic turns until an aborted prompt settles', async () => {
+    // 【補足】中断されたプロンプトが決着するまで、自動ターンを再開しないことを確認する。
     let resolvePromptCompletion!: () => void;
     const promptCompletion = new Promise<void>((resolve) => {
       resolvePromptCompletion = resolve;
@@ -11281,8 +11979,11 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】continueLastTurn（中断された直前のターンを再開できるか判定する処理）のテスト。
+  // デーモンのブリッジがこの判定結果に従って実際のターンを駆動する。
   describe('continueLastTurn', () => {
     it('uses classifiable recovery history before the bounded pre-check', async () => {
+      // 【補足】上限付きの事前チェックより先に、分類可能な復旧用履歴を使うことを確認する。
       const getHistoryForRecovery = vi.fn(() => [
         { role: 'model', parts: [{ text: 'Done.' }] },
       ]);
@@ -11301,6 +12002,7 @@ describe('Session', () => {
     it.each(['user', 'unknown', 'interrupted'] as const)(
       'checks raw transcript cancellation before admission (%s)',
       async (reason) => {
+        // 【補足】受付前に、生のトランスクリプト上のキャンセルを確認することを確認する（%s）。
         const input: Content = {
           role: 'user',
           parts: [{ text: 'unfinished task' }],
@@ -11395,6 +12097,7 @@ describe('Session', () => {
     it.each(['disabled', 'read-failure'] as const)(
       'keeps recovery status readable and continuation blocked when recording is %s',
       async (recording) => {
+        // 【補足】記録が %s のとき、復旧状態は読み取り可能なまま、継続はブロックすることを確認する。
         vi.mocked(mockChat.getHistory).mockReturnValue([
           { role: 'user', parts: [{ text: 'unfinished task' }] },
         ]);
@@ -11439,6 +12142,7 @@ describe('Session', () => {
     );
 
     it('returns none and starts no continuation when the last turn ended cleanly', async () => {
+      // 【補足】直前のターンが正常に終わっていれば none を返し、継続を開始しないことを確認する。
       vi.mocked(mockChat.getHistory).mockReturnValue([
         { role: 'user', parts: [{ text: 'hi' }] },
         { role: 'model', parts: [{ text: 'all done' }] },
@@ -11467,6 +12171,8 @@ describe('Session', () => {
     });
 
     it('accepts an interrupted prompt as the classification only, without firing the turn itself', async () => {
+      // 【補足】中断されたプロンプトを分類結果として受け入れるだけで、ターン自体は発火しないことを
+      // 確認する。
       vi.mocked(mockChat.getHistory).mockReturnValue([
         { role: 'user', parts: [{ text: 'unanswered question' }] },
       ]);
@@ -11487,11 +12193,15 @@ describe('Session', () => {
       // continueLastTurn is now a pure accept/reject pre-check — the daemon
       // bridge drives the actual turn through sendPrompt, so the agent must NOT
       // fire its own internal prompt() here.
+      // continueLastTurn は今や純粋な受理/拒否の事前チェック。実際のターンはデーモンのブリッジが
+      // sendPrompt で駆動するので、エージェントはここで内部の prompt() を発火してはならない。
       await Promise.resolve();
       expect(promptSpy).not.toHaveBeenCalled();
     });
 
     it('classifies a turn with dangling tool calls as interrupted_turn', async () => {
+      // 【補足】ぶら下がったツール呼び出し（結果の無い functionCall）を持つターンを
+      // interrupted_turn と分類することを確認する。
       vi.mocked(mockChat.getHistory).mockReturnValue([
         { role: 'user', parts: [{ text: 'read it' }] },
         {
@@ -11517,11 +12227,14 @@ describe('Session', () => {
       });
       // continueLastTurn is decision-only for interrupted_turn too — the bridge
       // drives the turn, so the agent must not fire its own prompt() here.
+      // interrupted_turn でも continueLastTurn は判定のみ。ターンはブリッジが駆動するので、
+      // エージェントはここで prompt() を発火してはならない。
       await Promise.resolve();
       expect(promptSpy).not.toHaveBeenCalled();
     });
 
     it('rejects when the gemini client is not initialized', async () => {
+      // 【補足】LLM クライアント（gemini client）が初期化されていなければリジェクトすることを確認する。
       vi.mocked(mockLlmClient.isInitialized).mockReturnValue(false);
       const promptSpy = vi
         .spyOn(session, 'prompt')
@@ -11536,6 +12249,7 @@ describe('Session', () => {
     it.each(['runtime', 'legacy'] as const)(
       'rejects %s history gaps both in the status and before execution',
       async (source) => {
+        // 【補足】%s の履歴欠落を、ステータスでも実行前でも拒否することを確認する。
         vi.mocked(mockChat.getHistory).mockReturnValue([
           { role: 'user', parts: [{ text: 'unanswered' }] },
         ]);
@@ -11584,6 +12298,7 @@ describe('Session', () => {
     ])(
       'retains finalized history gaps for %s only in its original session',
       async (storageSessionId) => {
+        // 【補足】%s の確定済み履歴欠落は、元のセッションでだけ保持することを確認する。
         const restoreRuntime = vi.fn().mockReturnValue({
           historyGaps: [{ childUuid: 'child', missingParentUuid: 'missing' }],
         });
@@ -11633,6 +12348,7 @@ describe('Session', () => {
     it.each(['retry', 'continue'] as const)(
       'preserves the stripped prompt identity when resending through %s',
       async (mode) => {
+        // 【補足】%s 経由で再送するとき、取り除いたプロンプト識別子を保つことを確認する。
         const promptId = 'test-session-id########7';
         const orphan: Content = {
           role: 'user',
@@ -11672,7 +12388,9 @@ describe('Session', () => {
     );
 
     it('preserves the orphaned turn when a continuation send fails (no data loss)', async () => {
+      // 【補足】継続の送信が失敗しても孤立したターンを保持する（データを失わない）ことを確認する。
       // An interrupted prompt: an orphaned user turn the model never answered.
+      // 中断されたプロンプト: モデルが答えなかった孤立ユーザーターン。
       const promptId = 'test-session-id########7';
       const orphan: Content = {
         role: 'user',
@@ -11685,6 +12403,8 @@ describe('Session', () => {
       ]);
       // Force the continuation send to fail NON-cancelled (session token limit)
       // so it hits the `!responseStream` branch — the data-loss window.
+      // 継続の送信を「キャンセル以外」の理由（セッショントークン上限）で失敗させ、
+      // `!responseStream` 分岐（データ損失が起こりうる区間）に入れる。
       mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
       mockLlmClient.tryCompressChat.mockResolvedValue({
         originalTokenCount: 999,
@@ -11702,6 +12422,8 @@ describe('Session', () => {
       expect(result).toEqual({ stopReason: 'max_tokens' });
       // The orphan was stripped before the send; on a non-cancelled failure the
       // full message must be preserved back into history, not dropped.
+      // 孤立エントリは送信前に取り除かれた。キャンセル以外の失敗では、メッセージ全体を履歴に戻さな
+      // ければならず、捨ててはならない。
       expect(mockChat.stripOrphanedUserEntriesFromHistory).toHaveBeenCalled();
       expect(mockChat.addHistory).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -11717,9 +12439,13 @@ describe('Session', () => {
     });
 
     it('restores the orphaned turn when a continuation send throws (no data loss)', async () => {
+      // 【補足】継続の送信が例外を投げても孤立したターンを復元する（データを失わない）ことを確認する。
       // Same data-loss window as above, but the send THROWS instead of
       // returning a graceful null stream — the path #preserveUnsentMessageHistory
       // misses. The catch must restore the stripped orphan.
+      // 上と同じデータ損失区間だが、穏当な null ストリームを返すのではなく送信が例外を投げる
+      // （#preserveUnsentMessageHistory が拾えない経路）。catch
+      // で取り除いた孤立エントリを復元しなければならない。
       mockChat.getHistory = vi
         .fn()
         .mockReturnValue([{ role: 'user', parts: [{ text: 'unanswered' }] }]);
@@ -11727,6 +12453,7 @@ describe('Session', () => {
         .fn()
         .mockReturnValue([{ role: 'user', parts: [{ text: 'unanswered' }] }]);
       // No token limit, so we reach the send; the send then throws.
+      // トークン上限なしなので送信まで到達し、そこで送信が例外を投げる。
       mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(0);
       mockChat.sendMessageStream = vi
         .fn()
@@ -11754,10 +12481,14 @@ describe('Session', () => {
     });
 
     it('keeps a fresh turn rewindable when it is cancelled before the send', async () => {
+      // 【補足】送信前にキャンセルされた新しいターンも、巻き戻し可能なままであることを確認する。
       // A fresh turn's mark used to be delegated to the send
       // (llm-chat.ts markApiHistoryPrompt), so a cancellation arriving
       // before the send left the pushed history entry unmarked — the turn
       // stayed unrewindable for the rest of the session (R1-3).
+      // 新しいターンの印付けは以前は送信側（llm-chat.ts の markApiHistoryPrompt）
+      // に任されていたので、送信前に届いたキャンセルではpush 済みの履歴エントリが無印のまま残り、
+      // そのターンはセッションの残りの間ずっと巻き戻せなかった（R1-3）。
       let releaseCompression!: () => void;
       const compressionGate = new Promise<void>((resolve) => {
         releaseCompression = resolve;
@@ -11780,6 +12511,7 @@ describe('Session', () => {
       );
       // Cancel while the turn is still in pre-send compression: the send is
       // never reached, so the send-path mark never runs either.
+      // ターンが送信前の圧縮中にキャンセルする: 送信に到達しないので、送信経路での印付けも実行されない。
       await session.cancelPendingPrompt();
       releaseCompression();
       await expect(prompt).resolves.toEqual({ stopReason: 'cancelled' });
@@ -11799,6 +12531,8 @@ describe('Session', () => {
       // The recorder boundary and the file snapshot exist for this turn;
       // with the entry marked at push time, the cut point resolves instead
       // of refusing for the rest of the session.
+      // このターンのレコーダー境界とファイルスナップショットは存在する。push
+      // 時にエントリへ印が付いているので、切り取り位置が解決でき、以後ずっと拒否されることはない。
       mockChatRecordingService.getRewindTurnIndex.mockImplementation(
         (id: string) => (id === promptId ? 0 : -1),
       );
@@ -11815,10 +12549,14 @@ describe('Session', () => {
     });
 
     it("keeps a continued turn's stripped identity when cancelled before the send", async () => {
+      // 【補足】継続したターンが送信前にキャンセルされても、取り除いた識別子を保つことを確認する。
       // A retry/continuation reuses the identity of the entries it stripped.
       // The pre-send cancel path used to re-stamp that entry with the
       // transport id — the previous turn's mark — which duplicated an earlier
       // turn under the unique-match resolver and made both refuse.
+      // リトライ/継続は、取り除いたエントリの識別子を再利用する。以前は送信前キャンセル経路がそのエ
+      // ントリに転送用 ID（前のターンの印）を付け直していたため、一意一致のリゾルバー上で前のターン
+      // と重複し、両方が拒否されていた。
       const previous: Content = {
         role: 'user',
         parts: [{ text: 'previous prompt' }],
@@ -11862,10 +12600,14 @@ describe('Session', () => {
     });
 
     it('does not lend a live prompt id to a retry that stripped nothing', async () => {
+      // 【補足】何も取り除かなかったリトライには、生きているプロンプト ID を貸さないことを確認する。
       // A retry whose history tail is a model entry strips nothing, so it has
       // no identity of its own to reuse. Lending the last live id would stamp
       // a second entry with the previous turn's mark, and the unique-match
       // resolver would then refuse both turns for the rest of the session.
+      // 履歴末尾がモデルのエントリであるリトライは何も取り除かないので、再利用すべき自分の識別子を
+      // 持たない。最後の生きた ID を貸すと2 つ目のエントリに前のターンの印が付き、
+      // 一意一致のリゾルバーはセッションの残りの間ずっと両ターンを拒否することになる。
       const previous: Content = { role: 'user', parts: [{ text: 'previous' }] };
       markApiHistoryPrompt(previous, 'previous-prompt');
       const history: Content[] = [
@@ -11904,11 +12646,17 @@ describe('Session', () => {
     });
 
     it('does not re-lend an id that is still live after a retry strips only a continuation', async () => {
+      // 【補足】リトライが継続エントリだけを取り除いた場合、まだ生きている ID
+      // を再び貸さないことを確認する。
       // A fresh turn cancelled between tool laps pushes a continuation
       // stamped with the turn's own id. A retry then strips that trailing
       // continuation only: the prompt entry carrying the same id survives,
       // so lending the id again would duplicate the mark and make the
       // unique-match resolver refuse the turn (R11-1).
+      // ツール実行の合間にキャンセルされた新しいターンは、そのターン自身の ID
+      // を付けた継続エントリを push する。リトライはその末尾の継続だけを取り除くので、同じ ID
+      // を持つプロンプトのエントリは残る。ID を再び貸すと印が重複し、一意一致のリゾルバーがそのター
+      // ンを拒否してしまう（R11-1）。
       const promptId = 'test-session-id########7';
       const promptEntry: Content = {
         role: 'user',
@@ -11947,12 +12695,18 @@ describe('Session', () => {
     });
 
     it('re-lends the newest stripped id when a retry strips two orphans', async () => {
+      // 【補足】リトライが 2 つの孤立エントリを取り除いた場合、最も新しい ID を貸すことを確認する。
       // Two turns cancelled before their send leave an orphan run that the
       // strip hands back in history order, so the first dead id belongs to an
       // older turn. The recorder keys the retried turn by its newest id;
       // lending the older one would mark the re-send P1 while the recorder
       // files it under P2, and cutPoint('P2') would then refuse the turn
       // the user just retried (R11-1 arm 2).
+      // 送信前にキャンセルされた 2 つのターンは連続した孤立エントリを残し、
+      // 取り除き処理はそれを履歴順に返すので、最初の死んだ ID は古いターンのもの。
+      // レコーダーはリトライしたターンを最新の ID で管理するので、古い方を貸すと再送は P1
+      // として印が付き、レコーダーは P2 として記録し、cutPoint('P2')
+      // がユーザーがリトライしたばかりのターンを拒否してしまう（R11-1 の 2 番目のケース）。
       const settled: Content = { role: 'user', parts: [{ text: 'settled' }] };
       markApiHistoryPrompt(settled, 'test-session-id########5');
       const older: Content = { role: 'user', parts: [{ text: 'first' }] };
@@ -11985,6 +12739,7 @@ describe('Session', () => {
     });
 
     it('associates a recording-disabled fresh prompt with its admitted daemon identity', async () => {
+      // 【補足】記録が無効な新しいプロンプトを、受付済みのデーモン識別子と結びつけることを確認する。
       vi.mocked(mockConfig.getChatRecordingService).mockReturnValue(undefined);
       const snapshots: core.FileHistorySnapshot[] = [];
       vi.mocked(mockFileHistoryService.getSnapshots).mockImplementation(
@@ -12040,11 +12795,13 @@ describe('Session', () => {
     });
 
     it('rejects (accepted:false) when a prompt is already in flight', async () => {
+      // 【補足】既にプロンプトが実行中なら（accepted:false で）拒否することを確認する。
       vi.mocked(mockChat.getHistory).mockReturnValue([
         { role: 'user', parts: [{ text: 'unanswered' }] },
       ]);
       // Simulate an active prompt so the re-entrancy guard trips: there is no
       // settled turn to continue while one is running.
+      // アクティブなプロンプトを模擬して再入ガードを作動させる: 実行中は継続すべき決着済みターンが無い。
       (
         session as unknown as { pendingPrompt: AbortController | null }
       ).pendingPrompt = new AbortController();
@@ -12066,6 +12823,7 @@ describe('Session', () => {
     });
 
     it('reports clean for a restored session whose tail is an unanswered notification', async () => {
+      // 【補足】末尾が未応答の通知である復元セッションは、clean と報告することを確認する。
       // The daemon persists every background notification before its automatic
       // turn runs. When such a notification's turn never ran, a cold load
       // projects it as a plain `role: 'user'` tail (the record's subtype and
@@ -12074,6 +12832,12 @@ describe('Session', () => {
       // the recovery banner pinned on a turn that had ended with `end_turn`.
       // Drive the same projection `GeminiClient` seeds the live chat with on
       // restore (`buildSessionHistoryFromConversation`).
+      // デーモンは自動ターンを実行する前に、すべてのバックグラウンド通知を永続化する。
+      // その通知のターンが実行されなかった場合、コールドロードでは単なる `role: 'user'`
+      // の末尾として投影され（レコードの subtype や出所は `Content` に残らない）、誰も答えない。
+      // そのためセッションは `interrupted_prompt` として戻り、`end_turn`
+      // で終わったターンに復旧バナーが固定されていた。ここでは GeminiClient
+      // が復元時にライブチャットへ投入するのと同じ投影（`buildSessionHistoryFromConversation`）を使う。
       const notificationRecord = (index: number, summary: string) => ({
         uuid: `m-${index}`,
         parentUuid: index === 0 ? null : `m-${index - 1}`,
@@ -12128,6 +12892,8 @@ describe('Session', () => {
       });
       // Sanity: the projection really does end in unanswered user entries, so
       // this exercises the classifier instead of an already-clean tail.
+      // 健全性確認: 投影は本当に未応答のユーザーエントリで終わっている。これにより最初から clean
+      // な末尾ではなく分類器自体を検証できる。
       expect(restored.apiHistory.at(-1)?.role).toBe('user');
       vi.mocked(mockChat.getHistory).mockReturnValue(restored.apiHistory);
       const promptSpy = vi
@@ -12146,12 +12912,17 @@ describe('Session', () => {
     });
 
     it('rejects when an automatic notification turn is in flight', async () => {
+      // 【補足】自動の通知ターンが実行中ならリジェクトすることを確認する。
       // The harmful half: a notification turn runs under
       // `notificationAbortController` and never installs `pendingPrompt`, so the
       // re-entrancy guard used to miss it and report `canContinue: true`. The
       // bridge then drives the continuation through the normal prompt-admission
       // path, which aborts `notificationAbortController` — the recovery button
       // killed a healthy turn.
+      // 有害な側面: 通知ターンは `notificationAbortController` の下で実行され `pendingPrompt`
+      // を設定しないので、再入ガードが見逃して`canContinue: true` を報告していた。
+      // するとブリッジは通常のプロンプト受付経路で継続を駆動し、それ
+      // が`notificationAbortController` を中断する。つまり復旧ボタンが健全なターンを殺していた。
       vi.mocked(mockChat.getHistory).mockReturnValue([
         { role: 'user', parts: [{ text: 'unanswered' }] },
       ]);
@@ -12184,8 +12955,11 @@ describe('Session', () => {
     });
 
     it('rejects when an automatic cron turn is in flight', async () => {
+      // 【補足】自動の cron ターンが実行中ならリジェクトすることを確認する。
       // Same guard gap as the notification turn: cron runs under
       // `cronAbortController`, which prompt admission aborts as well.
+      // 通知ターンと同じガードの穴: cron は `cronAbortController` の下で実行され、
+      // これもプロンプト受付で中断される。
       vi.mocked(mockChat.getHistory).mockReturnValue([
         { role: 'user', parts: [{ text: 'unanswered' }] },
       ]);
@@ -12214,6 +12988,7 @@ describe('Session', () => {
     });
 
     it('rejects while a close gate is held even though no turn is in flight', async () => {
+      // 【補足】実行中のターンが無くても、クローズゲートが保持されている間はリジェクトすることを確認する。
       // `#hasActiveTurn()` has no member for `closing`, yet
       // `assertCanStartTurn()` rejects on it as its FIRST statement. A close
       // gate held while every turn has already settled (`beginClose()` across
@@ -12223,6 +12998,13 @@ describe('Session', () => {
       // into `'Session is closing'` — the accept-then-fail round trip this
       // guard exists to prevent. Set the private flag the way the sibling
       // tests set `notificationProcessing`.
+      // `#hasActiveTurn()` には `closing` の項目が無いが、`assertCanStartTurn()`
+      // は最初の文でそれを理由に拒否する。そのため全ターンが決着した後にクローズゲートが保持されて
+      // いる場合（`waitForActiveTurnsToSettle()` をまたぐ `beginClose()`、
+      // または破棄済みセッション）、以前は `canContinue: true` を報告していた。バナーは Continue
+      // を提示し、`continueLastTurn()` は受理し、ブリッジは継続を`'Session is closing'`
+      // へ突入させた。このガードが防ぐべき「受理してから失敗する」往復そのもの。兄弟テストが
+      // `notificationProcessing` を設定するのと同じ方法で private フラグを設定する。
       vi.mocked(mockChat.getHistory).mockReturnValue([
         { role: 'user', parts: [{ text: 'unanswered' }] },
       ]);
@@ -12248,6 +13030,7 @@ describe('Session', () => {
     });
 
     it('recovers a FAILED automatic notification turn that carries reminders', async () => {
+      // 【補足】リマインダーを含む「失敗した」自動通知ターンを復旧対象とすることを確認する。
       // Sibling of the in-flight case above, for the state where the turn is
       // already over. A notification turn pushes its
       // `[...systemReminders, ...notificationParts]` user entry into live
@@ -12258,6 +13041,14 @@ describe('Session', () => {
       // Trimming that entry as structural certifies `clean` and leaves the
       // turn with no re-drive at all (`persistedBackgroundNotificationTaskIds`
       // already holds the taskId). Nothing is in flight here, on purpose.
+      // 上の実行中ケースの兄弟で、ターンが既に終わっている状態。通知ターンは試行の前に
+      // `[...systemReminders, ...notificationParts]` のユーザーエントリをライブ履歴に push する。
+      // その後 `functionCall` が届かないままストリームがターン途中で失敗するとモデルのエントリは
+      // push されないので、そのエントリが末尾になる。しかも `catch` は再キューせず `finally`
+      // が`notificationAbortController` をクリアするので、`#hasActiveTurn()` は false。
+      // そのエントリを構造的なものとして刈り込むと`clean` と認定され、ターンは二度と再駆動されない
+      // （`persistedBackgroundNotificationTaskIds` は既に taskId を持っている）。
+      // ここでは意図的に何も実行中にしていない。
       vi.mocked(mockChat.getHistory).mockReturnValue([
         { role: 'user', parts: [{ text: 'earlier prompt' }] },
         { role: 'model', parts: [{ text: 'earlier answer' }] },
@@ -12289,6 +13080,8 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】ask_user_question（ユーザーへの質問ツール）の復元プロンプトのテスト。
+  // 再開したセッションで、未回答の質問をユーザーに再提示する処理を検証する。
   describe('restoreAskUserQuestion prompt', () => {
     beforeEach(() => {
       vi.mocked(mockConfig.getRestoreAskUserQuestion).mockReturnValue(true);
@@ -12326,6 +13119,7 @@ describe('Session', () => {
     }
 
     it('keeps automatic work held after cwd restore while a saved question is pending', async () => {
+      // 【補足】保存済みの質問が保留中の間は、cwd 復元後も自動作業を保留したままにすることを確認する。
       const history = danglingAuqHistory();
       vi.mocked(mockChat.getHistory).mockImplementation(() => history);
       const scheduler = {
@@ -12363,6 +13157,7 @@ describe('Session', () => {
     });
 
     it('does not classify a restorable question as an interrupted tool turn', async () => {
+      // 【補足】復元可能な質問を、中断されたツールターンとして分類しないことを確認する。
       vi.mocked(mockChat.getHistory).mockReturnValue(danglingAuqHistory());
 
       expect(session.getRecoveryStatus()).toEqual({
@@ -12377,6 +13172,7 @@ describe('Session', () => {
     });
 
     it('requests permission and continues with the real function response', async () => {
+      // 【補足】権限確認を求め、本物の関数応答（function response）で継続することを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'User answers:\nQuestion: Polling',
@@ -12424,6 +13220,7 @@ describe('Session', () => {
     });
 
     it('on the shared loop, asks with its own executor and sends the answer as a Retry', async () => {
+      // 【補足】共有ループ上では、独自の実行器で質問し、回答を Retry として送ることを確認する。
       mockConfig.isUnifiedAgentLoopEnabled = vi.fn().mockReturnValue(true);
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       const execute = vi.fn().mockResolvedValue({
@@ -12456,6 +13253,7 @@ describe('Session', () => {
 
       expect(result).toEqual({ stopReason: 'end_turn' });
       // The restored question keeps the session's executor for now.
+      // 復元された質問は、今のところセッションの実行器を使い続ける。
       expect(runAcpToolBatchSpy).not.toHaveBeenCalled();
       expect(execute).toHaveBeenCalled();
       expect(mockChat.sendMessageStream).not.toHaveBeenCalled();
@@ -12477,6 +13275,7 @@ describe('Session', () => {
       expect(options).not.toHaveProperty('promptAdmission');
     });
 
+    // 【補足】共有ループ上で、回答を待っている通知（notice）があるケースのテスト。
     describe('on the shared loop, with notices waiting for the answer', () => {
       let pushes: number;
       let send: ReturnType<typeof vi.fn>;
@@ -12514,6 +13313,7 @@ describe('Session', () => {
         } as unknown as Parameters<typeof session.prompt>[0]);
 
       it('takes the notices once the answer reached history, even if the response fails', async () => {
+        // 【補足】回答が履歴に到達したら、応答が失敗しても通知を取り出す（消費する）ことを確認する。
         send.mockImplementationOnce(() =>
           (async function* () {
             pushes = 1;
@@ -12530,6 +13330,7 @@ describe('Session', () => {
       });
 
       it('keeps the answer with its notices, and takes them, when cancelled before it went out', async () => {
+        // 【補足】送信前にキャンセルされた場合は、回答を通知とともに保持し、通知を取り出すことを確認する。
         send.mockImplementationOnce(() =>
           (async function* () {
             await session.cancelPendingPrompt();
@@ -12555,6 +13356,7 @@ describe('Session', () => {
     });
 
     it('writes a decline result when the restored question is cancelled', async () => {
+      // 【補足】復元した質問がキャンセルされたら、辞退（decline）の結果を書き込むことを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       const execute = vi.fn();
       const onConfirm = vi.fn().mockResolvedValue(undefined);
@@ -12598,6 +13400,7 @@ describe('Session', () => {
     });
 
     it('does not persist the decline when a restored question times out', async () => {
+      // 【補足】復元した質問がタイムアウトした場合は、辞退を永続化しないことを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       const execute = vi.fn();
       mockToolRegistry.getTool.mockReturnValue(
@@ -12610,6 +13413,8 @@ describe('Session', () => {
       );
       // The daemon's permission mediator resolved the wait as an unattended
       // timeout — nobody declined this question.
+      // デーモンの権限仲介役が、待機を「無人によるタイムアウト」として解決した。
+      // 誰もこの質問を辞退していない。
       vi.mocked(mockClient.requestPermission).mockResolvedValue({
         outcome: { outcome: 'cancelled' },
         _meta: { 'qwen.daemon.permissionCancelReason': 'timeout' },
@@ -12625,6 +13430,8 @@ describe('Session', () => {
       expect(execute).not.toHaveBeenCalled();
       // The transcript keeps the dangling call so a later load can re-hang
       // it — no fabricated "canceled by the user" tool result is persisted.
+      // トランスクリプトはぶら下がった呼び出しを保持し、後のロードで再提示できるようにする。
+      // 「ユーザーがキャンセルした」という捏造したツール結果は永続化しない。
       expect(
         mockChatRecordingService.recordToolResult,
       ).not.toHaveBeenCalledWith(
@@ -12638,6 +13445,7 @@ describe('Session', () => {
     });
 
     it('persists the decline for a deliberate cancel of a restored question', async () => {
+      // 【補足】復元した質問を意図的にキャンセルした場合は、辞退を永続化することを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       const execute = vi.fn();
       mockToolRegistry.getTool.mockReturnValue(
@@ -12650,6 +13458,8 @@ describe('Session', () => {
       );
       // A voter cancel carries a non-timeout reason (or, for direct ACP
       // clients, no reason meta at all) — both are deliberate.
+      // 投票者のキャンセルはタイムアウト以外の理由を運ぶ（直接接続の ACP
+      // クライアントなら理由のメタ自体が無い）。どちらも意図的なもの。
       vi.mocked(mockClient.requestPermission).mockResolvedValue({
         outcome: { outcome: 'cancelled' },
         _meta: { 'qwen.daemon.permissionCancelReason': 'agent_cancelled' },
@@ -12673,6 +13483,7 @@ describe('Session', () => {
     });
 
     it('ignores the restore meta key when the config flag is off', async () => {
+      // 【補足】設定フラグが無効なら、復元用のメタキーを無視することを確認する。
       vi.mocked(mockConfig.getRestoreAskUserQuestion).mockReturnValue(false);
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       const execute = vi.fn();
@@ -12692,6 +13503,7 @@ describe('Session', () => {
 
       // With the flag off the meta key is inert: the prompt goes down the
       // normal path instead of re-hanging the trailing question.
+      // フラグが無効ならメタキーは何もしない: プロンプトは末尾の質問を再提示せず通常の経路を通る。
       await session.prompt({
         sessionId: 'test-session-id',
         prompt: [{ type: 'text', text: 'hello' }],
@@ -12704,6 +13516,7 @@ describe('Session', () => {
     });
 
     it('bails without per-turn bookkeeping when history is not restorable', async () => {
+      // 【補足】履歴が復元不能なら、ターンごとの記帳処理をせずに抜けることを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue([
         { role: 'user', parts: [{ text: 'pick one' }] },
         { role: 'model', parts: [{ text: 'done already' }] },
@@ -12719,10 +13532,12 @@ describe('Session', () => {
       expect(mockClient.requestPermission).not.toHaveBeenCalled();
       expect(mockChat.sendMessageStream).not.toHaveBeenCalled();
       // No phantom file-history snapshot for a turn that never ran.
+      // 実行されなかったターンのために、幻のファイル履歴スナップショットを作らない。
       expect(mockConfig.getFileHistoryService).not.toHaveBeenCalled();
     });
 
     it('carries a pending worktree notice on the post-answer model message', async () => {
+      // 【補足】保留中のワークツリー通知を、回答後のモデル向けメッセージに載せることを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       mockToolRegistry.getTool.mockReturnValue(
         mockConfirmingTool(
@@ -12771,6 +13586,7 @@ describe('Session', () => {
     });
 
     it('carries initial system reminders on the post-answer model message', async () => {
+      // 【補足】初期のシステムリマインダーを、回答後のモデル向けメッセージに載せることを確認する。
       vi.mocked(mockConfig.getApprovalMode).mockReturnValue(ApprovalMode.PLAN);
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       mockToolRegistry.getTool.mockReturnValue(
@@ -12815,6 +13631,7 @@ describe('Session', () => {
     });
 
     it('does not take the active-todo reminder on the restore turn', async () => {
+      // 【補足】復元ターンではアクティブ Todo のリマインダーを取り出さないことを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       mockToolRegistry.getTool.mockReturnValue(
         mockConfirmingTool(
@@ -12850,6 +13667,9 @@ describe('Session', () => {
       // refresh counter; the restore turn discards `parts`, so it must never
       // force-take. The post-answer message may still pick the reminder up
       // via the non-forced take in #buildNextMessageAfterToolRun.
+      // 強制取り出し（第 2 引数 `true`）はリマインダーを消費し、更新カウンターをリセットする。
+      // 復元ターンは `parts` を捨てるので、決して強制取り出しをしてはならない。
+      // 回答後のメッセージは #buildNextMessageAfterToolRun の非強制取り出しでリマインダーを拾ってよい。
       expect(mockConfig.takeActiveTodoReminder).not.toHaveBeenCalledWith(
         expect.anything(),
         true,
@@ -12857,6 +13677,8 @@ describe('Session', () => {
     });
 
     it('keeps the worktree notice and emits conversation_finished on cancel', async () => {
+      // 【補足】キャンセル時はワークツリー通知を保持し、conversation_finished
+      // テレメトリを送出することを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       mockToolRegistry.getTool.mockReturnValue(
         mockConfirmingTool(
@@ -12887,6 +13709,7 @@ describe('Session', () => {
     });
 
     it('does not persist the decline when a restored question is session_closed', async () => {
+      // 【補足】復元した質問が session_closed で終わった場合は、辞退を永続化しないことを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       const execute = vi.fn();
       mockToolRegistry.getTool.mockReturnValue(
@@ -12922,6 +13745,8 @@ describe('Session', () => {
     });
 
     it('does not persist skipped siblings when a restored batch times out', async () => {
+      // 【補足】復元したバッチがタイムアウトした場合、スキップされた兄弟の呼び出しを永続化しないこ
+      // とを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue([
         { role: 'user', parts: [{ text: 'pick two' }] },
         {
@@ -12967,6 +13792,7 @@ describe('Session', () => {
     });
 
     it('does not persist the answered sibling when the rest of the restored batch times out', async () => {
+      // 【補足】復元したバッチの残りがタイムアウトした場合、回答済みの兄弟も永続化しないことを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue([
         { role: 'user', parts: [{ text: 'pick two' }] },
         {
@@ -13016,6 +13842,8 @@ describe('Session', () => {
 
       // Persisting the answered sibling would leave a user turn after the
       // dangling model turn, making the batch unrestorable on the next load.
+      // 回答済みの兄弟を永続化すると、ぶら下がったモデルターンの後にユーザーターンが残り、
+      // 次のロードでバッチが復元不能になる。
       expect(mockChatRecordingService.recordToolResult).not.toHaveBeenCalled();
     });
 
@@ -13036,6 +13864,7 @@ describe('Session', () => {
     ])(
       'does not persist a restored ask_user_question whose permission wait is aborted ($label)',
       async ({ permissionResult, reject }) => {
+        // 【補足】権限待ちが中断された復元 ask_user_question は永続化しないことを確認する（$label）。
         mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
         mockToolRegistry.getTool.mockReturnValue(
           mockConfirmingTool('ask_user_question', vi.fn()),
@@ -13043,6 +13872,8 @@ describe('Session', () => {
         vi.mocked(mockClient.requestPermission).mockImplementation(async () => {
           // The abort carries no permissionCancelReason meta, so only the
           // wasAborted mark can keep the fabricated result off disk.
+          // 中断は permissionCancelReason のメタを運ばないので、捏造した結果をディスクに書かせない
+          // 手段は wasAborted の印だけ。
           await session.cancelPendingPrompt();
           if (reject) throw permissionResult;
           return permissionResult;
@@ -13061,6 +13892,7 @@ describe('Session', () => {
     );
 
     it('cancels the restored question approval on Send now without persisting a late answer', async () => {
+      // 【補足】Send now で復元した質問の承認をキャンセルし、遅れて届いた回答を永続化しないことを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       const execute = vi.fn();
       mockToolRegistry.getTool.mockReturnValue(
@@ -13104,6 +13936,7 @@ describe('Session', () => {
     });
 
     it('carries a pending recovered-agents notice on the post-answer message', async () => {
+      // 【補足】保留中の「復旧したエージェント」通知を、回答後のメッセージに載せることを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       mockToolRegistry.getTool.mockReturnValue(
         mockConfirmingTool(
@@ -13150,6 +13983,7 @@ describe('Session', () => {
     });
 
     it('keeps the worktree notice when the post-answer send fails', async () => {
+      // 【補足】回答後の送信が失敗した場合は、ワークツリー通知を保持することを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       mockToolRegistry.getTool.mockReturnValue(
         mockConfirmingTool(
@@ -13182,6 +14016,7 @@ describe('Session', () => {
     });
 
     it('does not snapshot file history on a restore continuation', async () => {
+      // 【補足】復元の継続ではファイル履歴のスナップショットを取らないことを確認する。
       mockChat.getHistory = vi.fn().mockReturnValue(danglingAuqHistory());
       mockToolRegistry.getTool.mockReturnValue(
         mockConfirmingTool(
@@ -13225,6 +14060,10 @@ describe('Session', () => {
   // `_meta.qwenTodoApproval` binding instead of poking the private
   // `activeTodoPlanRevision` field. Mirrors the it.each harness in the
   // prompt describe block.
+  // exit_plan_mode の承認ターンを丸ごと実行し、クライアントが受け取った権限要求を返す。
+  // これによりテストは private な`activeTodoPlanRevision` フィールドを突かずに、観測可能な
+  // `_meta.qwenTodoApproval` の紐づけを検証できる。prompt の describe ブロックにある it.each
+  // のハーネスと同じ作り。
   async function runExitPlanModeApprovalPrompt(
     onConfirm = vi.fn().mockResolvedValue(undefined),
   ): Promise<Parameters<AgentSideConnection['requestPermission']>[0]> {
@@ -13298,6 +14137,7 @@ describe('Session', () => {
   }
 
   it('forwards the expected Plan execution policy from permission response to confirmation', async () => {
+    // 【補足】期待される Plan 実行ポリシーを、権限応答から確認処理へ転送することを確認する。
     const onConfirm = vi.fn().mockResolvedValue(undefined);
     vi.mocked(mockClient.requestPermission).mockImplementationOnce(
       async () => ({
@@ -13314,6 +14154,8 @@ describe('Session', () => {
     );
   });
 
+  // 【補足】Session を通した DAC（委譲承認制御）プラン承認のテスト。【推測】DAC
+  // の正式名称はコード上で未確認。
   describe('DAC plan approval through Session', () => {
     let mode: ApprovalMode;
     let policy: ApprovalMode | undefined;
@@ -13359,6 +14201,8 @@ describe('Session', () => {
     it.each([undefined, ApprovalMode.YOLO])(
       'consumes a missing or stale DAC policy (%s) as a tool error and keeps Plan',
       async (expectedPlanExecutionMode) => {
+        // 【補足】欠落した、または古い DAC ポリシー（%s）をツールエラーとして消費し、Plan
+        // モードを保つことを確認する。
         vi.mocked(mockClient.requestPermission).mockImplementationOnce(
           async () => {
             policy = ApprovalMode.AUTO_EDIT;
@@ -13405,6 +14249,7 @@ describe('Session', () => {
     );
 
     it('settles an old approval after manual Plan exit without executing its plan', async () => {
+      // 【補足】手動で Plan を抜けた後に届いた古い承認は、そのプランを実行せずに決着させることを確認する。
       let respond!: (response: RequestPermissionResponse) => void;
       vi.mocked(mockClient.requestPermission).mockImplementationOnce(
         () =>
@@ -13461,8 +14306,11 @@ describe('Session', () => {
     mockConfig.getSessionWorkflowPlanRevision = vi.fn(() => revision);
   }
 
+  // 【補足】Session Workflow のプラン修正（revision）コンテキストのテスト。承認された Todo ID
+  // の固定・解除を検証する。
   describe('Session Workflow plan revision context', () => {
     it('captures Todo IDs only for an enabled, active revision', async () => {
+      // 【補足】有効でアクティブな修正版に対してだけ Todo ID を取り込むことを確認する。
       const setRevision = vi.fn();
       const clearRevision = vi.fn();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
@@ -13502,6 +14350,7 @@ describe('Session', () => {
     });
 
     it('requires both the Workflow marker and complete Todo identity', async () => {
+      // 【補足】Workflow マーカーと完全な Todo 識別子の両方を必須とすることを確認する。
       const setRevision = vi.fn();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       mockConfig.isSessionWorkflowEnabled = vi.fn().mockReturnValue(true);
@@ -13547,6 +14396,7 @@ describe('Session', () => {
       ['an in-progress plan', ['in_progress']],
       ['a partially completed plan', ['completed', 'pending']],
     ] as const)('does not bind %s for approval', async (_label, statuses) => {
+      // 【補足】%s は承認に紐づけないことを確認する。
       const setRevision = vi.fn();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       mockConfig.isSessionWorkflowEnabled = vi.fn().mockReturnValue(true);
@@ -13572,6 +14422,7 @@ describe('Session', () => {
     });
 
     it('keeps the last pending approval snapshot across status-only updates', async () => {
+      // 【補足】状態だけの更新をまたいで、最後の保留中承認スナップショットを保つことを確認する。
       enableSessionWorkflowRevisionContext();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       const planUpdate: SessionUpdate = {
@@ -13610,6 +14461,7 @@ describe('Session', () => {
     });
 
     it('clears the pending approval snapshot when the plan structure changes', async () => {
+      // 【補足】プランの構造が変わったら、保留中の承認スナップショットをクリアすることを確認する。
       enableSessionWorkflowRevisionContext();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       await session.sendUpdate({
@@ -13655,6 +14507,7 @@ describe('Session', () => {
     });
 
     it('keeps the approved Todo IDs frozen during execution updates', async () => {
+      // 【補足】実行中の更新の間も、承認済みの Todo ID を固定したまま保つことを確認する。
       enableSessionWorkflowRevisionContext();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       await session.sendUpdate({
@@ -13706,6 +14559,7 @@ describe('Session', () => {
     });
 
     it('clears the revision context on session disposal', () => {
+      // 【補足】セッションの破棄時に修正版コンテキストをクリアすることを確認する。
       const clearRevision = vi.fn();
       mockConfig.clearSessionWorkflowPlanRevision = clearRevision;
 
@@ -13715,6 +14569,7 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】setMode（承認モードの切り替え: default / auto-edit / plan / yolo など）のテスト。
   describe('setMode', () => {
     it.each([
       ['plan', ApprovalMode.PLAN],
@@ -13722,6 +14577,7 @@ describe('Session', () => {
       ['auto-edit', ApprovalMode.AUTO_EDIT],
       ['yolo', ApprovalMode.YOLO],
     ] as const)('maps %s mode', async (modeId, expected) => {
+      // 【補足】%s モードを対応する ApprovalMode に対応付けることを確認する。
       await session.setMode({
         sessionId: 'test-session-id',
         modeId,
@@ -13731,6 +14587,7 @@ describe('Session', () => {
     });
 
     it('reports the execution policy when entering Plan', async () => {
+      // 【補足】Plan に入るときに実行ポリシーを報告することを確認する。
       mockConfig.getPrePlanMode = vi.fn(() => ApprovalMode.YOLO);
       await session.setMode({
         sessionId: 'test-session-id',
@@ -13747,6 +14604,7 @@ describe('Session', () => {
     });
 
     it('emits a current_mode_update extNotification after switching (A2)', async () => {
+      // 【補足】切り替え後に current_mode_update の extNotification を送出することを確認する（A2）。
       await session.setMode({
         sessionId: 'test-session-id',
         modeId: 'auto-edit',
@@ -13763,6 +14621,7 @@ describe('Session', () => {
     });
 
     it('rejects an unknown modeId and does NOT touch approval mode (A2)', async () => {
+      // 【補足】未知の modeId は拒否し、承認モードには触れないことを確認する（A2）。
       await expect(
         session.setMode({
           sessionId: 'test-session-id',
@@ -13779,9 +14638,12 @@ describe('Session', () => {
     });
 
     it('clears the active Todo plan revision when changing mode', async () => {
+      // 【補足】モードを変えたらアクティブな Todo プラン修正版をクリアすることを確認する。
       enableSessionWorkflowRevisionContext();
       // Capture requires PLAN mode: sending this update in DEFAULT would never
       // bind a revision, and the assertion below would pass vacuously.
+      // 取り込みには PLAN モードが必要: DEFAULT でこの更新を送っても修正版は紐づかず、
+      // 下の検証が自明に通ってしまう。
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       await session.sendUpdate({
         sessionUpdate: 'plan',
@@ -13809,6 +14671,8 @@ describe('Session', () => {
 
       // A user-driven transition into plan mode from a non-plan mode starts a
       // fresh approval cycle, so the bound revision must be dropped.
+      // ユーザー操作で非 Plan モードから Plan モードへ移ると新しい承認サイクルが始まるので、
+      // 紐づいた修正版は破棄しなければならない。
       mockConfig.getApprovalMode = vi
         .fn()
         .mockReturnValue(ApprovalMode.DEFAULT);
@@ -13826,6 +14690,7 @@ describe('Session', () => {
     });
 
     it('preserves the active Todo plan revision when re-selecting plan mode', async () => {
+      // 【補足】Plan モードを再選択した場合は、アクティブな Todo プラン修正版を保つことを確認する。
       enableSessionWorkflowRevisionContext();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       await session.sendUpdate({
@@ -13859,6 +14724,7 @@ describe('Session', () => {
     });
 
     it('keeps the approved Todo plan revision when switching between non-plan modes', async () => {
+      // 【補足】非 Plan モード同士の切り替えでは、承認済みの Todo プラン修正版を保つことを確認する。
       enableSessionWorkflowRevisionContext();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       await session.sendUpdate({
@@ -13879,6 +14745,7 @@ describe('Session', () => {
       });
 
       // Approving via exit_plan_mode stamps the revision and leaves PLAN.
+      // exit_plan_mode で承認すると修正版に印が付き、PLAN を抜ける。
       const bound = await runExitPlanModeApprovalPrompt();
       expect(bound.toolCall._meta).toEqual(
         expect.objectContaining({
@@ -13890,6 +14757,9 @@ describe('Session', () => {
       // non-plan switch (default → auto-edit) touches no approval cycle and
       // must not disarm the revision mid-execution. (After the helper, the
       // current mode is DEFAULT.)
+      // 承認済みのプランは新しいモードでも実行を続けるので、非 Plan → 非 Plan の切り替え（default
+      // → auto-edit）は承認サイクルに関与せず、実行途中で修正版を解除してはならない（ヘルパーの後、
+      // 現在のモードは DEFAULT）。
       await session.setMode({
         sessionId: 'test-session-id',
         modeId: 'auto-edit',
@@ -13903,9 +14773,12 @@ describe('Session', () => {
     });
 
     it('clears the active Todo plan revision when leaving plan mode', async () => {
+      // 【補足】Plan モードを抜けたらアクティブな Todo プラン修正版をクリアすることを確認する。
       enableSessionWorkflowRevisionContext();
       // Capture requires PLAN mode: bind the revision while the session is
       // still in PLAN, then leave PLAN before any approval happens.
+      // 取り込みには PLAN モードが必要: セッションがまだ PLAN の間に修正版を紐づけ、
+      // 承認が起きる前に PLAN を抜ける。
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       await session.sendUpdate({
         sessionUpdate: 'plan',
@@ -13929,6 +14802,10 @@ describe('Session', () => {
       // getApprovalMode still reports PLAN here, so this exercises the
       // PLAN → DEFAULT exit side of the transition (the entry side is
       // covered by the 'when changing mode' case above).
+      // PLAN を抜けると下書きの承認サイクルは放棄される: 後の exit_plan_mode
+      // 承認が再利用できないよう、紐づいた修正版を破棄しなければならない。ここでも getApprovalMode
+      // は PLAN を報告するので、遷移の PLAN → DEFAULT（抜ける側）を検証している（入る側は上の
+      // 'when changing mode' のケースで扱う）。
       await session.setMode({
         sessionId: 'test-session-id',
         modeId: 'default',
@@ -13943,6 +14820,7 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】出力スタイル（output style）のターンごとのリマインダーのテスト。
   describe('output style turn reminder', () => {
     function armStyle(styleName: string | undefined) {
       mockConfig.getOutputStyle = vi
@@ -13966,6 +14844,7 @@ describe('Session', () => {
     }
 
     it('sends the active style reminder with every ACP prompt', async () => {
+      // 【補足】アクティブなスタイルのリマインダーを、ACP のプロンプトごとに送ることを確認する。
       armStyle('Concise');
 
       await session.prompt({
@@ -13981,6 +14860,7 @@ describe('Session', () => {
     });
 
     it('sends nothing when no style is active', async () => {
+      // 【補足】スタイルがアクティブでなければ何も送らないことを確認する。
       armStyle(undefined);
 
       await session.prompt({
@@ -13996,6 +14876,7 @@ describe('Session', () => {
     });
 
     it('stays silent when a custom system prompt carries no style section', async () => {
+      // 【補足】カスタムのシステムプロンプトにスタイル節が無い場合は何も出さないことを確認する。
       armStyle('Concise');
       mockConfig.getSystemPrompt = vi.fn().mockReturnValue('You are terse.');
 
@@ -14012,6 +14893,7 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】sendCurrentModeUpdateNotification（現在モードの更新通知）のテスト。
   describe('sendCurrentModeUpdateNotification', () => {
     // The exit_plan_mode / edit-ProceedAlways path publishes the legacy
     // `session_update{current_mode_update}` frame itself (via sendUpdate),
@@ -14019,7 +14901,13 @@ describe('Session', () => {
     // bridge demux from emitting a second, duplicate legacy frame. Unlike
     // `setMode` (which omits the flag), a regression dropping it here would
     // double-publish to the IDE companion. (A2)
+    // exit_plan_mode / 編集の ProceedAlways の経路は、legacy の
+    // `session_update{current_mode_update}` フレームを自分で（sendUpdate 経由で）公開する。
+    // そのため extNotification は `legacyFrameSent: true` を運び、ブリッジの振り分け側が 2
+    // つ目の重複した legacy フレームを出さないようにする必要がある。（フラグを省く）`setMode`
+    // と違い、ここでフラグが落ちる退行はIDE コンパニオンへの二重公開になる。（A2）
     it('reports the actual mode and marks a successful legacy frame', async () => {
+      // 【補足】実際のモードを報告し、legacy フレームの送信成功を印付けることを確認する。
       mockConfig.getApprovalMode = vi
         .fn()
         .mockReturnValue(ApprovalMode.AUTO_EDIT);
@@ -14041,6 +14929,7 @@ describe('Session', () => {
     });
 
     it('still sends the side-channel when the legacy notification fails', async () => {
+      // 【補足】legacy 通知が失敗しても、サイドチャネル（extNotification）は送ることを確認する。
       vi.mocked(mockClient.sessionUpdate).mockRejectedValueOnce(
         new Error('legacy unavailable'),
       );
@@ -14061,8 +14950,11 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】deleteMessageGroups（会話の一部のメッセージグループを削除する機能）のテスト。
   describe('deleteMessageGroups', () => {
     it('keeps the summary and surviving prompt identities while removing selected raw turns and snapshots', async () => {
+      // 【補足】選択した生のターンとスナップショットを削除しつつ、要約と残るプロンプトの識別子は保
+      // 持することを確認する。
       const summary: Content = {
         role: 'user',
         parts: [{ text: 'Existing summary' }],
@@ -14141,6 +15033,7 @@ describe('Session', () => {
     });
 
     it('can remove the only turn and keeps a fully compressed deletion context unchanged', async () => {
+      // 【補足】唯一のターンも削除でき、完全に圧縮済みの削除コンテキストは変更しないことを確認する。
       const user: Content = { role: 'user', parts: [{ text: 'only turn' }] };
       markApiHistoryPrompt(user, 'only');
       vi.mocked(mockChat.getHistoryShallow).mockReturnValue([
@@ -14172,6 +15065,7 @@ describe('Session', () => {
     });
 
     it('does not change memory or snapshots when persistence fails', async () => {
+      // 【補足】永続化に失敗したら、メモリ上の状態もスナップショットも変更しないことを確認する。
       mockChatRecordingService.deleteMessageGroups.mockRejectedValue(
         new Error('disk failure'),
       );
@@ -14189,6 +15083,7 @@ describe('Session', () => {
     });
 
     it('holds admission closed if context installation fails after durable deletion', async () => {
+      // 【補足】永続的な削除の後でコンテキストの設置に失敗したら、受付を閉じたままにすることを確認する。
       mockChatRecordingService.deleteMessageGroups.mockResolvedValue({
         deletedGroupIds: ['group'],
         deletedPromptIds: ['prompt'],
@@ -14226,6 +15121,8 @@ describe('Session', () => {
     });
 
     it('retains background notifications without spending retries until deleted context recovers', async () => {
+      // 【補足】削除済みコンテキストが回復するまで、リトライを消費せずにバックグラウンド通知を保持
+      // することを確認する。
       vi.useFakeTimers();
       try {
         mockChatRecordingService.deleteMessageGroups.mockResolvedValue({
@@ -14265,6 +15162,7 @@ describe('Session', () => {
     });
 
     it('rejects an active history mutation before touching storage', async () => {
+      // 【補足】ストレージに触る前に、進行中の履歴変更があればリジェクトすることを確認する。
       const release = session.beginHistoryMutation();
       await expect(
         session.deleteMessageGroups({
@@ -14279,8 +15177,12 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】rewindToTurn（指定したユーザーターンまで会話を巻き戻す機能）のテスト。
+  // 履歴の切り詰め位置、ファイル履歴の復元、数えるべきターン・数えないターン（通知・リマインダー
+  // ・Stop Guard 継続）を検証する。
   describe('rewindToTurn', () => {
     it('uses the recorded boundary rather than an extra retry snapshot index', () => {
+      // 【補足】余分なリトライのスナップショット索引ではなく、記録済みの境界を使うことを確認する。
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'retry A' }] },
         { role: 'model', parts: [{ text: 'A reply' }] },
@@ -14324,6 +15226,7 @@ describe('Session', () => {
     it.each([false, true])(
       'keeps ACP rewind available with recording disabled (rewindFiles=%s)',
       (rewindFiles) => {
+        // 【補足】記録が無効でも ACP の巻き戻しを使えることを確認する（rewindFiles=%s）。
         const history: Content[] = [
           { role: 'user', parts: [{ text: 'first' }] },
           { role: 'model', parts: [{ text: 'reply' }] },
@@ -14350,6 +15253,7 @@ describe('Session', () => {
     );
 
     it('cuts at the checkpoint identity even when a genuine prompt looks like a notification', () => {
+      // 【補足】本物のプロンプトが通知に見えても、チェックポイントの識別子で切り取ることを確認する。
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'hello' }] },
         { role: 'model', parts: [{ text: 'hello response' }] },
@@ -14388,8 +15292,11 @@ describe('Session', () => {
       expect(mockChat.truncateHistory).toHaveBeenCalledWith(2);
     });
     it('clears the active-todo chain so a rewound turn starts fresh', async () => {
+      // 【補足】巻き戻したターンが新しく始まるよう、アクティブ Todo のチェーンをクリアすることを確認する。
       // A registered reminder would otherwise make the post-rewind turn
       // continue the rewound-away chain (#10953 regression).
+      // そうしないと、登録済みのリマインダーにより巻き戻し後のターンが、巻き戻して消したチェーンを
+      // 継続してしまう（#10953 の退行）。
       vi.mocked(mockConfig.getActiveTodoReminder).mockReturnValue(
         '<system-reminder>unfinished todo: delegated node</system-reminder>',
       );
@@ -14427,6 +15334,7 @@ describe('Session', () => {
     });
 
     it('truncates model history before the requested user turn and records rewind', async () => {
+      // 【補足】指定されたユーザーターンの前でモデル履歴を切り詰め、巻き戻しを記録することを確認する。
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'first' }] },
         { role: 'model', parts: [{ text: 'first reply' }] },
@@ -14454,6 +15362,7 @@ describe('Session', () => {
     });
 
     it('clears the active Todo plan revision when rewinding', async () => {
+      // 【補足】巻き戻し時にアクティブな Todo プラン修正版をクリアすることを確認する。
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'first' }] },
         { role: 'model', parts: [{ text: 'first reply' }] },
@@ -14499,6 +15408,7 @@ describe('Session', () => {
     });
 
     it('can rewind the conversation without restoring file history', () => {
+      // 【補足】ファイル履歴を復元せずに会話だけを巻き戻せることを確認する。
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'first' }] },
         { role: 'model', parts: [{ text: 'first reply' }] },
@@ -14527,6 +15437,8 @@ describe('Session', () => {
       expect(mockChat.truncateHistory).toHaveBeenCalledWith(2);
       // One turn survives, so one snapshot may: every rewind surface resolves
       // a turn through this array's positions.
+      // 1 ターンが残るので、スナップショットも 1 つ残ってよい: どの巻き戻し面も、
+      // この配列の位置でターンを解決する。
       expect(mockFileHistoryService.restoreFromSnapshots).toHaveBeenCalledWith([
         {
           promptId: 'p1',
@@ -14543,12 +15455,17 @@ describe('Session', () => {
     });
 
     it('drops snapshot positions along with the turns a rewind discards', () => {
+      // 【補足】巻き戻しで破棄するターンに合わせて、スナップショットの位置も破棄することを確認する。
       // A rewind resolves a turn through the snapshot array's POSITION
       // (`getRewindSnapshots` hands out `idx`, the agent resolves a promptId
       // with `findIndex`). Leaving an abandoned turn's snapshot behind makes
       // the position point at a turn the history no longer has, so the next
       // rewind cuts the wrong turn and the recorded branch disagrees with the
       // live view.
+      // 巻き戻しはスナップショット配列の「位置」でターンを解決する（`getRewindSnapshots` が `idx`
+      // を渡し、エージェントはpromptId を `findIndex` で解決する）。
+      // 放棄したターンのスナップショットを残すと、その位置が履歴に既に無いターンを指し、
+      // 次の巻き戻しが誤ったターンを切り、記録された分岐とライブの表示が食い違う。
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'first' }] },
         { role: 'model', parts: [{ text: 'first reply' }] },
@@ -14570,6 +15487,7 @@ describe('Session', () => {
       session.rewindToTurn(2, { rewindFiles: false });
 
       // Two turns survive the cut to the third prompt.
+      // 3 番目のプロンプトで切ると 2 ターンが残る。
       expect(mockFileHistoryService.restoreFromSnapshots).toHaveBeenCalledWith([
         snapshots[0],
         snapshots[1],
@@ -14583,6 +15501,7 @@ describe('Session', () => {
     });
 
     it('preserves startup context when rewinding to the first user turn', () => {
+      // 【補足】最初のユーザーターンへ巻き戻すとき、起動時コンテキストを保持することを確認する。
       const history: Content[] = [
         {
           role: 'user',
@@ -14606,6 +15525,7 @@ describe('Session', () => {
     });
 
     it('counts only real user prompts as rewindable turns', () => {
+      // 【補足】本物のユーザープロンプトだけを巻き戻し可能なターンとして数えることを確認する。
       const history: Content[] = [
         {
           role: 'user',
@@ -14634,9 +15554,13 @@ describe('Session', () => {
     });
 
     it('does not count a mid-history MCP added-tool reminder as a user turn', () => {
+      // 【補足】履歴途中の MCP ツール追加リマインダーをユーザーターンとして数えないことを確認する。
       // drainPendingAddedMcpToolsReminder injects a pure <system-reminder>
       // user entry mid-history. Counting it as a real turn would land the
       // rewind one entry early, dropping the reminder plus a turn's context.
+      // drainPendingAddedMcpToolsReminder は純粋な <system-reminder>
+      // のユーザーエントリを履歴途中に注入する。それを本物のターンと数えると巻き戻しが 1
+      // エントリ手前で止まり、リマインダーと 1 ターン分のコンテキストを失う。
       const history: Content[] = [
         {
           role: 'user',
@@ -14667,11 +15591,14 @@ describe('Session', () => {
 
       // Keep startup + turn 1 + the MCP reminder (indices 0–3); truncate at
       // the second prompt (index 4). Counting the reminder would return 3.
+      // 起動コンテキスト + ターン 1 + MCP リマインダー（索引 0〜3）を残し、2
+      // 番目のプロンプト（索引 4）で切る。リマインダーを数えると 3 が返る。
       expect(result).toEqual({ targetTurnIndex: 1, apiTruncateIndex: 4 });
       expect(mockChat.truncateHistory).toHaveBeenCalledWith(4);
     });
 
     it('does not count Todo Stop Guard continuations as user turns', () => {
+      // 【補足】Todo Stop Guard の継続をユーザーターンとして数えないことを確認する。
       const guardPrompt =
         '[Todo Stop Guard] 1 todo item(s) are still pending or in progress. Continue executing the current task now. Do not ask the user whether to continue. If progress requires user input, use the structured question or permission flow. If progress depends on external state, report the blocker explicitly.';
       const history: Content[] = [
@@ -14703,6 +15630,7 @@ describe('Session', () => {
     });
 
     it('counts user text that only resembles a Todo Stop Guard prompt', () => {
+      // 【補足】Todo Stop Guard のプロンプトに似ているだけのユーザーテキストは数えることを確認する。
       const history: Content[] = [
         {
           role: 'user',
@@ -14720,6 +15648,8 @@ describe('Session', () => {
     });
 
     it('counts a marked prompt even when its text is a cleared-media placeholder', () => {
+      // 【補足】テキストがメディア消去済みのプレースホルダーでも、印付きのプロンプトは数えることを
+      // 確認する。
       const history: Content[] = [
         {
           role: 'user',
@@ -14733,6 +15663,7 @@ describe('Session', () => {
     });
 
     it('refuses ACP rewind to a summarized prompt with a retained model owner', () => {
+      // 【補足】モデル所有者が保持されている要約済みプロンプトへの ACP 巻き戻しは拒否することを確認する。
       const history: Content[] = [
         {
           role: 'user',
@@ -14803,9 +15734,13 @@ describe('Session', () => {
     });
 
     it('resolves a cancelled turn whose tool-lap continuation repeats its mark', () => {
+      // 【補足】ツール周回の継続が同じ印を繰り返すキャンセル済みターンを解決できることを確認する。
       // Cancelling between tool-loop laps pushes the continuation into model
       // history stamped with the turn's own id; the prompt entry must still be
       // the unique anchor instead of turning the whole turn into a refusal.
+      // ツールループの周回の合間にキャンセルすると、ターン自身の ID を付けた継続がモデル履歴に
+      // push される。それでもプロンプトのエントリが一意のアンカーでなければならず、
+      // ターン全体を拒否にしてはならない。
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'first' }] },
         { role: 'model', parts: [{ text: 'first reply' }] },
@@ -14837,12 +15772,18 @@ describe('Session', () => {
     });
 
     it('does not count a delivered task-notification turn as a rewindable user turn', () => {
+      // 【補足】配信済みのタスク通知ターンを、巻き戻し可能なユーザーターンとして数えないことを確認する。
       // #9608: a daemon session that ran a background-notification turn
       // carries the turn's `[...systemReminders, ...notificationParts]` user
       // entry in API history. That entry never produced a file-history
       // snapshot (`makeSnapshot` runs on the real prompt path only), so
       // counting it inflates the rewindable count and shifts every rewind
       // cut point after it onto the wrong entry.
+      // #9608: バックグラウンド通知ターンを実行したデーモンセッションは、API
+      // 履歴にそのターンの`[...systemReminders, ...notificationParts]` ユーザーエントリを持つ。
+      // そのエントリはファイル履歴スナップショットを生成しない（`makeSnapshot`
+      // は本物のプロンプト経路でだけ実行される）ので、数えると巻き戻し可能数が膨らみ、
+      // 以降の切り取り位置がすべてずれる。
       const history: Content[] = [
         {
           role: 'user',
@@ -14876,6 +15817,8 @@ describe('Session', () => {
       // Rewinding to the second real turn must cut at 'second' (index 5);
       // counting the notification entry lands the cut on it (index 3) and
       // drops 'second' plus the notification reply.
+      // 2 番目の本物のターンへの巻き戻しは 'second'（索引 5）で切る必要がある。
+      // 通知エントリを数えると切り取りがそこ（索引 3）になり、'second' と通知への返答を失う。
       expect(session.rewindToTurn(1)).toEqual({
         targetTurnIndex: 1,
         apiTruncateIndex: 5,
@@ -14884,9 +15827,13 @@ describe('Session', () => {
     });
 
     it('still counts a real prompt that carries a merged notification part', () => {
+      // 【補足】通知パーツが合流した本物のプロンプトは引き続き数えることを確認する。
       // A mid-turn drain merges queued notification parts into the genuine
       // user message (#takeCurrentTurnBackgroundParts). The mixed entry is a
       // real user turn and must keep its rewind ordinal.
+      // ターン途中の drain は、キュー中の通知パーツを本物のユーザーメッセージに合流させる
+      // （#takeCurrentTurnBackgroundParts）。その混合エントリは本物のユーザーターンであり、
+      // 巻き戻しの序数を保たなければならない。
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'first' }] },
         { role: 'model', parts: [{ text: 'first reply' }] },
@@ -14907,6 +15854,7 @@ describe('Session', () => {
     });
 
     it('resolves a retained checkpoint after compression without renumbering the branch', () => {
+      // 【補足】圧縮後も保持されたチェックポイントを、分岐の番号を振り直さずに解決することを確認する。
       const history: Content[] = [
         {
           role: 'user',
@@ -14965,6 +15913,7 @@ describe('Session', () => {
       'no snapshots',
       'unlinked recording',
     ])('refuses %s without changing model, snapshots, or recording', (kind) => {
+      // 【補足】%s は拒否し、モデル・スナップショット・記録のいずれも変更しないことを確認する。
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'first' }] },
         { role: 'model', parts: [{ text: 'reply' }] },
@@ -14999,6 +15948,7 @@ describe('Session', () => {
     });
 
     it('rejects unreachable user turns', () => {
+      // 【補足】到達不能なユーザーターンを拒否することを確認する。
       const history: Content[] = [{ role: 'user', parts: [{ text: 'first' }] }];
       vi.mocked(mockChat.getHistory).mockReturnValue(history);
       vi.mocked(mockChat.getHistoryShallow).mockReturnValue(history);
@@ -15010,6 +15960,7 @@ describe('Session', () => {
     });
 
     it('rejects rewinds while a cron prompt is mutating history', () => {
+      // 【補足】cron プロンプトが履歴を変更している間の巻き戻しは拒否することを確認する。
       (session as unknown as { cronProcessing: boolean }).cronProcessing = true;
 
       expect(() => session.rewindToTurn(0)).toThrow(
@@ -15019,6 +15970,7 @@ describe('Session', () => {
     });
 
     it('rejects invalid target turn indexes', () => {
+      // 【補足】不正なターン索引を拒否することを確認する。
       expect(() => session.rewindToTurn(-1)).toThrow(
         'targetTurnIndex must be a non-negative integer',
       );
@@ -15026,6 +15978,7 @@ describe('Session', () => {
     });
 
     it('rejects rewinds while a prompt is running', () => {
+      // 【補足】プロンプト実行中の巻き戻しは拒否することを確認する。
       (session as unknown as { pendingPrompt: AbortController }).pendingPrompt =
         new AbortController();
 
@@ -15036,6 +15989,7 @@ describe('Session', () => {
     });
 
     it('rejects history mutation until an aborted prompt actually settles', () => {
+      // 【補足】中断したプロンプトが実際に決着するまで、履歴変更を拒否することを確認する。
       (
         session as unknown as {
           pendingPromptCompletion: Promise<void> | null;
@@ -15053,6 +16007,7 @@ describe('Session', () => {
     });
 
     it('rejects history mutation while close is in progress', () => {
+      // 【補足】クローズ処理中は履歴変更を拒否することを確認する。
       const releaseClose = session.beginClose();
 
       expect(() => session.rewindToTurn(0)).toThrow(
@@ -15065,6 +16020,7 @@ describe('Session', () => {
     });
 
     it('rejects rewinds while a cron abort is active', () => {
+      // 【補足】cron の中断が進行中は巻き戻しを拒否することを確認する。
       (
         session as unknown as { cronAbortController: AbortController }
       ).cronAbortController = new AbortController();
@@ -15076,6 +16032,7 @@ describe('Session', () => {
     });
 
     it('rejects rewinds while a notification prompt is processing', () => {
+      // 【補足】通知プロンプトの処理中は巻き戻しを拒否することを確認する。
       (
         session as unknown as { notificationProcessing: boolean }
       ).notificationProcessing = true;
@@ -15087,6 +16044,7 @@ describe('Session', () => {
     });
 
     it('rejects rewinds while a notification abort controller is active', () => {
+      // 【補足】通知の中断コントローラーがアクティブな間は巻き戻しを拒否することを確認する。
       (
         session as unknown as { notificationAbortController: AbortController }
       ).notificationAbortController = new AbortController();
@@ -15100,6 +16058,8 @@ describe('Session', () => {
     it.each([false, true])(
       'preserves compressed context boundaries across edit rollback JSON (startup: %s)',
       (startup) => {
+        // 【補足】編集ロールバック用 JSON をまたいで、圧縮済みコンテキストの境界を保つことを確認す
+        // る（起動コンテキスト: %s）。
         const history: Content[] = [
           ...(startup
             ? [
@@ -15149,6 +16109,7 @@ describe('Session', () => {
           parts: [{ text: 'Real input.' }],
         };
         // A later capture detects the attachment shape as a longer prefix.
+        // 後の取り込みでは、添付の形がより長い接頭辞として検出される。
         vi.mocked(mockChat.getHistoryShallow).mockReturnValue(
           JSON.parse(JSON.stringify(history)),
         );
@@ -15164,6 +16125,7 @@ describe('Session', () => {
     );
 
     it('preserves a compressed boundary across mixed legacy and bound prompt echoes', () => {
+      // 【補足】legacy と紐づけ済みのプロンプトのエコーが混在しても、圧縮境界を保つことを確認する。
       const history: Content[] = [
         {
           role: 'user',
@@ -15214,6 +16176,7 @@ describe('Session', () => {
     it.each(['in-process', 'JSON roundtrip'])(
       'restores a captured history snapshot through %s',
       (transport) => {
+        // 【補足】取り込んだ履歴スナップショットを %s 経由で復元することを確認する。
         const history: Content[] = [
           { role: 'user', parts: [{ text: 'first' }] },
           { role: 'model', parts: [{ text: 'first reply' }] },
@@ -15247,6 +16210,7 @@ describe('Session', () => {
     );
 
     it('clears the active Todo plan revision when restoring history', async () => {
+      // 【補足】履歴の復元時にアクティブな Todo プラン修正版をクリアすることを確認する。
       enableSessionWorkflowRevisionContext();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       await session.sendUpdate({
@@ -15283,6 +16247,7 @@ describe('Session', () => {
     });
 
     it('rejects history restore while a prompt is running', () => {
+      // 【補足】プロンプト実行中は履歴の復元を拒否することを確認する。
       (session as unknown as { pendingPrompt: AbortController }).pendingPrompt =
         new AbortController();
 
@@ -15293,6 +16258,7 @@ describe('Session', () => {
     });
 
     it('rejects history restore while a cron prompt is mutating history', () => {
+      // 【補足】cron プロンプトが履歴を変更している間は履歴の復元を拒否することを確認する。
       (session as unknown as { cronProcessing: boolean }).cronProcessing = true;
 
       expect(() => session.restoreHistory([])).toThrow(
@@ -15302,6 +16268,7 @@ describe('Session', () => {
     });
 
     it('rejects history restore while a cron abort is active', () => {
+      // 【補足】cron の中断が進行中は履歴の復元を拒否することを確認する。
       (
         session as unknown as { cronAbortController: AbortController }
       ).cronAbortController = new AbortController();
@@ -15313,6 +16280,7 @@ describe('Session', () => {
     });
 
     it('rejects history restore while a notification prompt is processing', () => {
+      // 【補足】通知プロンプトの処理中は履歴の復元を拒否することを確認する。
       (
         session as unknown as { notificationProcessing: boolean }
       ).notificationProcessing = true;
@@ -15324,6 +16292,7 @@ describe('Session', () => {
     });
 
     it('rejects history restore while a notification abort controller is active', () => {
+      // 【補足】通知の中断コントローラーがアクティブな間は履歴の復元を拒否することを確認する。
       (
         session as unknown as { notificationAbortController: AbortController }
       ).notificationAbortController = new AbortController();
@@ -15335,6 +16304,8 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】setModel（セッションのモデル切り替え）のテスト。認証タイプ・プロバイダー・ビジョン経路
+  // などの扱いを検証する。
   describe('setModel', () => {
     function installReasoningPreference(
       selection: 'none' | 'low' | 'max',
@@ -15415,6 +16386,7 @@ describe('Session', () => {
     }
 
     it('sets model via config and returns current model', async () => {
+      // 【補足】Config 経由でモデルを設定し、現在のモデルを返すことを確認する。
       const requested = `qwen3-coder-plus(${AuthType.USE_OPENAI})`;
       vi.mocked(mockConfig.getAllConfiguredModels).mockReturnValue([
         {
@@ -15440,6 +16412,8 @@ describe('Session', () => {
         'qwen3-coder-plus',
       );
       // Id-only switch must clear any stale baseUrl disambiguator (tombstone).
+      // ID だけの切り替えでは、古い baseUrl の識別子を必ず消す（削除済みを示す墓標（tombstone）
+      // として書き込む）。
       expect(mockSettings.setValue).toHaveBeenCalledWith(
         SettingScope.User,
         'model.baseUrl',
@@ -15481,6 +16455,7 @@ describe('Session', () => {
     ] as const)(
       'persists the auth choice for %s',
       async (scenario, wires, expectedAuth) => {
+        // 【補足】%s の認証方式の選択を永続化することを確認する。
         const modelId = 'gpt-6-astra';
         const baseUrl = 'https://api.example/v1';
         const isChat = scenario.endsWith('Chat');
@@ -15584,6 +16559,7 @@ describe('Session', () => {
     ] as const)(
       'keeps the effective auth for $scenario',
       async ({ selectedType, wires }) => {
+        // 【補足】$scenario のケースで、有効な認証方式を保つことを確認する。
         const providers = wires.map((wireApi) => ({
           id: 'shared-model',
           baseUrl: `https://${wireApi}.example/v1`,
@@ -15644,6 +16620,7 @@ describe('Session', () => {
     );
 
     it('persists a runtime-snapshot switch with the isRuntime payload flag', async () => {
+      // 【補足】ランタイムスナップショットへの切り替えを、isRuntime フラグ付きで永続化することを確認する。
       const snapshotId = `$runtime|${AuthType.USE_OPENAI}|custom-runtime`;
       await session.setModel({
         sessionId: 'test-session-id',
@@ -15658,6 +16635,7 @@ describe('Session', () => {
     });
 
     it('emits a current_model_update extNotification after switching (A1)', async () => {
+      // 【補足】切り替え後に current_model_update の extNotification を送出することを確認する（A1）。
       await session.setModel({
         sessionId: 'test-session-id',
         modelId: `qwen3-coder-plus(${AuthType.USE_OPENAI})`,
@@ -15674,6 +16652,7 @@ describe('Session', () => {
     });
 
     it('resolves an opaque ACP route and persists the canonical model identity', async () => {
+      // 【補足】不透明な ACP ルートを解決し、正規のモデル識別子を永続化することを確認する。
       const models = [
         {
           id: 'shared-model',
@@ -15753,6 +16732,8 @@ describe('Session', () => {
     });
 
     it('switches an implicit route without using its resolved default as a registry key', async () => {
+      // 【補足】暗黙のルートを切り替えるとき、解決済みの既定値をレジストリのキーとして使わないこと
+      // を確認する。
       const models = [
         {
           id: 'shared-model',
@@ -15805,6 +16786,7 @@ describe('Session', () => {
     });
 
     it('does NOT emit the model-update notification when the switch fails (A1)', async () => {
+      // 【補足】切り替えが失敗した場合はモデル更新通知を送出しないことを確認する（A1）。
       switchModelSpy.mockRejectedValueOnce(new Error('switch boom'));
       await expect(
         session.setModel({
@@ -15827,6 +16809,8 @@ describe('Session', () => {
     ])(
       'maps the caller-caused switchModel refusal to invalid params: %s',
       async (message) => {
+        // 【補足】呼び出し側に原因がある switchModel の拒否を、invalid params
+        // エラーに対応付けることを確認する: %s
         switchModelSpy.mockRejectedValueOnce(new Error(message));
         const rejection: unknown = await session
           .setModel({
@@ -15847,10 +16831,14 @@ describe('Session', () => {
     );
 
     it('maps the refusal core actually throws, not a hand-written copy of its message', async () => {
+      // 【補足】手書きのメッセージのコピーではなく、コアが実際に投げる拒否で対応付けを検証する。
       // The classifier matches core's human-readable switchModel messages;
       // driving the real ModelsConfig keeps that string contract honest — a
       // reworded core message turns this red instead of silently degrading
       // the definite caller rejection into an internal error.
+      // 分類器はコアの switchModel の人間向けメッセージで照合する。本物の ModelsConfig
+      // を動かすことでその文字列契約を正直に保つ。コアのメッセージの文言が変われば、
+      // 呼び出し側起因の確実な拒否が黙って内部エラーに劣化するのではなく、このテストが失敗する。
       const realModels = new ModelsConfig({
         modelProvidersConfig: {
           openai: [
@@ -15882,6 +16870,7 @@ describe('Session', () => {
     });
 
     it('keeps daemon-side switchModel faults as internal errors', async () => {
+      // 【補足】デーモン側の switchModel の障害は内部エラーのままにすることを確認する。
       const fault = new Error(
         "Missing API key for openai auth. Current model: 'gpt-5.4'.",
       );
@@ -15895,6 +16884,7 @@ describe('Session', () => {
     });
 
     it('rejects empty/whitespace model IDs', async () => {
+      // 【補足】空・空白だけのモデル ID を拒否することを確認する。
       await expect(
         session.setModel({
           sessionId: 'test-session-id',
@@ -15907,6 +16897,7 @@ describe('Session', () => {
     });
 
     it('rejects an opaque route that is no longer advertised', async () => {
+      // 【補足】もう公開されていない不透明なルートを拒否することを確認する。
       await expect(
         session.setModel({
           sessionId: 'test-session-id',
@@ -15919,6 +16910,7 @@ describe('Session', () => {
     });
 
     it('can switch the session model without persisting a new default', async () => {
+      // 【補足】新しい既定値を永続化せずに、セッションのモデルだけを切り替えられることを確認する。
       await session.setModel(
         {
           sessionId: 'test-session-id',
@@ -15940,6 +16932,7 @@ describe('Session', () => {
     });
 
     it('clears only the live override for a non-persisting ACP model switch', async () => {
+      // 【補足】永続化しない ACP モデル切り替えでは、ライブのオーバーライドだけをクリアすることを確認する。
       const state = installReasoningPreference('max');
 
       await session.setModel(
@@ -15959,6 +16952,7 @@ describe('Session', () => {
     it.each(['max', 'none'] as const)(
       'preserves global GPT %s across model switches and reloads',
       async (selection) => {
+        // 【補足】モデル切り替えや再読み込みをまたいで、グローバルな GPT の %s 設定を保つことを確認する。
         const state = installReasoningPreference(selection, { trusted: true });
         const modelId = selection === 'max' ? 'gpt-5.4' : 'gpt-6-astra';
         await session.setModel({
@@ -15996,6 +16990,8 @@ describe('Session', () => {
     ] as const)(
       'reconciles saved off for %s with configured toggleOnly=%s, canDisable=%s',
       async (modelId, toggleOnly, canDisable) => {
+        // 【補足】保存済みの off 設定（%s）を、toggleOnly=%s・canDisable=%s
+        // の設定と整合させることを確認する。
         const state = installReasoningPreference('none', { trusted: true });
         Object.assign(mockConfig, {
           getResolvedModelConfig: vi.fn(() => ({
@@ -16035,6 +17031,7 @@ describe('Session', () => {
     );
 
     it('reconciles a GPT preference against explicit configured capabilities', async () => {
+      // 【補足】GPT の設定を、明示的に設定された能力（capabilities）と整合させることを確認する。
       const state = installReasoningPreference('max', { trusted: true });
       Object.assign(mockConfig, {
         getResolvedModelConfig: vi.fn(() => ({
@@ -16062,6 +17059,7 @@ describe('Session', () => {
     });
 
     it('deletes an incompatible max preference from both writable scopes without downgrading it', async () => {
+      // 【補足】非互換な max 設定を、格下げせずに書き込み可能な両スコープから削除することを確認する。
       const state = installReasoningPreference('max', { trusted: true });
 
       await session.setModel({
@@ -16134,6 +17132,7 @@ describe('Session', () => {
     ] as const)(
       'reconciles reasoning %s for %s with %j',
       async (selection, modelId, options, expected, stored) => {
+        // 【補足】%s の推論（reasoning）設定 %s を %j と整合させることを確認する。
         const state = installReasoningPreference(selection, options);
         await session.setModel({
           sessionId: 'test-session-id',
@@ -16165,6 +17164,8 @@ describe('Session', () => {
     it.each(['low', 'none'] as const)(
       'reconciles persisted %s across official and MaaS routes of the same DeepSeek model',
       async (selection) => {
+        // 【補足】同じ DeepSeek モデルの公式ルートと MaaS ルートをまたいで、永続化された %s
+        // を整合させることを確認する。
         const official = 'https://api.deepseek.com/v1';
         const maas = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
         const models = [official, maas].map((baseUrl) => ({
@@ -16218,6 +17219,7 @@ describe('Session', () => {
     it.each(['low', 'max'] as const)(
       'reconciles persisted %s against the final DeepSeek model on reload',
       (selection) => {
+        // 【補足】再読み込み時に、永続化された %s を最終的な DeepSeek モデルと整合させることを確認する。
         const state = installReasoningPreference(selection);
         currentModel = 'deepseek-v4.1-flash-1017';
         Object.assign(state.live, {
@@ -16240,6 +17242,8 @@ describe('Session', () => {
     );
 
     it('falls back to a compatible persisted tier after dropping a session-only tier', async () => {
+      // 【補足】セッション限定の段階（tier）を落とした後、互換性のある永続化済みの段階にフォールバ
+      // ックすることを確認する。
       const state = installReasoningPreference('low');
       session.setSessionReasoningSelection('max');
 
@@ -16260,6 +17264,7 @@ describe('Session', () => {
     ] as const)(
       'reconciles session-only reasoning %s after a model rebuild',
       async (selection, expectedReasoning, clearsOverrides) => {
+        // 【補足】モデル再構築後に、セッション限定の推論設定 %s を整合させることを確認する。
         const samplingParams = {
           enable_thinking: false,
           temperature: 0.2,
@@ -16319,6 +17324,7 @@ describe('Session', () => {
     );
 
     it('retains a compatible preference when switching to a runtime snapshot', async () => {
+      // 【補足】ランタイムスナップショットへ切り替えるとき、互換性のある設定を保持することを確認する。
       const state = installReasoningPreference('low');
       const snapshotId = `$runtime|${AuthType.USE_OPENAI}|qwen3.8-max`;
       Object.assign(mockConfig, {
@@ -16346,6 +17352,8 @@ describe('Session', () => {
     it.each(['low', 'none'] as const)(
       'retains compatible %s on an opaque route using the resolved base model',
       async (selection) => {
+        // 【補足】不透明なルートでは、解決済みのベースモデルを使って互換性のある %s
+        // を保持することを確認する。
         const state = installReasoningPreference(selection);
         const models = ['one', 'two'].map((name) => ({
           id: 'qwen3.8-max',
@@ -16372,6 +17380,7 @@ describe('Session', () => {
     );
 
     it('does not treat a runtime snapshot of a previous selection as the model default', () => {
+      // 【補足】以前の選択のランタイムスナップショットを、モデルの既定値として扱わないことを確認する。
       installReasoningPreference('none');
       Object.assign(mockConfig, {
         getActiveRuntimeModelSnapshot: vi.fn(() => ({
@@ -16393,6 +17402,8 @@ describe('Session', () => {
     ] as const)(
       'reloads persisted reasoning for %s with %s after a workspace model rebuild',
       (modelId, selection, clearsOverrides) => {
+        // 【補足】ワークスペースのモデル再構築後に、%s の永続化済み推論設定を %s
+        // で再読み込みすることを確認する。
         const state = installReasoningPreference('low');
         const extraBody = {
           enable_thinking: false,
@@ -16448,6 +17459,7 @@ describe('Session', () => {
     );
 
     it('keeps a model switch live when incompatible preference cleanup fails', async () => {
+      // 【補足】非互換な設定のクリーンアップに失敗しても、モデル切り替えは有効なままにすることを確認する。
       const state = installReasoningPreference('max');
       const setValue = vi.mocked(mockSettings.setValue);
       const write = setValue.getMockImplementation();
@@ -16480,6 +17492,7 @@ describe('Session', () => {
     it.each(['none', 'default'] as const)(
       'persists %s in the model scope and removes shadowing tiers',
       (selection) => {
+        // 【補足】%s をモデルのスコープに永続化し、それを覆い隠す段階設定を削除することを確認する。
         const state = installReasoningPreference('max', { trusted: true });
         session.persistReasoningSelection(selection);
         for (const field of ['settings', 'originalSettings'] as const) {
@@ -16499,6 +17512,7 @@ describe('Session', () => {
     it.each(['medium', 'default'] as const)(
       'preserves scope values when persisting %s fails',
       (selection) => {
+        // 【補足】%s の永続化に失敗したら、スコープの値を元のまま保つことを確認する。
         const state = installReasoningPreference(
           selection === 'medium' ? 'low' : 'max',
           { trusted: true },
@@ -16547,6 +17561,7 @@ describe('Session', () => {
     ] as const)(
       'switches %s session to %s using only the session config',
       async (sourceType, authType, modelId, refresh) => {
+        // 【補足】セッションの設定だけを使って、%s のセッションを %s に切り替えることを確認する。
         session.dispose();
         vi.mocked(mockConfig.getSessionSourceType).mockReturnValue(sourceType);
         const refreshSubscriptionModels = vi.fn().mockResolvedValue({
@@ -16598,6 +17613,7 @@ describe('Session', () => {
     ])(
       'enforces session auth policy for %s before refreshing models',
       async (modelId) => {
+        // 【補足】モデル一覧を更新する前に、%s のセッション認証ポリシーを適用することを確認する。
         session.dispose();
         vi.mocked(mockConfig.getSessionSourceType).mockReturnValue(
           'standalone',
@@ -16627,6 +17643,7 @@ describe('Session', () => {
     );
 
     it('propagates errors from config.switchModel', async () => {
+      // 【補足】config.switchModel のエラーをそのまま伝搬することを確認する。
       const configError = new Error('Invalid model');
       switchModelSpy.mockRejectedValueOnce(configError);
 
@@ -16640,7 +17657,11 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】sendAvailableCommandsUpdate（利用可能なスラッシュコマンドやスキルの一覧を ACP
+  // クライアントへ送る処理）のテスト。
   describe('sendAvailableCommandsUpdate', () => {
+    // 【補足】送信内容（wire）の更新の重複排除テスト。前回送ったスナップショットのハッシュと比べ、
+    // 変化が無ければ送らない。
     describe('wire update deduplication', () => {
       const initialSnapshot = {
         availableCommands: [
@@ -16669,6 +17690,8 @@ describe('Session', () => {
       });
 
       it('sends the first empty snapshot and refreshes Workflow mode on duplicates', async () => {
+        // 【補足】最初は空のスナップショットでも送り、重複時は Workflow
+        // モードだけを更新することを確認する。
         buildSnapshot.mockResolvedValue({ availableCommands: [] });
 
         await session.sendAvailableCommandsUpdate();
@@ -16687,6 +17710,7 @@ describe('Session', () => {
       });
 
       it('keeps successful hashes scoped to each Session', async () => {
+        // 【補足】送信成功時のハッシュが Session ごとに独立していることを確認する。
         await session.sendAvailableCommandsUpdate();
         session.dispose();
         session = new Session(
@@ -16712,6 +17736,7 @@ describe('Session', () => {
       });
 
       it('sends changed commands and a return to an earlier successful snapshot', async () => {
+        // 【補足】変更されたコマンド一覧や、以前送信成功したスナップショットへの戻りは送ることを確認する。
         await session.sendAvailableCommandsUpdate();
         buildSnapshot.mockResolvedValue(changedSnapshot);
         await session.sendAvailableCommandsUpdate();
@@ -16735,6 +17760,7 @@ describe('Session', () => {
       });
 
       it('sends changes to command metadata even when names stay the same', async () => {
+        // 【補足】名前が同じでもコマンドのメタデータが変われば送ることを確認する。
         await session.sendAvailableCommandsUpdate();
         const snapshot = {
           availableCommands: [
@@ -16755,6 +17781,7 @@ describe('Session', () => {
       });
 
       it('sends skill body changes and retains only a fixed-size wire hash', async () => {
+        // 【補足】スキル本文の変更は送り、保持するのは固定サイズの送信ハッシュだけであることを確認する。
         const skill = {
           name: 'review',
           description: 'Review code changes',
@@ -16807,6 +17834,7 @@ describe('Session', () => {
       });
 
       it('retries the same update queued behind a failed send', async () => {
+        // 【補足】送信失敗の後ろにキューされた同じ更新は、再試行することを確認する。
         const error = new Error('client update failed');
         let rejectSend!: (error: Error) => void;
         vi.mocked(mockClient.sessionUpdate).mockImplementationOnce(
@@ -16835,6 +17863,7 @@ describe('Session', () => {
       });
 
       it('recovers the queue after snapshot discovery fails', async () => {
+        // 【補足】スナップショットの探索に失敗した後もキューが回復することを確認する。
         buildSnapshot.mockRejectedValueOnce(
           new Error('Command discovery failed'),
         );
@@ -16850,6 +17879,7 @@ describe('Session', () => {
       });
 
       it('serializes concurrent duplicates until the first send succeeds', async () => {
+        // 【補足】同時に来た重複更新は、最初の送信が成功するまで直列化することを確認する。
         let finishSend!: () => void;
         vi.mocked(mockClient.sessionUpdate).mockImplementationOnce(
           () =>
@@ -16877,6 +17907,7 @@ describe('Session', () => {
       });
 
       it('builds and sends concurrent changes in call order', async () => {
+        // 【補足】同時に来た変更は、呼び出し順に構築・送信することを確認する。
         let finishBuild!: (snapshot: typeof initialSnapshot) => void;
         let finishSend!: () => void;
         buildSnapshot
@@ -16923,6 +17954,7 @@ describe('Session', () => {
       });
 
       it('drops queued updates when disposed before the queue runs', async () => {
+        // 【補足】キューが動く前に dispose されたら、キュー中の更新を破棄することを確認する。
         const pending = session.sendAvailableCommandsUpdate();
         session.dispose();
         await pending;
@@ -16932,6 +17964,7 @@ describe('Session', () => {
       });
 
       it('does not send or build later queued updates when disposed during a build', async () => {
+        // 【補足】構築中に dispose されたら、後続のキュー中の更新を構築も送信もしないことを確認する。
         let finishBuild!: (snapshot: typeof initialSnapshot) => void;
         buildSnapshot.mockImplementationOnce(
           () =>
@@ -16956,6 +17989,7 @@ describe('Session', () => {
       });
 
       it('does not commit a hash or send queued updates when disposed during a send', async () => {
+        // 【補足】送信中に dispose されたら、ハッシュを確定せず後続の更新も送らないことを確認する。
         let finishSend!: () => void;
         vi.mocked(mockClient.sessionUpdate).mockImplementationOnce(
           () =>
@@ -16983,6 +18017,7 @@ describe('Session', () => {
     });
 
     it('sends available_commands_update from getAvailableCommands()', async () => {
+      // 【補足】getAvailableCommands() の結果から available_commands_update を送ることを確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'init',
@@ -17042,6 +18077,7 @@ describe('Session', () => {
     });
 
     it('applies the immutable standalone command policy after binding release', async () => {
+      // 【補足】紐づけの解放後に、単独セッション用の不変コマンドポリシーを適用することを確認する。
       session.dispose();
       vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
       vi.mocked(mockConfig.getTargetDir).mockReturnValue('/managed/child');
@@ -17096,6 +18132,7 @@ describe('Session', () => {
     });
 
     it('forwards command descriptions from getAvailableCommands()', async () => {
+      // 【補足】getAvailableCommands() のコマンド説明を転送することを確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'review',
@@ -17141,10 +18178,14 @@ describe('Session', () => {
     });
 
     it('forwards command aliases as _meta.altNames (and omits the key when there are none)', async () => {
+      // 【補足】コマンドの別名を _meta.altNames として転送し、別名が無ければキー自体を省くことを確認する。
       // A channel consumer only sees this wire snapshot, not the command registry,
       // so aliases must travel in _meta (ACP's extension point) for it to recognize
       // an aliased command. Omitted when absent so non-aliased entries stay
       // byte-identical.
+      // チャンネルの利用側はこの送信スナップショットしか見えず、コマンドレジストリは見えない。
+      // 別名付きのコマンドを認識させるには、別名を _meta（ACP の拡張ポイント）で運ぶ必要がある。
+      // 別名が無いときは省き、別名なしのエントリがバイト単位で同一のままになるようにする。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'compress',
@@ -17176,6 +18217,7 @@ describe('Session', () => {
         }),
       );
       // The alias-free command carries no altNames key.
+      // 別名の無いコマンドは altNames キーを持たない。
       const call = (
         mockClient.sessionUpdate as ReturnType<typeof vi.fn>
       ).mock.calls.at(-1)![0] as {
@@ -17189,6 +18231,7 @@ describe('Session', () => {
     });
 
     it('sets input for built-in commands with subCommands', async () => {
+      // 【補足】サブコマンドを持つ組み込みコマンドに入力（input）を設定することを確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'export',
@@ -17226,6 +18269,8 @@ describe('Session', () => {
     });
 
     it('honors explicit no-input override for built-in commands with subCommands', async () => {
+      // 【補足】サブコマンドを持つ組み込みコマンドでも、明示的な「入力なし」
+      // の上書きを尊重することを確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'doctor',
@@ -17262,6 +18307,8 @@ describe('Session', () => {
     });
 
     it('honors explicit input override for built-in commands without input metadata', async () => {
+      // 【補足】入力メタデータの無い組み込みコマンドでも、明示的な入力ありの上書きを尊重することを
+      // 確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'diagnostics',
@@ -17291,6 +18338,7 @@ describe('Session', () => {
     });
 
     it('attaches available skills to available_commands_update metadata', async () => {
+      // 【補足】利用可能なスキルを available_commands_update のメタデータに添付することを確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'init',
@@ -17365,6 +18413,7 @@ describe('Session', () => {
     });
 
     it('derives skill details from skill slash commands', async () => {
+      // 【補足】スキルのスラッシュコマンドからスキルの詳細を導出することを確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'batch',
@@ -17419,9 +18468,14 @@ describe('Session', () => {
     });
 
     it('derives availableSkills from skillManager and skill slash commands combined', async () => {
+      // 【補足】availableSkills を skillManager とスキルのスラッシュコマンドの両方を合わせて導出す
+      // ることを確認する。
       // Both sources contribute: a skillManager skill AND a bundled skill
       // slash-command. The unconditional derivation must list both and keep
       // availableSkills consistent with availableSkillDetails (the `??=` fix).
+      // 両方の情報源が寄与する: skillManager のスキルと、同梱スキルのスラッシュコマンド。
+      // 無条件の導出は両方を列挙し、availableSkills と availableSkillDetails
+      // の一貫性を保たなければならない（`??=` の修正）。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'batch',
@@ -17464,12 +18518,14 @@ describe('Session', () => {
       );
       expect(meta.availableSkills).toHaveLength(2);
       // Name list stays in lockstep with the details list.
+      // 名前の一覧は詳細の一覧と常に一致する。
       expect([...meta.availableSkills].sort()).toEqual(
         meta.availableSkillDetails.map((detail) => detail.name).sort(),
       );
     });
 
     it('omits skills disabled in settings from availableSkills and details', async () => {
+      // 【補足】設定で無効化されたスキルを、availableSkills と詳細の両方から除くことを確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'disabled-command',
@@ -17532,6 +18588,8 @@ describe('Session', () => {
     });
 
     it('omits inactive extension skills from availableSkills and details', async () => {
+      // 【補足】非アクティブな拡張（extension）のスキルを、availableSkills
+      // と詳細の両方から除くことを確認する。
       mockConfig.getExtensions = vi.fn().mockReturnValue([
         {
           name: 'disabled-ext',
@@ -17606,6 +18664,7 @@ describe('Session', () => {
     });
 
     it('does not restore inactive extension skills from skill slash commands', async () => {
+      // 【補足】非アクティブな拡張のスキルを、スキルのスラッシュコマンド経由で復活させないことを確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'disabled-extension-skill',
@@ -17671,12 +18730,18 @@ describe('Session', () => {
     });
 
     it('omits inactive extension skills whose slash command carries the qualified registry name', async () => {
+      // 【補足】スラッシュコマンドが修飾済みレジストリ名を持つ非アクティブな拡張スキルも除くことを
+      // 確認する。
       // The loader qualifies extension skill commands as `<ext>:<authored>`
       // and carries the authored spelling on skillDetail, while the
       // inactive-extension refs key on the manifest's authored spelling.
       // Dropping the authoredName propagation into
       // isInactiveExtensionSkill would miss that lookup and leak the
       // inactive skill into the snapshot.
+      // ローダーは拡張スキルのコマンドを `<ext>:<authored>` と修飾し、skillDetail
+      // には作者が書いた綴りを載せる。一方、非アクティブ拡張の参照はマニフェストの作者綴りをキーに
+      // している。isInactiveExtensionSkill への authoredName の受け渡しを落とすと照合に失敗し、
+      // 非アクティブなスキルがスナップショットに漏れる。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'disabled-ext:pdf',
@@ -17722,6 +18787,8 @@ describe('Session', () => {
     });
 
     it('keeps active extension slash commands that share a skill name with inactive extensions', async () => {
+      // 【補足】非アクティブな拡張とスキル名が同じでも、アクティブな拡張のスラッシュコマンドは残す
+      // ことを確認する。
       getAvailableCommandsSpy.mockResolvedValueOnce([
         {
           name: 'review',
@@ -17790,6 +18857,7 @@ describe('Session', () => {
     });
 
     it('swallows errors and does not throw', async () => {
+      // 【補足】エラーを握りつぶし、例外を投げないことを確認する。
       getAvailableCommandsSpy.mockRejectedValueOnce(
         new Error('Command discovery failed'),
       );
@@ -17803,6 +18871,7 @@ describe('Session', () => {
     it.each([true, false])(
       'atomically re-reads User and Workspace skill settings (success=%s)',
       (success) => {
+        // 【補足】User と Workspace のスキル設定をアトミックに再読み込みすることを確認する（success=%s）。
         vi.mocked(
           mockSettings.reloadScopesFromDiskAtomically,
         ).mockReturnValueOnce(success);
@@ -17820,6 +18889,7 @@ describe('Session', () => {
     );
 
     it('refreshes workspace skill settings, commands, and SkillManager consumers', async () => {
+      // 【補足】ワークスペースのスキル設定・コマンド・SkillManager の利用側を更新することを確認する。
       const suppressNextSlashReload = vi.fn();
       const notifyConfigChanged = vi.fn().mockResolvedValue(undefined);
       mockConfig.getSkillManager = vi.fn().mockReturnValue({
@@ -17852,6 +18922,7 @@ describe('Session', () => {
     });
 
     it('publishes refreshed skill content without reloading settings or notifying twice', async () => {
+      // 【補足】設定を再読み込みせず、二重通知もせずに、更新したスキル内容を公開することを確認する。
       const notifyConfigChanged = vi.fn().mockResolvedValue(undefined);
       mockConfig.getSkillManager = vi.fn().mockReturnValue({
         listSkills: vi.fn().mockResolvedValue([]),
@@ -17876,6 +18947,7 @@ describe('Session', () => {
     });
 
     it('does not publish refreshed skills while standalone activation is held', async () => {
+      // 【補足】単独セッションの有効化が保留中の間は、更新したスキルを公開しないことを確認する。
       session.dispose();
       vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
       vi.mocked(mockConfig.getTargetDir).mockReturnValue('/managed/child');
@@ -17926,6 +18998,8 @@ describe('Session', () => {
     });
 
     it('drops a snapshot when standalone activation becomes held during its build', async () => {
+      // 【補足】構築中に単独セッションの有効化が保留になったら、そのスナップショットを破棄すること
+      // を確認する。
       session.dispose();
       vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('standalone');
       vi.mocked(mockConfig.getTargetDir).mockReturnValue('/managed/child');
@@ -17985,6 +19059,7 @@ describe('Session', () => {
     });
 
     it('notifies SkillManager when the command update fails', async () => {
+      // 【補足】コマンド更新が失敗したら SkillManager に通知することを確認する。
       const suppressNextSlashReload = vi.fn();
       const notifyConfigChanged = vi.fn().mockResolvedValue(undefined);
       mockConfig.getSkillManager = vi.fn().mockReturnValue({
@@ -18008,6 +19083,7 @@ describe('Session', () => {
     });
 
     it('preserves the command update error when SkillManager notification also fails', async () => {
+      // 【補足】SkillManager への通知も失敗した場合、コマンド更新のエラーの方を保持することを確認する。
       const notifyConfigChanged = vi
         .fn()
         .mockRejectedValue(new Error('notification failed'));
@@ -18028,8 +19104,12 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】prompt()（ユーザーのプロンプトを受けて 1 ターンを実行する中核メソッド）のテスト群。
+  // ストリーミング応答、ツール呼び出し、権限確認、ターン途中入力、自動圧縮、フック、並行実行など、
+  // ここがファイルの大部分を占める。
   describe('prompt', () => {
     it('applies the delegated mode only after the prompt can start its turn', async () => {
+      // 【補足】委譲されたモードは、プロンプトがターンを開始できると確定してから適用することを確認する。
       let mode = ApprovalMode.YOLO;
       vi.mocked(mockConfig.getApprovalMode).mockImplementation(() => mode);
       vi.mocked(mockConfig.setApprovalMode).mockImplementation((next) => {
@@ -18072,6 +19152,7 @@ describe('Session', () => {
     });
 
     it('rejects a delegated mode mismatch after awaited prompt admission', async () => {
+      // 【補足】プロンプトの受付を待った後で、委譲されたモードの不一致を拒否することを確認する。
       let mode = ApprovalMode.DEFAULT;
       vi.mocked(mockConfig.getApprovalMode).mockImplementation(() => mode);
       vi.spyOn(session, 'assertCanStartTurn')
@@ -18099,6 +19180,7 @@ describe('Session', () => {
     });
 
     it('anchors approval state before recording the first real user message', async () => {
+      // 【補足】最初の本物のユーザーメッセージを記録する前に、承認状態のアンカーを置くことを確認する。
       const order: string[] = [];
       mockChatRecordingService.recordSessionApprovalMode.mockImplementation(
         async () => {
@@ -18122,6 +19204,7 @@ describe('Session', () => {
     });
 
     it('does not record a branch checkpoint for a channel prompt', async () => {
+      // 【補足】チャンネルのプロンプトでは、分岐のチェックポイントを記録しないことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -18145,6 +19228,7 @@ describe('Session', () => {
     });
 
     it('completes the turn when branch checkpoint recording fails', async () => {
+      // 【補足】分岐チェックポイントの記録が失敗してもターンを完了することを確認する。
       const checkpointError = new Error('checkpoint storage unavailable');
       const cursor = {
         recordId: 'turn-start',
@@ -18182,6 +19266,7 @@ describe('Session', () => {
     });
 
     it('attaches branch point metadata when checkpoint recording succeeds', async () => {
+      // 【補足】チェックポイントの記録が成功したら、分岐点のメタデータを添付することを確認する。
       const branchPoint = {
         assistantRecordUuid: 'a1b2c3d4-e5f6-1a2b-8c3d-4e5f6a7b8c9d',
         checkpointUuid: 'f9e8d7c6-b5a4-1f2e-9a3b-4c5d6e7f8a9b',
@@ -18210,6 +19295,7 @@ describe('Session', () => {
     });
 
     it('installs a trusted daemon context only for the root prompt', async () => {
+      // 【補足】信頼済みのデーモンコンテキストは、ルートのプロンプトに対してだけ設置することを確認する。
       const trustedContext: core.InvocationContextV1 = {
         version: 1,
         sessionId: 'test-session-id',
@@ -18234,6 +19320,7 @@ describe('Session', () => {
       expect(core.getInvocationContext()).toBeUndefined();
     });
 
+    // 【補足】ターン結果の記録（成功・キャンセル・エラーなどの結末をトランスクリプトへ書くこと）のテスト。
     describe('turn result recording', () => {
       const trustedContext: core.InvocationContextV1 = {
         version: 1,
@@ -18245,6 +19332,7 @@ describe('Session', () => {
       it.each([false, true])(
         'records the trusted identity before streaming (display=%s)',
         async (withDisplayText) => {
+          // 【補足】ストリーミング前に信頼済みの識別子を記録することを確認する（display=%s）。
           let currentPromptId = '';
           mockChat.sendMessageStream = vi.fn().mockImplementation(() => {
             expect(
@@ -18285,6 +19373,7 @@ describe('Session', () => {
       );
 
       it('does not persist a client-supplied identity without a trusted context', async () => {
+        // 【補足】信頼済みコンテキストが無ければ、クライアントが渡した識別子を永続化しないことを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -18303,6 +19392,7 @@ describe('Session', () => {
       });
 
       it('records a completed turn_result for a daemon-admitted prompt', async () => {
+        // 【補足】デーモンが受け付けたプロンプトについて、完了した turn_result を記録することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -18331,6 +19421,8 @@ describe('Session', () => {
       });
 
       it('keeps the settle append on the turn-start recorder across a mid-turn rotation', async () => {
+        // 【補足】ターン途中でローテーションが起きても、決着時の追記はターン開始時のレコーダーに対
+        // して行うことを確認する。
         const rotatedRecordingService: typeof mockChatRecordingService = {
           ...mockChatRecordingService,
           recordTurnResult: vi.fn(),
@@ -18345,6 +19437,8 @@ describe('Session', () => {
         mockChat.sendMessageStream = vi.fn().mockImplementation(() => {
           // Simulates a session rotation landing between admission and
           // settle (e.g. `/clear` dispatched as daemon prompt text).
+          // 受付と決着の間にセッションのローテーションが入るケースを模擬する（例: `/clear`
+          // がデーモンのプロンプトテキストとして送られた場合）。
           rotated = true;
           return Promise.resolve(createEmptyStream());
         });
@@ -18364,6 +19458,7 @@ describe('Session', () => {
       });
 
       it('records daemon display text instead of internal prompt context', async () => {
+        // 【補足】内部のプロンプトコンテキストではなく、デーモンの表示用テキストを記録することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -18395,6 +19490,7 @@ describe('Session', () => {
       });
 
       it('records the image placeholder used by the live turn status', async () => {
+        // 【補足】ライブのターン状態で使われる画像プレースホルダーを記録することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -18431,6 +19527,7 @@ describe('Session', () => {
       });
 
       it('falls back to the prompt extractor when no display text meta is present', async () => {
+        // 【補足】表示用テキストのメタが無ければ、プロンプトの抽出処理にフォールバックすることを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -18475,6 +19572,7 @@ describe('Session', () => {
       });
 
       it('treats an empty display text meta as absent for the turn record', async () => {
+        // 【補足】空の表示用テキストのメタは、ターン記録では無いものとして扱うことを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -18521,6 +19619,7 @@ describe('Session', () => {
       });
 
       it('accumulates streamed agent text into resultText', async () => {
+        // 【補足】ストリーミングされたエージェントのテキストを resultText に蓄積することを確認する。
         mockChat.sendMessageStream = vi.fn().mockResolvedValue(
           createStreamWithChunks([
             {
@@ -18559,6 +19658,7 @@ describe('Session', () => {
       });
 
       it('records only the final answer after a tool-call boundary', async () => {
+        // 【補足】ツール呼び出しの境界の後は、最終回答だけを記録することを確認する。
         mockToolRegistry.getTool.mockReturnValue({
           name: 'read_file',
           kind: core.Kind.Read,
@@ -18631,6 +19731,8 @@ describe('Session', () => {
       });
 
       it('excludes subagent updates and leaves resultText absent without a parent answer', async () => {
+        // 【補足】サブエージェントの更新は除外し、親の回答が無ければ resultText
+        // を設定しないことを確認する。
         mockChat.sendMessageStream = vi.fn().mockResolvedValue(
           (async function* () {
             await session.sendUpdate({
@@ -18687,6 +19789,8 @@ describe('Session', () => {
       ])(
         'caps recorded turn text at TURN_RESULT_TEXT_MAX_CHARS ($name)',
         async ({ text, expected, truncated }) => {
+          // 【補足】記録するターンのテキストを TURN_RESULT_TEXT_MAX_CHARS
+          // で打ち切ることを確認する（$name）。
           mockChat.sendMessageStream = vi.fn().mockResolvedValue(
             createStreamWithChunks([
               {
@@ -18721,6 +19825,7 @@ describe('Session', () => {
       );
 
       it('keeps the same surface contract when many chunks exceed the cap', async () => {
+        // 【補足】多数のチャンクが上限を超えても、同じ表面上の契約を保つことを確認する。
         const chunk = 'a'.repeat(
           Math.ceil(core.TURN_RESULT_TEXT_MAX_CHARS / 2),
         );
@@ -18771,6 +19876,7 @@ describe('Session', () => {
       });
 
       it('records a cancelled turn when admission aborts before dispatch', async () => {
+        // 【補足】ディスパッチ前に受付が中断されたら、キャンセルされたターンとして記録することを確認する。
         let now = 1_000;
         vi.spyOn(Date, 'now').mockImplementation(() => now);
         let releaseAdmission!: () => void;
@@ -18822,6 +19928,7 @@ describe('Session', () => {
       });
 
       it('records admission errors without a startedAt timestamp', async () => {
+        // 【補足】受付時のエラーは startedAt タイムスタンプ無しで記録することを確認する。
         mockConfig.assertCanStartTurn = vi
           .fn()
           .mockRejectedValueOnce(new Error('writer unavailable'));
@@ -18847,6 +19954,7 @@ describe('Session', () => {
       });
 
       it('records an error turn when the model stream fails', async () => {
+        // 【補足】モデルのストリームが失敗したら、エラーのターンとして記録することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createFailingStream('model exploded'));
@@ -18881,6 +19989,8 @@ describe('Session', () => {
       });
 
       it('records an error turn for an abort-shaped stream failure without a user cancel', async () => {
+        // 【補足】ユーザーのキャンセルが無い、中断に似たストリーム失敗はエラーのターンとして記録す
+        // ることを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createFailingStream('Request was aborted.'));
@@ -18908,6 +20018,7 @@ describe('Session', () => {
       });
 
       it('records cancellation time before stream wind-down completes', async () => {
+        // 【補足】ストリームの後始末が終わる前に、キャンセルの時刻を記録することを確認する。
         let now = 1_000;
         vi.spyOn(Date, 'now').mockImplementation(() => now);
         mockChat.sendMessageStream = vi.fn().mockResolvedValue(
@@ -18951,6 +20062,7 @@ describe('Session', () => {
       it.each(['qwen:user-cancel', 'qwen:prompt-interrupted'])(
         'flushes the durable cancellation record before returning (%s)',
         async (reason) => {
+          // 【補足】return する前に、永続的なキャンセル記録を flush することを確認する（%s）。
           let releaseFlush!: () => void;
           const flushed = new Promise<void>((resolve) => {
             releaseFlush = resolve;
@@ -19005,6 +20117,8 @@ describe('Session', () => {
       );
 
       it('records a cancelled turn when user cancel races a plain stream error', async () => {
+        // 【補足】ユーザーのキャンセルと通常のストリームエラーが競合した場合、
+        // キャンセルされたターンとして記録することを確認する。
         mockChat.sendMessageStream = vi.fn().mockResolvedValue(
           createFailingStream('model exploded', () => {
             void session.cancelPendingPrompt();
@@ -19040,6 +20154,7 @@ describe('Session', () => {
       });
 
       it('does not record a turn_result without an invocation context', async () => {
+        // 【補足】呼び出しコンテキストが無ければ turn_result を記録しないことを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -19055,10 +20170,14 @@ describe('Session', () => {
       });
 
       it('keeps overlapping turn records attributed to their own promptIds', async () => {
+        // 【補足】重なり合ったターンの記録が、それぞれ自分の promptId に帰属することを確認する。
         // DAEMON-003 overlap: the bridge releases the FIFO on deadline
         // while the agent is still executing, so the successor prompt is
         // admitted before the predecessor settles. Each turn must still
         // settle its own record under its own promptId.
+        // DAEMON-003 の重なり: エージェントがまだ実行中でも、ブリッジは期限で FIFO を解放するので、
+        // 前のプロンプトが決着する前に後続が受け付けられる。それでも各ターンは自分の promptId
+        // で自分の記録を決着させなければならない。
         mockConfig.assertCanStartTurn = vi.fn().mockResolvedValue(undefined);
         let releaseFirst!: () => void;
         const firstBlocked = new Promise<void>((resolve) => {
@@ -19116,6 +20235,8 @@ describe('Session', () => {
         // Third assertCanStartTurn call = the successor's prompt()-level
         // admission (turn A used the prompt + inner calls). Flush
         // microtasks so the successor's recording begin has run.
+        // 3 回目の assertCanStartTurn 呼び出し = 後続の prompt() レベルでの受付（ターン A
+        // はプロンプト分と内部呼び出し分を使った）。後続の記録開始が実行されるよう、マイクロタスクを流す。
         await vi.waitFor(() =>
           expect(mockConfig.assertCanStartTurn).toHaveBeenCalledTimes(3),
         );
@@ -19154,6 +20275,8 @@ describe('Session', () => {
       });
 
       it('records a superseded turn as cancelled when its stream throws the abort', async () => {
+        // 【補足】取って代わられたターンのストリームが中断を投げたら、キャンセルとして記録すること
+        // を確認する。
         mockConfig.assertCanStartTurn = vi.fn().mockResolvedValue(undefined);
         let rejectFirst!: (error: unknown) => void;
         const firstFailure = new Promise<never>((_resolve, reject) => {
@@ -19236,6 +20359,8 @@ describe('Session', () => {
       });
 
       it('surfaces a genuine failure after a successor abort instead of cancelling', async () => {
+        // 【補足】後続による中断の後に本物の失敗が起きた場合は、キャンセルにせず失敗として表面化さ
+        // せることを確認する。
         mockConfig.assertCanStartTurn = vi.fn().mockResolvedValue(undefined);
         let rejectFirst!: (error: unknown) => void;
         const firstFailure = new Promise<never>((_resolve, reject) => {
@@ -19313,9 +20438,13 @@ describe('Session', () => {
       });
 
       it('records a cancelled turn when cancelled while waiting for the predecessor', async () => {
+        // 【補足】前のターンを待っている間にキャンセルされたら、キャンセルされたターンとして記録す
+        // ることを確認する。
         // The successor is admitted while the predecessor still streams,
         // then cancelled during the predecessor wait; it must settle its
         // own cancelled record without disturbing the predecessor's.
+        // 後続は前のターンがまだストリーミング中に受け付けられ、前のターンを待つ間にキャンセルされ
+        // る。前のターンの記録を乱さずに、自分のキャンセル記録を決着させなければならない。
         mockConfig.assertCanStartTurn = vi.fn().mockResolvedValue(undefined);
         let releaseFirst!: () => void;
         const firstBlocked = new Promise<void>((resolve) => {
@@ -19409,6 +20538,7 @@ describe('Session', () => {
     });
 
     it('rejects a trusted context for a different session', async () => {
+      // 【補足】別のセッション向けの信頼済みコンテキストを拒否することを確認する。
       const trustedContext: core.InvocationContextV1 = {
         version: 1,
         sessionId: 'different-session',
@@ -19431,6 +20561,7 @@ describe('Session', () => {
     });
 
     it('does not create invocation context for standalone ACP prompts', async () => {
+      // 【補足】単独の ACP プロンプトには呼び出しコンテキストを作らないことを確認する。
       let observed: core.InvocationContextV1 | undefined;
       mockChat.sendMessageStream = vi.fn().mockImplementation(() => {
         observed = core.getInvocationContext();
@@ -19446,6 +20577,7 @@ describe('Session', () => {
     });
 
     it('uses a trusted model-only prompt while recording the public prompt', async () => {
+      // 【補足】信頼済みのモデル専用プロンプトを使いつつ、記録には公開用のプロンプトを残すことを確認する。
       const trustedContext: core.InvocationContextV1 = {
         version: 1,
         sessionId: 'test-session-id',
@@ -19482,6 +20614,7 @@ describe('Session', () => {
       ['mcp', '@mcp:o2'],
       ['extension', '@ext:browser'],
     ])('records %s input annotations for replay', async (kind, text) => {
+      // 【補足】%s の入力注釈（input annotations）を再生用に記録することを確認する。
       const inputAnnotations = [
         {
           type: 'reference',
@@ -19528,6 +20661,7 @@ describe('Session', () => {
     it.each([null, 'invalid', {}, [], [null], ['x'], [[null]]])(
       'ignores invalid or empty input annotations (%j)',
       async (inputAnnotations) => {
+        // 【補足】不正または空の入力注釈は無視することを確認する（%j）。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -19547,6 +20681,7 @@ describe('Session', () => {
     );
 
     it('drops non-object elements from input annotations', async () => {
+      // 【補足】入力注釈からオブジェクトでない要素を取り除くことを確認する。
       const valid = {
         type: 'reference',
         start: 0,
@@ -19576,6 +20711,7 @@ describe('Session', () => {
     });
 
     it('ignores input annotations beyond the daemon cap', async () => {
+      // 【補足】デーモンの上限を超える入力注釈は無視することを確認する。
       const inputAnnotations = Array.from({ length: 257 }, (_, i) => ({
         type: 'reference',
         start: 0,
@@ -19603,6 +20739,7 @@ describe('Session', () => {
     it.each(['read both', ''])(
       'records original resource links independently of model expansion (%j)',
       async (text) => {
+        // 【補足】元のリソースリンクを、モデル向けの展開とは独立に記録することを確認する（%j）。
         const links = [
           {
             type: 'resource_link' as const,
@@ -19665,6 +20802,8 @@ describe('Session', () => {
     it.each(['image', 'text', 'binary'] as const)(
       'keeps %s attachment paths in model context without changing user display text',
       async (kind) => {
+        // 【補足】%s の添付パスをモデルのコンテキストに残しつつ、ユーザーの表示テキストは変えないこ
+        // とを確認する。
         const context = 'Attachment absolutePath: /tmp/attached-file';
         const reference = {
           type: kind === 'image' ? 'image' : 'resource',
@@ -19691,6 +20830,8 @@ describe('Session', () => {
           .mockResolvedValue(createEmptyStream());
         // The image case has no user text or resource block to avoid either
         // image-only early return hiding the model context.
+        // 画像のケースでは、ユーザーテキストもリソースブロックも持たせない。どちらかの「画像のみ」
+        // 早期 return がモデルのコンテキストを隠さないようにするため。
         const userText = kind === 'image' ? '' : 'inspect this';
         await session.prompt({
           sessionId: 'test-session-id',
@@ -19721,6 +20862,7 @@ describe('Session', () => {
     );
 
     it('records daemon attachment references for transcript replay', async () => {
+      // 【補足】デーモンの添付参照を、トランスクリプト再生用に記録することを確認する。
       const imageReference = {
         type: 'image' as const,
         attachmentId: 'image.png',
@@ -19770,6 +20912,7 @@ describe('Session', () => {
     });
 
     it('records 256 attachment references from one prompt', async () => {
+      // 【補足】1 つのプロンプトから 256 個の添付参照を記録できることを確認する。
       const attachmentReferences = Array.from({ length: 256 }, (_, index) => ({
         type: 'image' as const,
         attachmentId: `media-${index}`,
@@ -19798,6 +20941,7 @@ describe('Session', () => {
     });
 
     it('records empty file attachment references', async () => {
+      // 【補足】空のファイルの添付参照も記録することを確認する。
       const attachmentReference = {
         type: 'resource' as const,
         attachmentId: 'empty.txt',
@@ -19828,6 +20972,7 @@ describe('Session', () => {
     });
 
     it('rejects model-only prompts without trusted invocation context', async () => {
+      // 【補足】信頼済みの呼び出しコンテキストが無いモデル専用プロンプトは拒否することを確認する。
       await expect(
         session.prompt(
           {
@@ -19846,6 +20991,7 @@ describe('Session', () => {
     });
 
     it('clears the root invocation context from automatic turns', async () => {
+      // 【補足】自動ターンからはルートの呼び出しコンテキストを外すことを確認する。
       const rootContext: core.InvocationContextV1 = {
         version: 1,
         sessionId: 'test-session-id',
@@ -19916,6 +21062,7 @@ describe('Session', () => {
     });
 
     it('resets per-turn memory state on every cron-fired prompt', async () => {
+      // 【補足】cron で発火したプロンプトのたびに、ターンごとの記憶状態をリセットすることを確認する。
       let cronCallback: ((job: { prompt: string }) => void) | undefined;
       const scheduler = {
         size: 1,
@@ -19965,6 +21112,7 @@ describe('Session', () => {
     });
 
     it('records the latest file history snapshot after makeSnapshot', async () => {
+      // 【補足】makeSnapshot の後に、最新のファイル履歴スナップショットを記録することを確認する。
       const latestSnapshot = {
         promptId: 'test-session-id########1',
         timestamp: new Date('2026-06-13T00:00:00.000Z'),
@@ -19995,10 +21143,15 @@ describe('Session', () => {
     });
 
     it('fires MessageDisplay with cumulative non-thought text and is_final on the ACP prompt path', async () => {
+      // 【補足】ACP のプロンプト経路で、思考（thought）以外の累積テキストと is_final 付きで
+      // MessageDisplay フックを発火することを確認する。
       // Regression: the ACP surface consumes LlmChat's stream directly
       // (never entering LlmClient.sendMessageStream), so it must fire the
       // MessageDisplay hook itself — without this, an IDE/daemon client sees
       // the hook advertised but never receives an event.
+      // 退行防止: ACP 面は LlmChat のストリームを直接消費する（LlmClient.sendMessageStream
+      // を通らない）ので、MessageDisplay フックを自分で発火する必要がある。これが無いと、
+      // IDE/デーモンのクライアントにはフックが宣伝されているのにイベントが一切届かない。
       const messageBus = { request: vi.fn().mockResolvedValue({}) };
       mockConfig.getMessageBus = vi.fn().mockReturnValue(messageBus);
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
@@ -20042,18 +21195,22 @@ describe('Session', () => {
       expect(messageDisplayCalls.length).toBeGreaterThan(0);
       const finalCall = messageDisplayCalls[messageDisplayCalls.length - 1][0];
       // Cumulative text of the displayed (non-thought) parts only.
+      // 表示された（思考でない）パーツだけの累積テキスト。
       expect(finalCall.input).toMatchObject({
         displayed_text: 'Hello, world.',
         is_final: true,
       });
       expect(finalCall.input.message_id).toEqual(expect.any(String));
       // Exactly one is_final firing for the message.
+      // メッセージにつき is_final の発火はちょうど 1 回。
       expect(
         messageDisplayCalls.filter(([request]) => request.input.is_final),
       ).toHaveLength(1);
     });
 
     it('does not fire MessageDisplay on the ACP prompt path when the hook is not registered', async () => {
+      // 【補足】フックが登録されていなければ、ACP のプロンプト経路で MessageDisplay
+      // を発火しないことを確認する。
       const messageBus = { request: vi.fn().mockResolvedValue({}) };
       mockConfig.getMessageBus = vi.fn().mockReturnValue(messageBus);
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
@@ -20077,6 +21234,8 @@ describe('Session', () => {
       expect(messageBus.request).not.toHaveBeenCalled();
     });
 
+    // 【補足】per_task チャンネル出力（チャンネルからの依頼に対し、関連するバックグラウンド作業の完
+    // 了まで待って 1 つの結果を返すモード）のテスト。
     describe('per_task channel output', () => {
       afterEach(async () => {
         session.dispose();
@@ -20146,6 +21305,7 @@ describe('Session', () => {
       };
 
       it('honors cancellation for a locally handled command without a work chain', async () => {
+        // 【補足】作業チェーンの無い、ローカル処理のコマンドでもキャンセルを尊重することを確認する。
         const cancellation = new AbortController();
         vi.mocked(
           nonInteractiveCliCommands.handleSlashCommand,
@@ -20173,6 +21333,7 @@ describe('Session', () => {
       });
 
       it('does not wait for unowned work after a locally handled command', async () => {
+        // 【補足】ローカル処理のコマンドの後は、所有者のいない作業を待たないことを確認する。
         mockBackgroundTaskRegistry.getAll.mockReturnValue([
           { id: 'unowned-agent', status: 'running', isBackgrounded: true },
         ]);
@@ -20215,6 +21376,7 @@ describe('Session', () => {
       ] as const)(
         'waits for a related %s in %s state and its notification response without locking the drain',
         async (kind, status) => {
+          // 【補足】%s 状態の関連する %s とその通知への応答を、drain をロックせずに待つことを確認する。
           const task = {
             id: 'background-1',
             description: 'Background task',
@@ -20277,6 +21439,7 @@ describe('Session', () => {
       );
 
       it('does not collect a workflow from an earlier prompt on the same work chain', async () => {
+        // 【補足】同じ作業チェーン上の、前のプロンプトのワークフローは回収しないことを確認する。
         const task = {
           id: 'earlier-workflow',
           description: 'Background workflow',
@@ -20322,6 +21485,7 @@ describe('Session', () => {
       });
 
       it('waits for the last related notification after its queue and registry drain', async () => {
+        // 【補足】キューとレジストリの drain の後、最後の関連通知を待つことを確認する。
         const task = {
           id: 'agent-last',
           description: 'Last task',
@@ -20375,6 +21539,7 @@ describe('Session', () => {
       });
 
       it('returns max_tokens without waiting for related background work', async () => {
+        // 【補足】max_tokens で終わった場合は、関連するバックグラウンド作業を待たずに返すことを確認する。
         mockBackgroundTaskRegistry.getAll.mockReturnValue([
           {
             id: 'agent-running',
@@ -20408,6 +21573,7 @@ describe('Session', () => {
       });
 
       it('preserves a per_task result across a temporary close gate', async () => {
+        // 【補足】一時的なクローズゲートをまたいで per_task の結果を保持することを確認する。
         const task = {
           id: 'agent-1',
           description: 'Related background task',
@@ -20454,6 +21620,7 @@ describe('Session', () => {
       });
 
       it('keeps history mutations busy while a per_task result is pending', async () => {
+        // 【補足】per_task の結果が保留中の間は、履歴変更を busy として扱うことを確認する。
         const task = {
           id: 'agent-1',
           status: 'running',
@@ -20490,6 +21657,7 @@ describe('Session', () => {
       });
 
       it('waits for an in-flight notification and keeps only its latest non-empty response', async () => {
+        // 【補足】実行中の通知を待ち、最新の空でない応答だけを保持することを確認する。
         const task = {
           id: 'agent-1',
           description: 'Background task',
@@ -20536,6 +21704,7 @@ describe('Session', () => {
       });
 
       it('keeps waiting when a notification creates another related background task', async () => {
+        // 【補足】通知が別の関連バックグラウンドタスクを生んだら、待ち続けることを確認する。
         const first = {
           id: 'agent-1',
           description: 'Background task',
@@ -20579,6 +21748,7 @@ describe('Session', () => {
       it.each(['agent', 'shell'] as const)(
         'follows real %s registry completion through the notification drain',
         async (kind) => {
+          // 【補足】通知の drain を通して、本物の %s レジストリの完了を追うことを確認する。
           session.dispose();
           const directory = fsSync.mkdtempSync(
             path.join(os.tmpdir(), 'qwen-channel-task-'),
@@ -20651,6 +21821,8 @@ describe('Session', () => {
       );
 
       it('keeps overlapping user prompts associated with their own task chains', async () => {
+        // 【補足】重なったユーザープロンプトを、それぞれ自分のタスクチェーンに紐づけたままにするこ
+        // とを確認する。
         const first = {
           id: 'agent-1',
           description: 'First task',
@@ -20701,6 +21873,7 @@ describe('Session', () => {
       });
 
       it('does not return a captured background result after cancellation', async () => {
+        // 【補足】キャンセル後は、取り込んだバックグラウンド結果を返さないことを確認する。
         const first = {
           id: 'agent-1',
           description: 'First task',
@@ -20786,6 +21959,7 @@ describe('Session', () => {
       });
 
       it('defers unrelated notification text until the per_task result settles', async () => {
+        // 【補足】per_task の結果が決着するまで、無関係な通知テキストを遅らせることを確認する。
         const task = {
           id: 'related-agent',
           status: 'running',
@@ -20831,6 +22005,7 @@ describe('Session', () => {
       });
 
       it('does not wait for unrelated or unowned work and keeps the main result fallback', async () => {
+        // 【補足】無関係・所有者不在の作業は待たず、メインの結果へのフォールバックを保つことを確認する。
         mockBackgroundTaskRegistry.getAll.mockReturnValue([
           {
             id: 'old-agent',
@@ -20854,6 +22029,7 @@ describe('Session', () => {
       it.each(['none', 'complete', 'empty'] as const)(
         'preserves partial task output with a %s successor response',
         async (successor) => {
+          // 【補足】%s の後続応答があっても、タスクの部分出力を保持することを確認する。
           const first = {
             id: 'agent-1',
             description: 'Related background task',
@@ -20961,6 +22137,7 @@ describe('Session', () => {
       it.each(['per_turn', 'per_response'])(
         'does not wait in %s mode',
         async (outputMode) => {
+          // 【補足】%s モードでは待たないことを確認する。
           mockBackgroundTaskRegistry.getAll.mockReturnValue([
             {
               id: 'agent-1',
@@ -20987,6 +22164,7 @@ describe('Session', () => {
       it.each(['admission', 'session-cancel', 'dispose'])(
         'releases a per_task wait on %s without returning a stale success result',
         async (cancelMode) => {
+          // 【補足】%s で per_task の待機を解放し、古い成功結果を返さないことを確認する。
           mockBackgroundTaskRegistry.getAll.mockReturnValue([
             {
               id: 'agent-1',
@@ -21022,6 +22200,7 @@ describe('Session', () => {
       );
     });
 
+    // 【補足】バックグラウンド実行（バックグラウンドエージェント・シェル等）のライフサイクルのテスト。
     describe('background execution lifecycle', () => {
       const completedText = (text: string) =>
         createStreamWithChunks([
@@ -21055,6 +22234,7 @@ describe('Session', () => {
       it.each(['session cancel', 'admission cancel'])(
         'keeps notifications paused when a waiting successor ends via %s',
         async (mode) => {
+          // 【補足】待機中の後続が %s で終わった場合、通知を一時停止したままにすることを確認する。
           let release!: () => void;
           const gate = new Promise<void>((resolve) => {
             release = resolve;
@@ -21141,6 +22321,7 @@ describe('Session', () => {
       it.each(['inner check', 'bridge request'] as const)(
         'retries one transient %s failure without another user prompt',
         async (failureAt) => {
+          // 【補足】一時的な %s の失敗を、ユーザーの再プロンプト無しで 1 回再試行することを確認する。
           mockChat.sendMessageStream = vi
             .fn()
             .mockImplementation(async () => createEmptyStream());
@@ -21183,6 +22364,7 @@ describe('Session', () => {
       );
 
       it('defers admission when the host never answers the start_turn request', async () => {
+        // 【補足】ホストが start_turn 要求に答えない場合は、受付を延期することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockImplementation(async () => createEmptyStream());
@@ -21212,6 +22394,8 @@ describe('Session', () => {
           // The admission deadline releases the turn: the item is retained
           // via the defer path (same turnId on the retry) rather than lost,
           // and the notification pipeline is not wedged.
+          // 受付期限がターンを解放する: 項目は失われず延期経路で保持され（再試行では同じ turnId）、
+          // 通知パイプラインも詰まらない。
           await vi.advanceTimersByTimeAsync(2100);
           expect(
             (session as unknown as { notificationProcessing: boolean })
@@ -21223,6 +22407,7 @@ describe('Session', () => {
               .some((hold) => hold.id === 'silent-host-worker'),
           ).toBe(true);
           // The defer path retries with the SAME turnId after the backoff.
+          // 延期経路はバックオフ後に「同じ」turnId で再試行する。
           await vi.advanceTimersByTimeAsync(1100);
           expect(starts().length).toBeGreaterThan(1);
           expect(
@@ -21230,6 +22415,8 @@ describe('Session', () => {
           ).toBe(1);
           // Let the second silent attempt hit its own admission deadline so
           // no fake-timer race is left dangling across the switch below.
+          // 2 回目の無応答の試行も自身の受付期限に到達させ、下の切り替えをまたいで偽タイマーの競合
+          // が残らないようにする。
           await vi.advanceTimersByTimeAsync(2100);
           expect(
             (session as unknown as { notificationProcessing: boolean })
@@ -21248,6 +22435,7 @@ describe('Session', () => {
       it.each([false, true])(
         'bounds admission retries and honors explicit stop=%s',
         async (stop) => {
+          // 【補足】受付の再試行回数に上限を設け、明示的な stop=%s を尊重することを確認する。
           mockChat.sendMessageStream = vi
             .fn()
             .mockImplementation(async () => createEmptyStream());
@@ -21269,6 +22457,7 @@ describe('Session', () => {
             await vi.advanceTimersByTimeAsync(0);
             if (stop) {
               // A retrying result has no executing model; the cancellation path still needs to pause it.
+              // 再試行中の結果には実行中のモデルが無い。それでもキャンセル経路は一時停止させる必要がある。
               await session.cancelPendingPrompt();
             }
             await vi.advanceTimersByTimeAsync(60000);
@@ -21294,6 +22483,7 @@ describe('Session', () => {
       );
 
       it('retains a result cancelled during the inner automatic admission check', async () => {
+        // 【補足】内側の自動受付チェック中にキャンセルされた結果を保持することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockImplementation(async () => createEmptyStream());
@@ -21342,6 +22532,7 @@ describe('Session', () => {
       it.each(['inner check', 'bridge request'])(
         'retains a result when the automatic admission %s rejects',
         async (failureAt) => {
+          // 【補足】自動受付の %s が拒否した場合も結果を保持することを確認する。
           mockChat.sendMessageStream = vi
             .fn()
             .mockImplementation(async () => createEmptyStream());
@@ -21391,6 +22582,8 @@ describe('Session', () => {
       );
 
       it('preserves a same-turn result when cancelled while displaying its consumption', async () => {
+        // 【補足】同一ターンの結果の消費を表示している最中にキャンセルされても、
+        // その結果を保持することを確認する。
         mockChat.sendMessageStream = vi.fn().mockImplementation(async () => {
           notification()('worker complete', 'RESULT_DURING_CANCEL', {
             agentId: 'same-worker',
@@ -21418,6 +22611,7 @@ describe('Session', () => {
       });
 
       it('preserves steering cancelled after the automatic final-boundary drain', async () => {
+        // 【補足】自動の最終境界 drain の後にキャンセルされたステアリングを保持することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockImplementation(async () => completedText('answer'));
@@ -21456,6 +22650,7 @@ describe('Session', () => {
       });
 
       it('falls back for legacy hosts returning a raw ACP method-not-found error', async () => {
+        // 【補足】生の ACP method-not-found エラーを返す旧ホストではフォールバックすることを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockImplementation(async () => completedText('done'));
@@ -21487,6 +22682,7 @@ describe('Session', () => {
       it.each(['delivered', 'cancelled', 'display failed'])(
         'preserves the same-turn overflow summary when %s',
         async (mode) => {
+          // 【補足】%s の場合、同一ターンのあふれ（overflow）要約を保持することを確認する。
           mockChat.sendMessageStream = vi
             .fn()
             .mockImplementationOnce(async () => {
@@ -21559,6 +22755,7 @@ describe('Session', () => {
       );
 
       it('consumes a same-turn result before final completion without automatic rerun', async () => {
+        // 【補足】同一ターンの結果を最終完了前に消費し、自動の再実行はしないことを確認する。
         const notify = notification();
         mockChat.sendMessageStream = vi
           .fn()
@@ -21592,6 +22789,7 @@ describe('Session', () => {
       });
 
       it('consumes same-turn monitor and workflow results before final completion', async () => {
+        // 【補足】同一ターンのモニター・ワークフローの結果を最終完了前に消費することを確認する。
         const notifyMonitor = monitorNotification();
         const notifyWorkflow = workflowNotification();
         mockChat.sendMessageStream = vi
@@ -21633,6 +22831,8 @@ describe('Session', () => {
       });
 
       it('consumes same-turn monitor and workflow results under a bridge invocation context', async () => {
+        // 【補足】ブリッジの呼び出しコンテキスト下でも、同一ターンのモニター・ワークフローの結果を
+        // 最終完了前に消費することを確認する。
         const notifyMonitor = monitorNotification();
         const notifyWorkflow = workflowNotification();
         mockChat.sendMessageStream = vi
@@ -21705,6 +22905,7 @@ describe('Session', () => {
       ])(
         'consumes a same-turn $kind result in the next tool continuation',
         async ({ notify, result }) => {
+          // 【補足】同一ターンの $kind の結果を、次のツール継続で消費することを確認する。
           const execute = vi.fn(async (_signal?: AbortSignal) => {
             const sourceTurnId = core.promptIdContext.getStore();
             if (!sourceTurnId) throw new Error('missing prompt context');
@@ -21823,6 +23024,7 @@ describe('Session', () => {
       );
 
       it('consumes a same-turn shell result without an automatic rerun', async () => {
+        // 【補足】同一ターンのシェルの結果を、自動の再実行無しで消費することを確認する。
         const notifyShell = mockBackgroundShellRegistry.setNotificationCallback
           .mock.calls[0][0] as (
           display: string,
@@ -21920,6 +23122,7 @@ describe('Session', () => {
       ])(
         'leaves an earlier-turn or unattributed $kind result for automatic admission',
         async ({ notify, taskId, result, sourceTurnId }) => {
+          // 【補足】前のターンや帰属不明の $kind の結果は、自動受付に任せることを確認する。
           mockChat.sendMessageStream = vi
             .fn()
             .mockImplementationOnce(async () => {
@@ -21974,6 +23177,7 @@ describe('Session', () => {
       );
 
       it('leaves an earlier-turn result for a separately admitted automatic execution', async () => {
+        // 【補足】前のターンの結果は、別途受け付けられる自動実行に任せることを確認する。
         const notify = notification();
         mockChat.sendMessageStream = vi
           .fn()
@@ -22010,6 +23214,7 @@ describe('Session', () => {
       });
 
       it('consumes steering at a tool-free final boundary before emitting the terminal', async () => {
+        // 【補足】ツールの無い最終境界で、終了通知を出す前にステアリングを消費することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValueOnce(createEmptyStream())
@@ -22068,6 +23273,7 @@ describe('Session', () => {
       });
 
       it('retains waiting results on explicit stop and resumes only after user input', async () => {
+        // 【補足】明示的な停止では待機中の結果を保持し、ユーザー入力の後にだけ再開することを確認する。
         let automaticSignal: AbortSignal | undefined;
         mockChat.sendMessageStream = vi
           .fn()
@@ -22112,6 +23318,8 @@ describe('Session', () => {
     });
 
     it('drains background task notifications through ACP after the prompt is idle', async () => {
+      // 【補足】プロンプトがアイドルになった後、バックグラウンドタスクの通知を ACP 経由で drain
+      // することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(createEmptyStream())
@@ -22261,6 +23469,8 @@ describe('Session', () => {
     });
 
     it('emits one terminal marker after all background notification response segments', async () => {
+      // 【補足】バックグラウンド通知の応答セグメントがすべて出た後に、終了マーカーを 1
+      // つだけ送出することを確認する。
       mockToolRegistry.getTool.mockReturnValue({
         name: 'read_file',
         kind: core.Kind.Read,
@@ -22366,6 +23576,10 @@ describe('Session', () => {
       // false, so a fallback the notification exhausts cannot skip a recovered
       // fallback for the live turn. Call 0 is the user prompt; the rest are the
       // notification's own sends.
+      // 通知とそのツール結果の継続は、どちらもフォアグラウンドの台帳に入れない（P2）。
+      // 通知の送信はすべて isSessionTurn false を運ぶので、通知が使い切ったフォールバックが、
+      // ライブターンで回復したフォールバックを飛ばすことはない。呼び出し 0
+      // はユーザーのプロンプトで、残りは通知自身の送信。
       const notificationSends = (
         mockChat.sendMessageStream as ReturnType<typeof vi.fn>
       ).mock.calls.slice(1);
@@ -22411,6 +23625,8 @@ describe('Session', () => {
     });
 
     it('marks a buffered background response partial when a later model iteration fails', async () => {
+      // 【補足】後のモデル反復が失敗したら、バッファ中のバックグラウンド応答を partial
+      // として印付けることを確認する。
       mockToolRegistry.getTool.mockReturnValue({
         name: 'read_file',
         kind: core.Kind.Read,
@@ -22534,6 +23750,7 @@ describe('Session', () => {
     });
 
     it('completes a buffered response when the final model iteration is empty', async () => {
+      // 【補足】最後のモデル反復が空なら、バッファ中の応答を完了させることを確認する。
       const sessionUpdate = mockClient.sessionUpdate as ReturnType<
         typeof vi.fn
       >;
@@ -22621,6 +23838,7 @@ describe('Session', () => {
       );
       expect(terminalUpdateIndex).toBeGreaterThanOrEqual(0);
       // The terminal marker reaches the client before end_turn.
+      // 終了マーカーは end_turn より先にクライアントへ届く。
       expect(
         sessionUpdate.mock.invocationCallOrder[terminalUpdateIndex],
       ).toBeLessThan(
@@ -22630,6 +23848,7 @@ describe('Session', () => {
     });
 
     it('completes a buffered background response when the turn is cancelled', async () => {
+      // 【補足】ターンがキャンセルされたら、バッファ中のバックグラウンド応答を完了させることを確認する。
       let toolStarted!: () => void;
       const toolRunning = new Promise<void>((resolve) => {
         toolStarted = resolve;
@@ -22753,6 +23972,8 @@ describe('Session', () => {
     });
 
     it('completes a buffered background response cancelled mid-stream', async () => {
+      // 【補足】ストリーム途中でキャンセルされたバッファ中のバックグラウンド応答を完了させることを
+      // 確認する。
       let thirdStreamStarted!: () => void;
       const thirdStream = new Promise<void>((resolve) => {
         thirdStreamStarted = resolve;
@@ -22893,6 +24114,7 @@ describe('Session', () => {
     });
 
     it('labels a background shell response from its registry entry', async () => {
+      // 【補足】バックグラウンドシェルの応答に、レジストリのエントリからラベルを付けることを確認する。
       mockBackgroundShellRegistry.getAll.mockReturnValue([
         { id: 'shell-1', status: 'completed', description: 'npm test' },
       ]);
@@ -22973,6 +24195,7 @@ describe('Session', () => {
     });
 
     it('does not emit an empty completion marker without buffered response text', async () => {
+      // 【補足】バッファされた応答テキストが無ければ、空の完了マーカーを送出しないことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -23009,6 +24232,7 @@ describe('Session', () => {
     });
 
     it('attaches structured agent metadata built from the canonical entry label', async () => {
+      // 【補足】正規のエントリラベルから作った構造化エージェントメタデータを添付することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(createEmptyStream())
@@ -23100,6 +24324,7 @@ describe('Session', () => {
     });
 
     it('does not use an agent description as the response label', async () => {
+      // 【補足】エージェントの説明文を応答ラベルとして使わないことを確認する。
       mockChat.sendMessageStream = vi.fn().mockResolvedValueOnce(
         createStreamWithChunks([
           {
@@ -23139,6 +24364,7 @@ describe('Session', () => {
     });
 
     it('attaches structured monitor metadata with event and dropped-line counts', async () => {
+      // 【補足】イベント数と破棄行数を含む構造化モニターメタデータを添付することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -23191,6 +24417,7 @@ describe('Session', () => {
     });
 
     it('attaches structured shell metadata from the shell registry entry', async () => {
+      // 【補足】シェルレジストリのエントリから構造化シェルメタデータを添付することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -23236,11 +24463,14 @@ describe('Session', () => {
     });
 
     it('sanitizes, collapses, and truncates structured notification labels', async () => {
+      // 【補足】構造化通知ラベルを無害化（sanitize）し、空白を畳み、切り詰めることを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
       // Bidi override + newline must be stripped, TAB collapsed, and labels
       // over 80 chars truncated to exactly 80 ending in '...'.
+      // 双方向（Bidi）オーバーライド文字と改行は除去し、TAB は畳み、80 文字を超えるラベルは '...'
+      // で終わるちょうど 80 文字に切り詰める。
       mockMonitorRegistry.getAll.mockReturnValue([
         {
           id: 'monitor-1',
@@ -23283,12 +24513,16 @@ describe('Session', () => {
     });
 
     it('sanitizes and truncates the shell commandLabel branch', async () => {
+      // 【補足】シェルの commandLabel 分岐も無害化・切り詰めすることを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
       // The shell branch reads the raw registry entry description (the
       // registry only sanitizes its own displayText), so it must pin the
       // same bidi/control stripping and 80-code-point cap independently.
+      // シェル分岐はレジストリエントリの生の説明文を読む（レジストリが無害化するのは自分の
+      // displayText だけ）ので、同じ Bidi/制御文字の除去と80 コードポイントの上限を独立に固定してお
+      // く必要がある。
       mockBackgroundShellRegistry.getAll.mockReturnValue([
         {
           id: 'shell-1',
@@ -23331,12 +24565,15 @@ describe('Session', () => {
     });
 
     it('sanitizes the agent description branch built from the entry label', async () => {
+      // 【補足】エントリラベルから作るエージェント説明文の分岐も無害化することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
       // buildBackgroundEntryLabel pre-truncates the description at 40
       // chars; bidi controls inside that window must still be stripped by
       // the Session-side sanitization of the composed agent label.
+      // buildBackgroundEntryLabel は説明文を事前に 40 文字で切り詰める。その範囲内の Bidi
+      // 制御文字も、組み立てたエージェントラベルに対するSession 側の無害化で除去されなければならない。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'agent-1',
@@ -23387,11 +24624,14 @@ describe('Session', () => {
     });
 
     it('truncates astral (emoji) labels on a code-point boundary', async () => {
+      // 【補足】アストラル面の文字（絵文字）を含むラベルを、コードポイント境界で切り詰めることを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
       // 90 code points / 180 UTF-16 units — the cut must land on a whole
       // code point (77 emoji + '...'), never splitting a surrogate pair.
+      // 90 コードポイント / 180 UTF-16 単位。切り取りは完全なコードポイント上（絵文字 77 個 +
+      // '...'）でなければならず、サロゲートペアを分割してはならない。
       mockMonitorRegistry.getAll.mockReturnValue([
         {
           id: 'monitor-1',
@@ -23434,10 +24674,12 @@ describe('Session', () => {
     });
 
     it('leaves an exactly-80-char label unchanged', async () => {
+      // 【補足】ちょうど 80 文字のラベルは変更しないことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
       // Exactly at the cap: the boundary is inclusive, no fake ellipsis.
+      // ちょうど上限: 境界は「以下」を含み、偽の省略記号を付けない。
       mockMonitorRegistry.getAll.mockReturnValue([
         { id: 'monitor-1', description: 'x'.repeat(80), droppedLines: 0 },
       ]);
@@ -23476,11 +24718,14 @@ describe('Session', () => {
     });
 
     it('leaves an astral label at the 80-code-point cap unchanged', async () => {
+      // 【補足】80 コードポイント上限ちょうどのアストラル文字ラベルは変更しないことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
       // 80 code points but 160 UTF-16 units: the cap is measured in code
       // points, so this must NOT be "truncated" into a longer string.
+      // 80 コードポイントだが UTF-16 では 160 単位。上限はコードポイントで測るので、
+      // これを「切り詰め」てより長い文字列にしてはならない。
       mockMonitorRegistry.getAll.mockReturnValue([
         {
           id: 'monitor-1',
@@ -23523,6 +24768,7 @@ describe('Session', () => {
     });
 
     it('collapses whitespace in short structured labels', async () => {
+      // 【補足】短い構造化ラベルの空白を畳むことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -23564,9 +24810,17 @@ describe('Session', () => {
     });
 
     it('fires MessageDisplay with cumulative text and a single is_final for a background notification response', async () => {
+      // 【補足】バックグラウンド通知の応答で、累積テキストと 1 回だけの is_final で MessageDisplay
+      // を発火することを確認する。
       // The background-notification loop (Session.ts ~line 3638) creates its
       // own MessageDisplayDispatcher, independent of the ACP prompt path's —
       // a regression here would not be caught by the prompt-path test alone.
+      // バックグラウンド通知のループ（Session.ts の 3638 行付近）は ACP
+      // プロンプト経路とは独立に自前の MessageDisplayDispatcher を作る。
+      // ここの退行はプロンプト経路のテストだけでは検出できない。
+      // 【注意: 実装との差異】記載の行番号は古い。基準コミットの Session.ts では、
+      // 各ループが共通のファクトリ #createMessageDisplayDispatcher（11324 行付近）
+      // をそれぞれ呼んで独立したインスタンスを作る（独立している点は記述どおり）。
       const messageBus = { request: vi.fn().mockResolvedValue({}) };
       mockConfig.getMessageBus = vi.fn().mockReturnValue(messageBus);
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
@@ -23636,6 +24890,8 @@ describe('Session', () => {
     });
 
     it('suppresses is_final for MessageDisplay when a background notification response is cancelled mid-stream', async () => {
+      // 【補足】バックグラウンド通知の応答がストリーム途中でキャンセルされたら、MessageDisplay の
+      // is_final を抑止することを確認する。
       let releaseNotification: () => void;
       const notificationGate = new Promise<void>((resolve) => {
         releaseNotification = resolve;
@@ -23686,6 +24942,9 @@ describe('Session', () => {
       // dispatcher exists and has received the first chunk) rather than for
       // a mid-stream MessageDisplay flush, which is debounced (~200ms) and
       // may not be due yet by the time we cancel.
+      // ストリーム途中の MessageDisplay の flush（約 200ms のデバウンスがあり、
+      // キャンセル時点ではまだ期限が来ていないかもしれない）ではなく、通知自身のストリーミング送信
+      // が開始する（ディスパッチャーが存在し最初のチャンクを受け取った）まで待つ。
       await vi.waitFor(() =>
         expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(2),
       );
@@ -23701,6 +24960,7 @@ describe('Session', () => {
     });
 
     it('completes buffered notification output when cancellation stops a tool run', async () => {
+      // 【補足】キャンセルでツール実行が止まった場合、バッファ中の通知出力を完了させることを確認する。
       let releaseTool!: () => void;
       let reportToolStarted!: () => void;
       const toolStarted = new Promise<void>((resolve) => {
@@ -23818,6 +25078,7 @@ describe('Session', () => {
     });
 
     it('cancels an in-flight background notification prompt', async () => {
+      // 【補足】実行中のバックグラウンド通知プロンプトをキャンセルすることを確認する。
       const notificationCompression = {
         signal: undefined as AbortSignal | undefined,
       };
@@ -23888,6 +25149,8 @@ describe('Session', () => {
     });
 
     it('aborts an in-flight background notification before accepting a user prompt', async () => {
+      // 【補足】ユーザーのプロンプトを受け付ける前に、実行中のバックグラウンド通知を中断することを
+      // 確認する。
       const noopCompression = {
         originalTokenCount: 0,
         newTokenCount: 0,
@@ -23945,6 +25208,8 @@ describe('Session', () => {
     });
 
     it('persists an accepted daemon completion before a user prompt can abort its turn', async () => {
+      // 【補足】ユーザーのプロンプトがターンを中断できるようになる前に、受理済みのデーモン完了通知
+      // を永続化することを確認する。
       const noopCompression = {
         originalTokenCount: 0,
         newTokenCount: 0,
@@ -23997,6 +25262,7 @@ describe('Session', () => {
     });
 
     it('preserves Todo Stop Guard lineage for a sent sub-session completion', async () => {
+      // 【補足】送信されたサブセッション完了でも、Todo Stop Guard の系譜を保つことを確認する。
       (
         session as unknown as {
           pendingPrompt: AbortController | null;
@@ -24041,6 +25307,8 @@ describe('Session', () => {
     });
 
     it('forwards a target workspace and its YOLO requirement, surfacing the daemon refusal text', async () => {
+      // 【補足】サブセッション生成時に対象ワークスペースとその YOLO 要件を転送し、
+      // デーモンの拒否文言を表面化させることを確認する。
       const spawn = vi.mocked(mockConfig.setSubSessionSpawner).mock
         .calls[0]?.[0];
       expect(spawn).toBeTypeOf('function');
@@ -24072,6 +25340,7 @@ describe('Session', () => {
     });
 
     it('forwards AUTO approval markers on actual spawner requests', async () => {
+      // 【補足】実際の生成器（spawner）への要求に AUTO 承認の印を転送することを確認する。
       const spawn = vi.mocked(mockConfig.setSubSessionSpawner).mock
         .calls[0]?.[0];
       expect(spawn).toBeTypeOf('function');
@@ -24106,6 +25375,7 @@ describe('Session', () => {
     it.each([true, false])(
       'returns the resolved workspace from the daemon with sameWorkspace: %s',
       async (expectedSameWorkspace) => {
+        // 【補足】デーモンから解決済みワークスペースを sameWorkspace: %s 付きで返すことを確認する。
         const spawn = vi.mocked(mockConfig.setSubSessionSpawner).mock
           .calls[0]?.[0];
         const resolveWorkspace = vi.mocked(mockConfig.setSubSessionSpawner).mock
@@ -24147,6 +25417,7 @@ describe('Session', () => {
     it.each([undefined, 'false', 0])(
       'rejects a non-boolean sameWorkspace binding (%s)',
       async (sameWorkspace) => {
+        // 【補足】真偽値でない sameWorkspace の紐づけを拒否することを確認する（%s）。
         const resolveWorkspace = vi.mocked(mockConfig.setSubSessionSpawner).mock
           .calls[0]?.[1];
         vi.mocked(mockClient.extMethod).mockResolvedValueOnce({
@@ -24303,6 +25574,9 @@ describe('Session', () => {
         askRule,
         noAllow = false,
       }) => {
+        // 【補足】承認モード（Default / Auto Edit / YOLO / Plan など）
+        // や拒否・確認ルールの組み合わせごとに、サブセッション生成の承認が正しく扱われる（確認を求
+        // めるか・起動するか）ことを it.each で確認する（$label）。
         const workspace = selector ?? 'repo-b-id';
         const workspaceGeneration = sameWorkspace
           ? 'generation-a'
@@ -24600,6 +25874,8 @@ describe('Session', () => {
         changeBeforeExecution,
         addAskAfterClassification,
       }) => {
+        // 【補足】置き換え・直接呼び出し・古いスナップショット・自動承認の来歴などの組み合わせで、
+        // サブセッション生成の承認判断が正しく引き継がれることを it.each で確認する（$label）。
         const toolName = core.ToolNames.CREATE_SUB_SESSION;
         const args = {
           prompt: 'summarize',
@@ -24910,6 +26186,7 @@ describe('Session', () => {
     );
 
     it('links a follow-up completion by the task id the daemon reports', async () => {
+      // 【補足】デーモンが報告するタスク ID で、フォローアップの完了通知を紐づけることを確認する。
       (
         session as unknown as {
           pendingPrompt: AbortController | null;
@@ -24955,8 +26232,11 @@ describe('Session', () => {
     });
 
     it('registers the create_sub_session tool on the daemon session registry', async () => {
+      // 【補足】デーモンのセッションのレジストリに create_sub_session ツールを登録することを確認する。
       // The tool is daemon-only: it must exist on every session the daemon
       // creates so the model can call it, and nowhere else.
+      // このツールはデーモン専用: モデルが呼べるようデーモンが作るすべてのセッションに存在しなけれ
+      // ばならず、それ以外には存在してはならない。
       mockConfig.getPermissionManager = vi.fn().mockReturnValue(null);
       mockConfig.getSubSessionSpawner = vi
         .fn()
@@ -24970,9 +26250,12 @@ describe('Session', () => {
     });
 
     it('reveals the deferred tool and refreshes the declarations after registering', async () => {
+      // 【補足】登録後に遅延（deferred）ツールを公開し、宣言を更新することを確認する。
       // The registration lands after `startChat()` froze the declaration
       // snapshot, and the tool is deferred — without a reveal + refresh the
       // model is never offered it for the rest of the session.
+      // 登録は `startChat()` が宣言のスナップショットを固定した後に行われ、しかもツールは遅延扱い。
+      // 公開と更新が無いと、セッションの残りの間モデルに提示されない。
       mockConfig.getPermissionManager = vi.fn().mockReturnValue(null);
       mockConfig.getSubSessionSpawner = vi
         .fn()
@@ -24986,12 +26269,16 @@ describe('Session', () => {
       // The reveal is session-setup state, not ToolSearch discovery: it must
       // be pinned so a `/clear` re-run re-declares the tool even when the
       // budget-based startup preload withholds it.
+      // この公開はセッション設定の状態であり、ToolSearch による発見ではない。
+      // 予算ベースの起動時プリロードが保留しても`/clear` の再実行でツールを再宣言できるよう、
+      // 固定（pin）しておく必要がある。
       expect(mockToolRegistry.pinDeferredToolReveal).toHaveBeenCalledWith(
         'create_sub_session',
       );
       expect(mockLlmClient.setTools).toHaveBeenCalledTimes(1);
       // Order is load-bearing: reveal before the declaration refresh, both
       // after the registration.
+      // 順序が重要: 宣言の更新より前に公開し、どちらも登録の後に行う。
       const registerOrder =
         mockToolRegistry.registerTool.mock.invocationCallOrder[0];
       const revealOrder =
@@ -25002,10 +26289,14 @@ describe('Session', () => {
     });
 
     it('skips create_sub_session when no sub-session spawner is wired', async () => {
+      // 【補足】サブセッション生成器が配線されていなければ create_sub_session を登録しないことを確認する。
       // No spawner means the peer cannot reach the daemon bridge (standalone
       // `--acp` editor session, or any non-daemon path): declaring the tool
       // there would only advertise an action that always fails with
       // JSON-RPC -32601.
+      // 生成器が無い = 相手側がデーモンのブリッジに到達できない（単独の `--acp`
+      // エディタセッションや、デーモン以外の経路）。そこでツールを宣言しても、必ず JSON-RPC -32601
+      // で失敗する操作を宣伝するだけになる。
       mockConfig.getPermissionManager = vi.fn().mockReturnValue(null);
       mockConfig.getSubSessionSpawner = vi.fn().mockReturnValue(undefined);
 
@@ -25016,10 +26307,14 @@ describe('Session', () => {
     });
 
     it('skips create_sub_session when the permission manager disables it', async () => {
+      // 【補足】権限マネージャーが無効にしている場合は create_sub_session を登録しないことを確認する。
       // A `tools.core` allowlist that omits the tool, or a whole-tool deny
       // rule, must keep it out of the declarations too — advertising a tool
       // whose every call ends in EXECUTION_DENIED is the pollution the
       // daemon-only gate exists to remove.
+      // ツールを含まない `tools.core` の許可リストや、ツール全体の拒否ルールがあれば、
+      // 宣言からも外さなければならない。すべての呼び出しが EXECUTION_DENIED
+      // で終わるツールを宣伝することこそ、デーモン専用ゲートが取り除こうとしている汚染である。
       const getToolRegistrationStatus = vi.fn().mockResolvedValue('disabled');
       mockConfig.getPermissionManager = vi
         .fn()
@@ -25039,9 +26334,13 @@ describe('Session', () => {
     });
 
     it('registers create_sub_session when the permission manager enables it', async () => {
+      // 【補足】権限マネージャーが有効にしている場合は create_sub_session を登録することを確認する。
       // The PM-present path must consult the manager and then register: a
       // gate that skips whenever a manager exists would drop the tool from
       // every daemon session that runs with permission management on.
+      // 権限マネージャー（PM）がある経路では、マネージャーに問い合わせてから登録しなければならな
+      // い。マネージャーがあると常にスキップするゲートだと、権限管理を有効にして動くすべてのデーモ
+      // ンセッションからツールが消えてしまう。
       const getToolRegistrationStatus = vi.fn().mockResolvedValue('registered');
       mockConfig.getPermissionManager = vi
         .fn()
@@ -25064,6 +26363,8 @@ describe('Session', () => {
     });
 
     it('keeps permission-deferred create_sub_session behind ToolSearch', async () => {
+      // 【補足】権限によって遅延扱いになった create_sub_session は、ToolSearch
+      // の後ろに置いたままにすることを確認する。
       const getToolRegistrationStatus = vi.fn().mockResolvedValue('deferred');
       mockConfig.getPermissionManager = vi
         .fn()
@@ -25084,12 +26385,17 @@ describe('Session', () => {
     });
 
     it('wires the sub-session spawner only on daemon-backed sessions', () => {
+      // 【補足】デーモンに裏付けられたセッションでだけ、サブセッション生成器を配線することを確認する。
       // The daemon stamps every child it spawns with QWEN_CODE_SERVE=1. A
       // standalone `--acp` session (an editor companion spawning the same
       // command line) lacks the stamp, and its peer answers the bridge's
       // `qwen/control/*` ext methods with JSON-RPC -32601 — so no spawner
       // may be wired there.
-      expect(mockConfig.setSubSessionSpawner).toHaveBeenCalledTimes(1); // beforeEach session, stamp set
+      // デーモンは生成するすべての子プロセスに QWEN_CODE_SERVE=1 の印を付ける。単独の `--acp`
+      // セッション（同じコマンドラインを起動するエディタのコンパニオン）にはその印が無く、
+      // 相手はブリッジの `qwen/control/*` 拡張メソッドに JSON-RPC -32601 で答えるので、
+      // そこには生成器を配線してはならない。
+      expect(mockConfig.setSubSessionSpawner).toHaveBeenCalledTimes(1); // beforeEach session, stamp set （beforeEach のセッション。印あり）
 
       delete process.env['QWEN_CODE_SERVE'];
       vi.mocked(mockConfig.setSubSessionSpawner).mockClear();
@@ -25108,6 +26414,7 @@ describe('Session', () => {
     });
 
     it('uses the trusted daemon prompt id for a current-session task', async () => {
+      // 【補足】現在のセッションのタスクには、信頼済みのデーモンのプロンプト ID を使うことを確認する。
       vi.mocked(mockClient.extMethod).mockResolvedValueOnce({
         id: 'cron-1',
         cron: '5 9 * * *',
@@ -25145,6 +26452,7 @@ describe('Session', () => {
     });
 
     it('forwards a gate to the daemon only when the task has one', async () => {
+      // 【補足】タスクがゲートを持つときだけ、デーモンへゲートを転送することを確認する。
       vi.mocked(mockClient.extMethod).mockResolvedValue({
         id: 'cron-1',
         cron: '*/2 * * * *',
@@ -25160,6 +26468,8 @@ describe('Session', () => {
 
       // The daemon's echo of the stored gate reaches cron_create; an older
       // daemon's answer has none, which cron_create reads as a dropped gate.
+      // 保存されたゲートのデーモンからのエコーが cron_create に届く。古いデーモンの応答には含まれ
+      // ず、cron_create はそれをゲートが落ちたと解釈する。
       await expect(
         create?.({
           cron: '*/2 * * * *',
@@ -25189,6 +26499,7 @@ describe('Session', () => {
     });
 
     it('reports an explicit unavailable error for an older daemon bridge', async () => {
+      // 【補足】古いデーモンのブリッジに対しては、明示的な「利用不可」エラーを報告することを確認する。
       vi.mocked(mockClient.extMethod).mockRejectedValueOnce({
         code: -32601,
         message: 'Method not found',
@@ -25207,6 +26518,7 @@ describe('Session', () => {
     });
 
     it('surfaces structured daemon rejections to the current-session tool', async () => {
+      // 【補足】デーモンの構造化された拒否を、現在のセッションのツールに表面化させることを確認する。
       vi.mocked(mockClient.extMethod).mockRejectedValueOnce({
         code: -32602,
         message: 'Invalid params',
@@ -25232,6 +26544,7 @@ describe('Session', () => {
     });
 
     it('drops oldest background notifications when the queue reaches its cap', () => {
+      // 【補足】キューが上限に達したら、最も古いバックグラウンド通知から捨てることを確認する。
       (
         session as unknown as {
           pendingPrompt: AbortController | null;
@@ -25267,6 +26580,8 @@ describe('Session', () => {
     });
 
     it('keeps an accepted daemon completion durable across overflow and deduplicates retries', async () => {
+      // 【補足】受理済みのデーモン完了通知をあふれ（overflow）をまたいで永続的に保ち、
+      // 再試行を重複排除することを確認する。
       (
         session as unknown as {
           pendingPrompt: AbortController | null;
@@ -25332,6 +26647,7 @@ describe('Session', () => {
       ['missing from history', false],
       ['already in history', true],
     ])('relays a send receipt %s', async (_scenario, receiptInHistory) => {
+      // 【補足】送信受領（receipt）を %s 中継することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -25377,6 +26693,7 @@ describe('Session', () => {
           expect.any(String),
           undefined,
           // Background notifications opt out of the foreground ledger (P2).
+          // バックグラウンド通知はフォアグラウンドの台帳から外れる（P2）。
           expect.objectContaining({ isSessionTurn: false }),
         );
       });
@@ -25386,6 +26703,7 @@ describe('Session', () => {
     });
 
     it('coalesces concurrent retries while daemon completion persistence is in flight', async () => {
+      // 【補足】デーモンの完了通知の永続化が進行中の間は、同時の再試行をまとめることを確認する。
       (
         session as unknown as {
           pendingPrompt: AbortController | null;
@@ -25433,6 +26751,8 @@ describe('Session', () => {
     });
 
     it('does not acknowledge a daemon completion when the recorder is inactive', async () => {
+      // 【補足】レコーダーが非アクティブな場合は、デーモンの完了通知を確認応答（acknowledge）
+      // しないことを確認する。
       mockChatRecordingService.recordNotificationStrict.mockRejectedValueOnce(
         new core.SessionWriterUnavailableError(),
       );
@@ -25456,6 +26776,7 @@ describe('Session', () => {
     });
 
     it('deduplicates a daemon completion already persisted before parent reaping', async () => {
+      // 【補足】親の回収前に既に永続化されたデーモン完了通知を重複排除することを確認する。
       session.primeTurnFromHistory([
         {
           uuid: 'record-1',
@@ -25500,6 +26821,7 @@ describe('Session', () => {
     });
 
     it('emits end_turn even when notification error display fails', async () => {
+      // 【補足】通知エラーの表示が失敗しても end_turn を送出することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(createEmptyStream())
@@ -25556,6 +26878,7 @@ describe('Session', () => {
     });
 
     it('does not enqueue running monitor notifications for model follow-up', async () => {
+      // 【補足】実行中のモニター通知を、モデルのフォローアップ用にキューへ入れないことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -25600,6 +26923,8 @@ describe('Session', () => {
     });
 
     it('drains background shell notifications through ACP after the prompt is idle', async () => {
+      // 【補足】プロンプトがアイドルになった後、バックグラウンドシェルの通知を ACP 経由で drain
+      // することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(createEmptyStream())
@@ -25719,6 +27044,7 @@ describe('Session', () => {
     });
 
     it('runs the automatic turn outside the notifying agent frame', async () => {
+      // 【補足】自動ターンを、通知元エージェントのフレームの外で実行することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(createEmptyStream())
@@ -25744,6 +27070,9 @@ describe('Session', () => {
       // A background shell a subagent started exits while still inside the
       // subagent's AsyncLocalStorage frame; the shell registry deliberately
       // does not exit it (unlike the task/workflow registries).
+      // サブエージェントが起動したバックグラウンドシェルは、そのサブエージェントの
+      // AsyncLocalStorage フレーム内にいるまま終了する。シェルのレジストリは（タスク/ワークフローの
+      // レジストリと違い）意図的にそのフレームから抜けない。
       await runWithAgentContext('sub-agent-1', async () =>
         callback(
           'Background shell "npm test" completed.',
@@ -25760,6 +27089,9 @@ describe('Session', () => {
       // must observe no agent frame, or every record the turn persists loses
       // its backgroundTurn attribution and the turn resolves the subagent's
       // model (#7156 shape).
+      // 自動ターン自身のターン開始チェックが最後に実行される。そこではエージェントのフレームが見え
+      // てはならない。見えると、ターンが永続化するすべてのレコードが backgroundTurn の帰属を失い、
+      // ターンがサブエージェントのモデルを解決してしまう（#7156 の形）。
       expect(observedAgentIds.length).toBeGreaterThan(0);
       expect(observedAgentIds[observedAgentIds.length - 1]).toBeNull();
     });
@@ -25768,7 +27100,11 @@ describe('Session', () => {
     // are ever queued, so every queued entry here is a terminal result and
     // eviction stays oldest-first; what changes is that the loss is recorded
     // instead of vanishing into a debug log.
+    // キューには上限がある。ACP は途中経過のモニター通知をキューに入れる前に除外するので、
+    // ここでキューにある項目はすべて終了結果で、追い出しは古い順のまま。変わるのは、
+    // 失われたことがデバッグログに消えるのではなく記録される点。
     it('records what queue overflow discarded instead of losing it silently', async () => {
+      // 【補足】キューのあふれで捨てたものを、黙って失わず記録することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -25784,6 +27120,7 @@ describe('Session', () => {
       ) => void;
 
       // Enqueued synchronously, so all 21 land before any drain runs.
+      // 同期的にキューへ入れるので、drain が走る前に 21 件すべてが入る。
       for (let index = 0; index < 20; index++) {
         shellCallback('shell done', `<shell-${index} />`, {
           shellId: `shell-${index}`,
@@ -25810,6 +27147,7 @@ describe('Session', () => {
         'Notification queue overflow: evicting task=shell-0 kind=shell',
       );
       // The eviction is remembered, so the next turn can report it.
+      // 追い出しを記憶しておき、次のターンで報告できるようにする。
       expect(internals.droppedNotifications.count).toBe(1);
 
       internals.notificationProcessing = true;
@@ -25823,6 +27161,8 @@ describe('Session', () => {
     });
 
     it('gives peers a separate queue allowance and records them only when taken for a turn', () => {
+      // 【補足】ピア（他セッション）からのメッセージには別のキュー枠を与え、
+      // ターンに取り込んだときだけ記録することを確認する。
       vi.mocked(mockConfig.assertCanStartTurn).mockRejectedValue(
         new Error('turn admission closed for peer queue test'),
       );
@@ -25846,6 +27186,7 @@ describe('Session', () => {
         ).toBe(true);
       }
       // A waiting message keeps a conditional close from discarding it.
+      // 待機中のメッセージがあれば、条件付きクローズで捨てられないようにする。
       expect(session.collectActiveWorkHolds()).toContainEqual({
         category: 'session',
         id: 'session:active-turn',
@@ -25899,6 +27240,7 @@ describe('Session', () => {
     });
 
     it('gives a queued peer message to the model as a turn of its own', async () => {
+      // 【補足】キュー中のピアメッセージを、独立したターンとしてモデルに渡すことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -25921,6 +27263,7 @@ describe('Session', () => {
       expect(parts.some((part) => part.text === '<peer model />')).toBe(true);
       expect(session.takeQueuedPeerDeliveries()).toEqual([]);
       // Clients that show a turn's label alone show who sent it.
+      // ターンのラベルだけを表示するクライアントには、送信者が誰かが見える。
       expect(
         vi
           .mocked(mockClient.sessionUpdate)
@@ -25933,6 +27276,7 @@ describe('Session', () => {
     });
 
     it('rejects new peer messages after Stop until the next prompt', async () => {
+      // 【補足】Stop の後は次のプロンプトまで、新しいピアメッセージを拒否することを確認する。
       const internals = session as unknown as {
         notificationProcessing: boolean;
       };
@@ -25961,6 +27305,7 @@ describe('Session', () => {
     });
 
     it('expires queued peer deliveries from the old conversation on /clear', async () => {
+      // 【補足】/clear で、古い会話宛てのキュー中ピア配信を期限切れにすることを確認する。
       const expired = vi.fn();
       session.dispose();
       session = new Session(
@@ -26010,6 +27355,7 @@ describe('Session', () => {
     });
 
     it('tells the model what queue overflow discarded on the next notification turn', async () => {
+      // 【補足】キューのあふれで捨てたものを、次の通知ターンでモデルに伝えることを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(createEmptyStream())
@@ -26044,6 +27390,8 @@ describe('Session', () => {
 
       // The evicted result never reaches the model, but its loss does — ahead
       // of the notification that displaced it, so the model reads it first.
+      // 追い出された結果自体はモデルに届かないが、失われたという事実は届く。
+      // それは追い出した通知より前に置かれ、モデルが先に読む。
       const notificationCall = sendMessageStream.mock.calls[1];
       const parts = (
         notificationCall[1] as { message: Array<{ text: string }> }
@@ -26114,6 +27462,7 @@ describe('Session', () => {
     });
 
     it('records an overflow summary without duplicating a persisted notification', async () => {
+      // 【補足】永続化済みの通知を重複させずに、あふれの要約を記録することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -26167,6 +27516,8 @@ describe('Session', () => {
     });
 
     it('reports a persisted live-delivery miss as recorded rather than lost', async () => {
+      // 【補足】永続化済みのライブ配信の取りこぼしを、失われたのではなく記録済みとして報告すること
+      // を確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -26239,6 +27590,7 @@ describe('Session', () => {
     });
 
     it('continues ACP prompt ids after replaying resumed history', async () => {
+      // 【補足】再開した履歴を再生した後も、ACP のプロンプト ID の連番を続けることを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -26286,6 +27638,7 @@ describe('Session', () => {
     });
 
     it('records daemon prompt display text separately from model context', async () => {
+      // 【補足】デーモンのプロンプト表示テキストを、モデルのコンテキストとは別に記録することを確認する。
       agentTelemetry.getActiveInteractionSpan.mockReturnValue(
         agentTelemetry.span,
       );
@@ -26321,6 +27674,7 @@ describe('Session', () => {
     });
 
     it('embeds text file resource blocks as File reference parts', async () => {
+      // 【補足】テキストファイルのリソースブロックを、ファイル参照パーツとして埋め込むことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -26369,6 +27723,8 @@ describe('Session', () => {
     });
 
     it('degrades an oversized inline image to a text placeholder before sending to the model', async () => {
+      // 【補足】大きすぎるインライン画像を、モデルへ送る前にテキストのプレースホルダーへ格下げする
+      // ことを確認する。
       const ENV_KEY = 'QWEN_CODE_MAX_INLINE_MEDIA_BYTES';
       const original = process.env[ENV_KEY];
       process.env[ENV_KEY] = '8';
@@ -26384,7 +27740,7 @@ describe('Session', () => {
             {
               type: 'image',
               mimeType: 'image/png',
-              data: 'QUJDREVGR0hJSktMTU5PUFFSU1Q=', // ~20 decoded bytes, over the 8-byte cap
+              data: 'QUJDREVGR0hJSktMTU5PUFFSU1Q=', // ~20 decoded bytes, over the 8-byte cap （デコード後約 20 バイト。8 バイトの上限を超える）
             },
           ],
         });
@@ -26412,6 +27768,8 @@ describe('Session', () => {
     });
 
     it('routes ACP audio prompts through the voice bridge for text-only primary models', async () => {
+      // 【補足】テキスト専用のプライマリモデルでは、ACP の音声プロンプトをボイスブリッジ（音声→テキ
+      // スト変換）経由にすることを確認する。
       mockConfig.getEffectiveInputModalities = vi.fn().mockReturnValue({});
       mockChat.sendMessageStream = vi
         .fn()
@@ -26463,6 +27821,7 @@ describe('Session', () => {
     });
 
     it('does not run the voice bridge when the primary model supports audio', async () => {
+      // 【補足】プライマリモデルが音声に対応していれば、ボイスブリッジを実行しないことを確認する。
       mockConfig.getEffectiveInputModalities = vi
         .fn()
         .mockReturnValue({ audio: true });
@@ -26492,6 +27851,7 @@ describe('Session', () => {
     });
 
     it('replaces ACP audio with a fallback when no voice model is configured', async () => {
+      // 【補足】音声モデルが設定されていなければ、ACP の音声をフォールバックに置き換えることを確認する。
       mockConfig.getEffectiveInputModalities = vi.fn().mockReturnValue({});
       mockChat.sendMessageStream = vi
         .fn()
@@ -26523,6 +27883,7 @@ describe('Session', () => {
     });
 
     it('replaces ACP audio with a fallback when the transcript is empty', async () => {
+      // 【補足】文字起こしが空なら、ACP の音声をフォールバックに置き換えることを確認する。
       mockConfig.getEffectiveInputModalities = vi.fn().mockReturnValue({});
       mockChat.sendMessageStream = vi
         .fn()
@@ -26568,6 +27929,7 @@ describe('Session', () => {
     });
 
     it('rejects oversized ACP audio before decoding for the voice bridge', async () => {
+      // 【補足】大きすぎる ACP 音声は、ボイスブリッジ用にデコードする前に拒否することを確認する。
       const ENV_KEY = 'QWEN_CODE_MAX_INLINE_MEDIA_BYTES';
       const original = process.env[ENV_KEY];
       process.env[ENV_KEY] = String(20 * 1024 * 1024);
@@ -26608,6 +27970,8 @@ describe('Session', () => {
     });
 
     it('falls back to text-only parts when voice bridge transcription fails', async () => {
+      // 【補足】ボイスブリッジの文字起こしが失敗したら、テキストだけのパーツにフォールバックするこ
+      // とを確認する。
       mockConfig.getEffectiveInputModalities = vi.fn().mockReturnValue({});
       mockChat.sendMessageStream = vi
         .fn()
@@ -26650,6 +28014,8 @@ describe('Session', () => {
     });
 
     it('routes ACP image prompts through the vision bridge for text-only primary models', async () => {
+      // 【補足】テキスト専用のプライマリモデルでは、ACP の画像プロンプトをビジョンブリッジ（画像→テ
+      // キスト説明）経由にすることを確認する。
       mockConfig.getEffectiveInputModalities = vi.fn().mockReturnValue({});
       mockConfig.getDefaultVisionBridgeModel = vi.fn().mockReturnValue({
         id: 'qwen3.7-plus',
@@ -26693,6 +28059,7 @@ describe('Session', () => {
     it.each(['normal', 'custom command', 'image-only'] as const)(
       'keeps attachment paths outside the vision bridge focus for %s prompts',
       async (kind) => {
+        // 【補足】%s プロンプトでは、添付パスをビジョンブリッジの注目対象の外に置くことを確認する。
         const question = kind === 'image-only' ? '' : 'Read the serial number.';
         const context = `Attachment absolutePath: /tmp/${'a'.repeat(2100)}`;
         mockConfig.getEffectiveInputModalities = vi.fn().mockReturnValue({});
@@ -26750,6 +28117,8 @@ describe('Session', () => {
     );
 
     it('routes an agent-capable image prompt for that ACP prompt only', async () => {
+      // 【補足】エージェント対応の画像プロンプトは、その ACP プロンプトに限って経路を切り替えること
+      // を確認する。
       const runtimeView = {
         contentGenerator: {},
         contentGeneratorConfig: {
@@ -26875,6 +28244,7 @@ describe('Session', () => {
     });
 
     it('clamps full-turn images before selecting the ACP route', async () => {
+      // 【補足】ACP の経路を選ぶ前に、ターン全体の画像をクランプ（上限内に収める）することを確認する。
       const ENV_KEY = 'QWEN_CODE_MAX_INLINE_MEDIA_BYTES';
       const original = process.env[ENV_KEY];
       process.env[ENV_KEY] = '8';
@@ -26945,6 +28315,7 @@ describe('Session', () => {
     });
 
     it('strips image parts when the vision bridge is cancelled before applying', async () => {
+      // 【補足】適用前にビジョンブリッジがキャンセルされたら、画像パーツを取り除くことを確認する。
       mockConfig.getEffectiveInputModalities = vi.fn().mockReturnValue({});
       mockConfig.getDefaultVisionBridgeModel = vi.fn().mockReturnValue({
         id: 'qwen3.7-plus',
@@ -27004,6 +28375,7 @@ describe('Session', () => {
     });
 
     it('preserves oversized inline images for the vision bridge', async () => {
+      // 【補足】大きすぎるインライン画像を、ビジョンブリッジ用に保持することを確認する。
       const ENV_KEY = 'QWEN_CODE_MAX_INLINE_MEDIA_BYTES';
       const original = process.env[ENV_KEY];
       process.env[ENV_KEY] = '8';
@@ -27048,6 +28420,7 @@ describe('Session', () => {
     });
 
     it('falls back to text-only parts when the vision bridge throws', async () => {
+      // 【補足】ビジョンブリッジが例外を投げたら、テキストだけのパーツにフォールバックすることを確認する。
       mockConfig.getEffectiveInputModalities = vi.fn().mockReturnValue({});
       mockConfig.getDefaultVisionBridgeModel = vi.fn().mockReturnValue({
         id: 'qwen3.7-plus',
@@ -27080,6 +28453,7 @@ describe('Session', () => {
     });
 
     it('forwards failed bridge replacement parts to the primary model', async () => {
+      // 【補足】ブリッジが失敗した置換パーツをプライマリモデルへ転送することを確認する。
       mockConfig.getEffectiveInputModalities = vi.fn().mockReturnValue({});
       mockConfig.getDefaultVisionBridgeModel = vi.fn().mockReturnValue({
         id: 'qwen3.7-plus',
@@ -27119,6 +28493,7 @@ describe('Session', () => {
     });
 
     it('does not run the vision bridge when the primary model supports images', async () => {
+      // 【補足】プライマリモデルが画像に対応していれば、ビジョンブリッジを実行しないことを確認する。
       mockConfig.getEffectiveInputModalities = vi
         .fn()
         .mockReturnValue({ image: true });
@@ -27184,6 +28559,7 @@ describe('Session', () => {
     ])(
       'preserves non-file resource links: $label',
       async ({ uri, name, expected }) => {
+        // 【補足】ファイル以外のリソースリンクを保持することを確認する: $label
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -27206,6 +28582,8 @@ describe('Session', () => {
     );
 
     it('keeps SSH workspace file references for remote tools without reading local files', async () => {
+      // 【補足】SSH ワークスペースのファイル参照は、ローカルファイルを読まずにリモートツール用に残
+      // すことを確認する。
       const tempDir = await fs.realpath(
         await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-ssh-ref-')),
       );
@@ -27243,6 +28621,7 @@ describe('Session', () => {
     });
 
     it('preserves unsupported image @ files for the vision bridge', async () => {
+      // 【補足】未対応の画像 @ ファイル参照を、ビジョンブリッジ用に保持することを確認する。
       const tempDir = await fs.realpath(
         await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-acp-resource-')),
       );
@@ -27311,6 +28690,7 @@ describe('Session', () => {
     });
 
     it('resolves image @ paths from ACP text through the vision bridge', async () => {
+      // 【補足】ACP テキスト中の画像 @ パスを、ビジョンブリッジ経由で解決することを確認する。
       const tempDir = await fs.realpath(
         await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-acp-image-')),
       );
@@ -27374,6 +28754,7 @@ describe('Session', () => {
     });
 
     it('ignores non-image and relative ACP text @ paths', async () => {
+      // 【補足】画像でない @ パスや相対パスの @ は無視することを確認する。
       const tempDir = await fs.realpath(
         await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-acp-paths-')),
       );
@@ -27477,16 +28858,22 @@ describe('Session', () => {
       }
     };
 
+    // 【補足】（Windows 以外のみ）画像の名前を持つがテキストファイルを指すシンボリックリンクを画像
+    // として扱わないことを確認する。
     it.skipIf(process.platform === 'win32')(
       'does not treat an image-named symlink to a text file as an image',
       () => expectSymlinkTargetNotRead('notes.txt'),
     );
 
+    // 【補足】（Windows 以外のみ）リンク先が無視対象（ignore）の画像シンボリックリンクを読まないこ
+    // とを確認する。
     it.skipIf(process.platform === 'win32')(
       'does not read an image symlink whose target is ignored',
       () => expectSymlinkTargetNotRead('ignored.png', 'target'),
     );
 
+    // 【補足】（Windows 以外のみ）リンク先は許可されていても、リンク自体が無視対象の画像シンボリッ
+    // クリンクを読まないことを確認する。
     it.skipIf(process.platform === 'win32')(
       'does not read an ignored image symlink whose target is allowed',
       () => expectSymlinkTargetNotRead('allowed.png', 'alias'),
@@ -27495,6 +28882,8 @@ describe('Session', () => {
     it.skipIf(process.platform === 'win32')(
       'does not read an image symlink whose target is outside the workspace',
       async () => {
+        // 【補足】（Windows 以外のみ）ワークスペース外を指す画像シンボリックリンクを読まないことを
+        // 確認する。
         const tempDir = await fs.realpath(
           await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-acp-workspace-')),
         );
@@ -27531,6 +28920,7 @@ describe('Session', () => {
     it.skipIf(process.platform === 'win32')(
       'revalidates an ACP text image after resolving extension context',
       async () => {
+        // 【補足】拡張コンテキストを解決した後で、ACP テキスト中の画像を再検証することを確認する。
         const tempDir = await fs.realpath(
           await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-acp-revalidate-')),
         );
@@ -27586,11 +28976,16 @@ describe('Session', () => {
     );
 
     it('keeps the user prompt as the final part after referenced file content', async () => {
+      // 【補足】参照ファイルの内容の後に、ユーザーのプロンプトを最後のパーツとして保つことを確認する。
       // Regression: JetBrains ACP attaches the active editor as a file
       // reference. Appending its content AFTER the prompt buried the actual
       // instruction, and recency-biased local models (Ollama qwen) answered as
       // if the file were the task. The prompt must remain the last, prominent
       // part. See #resolvePrompt.
+      // 退行防止: JetBrains の ACP はアクティブなエディタをファイル参照として添付する。
+      // その内容をプロンプトの「後」に追加すると実際の指示が埋もれ、直近の入力を重視する傾向のある
+      // ローカルモデル（Ollama の qwen）がファイルそのものを課題とみなして答えていた。
+      // プロンプトは目立つ最後のパーツでなければならない。#resolvePrompt を参照。
       const readManyFilesSpy = vi
         .spyOn(core, 'readManyFiles')
         .mockResolvedValue({
@@ -27624,10 +29019,12 @@ describe('Session', () => {
         const texts = textParts(sent);
 
         // The user's instruction is the FINAL text part.
+        // ユーザーの指示が「最後の」テキストパーツである。
         expect(texts.at(-1)).toContain('Reverse the string "hello"');
 
         // File content precedes the instruction (prompt is not buried before
         // the appended reference content).
+        // ファイル内容が指示より前にある（プロンプトが追加された参照内容の前に埋もれていない）。
         const fileIndex = texts.findIndex((t) =>
           t.includes('--- Content from referenced files ---'),
         );
@@ -27642,8 +29039,11 @@ describe('Session', () => {
       }
     });
 
+    // 【補足】conversation_finished テレメトリ（会話終了の計測イベント）と、
+    // ループ検出・ツール呼び出し上限によるターン停止のテスト（#4602 のレビュー対応）。
     describe('conversation_finished telemetry (#4602 review)', () => {
       it('emits conversation_finished once when a turn completes normally', async () => {
+        // 【補足】ターンが正常に完了したら conversation_finished を 1 回だけ送出することを確認する。
         const finishedSpy = vi
           .spyOn(core, 'logConversationFinishedEvent')
           .mockImplementation(() => {});
@@ -27662,6 +29062,8 @@ describe('Session', () => {
       });
 
       it('still emits conversation_finished when the turn throws (telemetry not lost on the error path)', async () => {
+        // 【補足】ターンが例外を投げても conversation_finished を送出する（エラー経路でテレメトリが
+        // 失われない）ことを確認する。
         const finishedSpy = vi
           .spyOn(core, 'logConversationFinishedEvent')
           .mockImplementation(() => {});
@@ -27680,6 +29082,8 @@ describe('Session', () => {
       });
 
       it('stops an ACP prompt with a visible loop-detected error after a repeated duplicate provider id', async () => {
+        // 【補足】プロバイダーの重複 ID が繰り返されたら、見えるループ検出エラーで ACP
+        // プロンプトを停止することを確認する。
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         vi.mocked(mockChat.getHistoryToolCallFingerprints)
           .mockReturnValueOnce(new Map<string, string>())
@@ -27811,6 +29215,7 @@ describe('Session', () => {
       it.each([{ reminders: 0 }])(
         'keeps an ACP prompt running past repeated invalid tool parameters',
         async ({ reminders }) => {
+          // 【補足】不正なツール引数が繰り返されても、ACP プロンプトを続行することを確認する。
           mockConfig.getApprovalMode = vi
             .fn()
             .mockReturnValue(ApprovalMode.YOLO);
@@ -27872,6 +29277,7 @@ describe('Session', () => {
       it.each(['success', 'build error', 'execute error'] as const)(
         'routes tool_call through a hidden deferred tool in ACP: %s',
         async (outcome) => {
+          // 【補足】ACP で、隠れた遅延ツールを通して tool_call を中継することを確認する: %s
           const { DEFERRED_TOOL_CALL_REFUSAL_PREFIX } = await import(
             '@qwen-code/qwen-code-core/tools/tool-call.js'
           );
@@ -27890,6 +29296,8 @@ describe('Session', () => {
           };
           // The bridge needs both halves registered: resolution rejects a
           // hidden target when tool_search is unregistered (R1-5 guard).
+          // ブリッジには両方の登録が必要: tool_search が未登録だと、解決処理は隠れた対象を拒否する
+          // （R1-5 のガード）。
           const toolSearch = {
             name: core.ToolNames.TOOL_SEARCH,
             kind: core.Kind.Other,
@@ -27997,6 +29405,7 @@ describe('Session', () => {
       );
 
       it('marks a disabled ACP tool_call as a bridge refusal', async () => {
+        // 【補足】無効化された ACP の tool_call を、ブリッジによる拒否として印付けることを確認する。
         mockConfig.getPermissionManager = vi.fn().mockReturnValue({
           isToolEnabled: vi.fn().mockResolvedValue(false),
         });
@@ -28036,6 +29445,7 @@ describe('Session', () => {
       });
 
       it('keeps loop telemetry failures from duplicating terminal results', async () => {
+        // 【補足】ループのテレメトリが失敗しても、終了結果を重複させないことを確認する。
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(2);
         mockToolRegistry.getTool.mockReturnValue(undefined);
@@ -28089,10 +29499,13 @@ describe('Session', () => {
       });
 
       it('stops an ACP prompt after exceeding the daemon tool-call cap', async () => {
+        // 【補足】デーモンのツール呼び出し上限を超えたら、ACP プロンプトを停止することを確認する。
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         // Pin the cap via the config mock — the daemon halts at whatever the
         // resolved getter returns. An explicit value is a hard cap (core's
         // released contract), so this turn stops on the call that exceeds it.
+        // Config のモックで上限を固定する。デーモンは解決済み getter が返す値で停止する。
+        // 明示的な値は厳格な上限（コアの公開済みの契約）なので、このターンは上限を超えた呼び出しで止まる。
         mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(100);
         const functionCalls = Array.from({ length: 102 }, (_, index) => ({
           id: `read_${index}`,
@@ -28126,6 +29539,8 @@ describe('Session', () => {
             // The 102nd call reuses the first id and is deduplicated, so the
             // 101 remaining calls count before the explicit cap of 100 skips
             // the batch.
+            // 102 番目の呼び出しは最初の ID を再利用して重複排除されるので、明示的な上限 100
+            // がバッチをスキップする前に、残り 101 件が数えられる。
             loopReason: core.LoopReason.EXPLICIT_CAP,
             toolCallCount: 101,
             toolCallLimit: 100,
@@ -28193,6 +29608,8 @@ describe('Session', () => {
       });
 
       it('drains cron work queued mid-turn when the turn rejects on loop protection', async () => {
+        // 【補足】ターンがループ保護でリジェクトされたとき、ターン途中にキューされた cron 作業を
+        // drain することを確認する。
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(1);
         let fireCron!: (job: { prompt: string; cronExpr: string }) => void;
@@ -28217,6 +29634,10 @@ describe('Session', () => {
         // is still active; the turn then trips the explicit one-call cap and
         // rejects. Loop-detected turns resolved end_turn before they became
         // rejections (and drained), so the rejection path must drain too.
+        // モデルのストリームを止めておき、フォアグラウンドのターンがまだアクティブな間に cron
+        // を発火させる。その後ターンは明示的な1 呼び出し上限に引っかかってリジェクトされる。
+        // ループ検出されたターンは、リジェクトになる前は end_turn で解決（して drain）
+        // していたので、リジェクト経路でも drain しなければならない。
         let releaseStream!: () => void;
         const streamGate = new Promise<void>((resolve) => {
           releaseStream = resolve;
@@ -28262,6 +29683,7 @@ describe('Session', () => {
       });
 
       it('clears duplicate provider id tracking between ACP prompts', async () => {
+        // 【補足】ACP プロンプト間で、重複したプロバイダー ID の追跡をクリアすることを確認する。
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         vi.mocked(mockChat.getHistoryToolCallFingerprints).mockReturnValue(
           new Map([
@@ -28333,6 +29755,7 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】ツールの失敗が繰り返された場合の扱いのテスト。
     describe('repeated tool failures', () => {
       const failureBatch = (batch: number, count: number): FunctionCall[] =>
         Array.from({ length: count }, (_, index) => ({
@@ -28397,6 +29820,7 @@ describe('Session', () => {
       };
 
       it('runs a streak of matching failures with no reminder and no stop', async () => {
+        // 【補足】同じ失敗が連続しても、リマインダーも停止も無しに実行を続けることを確認する。
         const execute = installFailingTool();
         queueMatchingFailureStreak();
 
@@ -28414,6 +29838,7 @@ describe('Session', () => {
       });
 
       it('drains mid-turn input without watching the queued prompt', async () => {
+        // 【補足】キュー中のプロンプトを監視せずに、ターン途中の入力を drain することを確認する。
         installFailingTool();
         mockChat.sendMessageStream = vi
           .fn()
@@ -28432,6 +29857,7 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】ツールの進捗（progress）転送のテスト。
     describe('tool progress forwarding', () => {
       const runProgressToolCall = async (
         execute: ReturnType<typeof vi.fn>,
@@ -28500,6 +29926,8 @@ describe('Session', () => {
           );
 
       it('forwards agent readiness before execution settles, once, and ignores late updates', async () => {
+        // 【補足】エージェントの準備完了を実行の決着前に 1 回だけ転送し、
+        // 遅れた更新は無視することを確認する。
         let emit: ((chunk: unknown) => void) | undefined;
         let finish!: () => void;
         const finished = new Promise<void>((resolve) => {
@@ -28549,6 +29977,8 @@ describe('Session', () => {
       });
 
       it('starts an approved agent as creating before execution without preparation frames', async () => {
+        // 【補足】承認済みのエージェントを、準備フレーム無しで実行前に creating
+        // 状態として開始することを確認する。
         vi.mocked(mockClient.requestPermission).mockResolvedValueOnce({
           outcome: { outcome: 'selected', optionId: 'proceed_once' },
         });
@@ -28609,6 +30039,7 @@ describe('Session', () => {
       });
 
       it('forwards shell heartbeats as meta-only in_progress updates', async () => {
+        // 【補足】シェルのハートビートを、メタ情報のみの in_progress 更新として転送することを確認する。
         const heartbeat = {
           type: 'shell_progress' as const,
           elapsedMs: 10_000,
@@ -28640,10 +30071,12 @@ describe('Session', () => {
           },
         });
         // Meta-only: no content payload on heartbeat frames.
+        // メタ情報のみ: ハートビートのフレームには content のペイロードが無い。
         expect(updates[0]).not.toHaveProperty('content');
       });
 
       it('drops heartbeats that land after the tool has settled', async () => {
+        // 【補足】ツールの決着後に届いたハートビートは捨てることを確認する。
         let lateEmit: ((chunk: unknown) => void) | undefined;
         const execute = vi.fn(
           async (
@@ -28660,11 +30093,14 @@ describe('Session', () => {
 
         // A heartbeat tick racing the settle path must not regress the
         // client-visible status back to in_progress.
+        // 決着処理と競合したハートビートの tick が、クライアントに見える状態を in_progress
+        // に戻してはならない。
         lateEmit?.({ type: 'shell_progress', elapsedMs: 99_000 });
         expect(heartbeatUpdates()).toHaveLength(0);
       });
 
       it('records heartbeat counts on the tool-execution span', async () => {
+        // 【補足】ハートビートの回数を、ツール実行のスパン（トレースの区間）に記録することを確認する。
         const endSpanSpy = vi.spyOn(core, 'endToolExecutionSpan');
         const execute = vi.fn(
           async (
@@ -28703,8 +30139,10 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】ツール結果のテレメトリのテスト（#4602 のレビュー対応）。
     describe('tool outcome telemetry (#4602 review)', () => {
       it.each([false, true])('failure (isError=%s)', async (isError) => {
+        // 【補足】失敗の扱い（isError=%s）でのテレメトリ内容を確認する。
         const logToolCallSpy = vi
           .spyOn(core, 'logToolCall')
           .mockImplementation(() => {});
@@ -28777,6 +30215,8 @@ describe('Session', () => {
         expect(toolEvent?.call_id).toBe('call-1');
         // The start the duration was measured from, so start + duration is the
         // call's end, which cannot be after the event was logged.
+        // 所要時間の計測起点。したがって start + duration が呼び出しの終了時刻であり、
+        // イベントの記録時刻より後にはなりえない。
         expect(toolEvent?.started_at_ms).toEqual(expect.any(Number));
         expect(
           toolEvent!.started_at_ms! + toolEvent!.duration_ms!,
@@ -28838,8 +30278,12 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】自動圧縮（auto-compress: コンテキストウィンドウの上限に近づいたら会話履歴を要約して縮
+    // める処理）のテスト。セッショントークン上限のゲートと、モデルのルート（経路）
+    // ごとのトークン数キャッシュ（#9529）も扱う。
     describe('auto-compress', () => {
       it('runs automatic compression before sending an ACP prompt', async () => {
+        // 【補足】ACP プロンプトの送信前に自動圧縮を実行することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -28866,6 +30310,7 @@ describe('Session', () => {
       });
 
       it('uses the current chat after automatic compression replaces it', async () => {
+        // 【補足】自動圧縮でチャットが置き換わった後は、現在のチャットを使うことを確認する。
         const compressedChat = {
           sendMessageStream: vi.fn().mockResolvedValue(createEmptyStream()),
           addHistory: vi.fn(),
@@ -28909,6 +30354,7 @@ describe('Session', () => {
       });
 
       it('emits an ACP-visible update when automatic compression succeeds', async () => {
+        // 【補足】自動圧縮が成功したら、ACP から見える更新を送出することを確認する。
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 1200,
           newTokenCount: 450,
@@ -28938,6 +30384,8 @@ describe('Session', () => {
       });
 
       it('labels the notice as screenshot-triggered when triggerReason is image_overflow', async () => {
+        // 【補足】triggerReason が image_overflow のとき、通知にスクリーンショット起因のラベルを付
+        // けることを確認する。
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 1200,
           newTokenCount: 450,
@@ -28968,6 +30416,7 @@ describe('Session', () => {
       });
 
       it('marks estimated compression counts in the ACP notice (#9309)', async () => {
+        // 【補足】ACP の通知で、推定値による圧縮トークン数に印を付けることを確認する（#9309）。
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 26600,
           newTokenCount: 14500,
@@ -28999,6 +30448,7 @@ describe('Session', () => {
       });
 
       it('continues sending when automatic compression fails', async () => {
+        // 【補足】自動圧縮が失敗しても送信を続けることを確認する。
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(
           new Error('compression rate limited'),
         );
@@ -29033,6 +30483,8 @@ describe('Session', () => {
       });
 
       it('does not use global UI telemetry when compression fails before local token counts exist', async () => {
+        // 【補足】ローカルのトークン数が無いうちに圧縮が失敗した場合、グローバルな UI
+        // テレメトリを使わないことを確認する。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         vi.spyOn(
           core.uiTelemetryService,
@@ -29066,15 +30518,22 @@ describe('Session', () => {
       });
 
       it('does not drop a route-B send using a stale route-A token count after a model switch (#9529)', async () => {
+        // 【補足】モデル切り替え後、ルート A の古いトークン数でルート B
+        // の送信を落とさないことを確認する（#9529）。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         // ACP model switches keep the same LlmChat instance, so only the
         // route identity changes — the chat-instance reset in the session's
         // token cache never fires (#9529, follow-up to #9454/#9506).
+        // ACP のモデル切り替えは同じ LlmChat インスタンスを使い続けるので、
+        // 変わるのはルートの識別子だけ。セッションのトークンキャッシュにある「チャットインスタンス
+        // が変わったらリセット」は発火しない（#9529、#9454/#9506 の続き）。
         let routeIdentity = 'route-a';
         mockConfig.getModelRouteIdentity = vi.fn(() => routeIdentity);
 
         // Prompt 1 on route A: an API-reported count lands in the session's
         // private token cache.
+        // ルート A でのプロンプト 1: API が報告したトークン数が、セッションの非公開トークンキャッシ
+        // ュに入る。
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 50,
           newTokenCount: 50,
@@ -29090,12 +30549,16 @@ describe('Session', () => {
         ).resolves.toEqual({ stopReason: 'end_turn' });
 
         // Switch to route B on the same chat instance.
+        // 同じチャットインスタンスのままルート B へ切り替える。
         routeIdentity = 'route-b';
 
         // Prompt 2 on route B reaches the session-token-limit gate without
         // compression info (compression throws), so the gate falls back to the
         // cached count. The stale route-A count (101 > 100) must not drop a
         // route-B send.
+        // ルート B でのプロンプト 2 は圧縮情報無しで（圧縮が例外を投げる）
+        // セッショントークン上限のゲートに到達するので、ゲートはキャッシュの値にフォールバックす
+        // る。ルート A の古い値（101 > 100）でルート B の送信を落としてはならない。
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(
           new Error('compression rate limited'),
         );
@@ -29111,9 +30574,13 @@ describe('Session', () => {
       });
 
       it('still intercepts a same-route send whose recorded count exceeds the session token limit (#9529)', async () => {
+        // 【補足】同じルートで記録済みの値がセッショントークン上限を超えていれば、
+        // 引き続き送信を止めることを確認する（#9529）。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         // The route never changes, so the route-scoped cache must keep the
         // recorded count and let the gate trip exactly as it did before #9529.
+        // ルートは変わらないので、ルート別キャッシュは記録済みの値を保持し、#9529
+        // 以前と全く同じようにゲートを作動させなければならない。
         mockConfig.getModelRouteIdentity = vi.fn(() => 'route-a');
 
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
@@ -29132,6 +30599,8 @@ describe('Session', () => {
 
         // Same route, compression throws → the gate reads the recorded
         // same-route count (101 > 100) and must still drop the send.
+        // 同じルートで圧縮が例外を投げる → ゲートは記録済みの同一ルートの値（101 > 100）を読み、
+        // やはり送信を落とさなければならない。
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(
           new Error('compression rate limited'),
         );
@@ -29152,12 +30621,16 @@ describe('Session', () => {
       });
 
       it('does not drop a returning route send on a stale count after in-send compression rewrote the history (#9529)', async () => {
+        // 【補足】送信中の圧縮で履歴が書き換わった後は、ルートに戻ってきた送信を古い値で落とさない
+        // ことを確認する（#9529）。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         let routeIdentity = 'route-a';
         mockConfig.getModelRouteIdentity = vi.fn(() => routeIdentity);
 
         // Prompt 1 on route A: an API-reported over-limit count (101) lands
         // in the session's route-scoped cache.
+        // ルート A でのプロンプト 1: API が報告した上限超過の値（101）
+        // がセッションのルート別キャッシュに入る。
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 50,
           newTokenCount: 50,
@@ -29184,6 +30657,11 @@ describe('Session', () => {
           // surfaces the COMPRESSED event; the session's fallback cache
           // must be invalidated at the same point, or route A's stale
           // pre-compression count survives the rewrite.
+          // ルート B でのプロンプト 2 は LlmChat.sendMessageStream
+          // 内で送信中の圧縮（ハード段階の救済 / 反応的なあふれ処理）を起こす。LlmChat は
+          // COMPRESSED イベントを出すときに自分のキー別カウントをクリアする。
+          // セッションのフォールバック用キャッシュも同じ時点で無効化しないと、ルート A
+          // の圧縮前の古い値が書き換え後も残ってしまう。
           .mockResolvedValueOnce(
             createStreamWithChunks([
               {
@@ -29197,6 +30675,7 @@ describe('Session', () => {
             ]),
           )
           // Prompt 3 back on route A: an empty stream.
+          // ルート A に戻ったプロンプト 3: 空のストリーム。
           .mockResolvedValueOnce(createEmptyStream());
 
         await expect(
@@ -29208,6 +30687,7 @@ describe('Session', () => {
 
         // Switch to route B on the same chat instance; its send compresses
         // in-send.
+        // 同じチャットインスタンスのままルート B へ切り替える。その送信は送信中に圧縮を行う。
         routeIdentity = 'route-b';
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 50,
@@ -29227,6 +30707,9 @@ describe('Session', () => {
         // stale pre-compression count (101 > 100) — the shared history was
         // rewritten to 40 tokens by route B's in-send compression, so the
         // send must go out.
+        // 圧縮が失敗（レート制限）している状態でルート A に戻る: ゲートはキャッシュにフォールバック
+        // するが、そこにはもうルート A の圧縮前の古い値（101 > 100）があってはならない。
+        // 共有履歴はルート B の送信中圧縮で 40 トークンに書き換えられたので、送信は行われるべき。
         routeIdentity = 'route-a';
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(
           new Error('compression rate limited'),
@@ -29243,6 +30726,7 @@ describe('Session', () => {
       });
 
       it('does not drop a send using another route token count (#9529)', async () => {
+        // 【補足】別のルートのトークン数で送信を落とさないことを確認する（#9529）。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         let routeIdentity = 'route-a';
         mockConfig.getModelRouteIdentity = vi.fn(() => routeIdentity);
@@ -29273,6 +30757,8 @@ describe('Session', () => {
       });
 
       it('does not drop a runtime-scoped override using the active route count (#9529)', async () => {
+        // 【補足】ランタイムスコープのオーバーライドを、アクティブなルートの値で落とさないことを確
+        // 認する（#9529）。
         const resolveForModel = setupVisionRouteOverrideMocks(mockConfig);
 
         mockLlmClient.tryCompressChat
@@ -29311,6 +30797,8 @@ describe('Session', () => {
       });
 
       it('fails closed when runtime-scoped route resolution rejects (#9529)', async () => {
+        // 【補足】ランタイムスコープのルート解決がリジェクトしたら、安全側（送信しない＝フェイルク
+        // ローズ）に倒すことを確認する（#9529）。
         setupVisionRouteOverrideMocks(
           mockConfig,
           vi.fn().mockRejectedValue(new Error('runtime unavailable')),
@@ -29333,9 +30821,14 @@ describe('Session', () => {
       });
 
       it('records an override send usage under the override route so the next same-override send trips the gate (#9529)', async () => {
+        // 【補足】オーバーライド送信の使用量をオーバーライドのルートで記録し、
+        // 次の同じオーバーライド送信でゲートが作動することを確認する（#9529）。
         // Full-turn vision selector: an image turn is sent under the \0 exact
         // route override — a different route than the active one, driven
         // through fullTurnModelOverride, which Session.prompt consumes.
+        // ターン全体のビジョンセレクタ: 画像ターンは \0 付きの厳密ルートのオーバーライドで送られ
+        // る。これはアクティブなルートとは別のルートで、Session.prompt が消費する
+        // fullTurnModelOverride によって駆動される。
         setupVisionRouteOverrideMocks(mockConfig);
 
         const visionPrompt: PromptRequest = {
@@ -29349,6 +30842,9 @@ describe('Session', () => {
         // First override send goes out (compression info under the limit) and
         // streams usage metadata over the limit; the count must be recorded
         // under the override route key, not the active route's.
+        // 最初のオーバーライド送信は（圧縮情報が上限未満なので）送られ、上限を超える使用量メタデー
+        // タを流す。その値はアクティブなルートではなくオーバーライドのルートのキーで記録されなけれ
+        // ばならない。
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 50,
           newTokenCount: 50,
@@ -29376,6 +30872,10 @@ describe('Session', () => {
         // recorded under the override route (101 > 100 → drop). If the record
         // had gone under the active route instead, the override-route cache
         // would be empty and this send would wrongly go out.
+        // 2 回目の同じオーバーライド送信: 圧縮が例外を投げるのでゲートはキャッシュにフォールバック
+        // し、それは最初の送信がオーバーライドルートに記録した 101 でなければならない（101 > 100 →
+        // 落とす）。もしアクティブなルートに記録されていたら、オーバーライドルートのキャッシュは空
+        // で、この送信は誤って送られてしまう。
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(
           new Error('compression rate limited'),
         );
@@ -29388,10 +30888,14 @@ describe('Session', () => {
       });
 
       it('records a Stop-hook continuation usage under the continuation request route so the next same-route send trips the gate (#9529)', async () => {
+        // 【補足】Stop フックの継続の使用量を継続リクエストのルートで記録し、
+        // 次の同ルート送信でゲートが作動することを確認する（#9529）。
         setupVisionRouteOverrideMocks(mockConfig);
         // The Stop hook blocks the first end-turn so the over-limit usage
         // arrives on the continuation send inside #runStopContinuation; the
         // second hook call lets the turn finish.
+        // Stop フックが最初の end-turn をブロックするので、上限超過の使用量は #runStopContinuation
+        // 内の継続送信で届く。2 回目のフック呼び出しでターンを終わらせる。
         const messageBus = {
           request: vi
             .fn()
@@ -29433,6 +30937,9 @@ describe('Session', () => {
         // continuation send then streams the over-limit usage, which must be
         // recorded under the continuation's request route (the override
         // route), not the active route's.
+        // プライマリのオーバーライド送信は使用量メタデータ無しで完了し、続く継続送信が上限超過の使
+        // 用量を流す。それはアクティブなルートではなく、継続のリクエストルート（オーバーライドの
+        // ルート）で記録されなければならない。
         mockLlmClient.tryCompressChat
           .mockResolvedValueOnce({
             originalTokenCount: 50,
@@ -29479,6 +30986,7 @@ describe('Session', () => {
           stopReason: 'end_turn',
         });
         // Both sends went out under the \0 exact-route override.
+        // 両方の送信が \0 付きの厳密ルートのオーバーライドで送られた。
         expect(mockChat.sendMessageStream).toHaveBeenCalledWith(
           'vision-agent\0https://vision.example.com/v1\0',
           expect.any(Object),
@@ -29498,6 +31006,10 @@ describe('Session', () => {
         // continuation record had gone under the active route instead, the
         // override-route cache would be empty and this send would wrongly
         // go out.
+        // 次の同じオーバーライド送信: 圧縮が例外を投げるのでゲートはキャッシュにフォールバックし、
+        // それは継続送信がオーバーライドルートに記録した 101 でなければならない（101 > 100 →
+        // 落とす）。もし継続の記録がアクティブなルートに入っていたら、オーバーライドルートのキャッ
+        // シュは空で、この送信は誤って送られてしまう。
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(
           new Error('compression rate limited'),
         );
@@ -29510,6 +31022,7 @@ describe('Session', () => {
       });
 
       it('retains a returning route token count after an A-B-A switch (#9529)', async () => {
+        // 【補足】A→B→A の切り替え後も、戻ってきたルートのトークン数を保持することを確認する（#9529）。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         let routeIdentity = 'route-a';
         mockConfig.getModelRouteIdentity = vi.fn(() => routeIdentity);
@@ -29554,6 +31067,8 @@ describe('Session', () => {
       });
 
       it('records a cron tick usage under the request route even if the route switches mid-stream (#9529)', async () => {
+        // 【補足】ストリーム途中でルートが切り替わっても、cron tick の使用量をリクエスト時のルート
+        // で記録することを確認する（#9529）。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         let routeIdentity = 'route-a';
         mockConfig.getModelRouteIdentity = vi.fn(() => routeIdentity);
@@ -29587,6 +31102,8 @@ describe('Session', () => {
               // A model switch landing between request and record: the
               // request route key was captured before this stream started,
               // so the over-limit usage above must still be keyed under it.
+              // リクエストと記録の間にモデル切り替えが入る: リクエストのルートキーはこのストリーム
+              // 開始前に取得済みなので、上の上限超過の使用量は引き続きそのキーで記録されなければならない。
               routeIdentity = 'route-b';
             })(),
           );
@@ -29608,6 +31125,8 @@ describe('Session', () => {
       });
 
       it('records a background-notification usage under the request route even if the route switches mid-stream (#9529)', async () => {
+        // 【補足】ストリーム途中でルートが切り替わっても、バックグラウンド通知の使用量をリクエスト
+        // 時のルートで記録することを確認する（#9529）。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         let routeIdentity = 'route-a';
         mockConfig.getModelRouteIdentity = vi.fn(() => routeIdentity);
@@ -29629,6 +31148,8 @@ describe('Session', () => {
               // A model switch landing between request and record: the
               // request route key was captured before this stream started,
               // so the over-limit usage above must still be keyed under it.
+              // リクエストと記録の間にモデル切り替えが入る: リクエストのルートキーはこのストリーム
+              // 開始前に取得済みなので、上の上限超過の使用量は引き続きそのキーで記録されなければならない。
               routeIdentity = 'route-b';
             })(),
           );
@@ -29667,6 +31188,8 @@ describe('Session', () => {
       });
 
       it('evicts the oldest route count once the retained-route budget is exhausted (#9529)', async () => {
+        // 【補足】保持するルート数の予算を使い切ったら、最も古いルートの値を追い出すことを確認する
+        // （#9529）。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         let routeIdentity = 'route-0';
         mockConfig.getModelRouteIdentity = vi.fn(() => routeIdentity);
@@ -29674,6 +31197,9 @@ describe('Session', () => {
         // Record an over-limit count under nine distinct route keys on the
         // same chat instance — one more than the retained-route budget, so
         // the oldest entry must be evicted instead of growing unbounded.
+        // 同じチャットインスタンス上で 9 個の異なるルートキーに上限超過の値を記録する。
+        // 保持するルート数の予算より 1 つ多いので、無制限に増えるのではなく最も古いエントリが追い出
+        // されなければならない。
         const sendStreamMock = vi.fn();
         for (let i = 1; i <= 9; i += 1) {
           sendStreamMock.mockResolvedValueOnce(
@@ -29710,6 +31236,8 @@ describe('Session', () => {
 
         // The evicted oldest route (route-1) reads back no cached count, so
         // a send on it must go out instead of tripping the gate.
+        // 追い出された最古のルート（route-1）はキャッシュ値を持たないので、
+        // そのルートでの送信はゲートに引っかからず送られるべき。
         routeIdentity = 'route-1';
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(
           new Error('compression rate limited'),
@@ -29722,6 +31250,7 @@ describe('Session', () => {
         ).resolves.toEqual({ stopReason: 'end_turn' });
 
         // A retained route (route-2) still trips the gate from the cache.
+        // 保持されているルート（route-2）は引き続きキャッシュからゲートを作動させる。
         routeIdentity = 'route-2';
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(
           new Error('compression rate limited'),
@@ -29735,10 +31264,12 @@ describe('Session', () => {
 
         // Nine recording sends plus the evicted-route send; the
         // retained-route send was dropped by the gate.
+        // 記録用の送信 9 回 + 追い出されたルートでの送信。保持ルートでの送信はゲートで落とされた。
         expect(sendStreamMock).toHaveBeenCalledTimes(10);
       });
 
       it('returns cancelled when automatic compression is aborted', async () => {
+        // 【補足】自動圧縮が中断されたら cancelled を返すことを確認する。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         mockLlmClient.tryCompressChat.mockImplementation(
           async (_promptId: string, _force: boolean, signal: AbortSignal) =>
@@ -29789,12 +31320,19 @@ describe('Session', () => {
       });
 
       it('returns cancelled when a cancel lands in the override route-key resolution window (#9529)', async () => {
+        // 【補足】オーバーライドのルートキー解決中にキャンセルが入ったら cancelled
+        // を返すことを確認する（#9529）。
         // First override send records an over-limit count under the
         // override route; on the second same-override send the route-key
         // resolution outlives a cancel. The abort re-check after the
         // resolution must win over the session-token-limit gate (101 > 100
         // cached), which would otherwise mislabel the cancel as
         // 'max_tokens' and drop the user turn from history.
+        // 最初のオーバーライド送信がオーバーライドルートに上限超過の値を記録する。2
+        // 回目の同じオーバーライド送信では、ルートキーの解決がキャンセルより長くかかる。
+        // 解決後の中断の再確認が、セッショントークン上限のゲート（キャッシュの 101 > 100）
+        // に優先しなければならない。さもないとキャンセルが誤って 'max_tokens' と分類され、
+        // ユーザーターンが履歴から消えてしまう。
         setupVisionRouteOverrideMocks(mockConfig);
 
         const visionPrompt: PromptRequest = {
@@ -29820,6 +31358,9 @@ describe('Session', () => {
         // back to the cached over-limit count, and the route-key
         // resolution hangs until released — the cancel lands inside that
         // window and the resolver settles only afterwards.
+        // 2 回目の同じオーバーライド送信: 圧縮が失敗するのでゲートはキャッシュの上限超過値にフォー
+        // ルバックし、ルートキーの解決は解放されるまで止まる。キャンセルはその間に入り、
+        // リゾルバーはその後で決着する。
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(
           new Error('compression rate limited'),
         );
@@ -29856,6 +31397,8 @@ describe('Session', () => {
         });
         // The send never went out; the cancelled user turn was restored to
         // history and no token-limit diagnostic was emitted.
+        // 送信は行われなかった。キャンセルされたユーザーターンは履歴に戻され、
+        // トークン上限の診断は出されなかった。
         expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(1);
         expect(mockChat.addHistory).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -29878,6 +31421,7 @@ describe('Session', () => {
       });
 
       it('surfaces an automatic compression AbortError without an aborted signal', async () => {
+        // 【補足】中断シグナル無しで自動圧縮が AbortError を出した場合、それを表面化させることを確認する。
         const error = new Error('compression transport aborted unexpectedly');
         error.name = 'AbortError';
         mockLlmClient.tryCompressChat.mockRejectedValueOnce(error);
@@ -29896,6 +31440,8 @@ describe('Session', () => {
       });
 
       it('uses compression token info instead of global UI telemetry for the session limit', async () => {
+        // 【補足】セッション上限の判定に、グローバルな UI テレメトリではなく圧縮のトークン情報を使
+        // うことを確認する。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         vi.spyOn(
           core.uiTelemetryService,
@@ -29919,6 +31465,8 @@ describe('Session', () => {
       });
 
       it('falls back to the previous prompt token count when compression returns zero token info', async () => {
+        // 【補足】圧縮のトークン情報が 0 の場合、前のプロンプトのトークン数にフォールバックすること
+        // を確認する。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         mockLlmClient.tryCompressChat.mockResolvedValue({
           originalTokenCount: 0,
@@ -29944,6 +31492,7 @@ describe('Session', () => {
       });
 
       it('does not gate on the pre-compression count when compressed token info is zero', async () => {
+        // 【補足】圧縮後のトークン情報が 0 の場合、圧縮前の値でゲートしないことを確認する。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         mockLlmClient.tryCompressChat
           .mockResolvedValueOnce({
@@ -29969,6 +31518,10 @@ describe('Session', () => {
         // history, so the previously recorded count (101) measures
         // destroyed history and must not drop the send — mirroring
         // LlmChat, which clears its keyed counts on COMPRESSED (#9529).
+        // 2 回目の送信は、新しい値が不明（0）の成功した COMPRESSED を伴って届く。
+        // 圧縮が共有履歴を書き換えたばかりなので、以前記録した値（101）はもう存在しない履歴の計測値
+        // であり、送信を落としてはならない。COMPRESSED でキー別カウントをクリアする LlmChat
+        // と同じ挙動（#9529）。
         await expect(
           session.prompt({
             sessionId: 'test-session-id',
@@ -29980,6 +31533,8 @@ describe('Session', () => {
       });
 
       it('records prompt token count instead of total token count for later session-limit checks', async () => {
+        // 【補足】後のセッション上限チェックのために、合計トークン数ではなくプロンプトのトークン数
+        // を記録することを確認する。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         mockLlmClient.tryCompressChat
           .mockResolvedValueOnce({
@@ -30022,6 +31577,8 @@ describe('Session', () => {
       });
 
       it('resets session-local route counts when the active chat instance changes', async () => {
+        // 【補足】アクティブなチャットインスタンスが変わったら、セッション内のルート別カウントをリ
+        // セットすることを確認する。
         const clearedChat = {
           sendMessageStream: vi.fn().mockResolvedValue(createEmptyStream()),
           addHistory: vi.fn(),
@@ -30083,6 +31640,7 @@ describe('Session', () => {
       });
 
       it('continues sending when the compression notification fails', async () => {
+        // 【補足】圧縮の通知が失敗しても送信を続けることを確認する。
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 1200,
           newTokenCount: 450,
@@ -30090,7 +31648,7 @@ describe('Session', () => {
         });
         mockClient.sessionUpdate = vi
           .fn()
-          .mockResolvedValueOnce(undefined) // emitUserMessage
+          .mockResolvedValueOnce(undefined) // emitUserMessage （emitUserMessage の呼び出し分）
           .mockRejectedValueOnce(new Error('client disconnected'));
         mockChat.sendMessageStream = vi
           .fn()
@@ -30105,6 +31663,7 @@ describe('Session', () => {
       });
 
       it('stops before sending when the compressed prompt exceeds the session token limit', async () => {
+        // 【補足】圧縮後のプロンプトがセッショントークン上限を超えるなら、送信前に停止することを確認する。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 1200,
@@ -30152,6 +31711,7 @@ describe('Session', () => {
       });
 
       it('stops without throwing when the token-limit diagnostic fails', async () => {
+        // 【補足】トークン上限の診断出力が失敗しても、例外を投げずに停止することを確認する。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 101,
@@ -30160,7 +31720,7 @@ describe('Session', () => {
         });
         mockClient.sessionUpdate = vi
           .fn()
-          .mockResolvedValueOnce(undefined) // emitUserMessage
+          .mockResolvedValueOnce(undefined) // emitUserMessage （emitUserMessage の呼び出し分）
           .mockRejectedValueOnce(new Error('client disconnected'));
         mockChat.sendMessageStream = vi
           .fn()
@@ -30178,6 +31738,7 @@ describe('Session', () => {
       });
 
       it('also runs automatic compression before tool response follow-up sends', async () => {
+        // 【補足】ツール応答のフォローアップ送信の前にも自動圧縮を実行することを確認する。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -30241,6 +31802,7 @@ describe('Session', () => {
       });
 
       it('injects drained mid-turn user messages with tool responses', async () => {
+        // 【補足】drain したターン途中のユーザーメッセージを、ツール応答とともに注入することを確認する。
         const todoReminder =
           '<system-reminder>unfinished todo: check tests</system-reminder>';
         const activeTodoReminders = new Map<string, string>();
@@ -30337,6 +31899,8 @@ describe('Session', () => {
       });
 
       it('injects drained structured mid-turn user messages with images', async () => {
+        // 【補足】drain した構造化されたターン途中のユーザーメッセージ（画像付き）
+        // を注入することを確認する。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -30676,6 +32240,7 @@ describe('Session', () => {
       it.each(['inline image', 'image @ path'] as const)(
         'lets the vision bridge own the timeout for a mid-turn %s',
         async (source) => {
+          // 【補足】ターン途中の %s では、タイムアウトの管理をビジョンブリッジに任せることを確認する。
           const tempDir =
             source === 'image @ path'
               ? await fs.realpath(
@@ -30838,9 +32403,14 @@ describe('Session', () => {
       );
 
       it('records inline-media-only mid-turn messages with a placeholder display text', async () => {
+        // 【補足】インラインメディアだけのターン途中メッセージは、プレースホルダーの表示テキストで
+        // 記録することを確認する。
         // An inline image with no text and no references must not record an
         // empty displayText: resume and replay would otherwise fall back to
         // the raw internal prefix carried by the recorded parts.
+        // テキストも参照も無いインライン画像で、空の displayText を記録してはならない。
+        // さもないと再開・再生時に、記録されたパーツが持つ生の内部用プレフィックスにフォールバック
+        // してしまう。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -30923,11 +32493,17 @@ describe('Session', () => {
       });
 
       it('records a partially-referenced mid-turn message with the placeholder, never an empty displayText', async () => {
+        // 【補足】一部だけ参照を持つターン途中メッセージは、空ではなくプレースホルダーの
+        // displayText で記録することを確認する。
         // A message whose media references cover only a SUBSET of its image
         // blocks will NOT persist references (#buildMidTurnParts' count gate).
         // The display-text gate must agree and emit the attachments
         // placeholder — never '' — or replay/resume fall back to the recorded
         // parts and leak the raw internal prefix.
+        // メディア参照が画像ブロックの一部しかカバーしないメッセージは、参照を永続化しない
+        // （#buildMidTurnParts の件数ゲート）。表示テキストのゲートもそれに合わせて添付のプレースホ
+        // ルダーを出す必要があり、'' にしてはならない。さもないと再生・再開時に記録されたパーツへフ
+        // ォールバックし、生の内部用プレフィックスが漏れる。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -30970,6 +32546,8 @@ describe('Session', () => {
               displayText: '',
               // One reference for two image blocks -> references will NOT be
               // persisted, so displayText must not be ''.
+              // 画像ブロック 2 つに参照 1 つ → 参照は永続化されないので、displayText は ''
+              // であってはならない。
               attachmentReferences: [
                 {
                   type: 'image',
@@ -31031,9 +32609,12 @@ describe('Session', () => {
       });
 
       it('keeps uncovered audio bytes in the transcript record', async () => {
+        // 【補足】参照でカバーされない音声のバイト列は、トランスクリプトの記録に残すことを確認する。
         // References are image-only: a drain whose only media block is audio
         // must NOT take the reference-recording path (the gate would strip
         // the audio bytes the model is about to see).
+        // 参照は画像専用: メディアブロックが音声だけの drain は、参照記録の経路を通ってはならない（
+        // その経路のゲートが、モデルがこれから見る音声バイトを削ってしまう）。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -31122,9 +32703,14 @@ describe('Session', () => {
       });
 
       it('keeps @-mentioned image bytes in the record when references cover only the drained image', async () => {
+        // 【補足】参照が drain した画像だけをカバーする場合、@ で言及した画像のバイト列は記録に残す
+        // ことを確認する。
         // The reference-recording path must strip only the inline bytes the
         // references replace — never the extra inline parts #resolvePrompt
         // adds for @-mentioned files, which the model also sees.
+        // 参照記録の経路で削るのは、参照が置き換えるインラインのバイト列だけでなければならない。
+        // #resolvePrompt が @ 言及ファイルのために追加する余分なインラインパーツ（モデルもそれを見
+        // る）を削ってはならない。
         const tempDir = await fs.realpath(
           await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-acp-midturn-media-')),
         );
@@ -31237,6 +32823,7 @@ describe('Session', () => {
       });
 
       it('keeps later structured mid-turn messages when one resolution fails', async () => {
+        // 【補足】1 つの解決が失敗しても、後続の構造化されたターン途中メッセージは保持することを確認する。
         const clampSpy = vi
           .spyOn(core, 'clampInlineMediaPart')
           .mockImplementation(() => {
@@ -31341,6 +32928,7 @@ describe('Session', () => {
       });
 
       it('adds a fallback marker when audio resolution fails', async () => {
+        // 【補足】音声の解決が失敗したら、フォールバックの印を追加することを確認する。
         const clampSpy = vi
           .spyOn(core, 'clampInlineMediaPart')
           .mockImplementation(() => {
@@ -31432,6 +33020,7 @@ describe('Session', () => {
       });
 
       it('caps structured mid-turn drain items', async () => {
+        // 【補足】構造化されたターン途中の drain 項目数に上限を設けることを確認する。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -31509,6 +33098,7 @@ describe('Session', () => {
       });
 
       it('stops draining mid-turn messages when structured resolution is aborted', async () => {
+        // 【補足】構造化された解決が中断されたら、ターン途中メッセージの drain を止めることを確認する。
         let promptSignalAborted = false;
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
@@ -31626,6 +33216,7 @@ describe('Session', () => {
       });
 
       it('logs unrecognized mid-turn drain response fields', async () => {
+        // 【補足】ターン途中の drain 応答にある認識できないフィールドをログに出すことを確認する。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -31679,6 +33270,8 @@ describe('Session', () => {
       });
 
       it('rejects mid-turn resource links and keeps valid messages in the same batch', async () => {
+        // 【補足】ターン途中のリソースリンクは拒否し、同じバッチ内の正しいメッセージは保持すること
+        // を確認する。
         const readManyFilesSpy = vi
           .spyOn(core, 'readManyFiles')
           .mockResolvedValue({
@@ -31782,6 +33375,7 @@ describe('Session', () => {
       });
 
       it('accepts valid mid-turn embedded resources and drops invalid ones', async () => {
+        // 【補足】正しいターン途中の埋め込みリソースは受け入れ、不正なものは捨てることを確認する。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -31917,6 +33511,8 @@ describe('Session', () => {
       });
 
       it('latches mid-turn drain off after a permanent (-32601) error', async () => {
+        // 【補足】恒久的なエラー（-32601: メソッド未実装）の後は、ターン途中の drain
+        // をラッチして無効にすることを確認する。
         const tool = {
           name: 'read_file',
           kind: core.Kind.Read,
@@ -31933,6 +33529,7 @@ describe('Session', () => {
         mockToolRegistry.getTool.mockReturnValue(tool);
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         // The ACP SDK rejects with a raw JSON-RPC error object, not an Error.
+        // ACP SDK は Error ではなく、生の JSON-RPC エラーオブジェクトでリジェクトする。
         mockClient.extMethod = vi
           .fn()
           .mockRejectedValue({ code: -32601, message: 'Method not found' });
@@ -31968,6 +33565,8 @@ describe('Session', () => {
 
         // After the permanent error the latch trips, so the drain extMethod is
         // attempted only on the first tool batch, not the second.
+        // 恒久的なエラーの後はラッチが作動するので、drain の extMethod は 1
+        // つ目のツールバッチでだけ試され、2 つ目では試されない。
         const drainCalls = vi
           .mocked(mockClient.extMethod)
           .mock.calls.filter((call) => call[0] === 'craft/drainMidTurnQueue');
@@ -31975,6 +33574,8 @@ describe('Session', () => {
       });
 
       it('latches mid-turn drain off after repeated timeouts when the client never responds', async () => {
+        // 【補足】クライアントが一度も応答せずタイムアウトが繰り返されたら、ターン途中の drain
+        // をラッチして無効にすることを確認する。
         const tool = {
           name: 'read_file',
           kind: core.Kind.Read,
@@ -31992,6 +33593,8 @@ describe('Session', () => {
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         // A non-conforming client that silently drops unknown methods: the
         // drain request never settles. The turn must not hang on it.
+        // 未知のメソッドを黙って捨てる非準拠クライアント: drain 要求は決して決着しない。
+        // ターンがそれで止まってはならない。
         mockClient.extMethod = vi.fn().mockReturnValue(new Promise(() => {}));
 
         const toolCallStream = () =>
@@ -32011,6 +33614,8 @@ describe('Session', () => {
           ]);
         // Four prompts, each with one tool batch. The first three time out
         // (consecutive-strike budget), the fourth must skip the drain.
+        // プロンプト 4 つ、それぞれツールバッチ 1 つ。最初の 3 つはタイムアウトし（連続失敗回数の予
+        // 算）、4 つ目は drain をスキップしなければならない。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValueOnce(toolCallStream())
@@ -32033,6 +33638,8 @@ describe('Session', () => {
 
         // Three consecutive timeouts trip the latch, so the never-answered
         // extMethod is attempted on the first three tool batches only.
+        // 3 回連続のタイムアウトでラッチが作動するので、応答の無い extMethod は最初の 3
+        // つのツールバッチでだけ試される。
         const drainCalls = vi
           .mocked(mockClient.extMethod)
           .mock.calls.filter((call) => call[0] === 'craft/drainMidTurnQueue');
@@ -32040,6 +33647,7 @@ describe('Session', () => {
       }, 20_000);
 
       it('resets the timeout strike count when a drain succeeds', async () => {
+        // 【補足】drain が成功したらタイムアウトの失敗回数をリセットすることを確認する。
         const tool = {
           name: 'read_file',
           kind: core.Kind.Read,
@@ -32057,6 +33665,8 @@ describe('Session', () => {
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         // Timeout, success, then timeouts: the success must reset the strike
         // count, so the latch needs three NEW consecutive timeouts to trip.
+        // タイムアウト → 成功 → タイムアウト: 成功で失敗回数がリセットされるので、
+        // ラッチの作動には新たに 3 回連続のタイムアウトが必要。
         mockClient.extMethod = vi
           .fn()
           .mockReturnValueOnce(new Promise(() => {}))
@@ -32098,6 +33708,9 @@ describe('Session', () => {
         // timeout(3 -> latch). All five batches attempt the drain; without
         // the reset the latch would trip on the fourth batch and the fifth
         // attempt would be skipped.
+        // 失敗回数: タイムアウト(1)、成功(0 にリセット)、タイムアウト(1)、タイムアウト(2)、
+        // タイムアウト(3 → ラッチ)。5 つのバッチすべてが drain を試みる。リセットが無ければ 4
+        // つ目のバッチでラッチが作動し、5 回目の試行はスキップされる。
         const drainCalls = vi
           .mocked(mockClient.extMethod)
           .mock.calls.filter((call) => call[0] === 'craft/drainMidTurnQueue');
@@ -32105,10 +33718,15 @@ describe('Session', () => {
       }, 30_000);
 
       it('recovers a drain that timed out and injects it on the next batch', async () => {
+        // 【補足】タイムアウトした drain の応答を回収し、次のバッチで注入することを確認する。
         // The daemon answers the drain (splices + SSE-publishes, so the browser
         // already deduped) but we time out waiting. The late response must not be
         // discarded — it is recovered and injected on the NEXT batch instead of
         // being lost from both queues.
+        // デーモンは drain に応答する（差し込み + SSE 公開を行うので、
+        // ブラウザ側では既に重複排除済み）が、こちらは待ちきれずタイムアウトする。
+        // 遅れた応答は捨ててはならず、回収して「次の」バッチで注入する。さもないと両方のキューから
+        // 失われる。
         const tool = {
           name: 'read_file',
           kind: core.Kind.Read,
@@ -32127,6 +33745,8 @@ describe('Session', () => {
 
         // Prompt 1's drain: a promise we resolve LATE (after the timeout fires)
         // with the messages the daemon drained. Prompt 2's drain: empty.
+        // プロンプト 1 の drain: タイムアウト発火後に「遅れて」、デーモンが drain
+        // したメッセージで解決する Promise。プロンプト 2 の drain: 空。
         let resolveLate: (value: { messages: string[] }) => void = () => {};
         const latePromise = new Promise<{ messages: string[] }>((res) => {
           resolveLate = res;
@@ -32170,14 +33790,18 @@ describe('Session', () => {
 
         // Prompt 1: the drain times out (latePromise still pending). Nothing is
         // injected yet.
+        // プロンプト 1: drain がタイムアウトする（latePromise はまだ保留中）。まだ何も注入されない。
         await session.prompt(prompt);
 
         // The daemon's answer finally arrives. The timeout branch's handler
         // stashes it for recovery; flush microtasks so the push lands.
+        // ようやくデーモンの応答が届く。タイムアウト分岐のハンドラーが回収用に退避する。push
+        // が反映されるようマイクロタスクを流す。
         resolveLate({ messages: ['please also check tests'] });
         await new Promise((r) => setTimeout(r, 0));
 
         // Prompt 2: the drain flushes the recovered message into this batch.
+        // プロンプト 2: drain が回収したメッセージをこのバッチへ流し込む。
         await session.prompt(prompt);
 
         const midTurnPart = {
@@ -32185,6 +33809,8 @@ describe('Session', () => {
         };
         // Injected into prompt 2's follow-up (4th sendMessageStream call), not
         // prompt 1's (which timed out with nothing to inject).
+        // プロンプト 1（何も注入せずタイムアウトした）ではなく、プロンプト 2 のフォローアップ（4
+        // 回目の sendMessageStream 呼び出し）に注入される。
         const calls = vi.mocked(mockChat.sendMessageStream).mock.calls;
         expect(calls[1]?.[1].message).not.toEqual(
           expect.arrayContaining([midTurnPart]),
@@ -32193,6 +33819,7 @@ describe('Session', () => {
           expect.arrayContaining([midTurnPart]),
         );
         // Recorded exactly once, at injection time.
+        // 注入時にちょうど 1 回記録される。
         expect(
           mockChatRecordingService.recordMidTurnUserMessage,
         ).toHaveBeenCalledTimes(1);
@@ -32202,6 +33829,7 @@ describe('Session', () => {
       }, 20_000);
 
       it('keeps a logger failure inside late drain recovery from escaping', async () => {
+        // 【補足】遅れた drain の回収処理内でロガーが失敗しても、例外が外に漏れないことを確認する。
         // Regression for the timeout branch's `.catch(() => {})` guard: the
         // recovery is best-effort by construction, and anything thrown after
         // the drain race — the debug logger among them — would escape a bare
@@ -32209,6 +33837,12 @@ describe('Session', () => {
         // shape as the recovery test above, but the module-graph logger mock
         // faults exactly on the recovery's own debug line, and the run must
         // surface zero escaped rejections (vitest fails a file on one).
+        // タイムアウト分岐の `.catch(() => {})` ガードに対する退行テスト:
+        // 回収はもともとベストエフォートで、drain の競合の後に投げられた例外（デバッグロガーを含
+        // む）は素の `void` からは未処理の reject として漏れ、デーモンのプロセスを終わらせてしま
+        // う。上の回収テストと同じ形だが、モジュールグラフ上のロガーのモックが回収処理自身のデバッ
+        // グ出力の行でだけ失敗し、実行中に漏れた reject が 0 件でなければならない（vitest は 1
+        // 件でもあればファイルを失敗にする）。
         const tool = {
           name: 'read_file',
           kind: core.Kind.Read,
@@ -32261,6 +33895,9 @@ describe('Session', () => {
         // Fault through the module graph (sessionIdContext.run in a real turn
         // bypasses any process-wide logger session): the recovery's own debug
         // line throws, everything else logs normally.
+        // モジュールグラフ経由で失敗させる（実際のターン内の sessionIdContext.run
+        // はプロセス全体のロガーセッションを迂回する）:回収処理自身のデバッグ出力の行だけが例外を投
+        // げ、他は普通にログ出力する。
         debugLoggerDebugSpy.mockImplementation((message: unknown) => {
           if (
             typeof message === 'string' &&
@@ -32280,11 +33917,14 @@ describe('Session', () => {
 
           // The daemon's late answer lands; flush so the recovery race
           // settles and its throwing logger call runs inside this test.
+          // デーモンの遅れた応答が届く。flush して回収の競合を決着させ、
+          // 例外を投げるロガー呼び出しをこのテスト内で実行させる。
           resolveLate({ messages: ['late message'] });
           await new Promise((r) => setTimeout(r, 0));
           await new Promise((r) => setImmediate(r));
 
           // The recovery did reach its debug line (the fault actually fired).
+          // 回収処理は確かにデバッグ出力の行に到達した（失敗が実際に発生した）。
           expect(debugLoggerDebugSpy).toHaveBeenCalledWith(
             expect.stringContaining('timed-out drain'),
           );
@@ -32296,6 +33936,7 @@ describe('Session', () => {
       }, 20_000);
 
       it('keeps mid-turn drain enabled after a transient error', async () => {
+        // 【補足】一時的なエラーの後は、ターン途中の drain を有効なままにすることを確認する。
         const tool = {
           name: 'read_file',
           kind: core.Kind.Read,
@@ -32346,12 +33987,16 @@ describe('Session', () => {
 
         // A transient error must NOT latch: the drain is retried on the second
         // tool batch.
+        // 一時的なエラーはラッチしてはならない: drain は 2 つ目のツールバッチで再試行される。
         const drainCalls = vi
           .mocked(mockClient.extMethod)
           .mock.calls.filter((call) => call[0] === 'craft/drainMidTurnQueue');
         expect(drainCalls).toHaveLength(2);
       });
 
+      // 【補足】ストリーミング応答中にキューされた入力（ユーザーが応答中に送ったメッセージ）
+      // の扱いのテスト。Send now による応答の打ち切り、同一ターン内での回答、
+      // シェルのバックグラウンド移動などを検証する。
       describe('queued input during a streaming response', () => {
         const interruptPrefix =
           '\n[User message received while you were responding; your response was interrupted]: ';
@@ -32406,11 +34051,12 @@ describe('Session', () => {
         const nextTick = () =>
           new Promise<void>((resolve) => setImmediate(resolve));
         // Drives the mid-turn drain deadlines; everything else stays real.
+        // ターン途中の drain の期限だけを偽タイマーで進める。それ以外は本物のまま。
         const useFakeDrainTimers = () =>
           vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         const pastDrainTimeout = () => vi.advanceTimersByTimeAsync(2_100);
 
-        /** Opens send number `emptyBefore + 1`; every other send is empty. */
+        /** Opens send number `emptyBefore + 1`; every other send is empty. （`emptyBefore + 1` 番目の送信だけを開いたままにし、それ以外の送信は空にする） */
         function openResponse(
           chunks: Array<{ type: unknown; value?: unknown }>,
           emptyBefore = 0,
@@ -32459,6 +34105,7 @@ describe('Session', () => {
           );
 
         it('cuts the response short and answers the input in the same turn', async () => {
+          // 【補足】応答を途中で打ち切り、同じターン内で入力に答えることを確認する。
           mockClient.extMethod = vi
             .fn()
             .mockResolvedValueOnce({ messages: ['use plan B instead'] })
@@ -32489,6 +34136,7 @@ describe('Session', () => {
         });
 
         it('answers the input when the cut response ends with an error', async () => {
+          // 【補足】打ち切った応答がエラーで終わっても入力に答えることを確認する。
           mockClient.extMethod = vi
             .fn()
             .mockResolvedValueOnce({ messages: ['use plan B instead'] })
@@ -32527,6 +34175,7 @@ describe('Session', () => {
           session.sendMidTurnInputNow();
 
           // The cut response was given up; the input goes out in its place.
+          // 打ち切った応答は放棄され、代わりに入力が送られる。
           await expect(done).resolves.toEqual({ stopReason: 'end_turn' });
           const calls = vi.mocked(mockChat.sendMessageStream).mock.calls;
           expect(calls).toHaveLength(2);
@@ -32535,6 +34184,7 @@ describe('Session', () => {
           ]);
         });
 
+        // 【補足】共有ラウンドでのキュー入力の扱い（kernel=on/off の 2 通りで describe.each により実行）。
         describe.each([false, true])('shared round (kernel=%s)', (kernel) => {
           beforeEach(() => {
             mockConfig.isEventBusAgentLoopEnabled = vi
@@ -32545,12 +34195,13 @@ describe('Session', () => {
 
           afterEach(() => {
             // Each round ran on the kernel when it is on.
+            // カーネルが有効なら、各ラウンドはカーネル上で実行された。
             for (const [options] of vi.mocked(runAgentLoop).mock.calls) {
               expect(options).toMatchObject({ useEventBus: kernel });
             }
           });
 
-          /** Streams `plan A`, then holds the response until it is cut. */
+          /** Streams `plan A`, then holds the response until it is cut. （`plan A` を流し、打ち切られるまで応答を保持する） */
           function openSharedResponse(
             endsWithError = false,
             firstEvent: { type: unknown; value: unknown } = {
@@ -32601,6 +34252,8 @@ describe('Session', () => {
           }
 
           it('ends the turn for input sent while a shared round streams a tool call', async () => {
+            // 【補足】共有ラウンドがツール呼び出しをストリーミング中に送られた入力では、
+            // ターンを終えることを確認する。
             mockClient.extMethod = vi
               .fn()
               .mockResolvedValue({ messages: ['use plan B instead'] });
@@ -32625,6 +34278,7 @@ describe('Session', () => {
           ])(
             'cuts the response short and answers the input in the same turn%s',
             async (_label, endsWithError) => {
+              // 【補足】応答を途中で打ち切り、同じターン内で入力に答えることを確認する%s。
               mockClient.extMethod = vi
                 .fn()
                 .mockResolvedValueOnce({ messages: ['use plan B instead'] })
@@ -32645,6 +34299,7 @@ describe('Session', () => {
                 type: core.SendMessageType.Steer,
               });
               // The session runs the client's memory tasks once the turn ends.
+              // ターンが終わったら、セッションがクライアントの記憶タスクを実行する。
               expect(
                 mockLlmClient.runManagedAutoMemoryBackgroundTasks,
               ).toHaveBeenCalledExactlyOnceWith(
@@ -32657,6 +34312,7 @@ describe('Session', () => {
           );
 
           it('lets the Todo Stop Guard yield to input taken as the response finished', async () => {
+            // 【補足】応答が終わるときに取り込んだ入力には、Todo Stop Guard が譲ることを確認する。
             let markStreaming!: () => void;
             const streaming = new Promise<void>((resolve) => {
               markStreaming = resolve;
@@ -32690,6 +34346,7 @@ describe('Session', () => {
                       value: { reason: FinishReason.STOP },
                     };
                     // The client's stop point, after the window closed.
+                    // 受付窓が閉じた後の、クライアントの停止点。
                     policyResult = await options.stopPolicies?.[0]?.continueAt({
                       promptId,
                       signal,
@@ -32724,6 +34381,7 @@ describe('Session', () => {
 
             await expect(done).resolves.toEqual({ stopReason: 'end_turn' });
             // The guard neither decided nor claimed a continuation.
+            // ガードは判断もせず、継続も要求しなかった。
             expect(policyResult).toBeUndefined();
             expect(decide).not.toHaveBeenCalled();
             expect(
@@ -32743,6 +34401,7 @@ describe('Session', () => {
             });
           });
 
+          // 【補足】Goal ターン（目標達成まで自動で継続するターン）の中でのキュー入力の扱い。
           describe('in a Goal turn', () => {
             const permit: core.GoalTurnPermit = {
               goalId: 'goal-1',
@@ -32755,6 +34414,9 @@ describe('Session', () => {
              * Runs a Goal continuation whose first response takes input that
              * its drain answers after the response finished. Each round ends
              * as the client ends one: its stop point, then `atStop`.
+             *
+             * 最初の応答が入力を取り込み、応答の終了後に drain がそれに答える Goal 継続を実行する。
+             * 各ラウンドはクライアントと同じように終わる:停止点、続いて `atStop`。
              */
             async function runWithLateInput(
               atStop: (
@@ -32828,6 +34490,8 @@ describe('Session', () => {
                     return (async function* () {
                       // The client refuses a send under a permit the runtime
                       // no longer holds, before its request goes out.
+                      // ランタイムがもう保持していない許可（permit）の下での送信は、
+                      // リクエストを出す前にクライアントが拒否する。
                       if (
                         options.goalPermit &&
                         !mockGoalRuntime.permitForTurn(options.goalTurnKey!)
@@ -32878,10 +34542,13 @@ describe('Session', () => {
             }
 
             it('keeps the turn to answer input taken as the response finished', async () => {
+              // 【補足】応答終了時に取り込んだ入力に答えるため、ターンを保持することを確認する。
               const { sends, refused } = await runWithLateInput(
                 async (options, signal, promptId) => {
                   // The client's stop point: a stop policy, then a natural end
                   // finishes the Goal turn unless the round's signal ended.
+                  // クライアントの停止点: 停止ポリシー、続いて自然終了で Goal
+                  // ターンが終わる（ラウンドのシグナルが終わっていなければ）。
                   await options.stopPolicies?.[0]?.continueAt({
                     promptId,
                     signal,
@@ -32893,6 +34560,8 @@ describe('Session', () => {
               expect(refused).toEqual([]);
               // The finished response was not cut; its round ended so the
               // client left the turn to the session.
+              // 終わった応答は打ち切られていない。ラウンドが終わったので、クライアントはターンをセ
+              // ッションに委ねた。
               expect(sends[0][1].aborted).toBe(true);
               expect(sends[1][0]).toEqual([
                 { text: `${responsePrefix}late steer` },
@@ -32906,11 +34575,14 @@ describe('Session', () => {
             });
 
             it('answers input taken as the Stop hook capped the turn outside the Goal', async () => {
+              // 【補足】Stop フックがターンに上限をかけたときに取り込んだ入力に、Goal
+              // の外で答えることを確認する。
               const { sends, refused } = await runWithLateInput(
                 async (options, _signal, _promptId, first) => {
                   if (!first) return;
                   // The client's Stop-hook cap pauses the Goal and releases
                   // the turn's permit.
+                  // クライアントの Stop フック上限が Goal を一時停止し、ターンの許可を解放する。
                   options.stopPolicies?.[0]?.onStopHookCap?.();
                   await mockGoalRuntime.finishTurn(permit);
                 },
@@ -32932,6 +34604,9 @@ describe('Session', () => {
            * Holds the first request before it reaches history until `push`,
            * then holds its response, after `beforeAnswer` events, until it is
            * cut or released.
+           *
+           * 最初のリクエストを、履歴に到達する前に `push` まで保持し、続いて `beforeAnswer`
+           * のイベントの後、打ち切りか解放まで応答を保持する。
            */
           function holdSharedRequest(beforeAnswer: unknown[] = []) {
             let markReached!: () => void;
@@ -32999,6 +34674,7 @@ describe('Session', () => {
           }
 
           it('cuts a response that has not answered yet', async () => {
+            // 【補足】まだ回答していない応答を打ち切ることを確認する。
             mockClient.extMethod = vi
               .fn()
               .mockResolvedValueOnce({ messages: ['use plan B instead'] })
@@ -33009,6 +34685,7 @@ describe('Session', () => {
             push();
             await pushedNow;
             // The request is out and the model has not answered yet.
+            // リクエストは送信済みで、モデルはまだ答えていない。
             session.sendMidTurnInputNow();
             try {
               await vi.waitFor(() => expect(sends[0][1].aborted).toBe(true));
@@ -33027,6 +34704,7 @@ describe('Session', () => {
           });
 
           it('takes input sent before the request went out once its response opens', async () => {
+            // 【補足】リクエスト送信前に送られた入力は、応答が開いたら取り込むことを確認する。
             mockClient.extMethod = vi
               .fn()
               .mockResolvedValueOnce({ messages: ['use plan B instead'] })
@@ -33038,6 +34716,7 @@ describe('Session', () => {
             const done = startPrompt();
             await reached;
             // A cut now would drop the prompt the request carries.
+            // 今打ち切ると、リクエストが運ぶプロンプトが失われてしまう。
             session.sendMidTurnInputNow();
             await nextTick();
             expect(drainCalls()).toHaveLength(0);
@@ -33057,6 +34736,7 @@ describe('Session', () => {
           });
 
           it('leaves a finished response alone while the round goes on', async () => {
+            // 【補足】ラウンドが続く間、終わった応答には手を出さないことを確認する。
             mockClient.extMethod = vi
               .fn()
               .mockResolvedValueOnce({ messages: ['use plan B instead'] })
@@ -33088,6 +34768,7 @@ describe('Session', () => {
                     markFinished();
                     // The client's own work after the response, such as a
                     // next-speaker check.
+                    // 応答後のクライアント自身の処理（next-speaker 判定など）。
                     await released;
                   })();
                 },
@@ -33122,6 +34803,7 @@ describe('Session', () => {
           ] as const)(
             'keeps stop-time input queued when the client emits $type',
             async (hookEvent) => {
+              // 【補足】クライアントが $type を送出したとき、停止時の入力をキューに保持することを確認する。
               mockClient.extMethod = vi
                 .fn()
                 .mockResolvedValueOnce({ messages: ['use plan B instead'] })
@@ -33176,6 +34858,7 @@ describe('Session', () => {
         });
 
         it('cuts a response that has not streamed anything yet', async () => {
+          // 【補足】まだ何もストリーミングしていない応答を打ち切ることを確認する。
           mockClient.extMethod = vi
             .fn()
             .mockResolvedValueOnce({ messages: ['use plan B instead'] })
@@ -33217,6 +34900,7 @@ describe('Session', () => {
           await sent;
           // The request is out but no response is open yet: the request
           // waits for one.
+          // リクエストは送信済みだが応答はまだ開いていない: リクエストは応答を待つ。
           session.sendMidTurnInputNow();
           await nextTick();
           expect(drainCalls()).toHaveLength(0);
@@ -33234,6 +34918,7 @@ describe('Session', () => {
         });
 
         it('cuts a Goal continuation short and answers the input in it', async () => {
+          // 【補足】Goal の継続を途中で打ち切り、その中で入力に答えることを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -33276,6 +34961,7 @@ describe('Session', () => {
           );
           expect(state.signal?.aborted).toBe(true);
           // The host does not know a Goal continuation's id.
+          // ホストは Goal 継続の ID を知らない。
           expect(drainCalls()[0]).toEqual([
             'craft/drainMidTurnQueue',
             { sessionId: 'test-session-id', userInputOnly: true },
@@ -33288,6 +34974,7 @@ describe('Session', () => {
         });
 
         it('lets the response finish when the queue holds nothing', async () => {
+          // 【補足】キューが空なら、応答を最後まで終わらせることを確認する。
           mockClient.extMethod = vi.fn().mockResolvedValue({ messages: [] });
           const { streaming, release, state } = openResponse([textChunk]);
 
@@ -33304,6 +34991,8 @@ describe('Session', () => {
         });
 
         it('keeps Send now bound to the current prompt during Goal preemption', async () => {
+          // 【補足】Goal の横取り（preemption）中も、Send now を現在のプロンプトに結びつけたままに
+          // することを確認する。
           const permit = {
             goalId: 'goal-1',
             revision: 1,
@@ -33377,6 +35066,7 @@ describe('Session', () => {
         });
 
         it('ends the turn for input sent once the response called a tool', async () => {
+          // 【補足】応答がツールを呼んだ後に送られた入力では、ターンを終えることを確認する。
           const execute = vi
             .fn()
             .mockResolvedValue({ llmContent: 'ok', returnDisplay: 'ok' });
@@ -33394,6 +35084,7 @@ describe('Session', () => {
           session.sendMidTurnInputNow();
 
           // Nothing is taken: the host sends the input as the next prompt.
+          // 何も取り込まない: ホストは入力を次のプロンプトとして送る。
           await expect(done).resolves.toEqual({ stopReason: 'cancelled' });
           expect(state.signal?.aborted).toBe(true);
           expect(drainCalls()).toHaveLength(0);
@@ -33402,6 +35093,7 @@ describe('Session', () => {
         });
 
         it('keeps queued cron fires until the Send now handoff settles', async () => {
+          // 【補足】Send now の引き渡しが決着するまで、キュー中の cron 発火を保持することを確認する。
           type Fire = (job: {
             id: string;
             prompt: string;
@@ -33493,6 +35185,8 @@ describe('Session', () => {
         });
 
         it('lets a queued per_task channel prompt settle during the Send now handoff', async () => {
+          // 【補足】Send now の引き渡し中に、キュー中の per_task チャンネルプロンプトを決着させるこ
+          // とを確認する。
           let finishHandoff!: () => void;
           const handoff = new Promise<Record<string, unknown>>((resolve) => {
             finishHandoff = () => resolve({});
@@ -33597,6 +35291,7 @@ describe('Session', () => {
             );
 
             // Another prompt can still hold the FIFO after the channel settles.
+            // チャンネルが決着した後も、別のプロンプトが FIFO を保持していることがある。
             finishHandoff();
             await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
             expect(mockClient.extMethod).toHaveBeenCalledWith(
@@ -33611,6 +35306,7 @@ describe('Session', () => {
         });
 
         it('ends the turn for input sent while its tools run', async () => {
+          // 【補足】ツール実行中に送られた入力では、ターンを終えることを確認する。
           let toolSignal: AbortSignal | undefined;
           let markRunning!: () => void;
           const running = new Promise<void>((resolve) => {
@@ -33653,6 +35349,7 @@ describe('Session', () => {
           expect(drainCalls()).toHaveLength(0);
           expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(1);
           // Only the turn ends: cron and background notifications go on.
+          // 終わるのはターンだけ: cron とバックグラウンド通知は続く。
           expect(
             (session as unknown as { notificationsPaused: boolean })
               .notificationsPaused,
@@ -33660,6 +35357,7 @@ describe('Session', () => {
         });
 
         it('ends the turn for input sent while a tool waits for approval', async () => {
+          // 【補足】ツールが承認待ちの間に送られた入力では、ターンを終えることを確認する。
           const execute = vi.fn();
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(execute, 'ask'),
@@ -33703,6 +35401,7 @@ describe('Session', () => {
         });
 
         it('lets a tool-boundary drain still out take the input into the turn', async () => {
+          // 【補足】まだ外に出ているツール境界の drain が、入力をターンに取り込めることを確認する。
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(
               vi
@@ -33749,6 +35448,8 @@ describe('Session', () => {
           });
         });
 
+        // 【補足】フォアグラウンドでシェルが実行中のときのキュー入力の扱い。
+        // シェルをバックグラウンドへ移して同一ターンで答える流れを検証する。
         describe('with a foreground shell running', () => {
           const shellId = 'bg_0123abcd';
           const shellCall = (
@@ -33774,6 +35475,8 @@ describe('Session', () => {
 
           /** A shell that runs until it is moved to the background or
            * cancelled; a move settles once `moved` resolves. */
+          // バックグラウンドへ移されるかキャンセルされるまで実行されるシェル。移動は `moved`
+          // が解決したら決着する。
           function useShell(
             moved: Promise<boolean | void> = Promise.resolve(),
           ) {
@@ -33818,6 +35521,7 @@ describe('Session', () => {
                     { once: true },
                   );
                   // A moved shell no longer listens to the turn.
+                  // 移動したシェルはもうターンのシグナルを聞かない。
                   signal.addEventListener(
                     'abort',
                     () => {
@@ -33880,6 +35584,7 @@ describe('Session', () => {
               .message as Part[];
 
           it('moves the shell to the background and answers the input in the same turn', async () => {
+            // 【補足】シェルをバックグラウンドへ移し、同じターン内で入力に答えることを確認する。
             const { state, running } = useShell();
             mockClient.extMethod = vi
               .fn()
@@ -33894,6 +35599,7 @@ describe('Session', () => {
             await running;
             session.sendMidTurnInputNow();
             // A second click while the shell moves changes nothing.
+            // シェルの移動中に 2 回目のクリックをしても何も変わらない。
             session.sendMidTurnInputNow();
 
             await expect(done).resolves.toEqual({ stopReason: 'end_turn' });
@@ -33918,6 +35624,7 @@ describe('Session', () => {
           });
 
           it('interrupts once a moved shell settles when drains are off', async () => {
+            // 【補足】drain が無効な場合は、移動したシェルの決着後に割り込むことを確認する。
             (
               session as unknown as { midTurnDrainUnavailable: boolean }
             ).midTurnDrainUnavailable = true;
@@ -33937,6 +35644,7 @@ describe('Session', () => {
           });
 
           it('leaves the shell of a channel turn in the foreground', async () => {
+            // 【補足】チャンネルのターンのシェルはフォアグラウンドに残すことを確認する。
             const { state, running } = useShell();
             mockClient.extMethod = vi
               .fn()
@@ -33964,6 +35672,7 @@ describe('Session', () => {
           });
 
           it('ends the turn once a moved shell settles when other tools remain', async () => {
+            // 【補足】他のツールが残っている場合は、移動したシェルの決着後にターンを終えることを確認する。
             let settleMove!: () => void;
             const { state, running, readExecute } = useShell(
               new Promise<void>((resolve) => {
@@ -33987,6 +35696,7 @@ describe('Session', () => {
             session.sendMidTurnInputNow();
             await nextTick();
             // The turn waits for the moved shell's result before it ends.
+            // ターンは終わる前に、移動したシェルの結果を待つ。
             expect(state.signal?.aborted).toBe(false);
             settleMove();
 
@@ -34008,6 +35718,7 @@ describe('Session', () => {
               expect.objectContaining({ status: 'success' }),
             );
             // The sibling that never ran is recorded as cancelled.
+            // 実行されなかった兄弟の呼び出しはキャンセルとして記録される。
             expect(
               mockChatRecordingService.recordToolResult,
             ).toHaveBeenCalledWith(
@@ -34024,6 +35735,8 @@ describe('Session', () => {
           });
 
           it('keeps the turn open when the only shell sibling is a replay', async () => {
+            // 【補足】唯一のシェルの兄弟が再生（replay）である場合は、ターンを開いたままにすること
+            // を確認する。
             const { running, readExecute } = useShell();
             vi.mocked(mockChat.getHistoryToolCallFingerprints).mockReturnValue(
               new Map([
@@ -34055,6 +35768,7 @@ describe('Session', () => {
           });
 
           it('stops the shells it moved when the turn is stopped', async () => {
+            // 【補足】ターンが停止されたら、自分が移動したシェルを停止することを確認する。
             let settleMove!: () => void;
             const { running, requestCancel } = useShell(
               new Promise<void>((resolve) => {
@@ -34073,6 +35787,7 @@ describe('Session', () => {
             const stopping = session.cancelPendingPrompt(undefined, true);
             await nextTick();
             // The shell has moved but is not registered yet.
+            // シェルは移動済みだが、まだ登録されていない。
             expect(requestCancel).not.toHaveBeenCalled();
             settleMove();
 
@@ -34086,6 +35801,7 @@ describe('Session', () => {
           });
 
           it('stops the shells it moved when the host stops the turn later', async () => {
+            // 【補足】ホストが後でターンを停止した場合も、自分が移動したシェルを停止することを確認する。
             const { running, requestCancel } = useShell();
             mockClient.extMethod = vi
               .fn()
@@ -34127,8 +35843,10 @@ describe('Session', () => {
             await running;
             session.sendMidTurnInputNow();
             // The same turn answers the input, then the host stops it.
+            // 同じターンが入力に答え、その後ホストがターンを停止する。
             await streaming;
             // A cancel aimed at another prompt leaves the moved shell alone.
+            // 別のプロンプト宛てのキャンセルは、移動したシェルに影響しない。
             session.cancelPromptAdmission(
               new AbortController(),
               'qwen:user-cancel',
@@ -34146,6 +35864,7 @@ describe('Session', () => {
           });
 
           it('honors a host Stop after Send now has already interrupted a mixed batch', async () => {
+            // 【補足】Send now が既に混在バッチに割り込んだ後でも、ホストの Stop を尊重することを確認する。
             const { state, running, requestCancel } = useShell();
             mockClient.extMethod = vi.fn().mockResolvedValue({ messages: [] });
             mockChat.sendMessageStream = vi
@@ -34186,6 +35905,7 @@ describe('Session', () => {
           });
 
           it('leaves a shell moved in an earlier turn alone when a later turn is stopped', async () => {
+            // 【補足】後のターンが停止されても、前のターンで移動したシェルには手を出さないことを確認する。
             const { running, requestCancel } = useShell();
             mockClient.extMethod = vi.fn().mockResolvedValue({ messages: [] });
             mockChat.sendMessageStream = vi
@@ -34210,6 +35930,7 @@ describe('Session', () => {
           });
 
           it('interrupts PostToolUse when the foreground process has exited', async () => {
+            // 【補足】フォアグラウンドのプロセスが終了したら、PostToolUse に割り込むことを確認する。
             const { execute } = useShell();
             const promote = new AbortController();
             execute.mockImplementation(
@@ -34240,6 +35961,7 @@ describe('Session', () => {
           });
 
           it('keeps the output of a shell whose move was refused and answers in the same turn', async () => {
+            // 【補足】移動を拒否されたシェルの出力を保持し、同じターン内で答えることを確認する。
             const { running, requestCancel } = useShell(Promise.resolve(false));
             let finishHook!: (output: { decision: 'allow' }) => void;
             usePostToolHook(
@@ -34279,6 +36001,8 @@ describe('Session', () => {
           });
 
           it('keeps a moved shell running when the agent cancels the turn itself', async () => {
+            // 【補足】エージェント自身がターンをキャンセルした場合は、移動したシェルを実行し続ける
+            // ことを確認する。
             const { running, requestCancel } = useShell();
             let finishHook!: (output: { decision: 'allow' }) => void;
             const hookStarted = usePostToolHook(
@@ -34305,7 +36029,7 @@ describe('Session', () => {
             expect(requestCancel).not.toHaveBeenCalled();
           });
 
-          /** Starts a prompt under its own admission controller. */
+          /** Starts a prompt under its own admission controller. （独自の受付コントローラーの下でプロンプトを開始する） */
           const admittedPrompt = (promptId: string) => {
             const admission = new AbortController();
             const done = session.prompt(
@@ -34320,6 +36044,8 @@ describe('Session', () => {
           };
           /** A shell whose `start` moves it, then supersedes its turn by a
            * new prompt while the shell's PostToolUse hook runs. */
+          // `start` で自分を移動し、シェルの PostToolUse フックが実行中に新しいプロンプトでターンを
+          // 置き換えるシェル。
           function useSupersededMove() {
             const shell = useShell();
             let finishHook!: (output: { decision: 'allow' }) => void;
@@ -34346,6 +36072,8 @@ describe('Session', () => {
           }
 
           it('keeps the result of a moved shell whose turn a new prompt supersedes', async () => {
+            // 【補足】新しいプロンプトがターンを置き換えても、移動したシェルの結果を保持することを
+            // 確認する。
             const { start, finishHook, requestCancel } = useSupersededMove();
             const { first, second } = await start();
             finishHook({ decision: 'allow' });
@@ -34371,12 +36099,14 @@ describe('Session', () => {
           it.each(['session/cancel', 'prompt-cancel'] as const)(
             'stops the shells of a superseded turn still settling on %s',
             async (stop) => {
+              // 【補足】置き換えられたターンのシェルが %s でまだ決着中なら停止することを確認する。
               const { start, finishHook, requestCancel } = useSupersededMove();
               const { first, second } = await start();
               if (stop === 'session/cancel') {
                 await session.cancelPendingPrompt(undefined, true);
               } else {
                 // Stopping only the newer prompt leaves the older turn's shells.
+                // 新しいプロンプトだけを停止しても、古いターンのシェルは残る。
                 session.cancelPromptAdmission(
                   second.admission,
                   'qwen:user-cancel',
@@ -34400,6 +36130,8 @@ describe('Session', () => {
           );
 
           it('cancels an already registered background shell before PostToolUse settles', async () => {
+            // 【補足】PostToolUse の決着前に、既に登録済みのバックグラウンドシェルをキャンセルする
+            // ことを確認する。
             const { running, requestCancel } = useShell();
             let finishHook!: (output: { decision: 'allow' }) => void;
             const hookStarted = usePostToolHook(
@@ -34429,6 +36161,8 @@ describe('Session', () => {
           });
 
           it('cancels a promoted shell whose result PostToolUse rejects', async () => {
+            // 【補足】PostToolUse が結果を拒否した、昇格（バックグラウンド化）
+            // 済みのシェルをキャンセルすることを確認する。
             const { running, requestCancel } = useShell();
             usePostToolHook(
               Promise.resolve({ decision: 'allow', continue: false }),
@@ -34540,6 +36274,7 @@ describe('Session', () => {
           }
 
           // A handoff to the input, as when a new prompt preempts the turn.
+          // 入力への引き渡し（新しいプロンプトがターンを横取りしたときと同じ）。
           await vi.waitFor(() =>
             expect(mockGoalRuntime.finishTurn).toHaveBeenCalledWith(permit, {
               interruptedForUserInput: true,
@@ -34551,6 +36286,7 @@ describe('Session', () => {
           );
           expect(drainCalls()).toHaveLength(0);
           // The host promotes the input once it learns the Goal turn ended.
+          // Goal ターンが終わったと分かったら、ホストが入力を昇格させる。
           if (origin === 'runtime') {
             await vi.waitFor(() =>
               expect(mockClient.extNotification).toHaveBeenCalledWith(
@@ -34580,6 +36316,7 @@ describe('Session', () => {
           expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(2);
         }
 
+        // 【補足】承認待ちの %s Goal ターンを、Send now で入力に引き渡すことを確認する（%s）。
         it.each([
           ['runtime', 'resolved'],
           ['user', 'resolved'],
@@ -34590,6 +36327,7 @@ describe('Session', () => {
         );
 
         it('answers input whose drain returns after the response ended', async () => {
+          // 【補足】drain の応答が応答終了後に返ってきた入力にも答えることを確認する。
           let answerDrain: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -34622,6 +36360,7 @@ describe('Session', () => {
         });
 
         it('cuts a Stop-hook continuation short as well', async () => {
+          // 【補足】Stop フックによる継続も途中で打ち切ることを確認する。
           let stopCalls = 0;
           mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
           mockConfig.getMessageBus = vi.fn().mockReturnValue({
@@ -34661,6 +36400,7 @@ describe('Session', () => {
         });
 
         it('restarts the Stop-hook block count for input that cut a forced continuation', async () => {
+          // 【補足】強制された継続を打ち切った入力では、Stop フックのブロック回数を数え直すことを確認する。
           mockConfig.getStopHookBlockingCap = vi.fn().mockReturnValue(3);
           let stopCalls = 0;
           const stopActiveFlags: unknown[] = [];
@@ -34697,6 +36437,8 @@ describe('Session', () => {
           expect(state.signal?.aborted).toBe(true);
           // The user's input replaced the hook-forced turn: the next Stop
           // check is not hook-forced, and its block starts a new run.
+          // ユーザーの入力がフックの強制したターンを置き換えた: 次の Stop
+          // 判定はフック強制ではなく、そのブロックは新しい連続の始まりになる。
           expect(stopActiveFlags).toEqual([false, false, true, true]);
           const stopHookLoops = vi
             .mocked(mockClient.sessionUpdate)
@@ -34714,6 +36456,8 @@ describe('Session', () => {
         });
 
         it('restarts the Stop-hook state for input that cut a background-result continuation', async () => {
+          // 【補足】バックグラウンド結果の継続を打ち切った入力では、Stop
+          // フックの状態を初期化し直すことを確認する。
           let stopCalls = 0;
           const stopActiveFlags: unknown[] = [];
           mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
@@ -34755,6 +36499,7 @@ describe('Session', () => {
             .mockImplementation(async (...args: unknown[]) => {
               // A background result arrives during the hook-forced
               // continuation, so the next send answers it.
+              // フックが強制した継続の間にバックグラウンド結果が届くので、次の送信はそれに答える。
               if (++sends === 2) {
                 notify('worker done', 'BACKGROUND RESULT', {
                   agentId: 'worker',
@@ -34777,9 +36522,11 @@ describe('Session', () => {
             ),
           ).toContain('BACKGROUND RESULT');
           // The user's input replaced the turn that the hook had forced.
+          // ユーザーの入力が、フックの強制したターンを置き換えた。
           expect(stopActiveFlags).toEqual([false, false]);
         });
         it('ends the turn for input sent while a tool call is still streaming', async () => {
+          // 【補足】ツール呼び出しをまだストリーミング中に送られた入力では、ターンを終えることを確認する。
           mockClient.extMethod = vi
             .fn()
             .mockResolvedValue({ messages: ['also check tests'] });
@@ -34801,6 +36548,8 @@ describe('Session', () => {
         });
 
         it('ends the turn for input sent while a Stop-hook continuation streams a tool call', async () => {
+          // 【補足】Stop フックの継続がツール呼び出しをストリーミング中に送られた入力では、
+          // ターンを終えることを確認する。
           let stopCalls = 0;
           mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
           mockConfig.getMessageBus = vi.fn().mockReturnValue({
@@ -34843,6 +36592,7 @@ describe('Session', () => {
         });
 
         it('does not drain when the host cannot answer drains', async () => {
+          // 【補足】ホストが drain に答えられない場合は drain しないことを確認する。
           (
             session as unknown as { midTurnDrainUnavailable: boolean }
           ).midTurnDrainUnavailable = true;
@@ -34863,6 +36613,7 @@ describe('Session', () => {
         });
 
         it('leaves input with the host when the turn it ends had a tool to end it', async () => {
+          // 【補足】終えるターンにそれを終わらせるツールがあった場合、入力はホストに残すことを確認する。
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(
               vi.fn().mockResolvedValue({
@@ -34886,6 +36637,8 @@ describe('Session', () => {
 
           // Nothing was taken from the host, so it promotes the message when
           // the turn ends instead of the turn swallowing it.
+          // ホストから何も取り込んでいないので、ターンがメッセージを飲み込むのではなく、
+          // ターン終了時にホストがメッセージを昇格させる。
           await expect(done).resolves.toEqual({ stopReason: 'cancelled' });
           expect(drainCalls()).toHaveLength(0);
           expect(
@@ -34894,6 +36647,7 @@ describe('Session', () => {
         });
 
         it('leaves a turn that is finishing after its tools alone', async () => {
+          // 【補足】ツールの後で終わりかけているターンには手を出さないことを確認する。
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(
               vi.fn().mockResolvedValue({
@@ -34911,6 +36665,8 @@ describe('Session', () => {
             .mockResolvedValue({ messages: ['urgent: stop'] });
           // The tool batch has settled and the tool ended the turn: its
           // responses are being kept when the person sends now.
+          // ツールバッチは決着し、ツールがターンを終えた: 人が Send now したとき、
+          // その応答は保持されつつある。
           vi.mocked(mockChat.addHistory).mockImplementation((content) => {
             if (content.parts?.some((part) => part.functionResponse))
               session.sendMidTurnInputNow();
@@ -34935,6 +36691,7 @@ describe('Session', () => {
         });
 
         it('leaves input recovered from a timed-out drain to the tool boundary', async () => {
+          // 【補足】タイムアウトした drain から回収した入力は、ツール境界に任せることを確認する。
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(
               vi
@@ -34962,6 +36719,7 @@ describe('Session', () => {
           useFakeDrainTimers();
           try {
             // The tool-boundary drain times out; its answer lands afterwards.
+            // ツール境界の drain がタイムアウトし、その応答は後から届く。
             const first = startPrompt();
             await vi.waitFor(() => expect(answerLate).toBeDefined());
             await pastDrainTimeout();
@@ -34984,6 +36742,8 @@ describe('Session', () => {
         });
 
         it('keeps a turn calling tools while input a timed-out drain handed over waits', async () => {
+          // 【補足】タイムアウトした drain が引き渡した入力が待っている間は、
+          // ツールを呼ぶターンを保つことを確認する。
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(
               vi
@@ -35025,6 +36785,7 @@ describe('Session', () => {
           await streaming;
           // Ending the turn would leave the late input for a later turn, after
           // the newer input the host promotes.
+          // ターンを終えると、遅れた入力は、ホストが昇格させる新しい入力より後のターンに回ってしまう。
           session.sendMidTurnInputNow();
           await nextTick();
           expect(state.signal?.aborted).toBe(false);
@@ -35039,6 +36800,7 @@ describe('Session', () => {
         });
 
         it('never interrupts a channel turn', async () => {
+          // 【補足】チャンネルのターンには決して割り込まないことを確認する。
           mockClient.extMethod = vi
             .fn()
             .mockResolvedValue({ messages: ['not now'] });
@@ -35060,6 +36822,7 @@ describe('Session', () => {
         });
 
         it('never interrupts a Stop-hook continuation of a channel turn', async () => {
+          // 【補足】チャンネルのターンの Stop フック継続にも決して割り込まないことを確認する。
           let stopCalls = 0;
           mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
           mockConfig.getMessageBus = vi.fn().mockReturnValue({
@@ -35100,6 +36863,7 @@ describe('Session', () => {
         });
 
         it('never interrupts a background-notification turn', async () => {
+          // 【補足】バックグラウンド通知のターンには決して割り込まないことを確認する。
           mockClient.extMethod = vi.fn().mockResolvedValue({ messages: [] });
           const { streaming, release, state } = openResponse([textChunk]);
 
@@ -35119,6 +36883,8 @@ describe('Session', () => {
           };
           // Nothing opens this response to interruption, and a send-now
           // request arms nothing while it streams.
+          // この応答を割り込み可能にするものは何も無く、ストリーミング中の Send now
+          // 要求も何も作動させない。
           expect(internals.pullForOpenResponse).toBeUndefined();
           session.sendMidTurnInputNow();
           expect(internals.midTurnSendNowFor).toBeUndefined();
@@ -35133,6 +36899,7 @@ describe('Session', () => {
         });
 
         it('never interrupts a cron turn', async () => {
+          // 【補足】cron のターンには決して割り込まないことを確認する。
           let cronCallback: ((job: { prompt: string }) => void) | undefined;
           mockConfig.isCronEnabled = vi.fn().mockReturnValue(true);
           mockConfig.getCronScheduler = vi.fn().mockReturnValue({
@@ -35154,6 +36921,7 @@ describe('Session', () => {
 
           // The first prompt starts the scheduler and settles, so the cron
           // turn can run.
+          // 最初のプロンプトがスケジューラを開始して決着するので、cron のターンが実行できる。
           await expect(startPrompt()).resolves.toEqual({
             stopReason: 'end_turn',
           });
@@ -35174,6 +36942,7 @@ describe('Session', () => {
         });
 
         it('still cuts the response when a timed-out send-now drain answers late', async () => {
+          // 【補足】タイムアウトした Send now の drain が遅れて答えた場合も、応答を打ち切ることを確認する。
           let answerLate: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -35193,6 +36962,7 @@ describe('Session', () => {
             session.sendMidTurnInputNow();
             await vi.waitFor(() => expect(answerLate).toBeDefined());
             // Past the drain timeout, with the answer still streaming.
+            // drain のタイムアウトを過ぎ、応答はまだストリーミング中。
             await pastDrainTimeout();
             expect(
               (session as unknown as { midTurnDrainTimeoutStrikes: number })
@@ -35216,6 +36986,7 @@ describe('Session', () => {
         });
 
         it('leaves a late answer that lands after its turn to the tool boundary', async () => {
+          // 【補足】ターン終了後に届いた遅れた回答は、ツール境界に任せることを確認する。
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(
               vi
@@ -35246,6 +37017,7 @@ describe('Session', () => {
             await vi.waitFor(() => expect(answerLate).toBeDefined());
             release();
             // The turn ends once the drain times out; the answer lands later.
+            // drain がタイムアウトするとターンは終わり、回答は後から届く。
             await pastDrainTimeout();
             await expect(first).resolves.toEqual({ stopReason: 'end_turn' });
             answerLate!({ messages: ['late steer'] });
@@ -35256,6 +37028,7 @@ describe('Session', () => {
           vi.mocked(mockChat.addHistory).mockClear();
 
           // A turn without a tool boundary leaves it alone...
+          // ツール境界の無いターンは、それに手を出さない……
           mockChat.sendMessageStream = vi
             .fn()
             .mockResolvedValue(createEmptyStream());
@@ -35266,6 +37039,7 @@ describe('Session', () => {
             JSON.stringify(vi.mocked(mockChat.addHistory).mock.calls),
           ).not.toContain('late steer');
           // ...and the next tool boundary delivers it.
+          // ……そして次のツール境界がそれを届ける。
           mockChat.sendMessageStream = vi
             .fn()
             .mockResolvedValueOnce(createStreamWithChunks([readFileCall]))
@@ -35282,6 +37056,7 @@ describe('Session', () => {
         });
 
         it('leaves a late answer that lands after its response to the tool boundary', async () => {
+          // 【補足】応答終了後に届いた遅れた回答は、ツール境界に任せることを確認する。
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(
               vi
@@ -35334,6 +37109,7 @@ describe('Session', () => {
             release();
             // The response has ended and the drain timed out; the answer
             // lands while the turn is still in its Stop hook.
+            // 応答は終わり drain はタイムアウトした。回答はターンがまだ Stop フック内にいる間に届く。
             await pastDrainTimeout();
             await stopReached;
             answerLate!({ messages: ['late steer'] });
@@ -35364,6 +37140,7 @@ describe('Session', () => {
         });
 
         it('does not cut a response whose tool call starts while the drain is out', async () => {
+          // 【補足】drain が外に出ている間にツール呼び出しが始まった応答は打ち切らないことを確認する。
           let answerDrain: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -35432,6 +37209,7 @@ describe('Session', () => {
           await prepared;
           // The drain still out brings the input into this turn, so a second
           // request does not end it.
+          // まだ外に出ている drain が入力をこのターンに取り込むので、2 回目の要求でもターンは終わらない。
           session.sendMidTurnInputNow();
           answerDrain!({ messages: ['also check tests'] });
           await nextTick();
@@ -35445,6 +37223,7 @@ describe('Session', () => {
         });
 
         it('surfaces an error from a response its drain did not cut', async () => {
+          // 【補足】drain が打ち切らなかった応答のエラーは表面化させることを確認する。
           let answerDrain: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -35497,6 +37276,8 @@ describe('Session', () => {
           await prepared;
           // The drain takes input, but the tool call keeps the response
           // from being cut, so its error is the turn's.
+          // drain は入力を取り込むが、ツール呼び出しがあるので応答は打ち切られず、
+          // そのエラーはターンのエラーになる。
           answerDrain!({ messages: ['also check tests'] });
           await nextTick();
           fail();
@@ -35506,6 +37287,7 @@ describe('Session', () => {
         });
 
         it('drains once at a time however often send-now arrives', async () => {
+          // 【補足】Send now が何度来ても、drain は同時に 1 つだけにすることを確認する。
           let answerFirst: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -35526,6 +37308,7 @@ describe('Session', () => {
           expect(drainCalls()).toHaveLength(1);
           // The second request arrived while the first drain was out, so it
           // gets a drain of its own once that one lands.
+          // 2 回目の要求は最初の drain が外に出ている間に届いたので、それが戻った後で自分の drain を行う。
           answerFirst!({ messages: [] });
           await vi.waitFor(() => expect(drainCalls()).toHaveLength(2));
           release();
@@ -35534,6 +37317,7 @@ describe('Session', () => {
         });
 
         it('lets the tool-boundary drain wait for an early drain still out', async () => {
+          // 【補足】ツール境界の drain が、まだ外に出ている早期の drain を待つことを確認する。
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(
               vi
@@ -35579,6 +37363,7 @@ describe('Session', () => {
           session.sendMidTurnInputNow();
           await vi.waitFor(() => expect(answerEarly).toBeDefined());
           // The tool call arrives while the early drain is still out.
+          // 早期の drain がまだ外に出ている間にツール呼び出しが届く。
           callTool();
           await new Promise((resolve) => setTimeout(resolve, 20));
           answerEarly!({ messages: ['also check tests'] });
@@ -35597,6 +37382,8 @@ describe('Session', () => {
         });
 
         it('keeps taken input when the turn is stopped while the tool boundary resolves it', async () => {
+          // 【補足】ツール境界が入力を解決している間にターンが停止されても、
+          // 取り込んだ入力を保持することを確認する。
           const execute = vi
             .fn()
             .mockResolvedValue({ llmContent: 'ok', returnDisplay: 'ok' });
@@ -35648,6 +37435,7 @@ describe('Session', () => {
             .mockResolvedValue(createEmptyStream());
           // The turn is stopped once the boundary has built the first
           // message, while it resolves the next one.
+          // 境界が最初のメッセージを組み立てた後、次のメッセージを解決している最中にターンが停止される。
           mockChatRecordingService.recordMidTurnUserMessage.mockImplementationOnce(
             () => {
               void session.cancelPendingPrompt();
@@ -35660,6 +37448,8 @@ describe('Session', () => {
           await vi.waitFor(() => expect(answerEarly).toBeDefined());
           // The tool call arrives while the early drain is out, so nothing
           // is cut and the tool boundary takes the input.
+          // 早期の drain が外に出ている間にツール呼び出しが届くので、何も打ち切られず、
+          // ツール境界が入力を取り込む。
           callTool();
           await vi.waitFor(() => expect(execute).toHaveBeenCalled());
           answerEarly!({
@@ -35696,6 +37486,8 @@ describe('Session', () => {
 
           // Only what the early drain took is kept; the next turn's tool
           // boundary does not deliver what the boundary drain took.
+          // 保持されるのは早期の drain が取り込んだものだけ。境界の drain が取り込んだものを、
+          // 次のターンのツール境界が届けることはない。
           const drainsBefore = drainCalls().length;
           mockChat.sendMessageStream = vi
             .fn()
@@ -35711,6 +37503,7 @@ describe('Session', () => {
         });
 
         it('keeps input a cancelled response already took', async () => {
+          // 【補足】キャンセルされた応答が既に取り込んだ入力を保持することを確認する。
           let answerDrain: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -35745,6 +37538,7 @@ describe('Session', () => {
 
           // Nothing carries over into the next turn, not even at its tool
           // boundary, where recovered input would be delivered.
+          // 次のターンへは何も持ち越さない。回収した入力が届けられるはずのツール境界であっても同様。
           mockToolRegistry.getTool.mockReturnValue(
             readFileTool(
               vi
@@ -35769,6 +37563,8 @@ describe('Session', () => {
         });
 
         it('keeps taken input with an attachment as text when the turn is cancelled', async () => {
+          // 【補足】ターンがキャンセルされたとき、添付付きの取り込み済み入力をテキストとして保持す
+          // ることを確認する。
           let answerDrain: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -35802,6 +37598,7 @@ describe('Session', () => {
         });
 
         it('keeps input with an attachment it cut in for when the turn stops before sending it', async () => {
+          // 【補足】送信前にターンが停止した場合、割り込んだ添付付き入力を保持することを確認する。
           let answerSecond: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -35839,6 +37636,7 @@ describe('Session', () => {
           session.sendMidTurnInputNow();
           // The response is cut; the turn is stopped while it drains the
           // rest of the queue.
+          // 応答は打ち切られ、キューの残りを drain している間にターンが停止される。
           await vi.waitFor(() => expect(answerSecond).toBeDefined());
           void session.cancelPendingPrompt();
           await nextTick();
@@ -35870,6 +37668,7 @@ describe('Session', () => {
         ] as const)(
           'keeps unsent input after %s without another prompt check',
           async (hang) => {
+            // 【補足】%s の後、追加のプロンプト検査無しで未送信の入力を保持することを確認する。
             const request = vi.fn().mockResolvedValue({ output: {} });
             mockConfig.getMessageBus = vi.fn().mockReturnValue({ request });
             mockConfig.hasHooksForEvent = vi.fn(
@@ -35897,6 +37696,7 @@ describe('Session', () => {
               .spyOn(core, 'readManyFiles')
               .mockReturnValue(new Promise(() => {}));
             // Like the real bridge, it answers `skipped` once cancelled.
+            // 本物のブリッジと同じく、キャンセル後は `skipped` と答える。
             runVisionBridgeSpy.mockImplementation(
               ({ signal }: { signal: AbortSignal }) =>
                 new Promise((resolve) => {
@@ -35988,6 +37788,8 @@ describe('Session', () => {
               await vi.waitFor(() => expect(answerEarly).toBeDefined());
               // A tool that ends the turn starts while the drain is out, so
               // what the drain takes is kept but never sent.
+              // ターンを終わらせるツールが drain の外出中に開始するので、drain
+              // が取り込んだものは保持されるが送信はされない。
               callTool();
               answerEarly!({
                 items: [
@@ -36020,6 +37822,7 @@ describe('Session', () => {
               if (hang === 'a stuck media bridge') {
                 // The deadline cancels the bridge, so it cannot run on and
                 // report after the turn.
+                // 期限がブリッジをキャンセルするので、ブリッジがターン後も動き続けて報告することはない。
                 expect(
                   runVisionBridgeSpy.mock.calls[0]?.[0].signal.aborted,
                 ).toBe(true);
@@ -36034,6 +37837,7 @@ describe('Session', () => {
           },
         );
         it('takes nothing more from the host once the turn is stopped', async () => {
+          // 【補足】ターンが停止されたら、ホストからそれ以上取り込まないことを確認する。
           let answerEarly: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -36062,6 +37866,7 @@ describe('Session', () => {
             stopReason: 'cancelled',
           });
           // Later input stays queued for the host to promote.
+          // 後の入力は、ホストが昇格させるためにキューに残る。
           expect(drainCalls()).toHaveLength(1);
           const history = JSON.stringify(
             vi.mocked(mockChat.addHistory).mock.calls,
@@ -36071,6 +37876,7 @@ describe('Session', () => {
         });
 
         it('does not drain for a stopped turn whose response still streams', async () => {
+          // 【補足】停止されたターンの応答がまだストリーミング中でも drain しないことを確認する。
           let answerFirst: ((value: unknown) => void) | undefined;
           mockClient.extMethod = vi
             .fn()
@@ -36090,6 +37896,7 @@ describe('Session', () => {
             release = resolve;
           });
           // A provider that keeps the response open after the turn stops.
+          // ターン停止後も応答を開いたままにするプロバイダー。
           mockChat.sendMessageStream = vi
             .fn()
             .mockImplementationOnce(async () =>
@@ -36107,6 +37914,7 @@ describe('Session', () => {
           await vi.waitFor(() => expect(answerFirst).toBeDefined());
           // A second request waits for the first drain, which lands after
           // the turn is stopped.
+          // 2 回目の要求は最初の drain を待ち、その drain はターン停止後に戻る。
           session.sendMidTurnInputNow();
           void session.cancelPendingPrompt();
           answerFirst!({ messages: [] });
@@ -36122,6 +37930,7 @@ describe('Session', () => {
         });
 
         it('keeps a send-now request from a stopped turn out of the next', async () => {
+          // 【補足】停止されたターンの Send now 要求を、次のターンに持ち込まないことを確認する。
           let toolStarted!: () => void;
           const started = new Promise<void>((resolve) => {
             toolStarted = resolve;
@@ -36153,6 +37962,7 @@ describe('Session', () => {
           await started;
           // No response is open while the tool runs, so nothing serves this
           // request before the turn is stopped.
+          // ツール実行中は応答が開いていないので、ターンが停止される前にこの要求を処理するものは無い。
           session.sendMidTurnInputNow();
           await session.cancelPendingPrompt();
           await expect(first).resolves.toMatchObject({
@@ -36172,6 +37982,7 @@ describe('Session', () => {
         });
 
         it('ignores a send-now request between turns', async () => {
+          // 【補足】ターンとターンの間の Send now 要求は無視することを確認する。
           mockClient.extMethod = vi.fn().mockResolvedValue({ messages: [] });
 
           session.sendMidTurnInputNow();
@@ -36190,11 +38001,13 @@ describe('Session', () => {
         });
 
         it('drops a send-now request that its turn never served', async () => {
+          // 【補足】そのターンが処理しなかった Send now 要求は破棄することを確認する。
           mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
           mockConfig.getMessageBus = vi.fn().mockReturnValue({
             request: vi.fn().mockImplementation(async (request) => {
               // Arrives after the last response ended, with nothing left in
               // the turn to drain the queue.
+              // 最後の応答が終わった後に届き、ターン内にはキューを drain するものが何も残っていない。
               if (request.eventName === 'Stop') session.sendMidTurnInputNow();
               return { success: true, output: {} };
             }),
@@ -36224,6 +38037,8 @@ describe('Session', () => {
       });
 
       it('wraps tool execution with the sleep inhibitor (acquire before execute, release after)', async () => {
+        // 【補足】ツール実行をスリープ抑止（sleep inhibitor）で包む（実行前に取得、実行後に解放）
+        // ことを確認する。
         const releaseSpy = vi.fn();
         const acquireSpy = vi
           .spyOn(core, 'acquireSleepInhibitor')
@@ -36281,6 +38096,7 @@ describe('Session', () => {
           );
           expect(releaseSpy).toHaveBeenCalledTimes(1);
           // Ordering: acquire → execute → release.
+          // 順序は 取得 → 実行 → 解放 の順になる。
           expect(acquireSpy.mock.invocationCallOrder[0]).toBeLessThan(
             executeSpy.mock.invocationCallOrder[0],
           );
@@ -36293,6 +38109,8 @@ describe('Session', () => {
       });
 
       it('stops tool response follow-up before sending when the session token limit is exceeded', async () => {
+        // 【補足】セッショントークン上限を超えたら、ツール応答のフォローアップを送信前に止めること
+        // を確認する。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -36385,6 +38203,7 @@ describe('Session', () => {
       });
 
       it('runs automatic compression before Stop-hook continuation sends', async () => {
+        // 【補足】Stop フック継続の送信前に自動圧縮を実行することを確認する。
         const messageBus = {
           request: vi
             .fn()
@@ -36437,6 +38256,9 @@ describe('Session', () => {
         // The Stop-hook continuation rewrites the prompt id with a suffix, but
         // the ledger key stays the turn's base id (R7-3); the initial send has
         // no suffix and therefore no ledgerTurnKey override.
+        // Stop フックの継続はプロンプト ID に接尾辞を付けて書き換えるが、
+        // 台帳のキーはターンのベース ID のまま（R7-3）。最初の送信には接尾辞が無いので、
+        // ledgerTurnKey の上書きも無い。
         expect(sendMessageStream.mock.calls[0][2]).toBe(
           'test-session-id########1',
         );
@@ -36458,6 +38280,7 @@ describe('Session', () => {
       });
 
       it('skips automatic compression after the first Stop-hook continuation', async () => {
+        // 【補足】最初の Stop フック継続の後は、自動圧縮をスキップすることを確認する。
         const messageBus = {
           request: vi
             .fn()
@@ -36527,6 +38350,7 @@ describe('Session', () => {
       });
 
       it('stops Stop-hook continuation before sending when the session token limit is exceeded', async () => {
+        // 【補足】セッショントークン上限を超えたら、Stop フック継続を送信前に止めることを確認する。
         agentTelemetry.getActiveInteractionSpan.mockReturnValue(
           agentTelemetry.span,
         );
@@ -36619,6 +38443,7 @@ describe('Session', () => {
       });
 
       it('runs automatic compression before cron-fired ACP prompt sends', async () => {
+        // 【補足】cron で発火した ACP プロンプトの送信前に自動圧縮を実行することを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -36669,6 +38494,7 @@ describe('Session', () => {
       });
 
       it('captures a successful prompt without channel delivery metadata', async () => {
+        // 【補足】チャンネル配信のメタデータが無い成功したプロンプトを取り込むことを確認する。
         agentTelemetry.getActiveInteractionSpan.mockReturnValue(
           agentTelemetry.span,
         );
@@ -36711,6 +38537,7 @@ describe('Session', () => {
       });
 
       it('submits a successful prompt final once through the reverse delivery control', async () => {
+        // 【補足】成功したプロンプトの最終結果を、逆方向の配信制御を通して 1 回だけ提出することを確認する。
         agentTelemetry.getActiveInteractionSpan.mockReturnValue(
           agentTelemetry.span,
         );
@@ -36779,9 +38606,13 @@ describe('Session', () => {
       });
 
       it('does not apply the turn-result limit to channel delivery text', async () => {
+        // 【補足】チャンネル配信テキストには、ターン結果の文字数上限を適用しないことを確認する。
         // Multi-chunk on purpose: the accumulation cap must never apply to
         // delivery turns, and a single chunk would pass even if it did (the
         // first append is always accepted).
+        // 意図的に複数チャンクにしている: 蓄積の上限は配信ターンには決して適用されてはならず、
+        // チャンク 1 つだと（最初の追加は常に受け入れられるので）上限が適用されていてもテストが通っ
+        // てしまう。
         const chunk = 'x'.repeat(
           Math.ceil(core.TURN_RESULT_TEXT_MAX_CHARS / 2) + 50,
         );
@@ -36850,6 +38681,7 @@ describe('Session', () => {
       });
 
       it('delivers only the final tool-free response block for a prompt', async () => {
+        // 【補足】プロンプトについて、ツールを含まない最後の応答ブロックだけを配信することを確認する。
         agentTelemetry.getActiveInteractionSpan.mockReturnValue(
           agentTelemetry.span,
         );
@@ -36969,10 +38801,14 @@ describe('Session', () => {
       });
 
       it('rejects a delivery-marked turn when loop protection stops it', async () => {
+        // 【補足】配信の印が付いたターンでも、ループ保護で停止されたらリジェクトすることを確認する。
         // The delivery meta alone does not classify a turn as a channel
         // turn: the loop-detected stop rejects like any foreground prompt
         // instead of resolving end_turn, and the failed turn schedules no
         // delivery.
+        // 配信のメタ情報だけでは、ターンをチャンネルのターンとは分類しない: ループ検出による停止は
+        // end_turn で解決せず、通常のフォアグラウンドのプロンプトと同じくリジェクトし、
+        // 失敗したターンは配信をスケジュールしない。
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(1);
         mockChat.sendMessageStream = vi.fn().mockResolvedValueOnce(
@@ -37033,11 +38869,17 @@ describe('Session', () => {
       });
 
       it('keeps a channel-prompt-meta turn graceful when loop protection stops it', async () => {
+        // 【補足】チャンネルのプロンプトのメタを持つターンは、ループ保護で停止されても穏当に終える
+        // ことを確認する。
         // DaemonChannelBridge/AcpBridge channel tasks prompt with
         // CHANNEL_PROMPT_META_KEY; the authenticated classification must
         // resolve end_turn so the bridge emits promptComplete with the
         // collected response text instead of the rejection failing the
         // non-interactive task.
+        // DaemonChannelBridge/AcpBridge のチャンネルタスクは CHANNEL_PROMPT_META_KEY
+        // 付きでプロンプトする。認証済みの分類では end_turn で解決しなければならず、
+        // そうすればブリッジは非対話タスクをリジェクトで失敗させず、集めた応答テキストとともに
+        // promptComplete を送出する。
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(1);
         mockChat.sendMessageStream = vi.fn().mockResolvedValueOnce(
@@ -37083,6 +38925,7 @@ describe('Session', () => {
       });
 
       it('replaces the prompt candidate with a Stop-hook continuation final', async () => {
+        // 【補足】プロンプトの結果候補を、Stop フック継続の最終結果で置き換えることを確認する。
         agentTelemetry.getActiveInteractionSpan.mockReturnValue(
           agentTelemetry.span,
         );
@@ -37175,6 +39018,8 @@ describe('Session', () => {
       });
 
       it('does not extract a fresh channel turn stopped by loop protection in a Stop continuation', async () => {
+        // 【補足】Stop 継続中にループ保護で停止された新しいチャンネルターンからは、
+        // 結果を抽出しないことを確認する。
         const messageBus = {
           request: vi.fn().mockResolvedValue({
             success: true,
@@ -37234,6 +39079,7 @@ describe('Session', () => {
       });
 
       it('keeps continuation retry text in the delivered prompt final', async () => {
+        // 【補足】配信するプロンプトの最終結果に、継続の再試行テキストを含めたままにすることを確認する。
         mockChat.sendMessageStream = vi.fn().mockResolvedValue(
           createStreamWithChunks([
             {
@@ -37285,6 +39131,7 @@ describe('Session', () => {
       });
 
       it('submits an empty successful prompt final for skipped reporting', async () => {
+        // 【補足】報告をスキップする場合は、空の成功した最終結果を提出することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createEmptyStream());
@@ -37318,6 +39165,7 @@ describe('Session', () => {
       });
 
       it('keeps a failed delivery result outside the completed prompt flow', async () => {
+        // 【補足】失敗した配信結果を、完了したプロンプトの流れの外に置くことを確認する。
         mockClient.extMethod = vi.fn().mockResolvedValue({
           status: 'failed',
           code: 'channel_worker_unavailable',
@@ -37361,6 +39209,7 @@ describe('Session', () => {
       });
 
       it('keeps a transport failure and throwing debug logger outside the prompt flow', async () => {
+        // 【補足】転送の失敗や例外を投げるデバッグロガーを、プロンプトの流れの外に置くことを確認する。
         mockClient.extMethod = vi
           .fn()
           .mockRejectedValue(new Error('delivery IPC unavailable'));
@@ -37405,6 +39254,7 @@ describe('Session', () => {
       });
 
       it('does not submit delivery when the prompt hits the token limit', async () => {
+        // 【補足】プロンプトがトークン上限に当たったら配信を提出しないことを確認する。
         mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
         mockLlmClient.tryCompressChat.mockResolvedValueOnce({
           originalTokenCount: 101,
@@ -37437,6 +39287,7 @@ describe('Session', () => {
       });
 
       it('does not submit delivery when the prompt is cancelled', async () => {
+        // 【補足】プロンプトがキャンセルされたら配信を提出しないことを確認する。
         mockChat.sendMessageStream = vi.fn().mockResolvedValue(
           (async function* () {
             await session.cancelPendingPrompt();
@@ -37469,6 +39320,7 @@ describe('Session', () => {
       });
 
       it('does not submit delivery when the prompt stream fails', async () => {
+        // 【補足】プロンプトのストリームが失敗したら配信を提出しないことを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValue(createFailingStream('provider failed'));
@@ -37498,6 +39350,7 @@ describe('Session', () => {
       });
 
       it('does not submit a prompt without trusted delivery metadata', async () => {
+        // 【補足】信頼済みの配信メタデータが無いプロンプトは提出しないことを確認する。
         mockChat.sendMessageStream = vi.fn().mockResolvedValue(
           createStreamWithChunks([
             {
@@ -37524,6 +39377,8 @@ describe('Session', () => {
       });
 
       it('submits a successful scheduled final with stable fire correlation', async () => {
+        // 【補足】成功したスケジュール実行の最終結果を、安定した発火の相関 ID
+        // 付きで提出することを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -37614,6 +39469,8 @@ describe('Session', () => {
       });
 
       it('delivers only the final tool-free response block for a scheduled prompt', async () => {
+        // 【補足】スケジュールされたプロンプトについて、ツールを含まない最後の応答ブロックだけを配
+        // 信することを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -37745,6 +39602,7 @@ describe('Session', () => {
       });
 
       it('submits an empty successful scheduled final for skipped reporting', async () => {
+        // 【補足】報告をスキップする場合は、空の成功したスケジュール結果を提出することを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -37800,6 +39658,7 @@ describe('Session', () => {
       });
 
       it('does not submit delivery when a scheduled prompt fails', async () => {
+        // 【補足】スケジュールされたプロンプトが失敗したら配信を提出しないことを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -37861,6 +39720,8 @@ describe('Session', () => {
       });
 
       it('does not submit partial delivery when a scheduled prompt is cancelled', async () => {
+        // 【補足】スケジュールされたプロンプトがキャンセルされたら、部分的な配信を提出しないことを
+        // 確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -37945,6 +39806,8 @@ describe('Session', () => {
       });
 
       it('marks loop wakeup ACP prompts with loop source metadata', async () => {
+        // 【補足】ループの起床（loop wakeup）による ACP プロンプトに、
+        // ループ由来のメタデータを付けることを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -37986,6 +39849,8 @@ describe('Session', () => {
       });
 
       it('expands a loop.md sentinel into the task block and echoes a clean label', async () => {
+        // 【補足】loop.md の番兵（sentinel）文字列をタスクブロックに展開し、
+        // きれいなラベルをエコーすることを確認する。
         const tmpDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'loop-md-session-'),
         );
@@ -38025,6 +39890,8 @@ describe('Session', () => {
 
           // The client sees a stable RELATIVE label, never the raw sentinel or
           // the absolute path (which would leak the OS username / dir layout).
+          // クライアントには安定した「相対」ラベルを見せ、生の番兵や絶対パス（OS
+          // のユーザー名やディレクトリ構成が漏れる）は決して見せない。
           await vi.waitFor(() => {
             expect(mockClient.sessionUpdate).toHaveBeenCalledWith({
               sessionId: 'test-session-id',
@@ -38039,6 +39906,7 @@ describe('Session', () => {
             });
           });
           // The absolute loop.md path must not appear in any client echo.
+          // loop.md の絶対パスは、クライアントへのどのエコーにも現れてはならない。
           const echoedTexts = (
             mockClient.sessionUpdate as ReturnType<typeof vi.fn>
           ).mock.calls
@@ -38049,6 +39917,7 @@ describe('Session', () => {
           }
 
           // The model receives the expanded full task block, not the sentinel.
+          // モデルには番兵ではなく、展開されたタスクブロック全体が渡る。
           let block = '';
           await vi.waitFor(() => {
             const cronCall = (
@@ -38073,6 +39942,8 @@ describe('Session', () => {
       });
 
       it('delivers the full block then a SHORT REMINDER on an unchanged second tick', async () => {
+        // 【補足】最初は全文のブロック、変更の無い 2 回目の tick では短いリマインダーを届けることを
+        // 確認する。
         // Two ticks of the same sentinel over unchanged loop.md: tick1 delivers
         // the FULL block (INTRO + task body) and commits it; tick2 sees the
         // unchanged content and delivers the one-line SHORT REMINDER (full:false)
@@ -38080,6 +39951,12 @@ describe('Session', () => {
         // still names the source on the reminder (sourceLabel set), so this pins
         // the full:false/labelled-reminder path through BOTH the echo and the
         // model-message paths.
+        // 変更の無い loop.md に対する同じ番兵の 2 回の tick: tick1 は全文ブロック（INTRO +
+        // タスク本文）を届けて確定し、tick2 は内容が変わっていないので 1 行の短いリマインダー
+        // （full:false）を届ける。これは INTRO も本文も含まない単なる参照。
+        // リマインダーでもクライアントへのエコーは出所を示す（sourceLabel が設定される）ので、
+        // このテストは full:false のラベル付きリマインダーの経路を、エコーとモデルメッセージの両方
+        // について固定する。
         const tmpDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'loop-md-reminder-'),
         );
@@ -38097,6 +39974,8 @@ describe('Session', () => {
             ) => {
               // Drained serially against the one persistent resolver, so tick2
               // sees tick1's committed content as unchanged.
+              // 1 つの永続的なリゾルバーに対して順に drain するので、tick2 は tick1
+              // が確定した内容を「変更なし」と判断する。
               callback({ prompt: '<<loop.md>>', cronExpr: '*/5 * * * *' });
               callback({ prompt: '<<loop.md>>', cronExpr: '*/5 * * * *' });
             },
@@ -38128,6 +40007,7 @@ describe('Session', () => {
           await vi.waitFor(() => {
             const texts = cronModelTexts();
             // Exactly one FULL delivery (INTRO) and one SHORT REMINDER (preamble).
+            // 全文の配信（INTRO）がちょうど 1 回、短いリマインダー（前置き）がちょうど 1 回。
             const full = texts.filter((t) =>
               t.includes('The user configured a loop-tasks file.'),
             );
@@ -38140,6 +40020,8 @@ describe('Session', () => {
             expect(reminder).toHaveLength(1);
             // The reminder is a pointer only: no INTRO and no task body (which
             // the full block already paid into the cached prefix).
+            // リマインダーは参照だけ: INTRO もタスク本文も含まない（全文ブロックが既にキャッシュ済
+            // みの接頭辞として払い込んでいる）。
             expect(reminder[0]).not.toContain(
               'The user configured a loop-tasks file.',
             );
@@ -38148,6 +40030,8 @@ describe('Session', () => {
 
           // full:false reminder still resolves a sourceLabel, so its client echo
           // names the source — identical to the full tick's echo (both ticks).
+          // full:false のリマインダーでも sourceLabel は解決されるので、
+          // クライアントへのエコーは出所を示す。全文の tick のエコーと同一（両 tick とも）。
           const labelledEchoes = (
             mockClient.sessionUpdate as ReturnType<typeof vi.fn>
           ).mock.calls.filter(
@@ -38180,6 +40064,7 @@ describe('Session', () => {
       });
 
       it('rebuilds the loop.md resolver when the working dir changes between ticks', async () => {
+        // 【補足】tick の間に作業ディレクトリが変わったら、loop.md のリゾルバーを作り直すことを確認する。
         // /cd mid-session: the resolver is cached per project root, so a working-
         // dir change must rebuild it for the NEW root. Two ticks of the same
         // sentinel — the first resolves the OLD root's loop.md; getWorkingDir then
@@ -38188,6 +40073,13 @@ describe('Session', () => {
         // Mutation check: drop the `loopTickResolverRoot !== root` rebuild guard
         // and tick2 reuses the OLD resolver — the NEW content never reaches the
         // model (the unchanged OLD content is re-served as a short reminder).
+        // セッション途中の /cd: リゾルバーはプロジェクトのルートごとにキャッシュされるので、
+        // 作業ディレクトリが変わったら新しいルート用に作り直す必要がある。同じ番兵の 2 回の tick
+        // で、1 回目は古いルートの loop.md を解決し、その後 getWorkingDir が切り替わり、2
+        // 回目は新しいルートの loop.md を解決しなければならない（新しいリゾルバー → 全文配信）。
+        // 古いルートの内容を再提供してはならない。変異テストでの確認: `loopTickResolverRoot !==
+        // root` の再構築ガードを消すと tick2 が古いリゾルバーを再利用し、
+        // 新しい内容はモデルに届かない（変更の無い古い内容が短いリマインダーとして再提供される）。
         const oldDir = await fs.mkdtemp(path.join(os.tmpdir(), 'loop-md-old-'));
         const newDir = await fs.mkdtemp(path.join(os.tmpdir(), 'loop-md-new-'));
         await fs.mkdir(path.join(oldDir, '.qwen'), { recursive: true });
@@ -38213,6 +40105,8 @@ describe('Session', () => {
           enableDurable: vi.fn().mockResolvedValue(undefined),
           // Capture the fire callback so the test can drive ticks one at a time,
           // flipping the working dir in between.
+          // 発火コールバックを捕まえておき、テストが tick を 1 回ずつ駆動し、
+          // その間で作業ディレクトリを切り替えられるようにする。
           start: vi.fn(
             (cb: (job: { prompt: string; cronExpr?: string }) => void) => {
               fire = cb;
@@ -38229,6 +40123,7 @@ describe('Session', () => {
 
         try {
           // Bootstraps the scheduler and captures `fire`; no tick fires yet.
+          // スケジューラを起動して `fire` を捕まえる。まだ tick は発火しない。
           await session.prompt({
             sessionId: 'test-session-id',
             prompt: [{ type: 'text', text: 'hello' }],
@@ -38247,6 +40142,9 @@ describe('Session', () => {
           // Tick 1 resolves against the OLD root. Waiting for its content in the
           // model proves the resolve consumed oldDir before we flip (race-free:
           // the model send is downstream of the resolve).
+          // tick 1 は古いルートで解決する。その内容がモデルに届くのを待つことで、
+          // 切り替え前に解決が oldDir を読み終えたことを証明する（モデル送信は解決の下流なので競合
+          // しない）。
           fire!({ prompt: '<<loop.md>>', cronExpr: '*/5 * * * *' });
           await vi.waitFor(() => {
             expect(
@@ -38255,9 +40153,11 @@ describe('Session', () => {
           });
 
           // /cd: the resolver must rebuild for the new root on the next tick.
+          // /cd: 次の tick でリゾルバーは新しいルート用に作り直されなければならない。
           currentRoot = newDir;
 
           // Tick 2 must resolve the NEW root's loop.md (fresh resolver → full).
+          // tick 2 は新しいルートの loop.md を解決しなければならない（新しいリゾルバー → 全文）。
           fire!({ prompt: '<<loop.md>>', cronExpr: '*/5 * * * *' });
           await vi.waitFor(() => {
             expect(
@@ -38267,6 +40167,8 @@ describe('Session', () => {
 
           // The NEW-root tick carries ONLY the new root's tasks — the old root's
           // content is not re-resolved after the dir change.
+          // 新しいルートの tick は新しいルートのタスクだけを運ぶ。ディレクトリ変更後に古いルートの
+          // 内容が再解決されることはない。
           const newMsg = cronModelTexts().find((t) =>
             t.includes('task from NEW root'),
           )!;
@@ -38278,10 +40180,14 @@ describe('Session', () => {
       });
 
       it('does not expand the project loop.md sentinel in an untrusted folder', async () => {
+        // 【補足】信頼されていないフォルダでは、プロジェクトの loop.md 番兵を展開しないことを確認する。
         // An untrusted folder's repo-controlled .qwen/loop.md must not be read
         // and fed to the model. With no user-owned ~/.qwen/loop.md the tick is
         // absent, which converges on the autonomous preamble — and the repo task
         // block still never reaches the model.
+        // 信頼されていないフォルダのリポジトリ管理下の .qwen/loop.md は、
+        // 読んでモデルに渡してはならない。ユーザー所有の ~/.qwen/loop.md も無ければ tick は「無し」
+        // となり、自律モードの前置きに収束する。リポジトリのタスクブロックはやはりモデルに届かない。
         const tmpDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'loop-md-untrusted-'),
         );
@@ -38296,6 +40202,9 @@ describe('Session', () => {
         // Point os.homedir() at an empty fake home (libuv reads HOME/USERPROFILE)
         // so there is no user-owned loop.md and the tick is deterministically
         // absent — the module export can't be spied under ESM.
+        // os.homedir() を空の偽ホームに向け（libuv は HOME/USERPROFILE を読む）、ユーザー所有の
+        // loop.md が無い状態にして tick を確実に「無し」にする。ESM ではモジュールの export
+        // をスパイできないため。
         const restoreHome = setFakeHome(fakeHome);
 
         const scheduler = {
@@ -38328,6 +40237,7 @@ describe('Session', () => {
           });
 
           // The client sees the autonomous label, never the repo file's path.
+          // クライアントには自律モードのラベルが見え、リポジトリのファイルのパスは決して見えない。
           await vi.waitFor(() => {
             expect(mockClient.sessionUpdate).toHaveBeenCalledWith({
               sessionId: 'test-session-id',
@@ -38354,6 +40264,8 @@ describe('Session', () => {
           });
           // Absent converged on the autonomous preamble; the repo-controlled task
           // block still never reaches the model.
+          // 「無し」は自律モードの前置きに収束した。リポジトリ管理下のタスクブロックはやはりモデル
+          // に届かない。
           expect(sentToModel()).toContain('# Autonomous loop check');
           expect(sentToModel()).not.toContain('finish the migration');
         } finally {
@@ -38364,6 +40276,8 @@ describe('Session', () => {
       });
 
       it('expands a bare-/loop autonomous sentinel into the preamble with an Autonomous loop tick echo', async () => {
+        // 【補足】引数無しの /loop の自律モード番兵を前置きに展開し、Autonomous loop tick
+        // というエコーを出すことを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -38393,6 +40307,7 @@ describe('Session', () => {
         });
 
         // The client sees a stable autonomous label, never the raw sentinel.
+        // クライアントには安定した自律モードのラベルが見え、生の番兵は決して見えない。
         await vi.waitFor(() => {
           expect(mockClient.sessionUpdate).toHaveBeenCalledWith({
             sessionId: 'test-session-id',
@@ -38405,6 +40320,7 @@ describe('Session', () => {
         });
 
         // The model receives the full autonomous preamble + the dynamic tick.
+        // モデルには自律モードの前置き全体 + 動的な tick 情報が渡る。
         const sentToModel = () =>
           (mockChat.sendMessageStream as ReturnType<typeof vi.fn>).mock.calls
             .flatMap((c) => (Array.isArray(c[1]?.message) ? c[1].message : []))
@@ -38419,6 +40335,7 @@ describe('Session', () => {
       });
 
       it('skips missed bare-/loop autonomous sentinels', async () => {
+        // 【補足】取りこぼした引数無し /loop の自律モード番兵はスキップすることを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -38470,6 +40387,8 @@ describe('Session', () => {
       });
 
       it('keeps the home confinement root non-empty when os.homedir() is empty (no QWEN_HOME)', () => {
+        // 【補足】os.homedir() が空（QWEN_HOME も未設定）でも、ホームの閉じ込めルートが空にならない
+        // ことを確認する。
         // Minimal containers with no HOME make os.homedir() === ''. With QWEN_HOME
         // unset the home confinement root must NOT collapse to '': isWithin('',
         // anyPath) is trivially true, so an empty root lets a home
@@ -38477,6 +40396,12 @@ describe('Session', () => {
         // The guard falls back to the parent of the global qwen dir
         // (Storage.getGlobalQwenDir(), itself empty-home-safe), which is the
         // homeQwenDir Session passes to the resolver.
+        // HOME の無い最小構成のコンテナでは os.homedir() === '' になる。QWEN_HOME が未設定のとき、
+        // ホームの閉じ込めルートが '' に潰れてはならない: isWithin('', anyPath) は自明に true
+        // なので、空のルートだとホームの `~/.qwen/loop.md` シンボリックリンクがどこへでも解決でき、
+        // 閉じ込めを迂回できてしまう。ガードはグローバルな qwen ディレクトリ
+        // （Storage.getGlobalQwenDir()。これ自体も空ホームに安全）の親にフォールバックし、それが
+        // Session がリゾルバーに渡す homeQwenDir になる。
         const homeQwenDir = path.join(os.tmpdir(), '.qwen');
 
         const roots = resolveHomeLoopResolverRoots({
@@ -38488,12 +40413,16 @@ describe('Session', () => {
         // Without the `|| path.dirname(homeQwenDir)` guard this would be ''
         // (os.homedir()); the guard makes it the non-empty parent of the
         // empty-home-safe global qwen dir.
+        // `|| path.dirname(homeQwenDir)` のガードが無ければこれは ''（os.homedir()）になる。
+        // ガードにより、空ホームに安全なグローバル qwenディレクトリの、空でない親ディレクトリになる。
         expect(roots.homeConfineRoot).not.toBe('');
         expect(roots.homeConfineRoot).toBe(path.dirname(homeQwenDir));
         expect(roots.homeQwenDir).toBe(homeQwenDir);
       });
 
       it('confines the home loop resolver within QWEN_HOME when set', () => {
+        // 【補足】QWEN_HOME が設定されていれば、ホームの loop リゾルバーを QWEN_HOME
+        // 内に閉じ込めることを確認する。
         const homeQwenDir = path.join(os.tmpdir(), '.qwen-home');
 
         const roots = resolveHomeLoopResolverRoots({
@@ -38507,10 +40436,15 @@ describe('Session', () => {
       });
 
       it('reads the home loop.md from QWEN_HOME, not the real ~/.qwen', async () => {
+        // 【補足】ホームの loop.md を、本物の ~/.qwen ではなく QWEN_HOME から読むことを確認する。
         // The home/global candidate must honor QWEN_HOME (the relocated global
         // dir) instead of always reading the real OS home. Point QWEN_HOME at a
         // dir holding loop.md, leave the project dir and fake $HOME empty, and
         // confirm the relocated file's block reaches the model.
+        // ホーム/グローバルの候補は、常に OS の本物のホームを読むのではなく QWEN_HOME（移設されたグ
+        // ローバルディレクトリ）を尊重しなければならない。QWEN_HOME を loop.md
+        // のあるディレクトリに向け、プロジェクトのディレクトリと偽の $HOME は空にし、
+        // 移設先ファイルのブロックがモデルに届くことを確かめる。
         const tmpDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'loop-md-qwenhome-proj-'),
         );
@@ -38556,6 +40490,8 @@ describe('Session', () => {
 
           // Echo names the home source (sourceLabel='home loop.md'), proving the
           // home candidate resolved from QWEN_HOME rather than the empty $HOME.
+          // エコーがホームの出所（sourceLabel='home loop.md'）を示す。これでホームの候補が空の
+          // $HOME ではなく QWEN_HOME から解決されたことが証明される。
           await vi.waitFor(() => {
             expect(mockClient.sessionUpdate).toHaveBeenCalledWith({
               sessionId: 'test-session-id',
@@ -38567,6 +40503,8 @@ describe('Session', () => {
                 },
                 // `*/5 * * * *` is a recurring cron (not an @wakeup), so the
                 // echo carries source 'cron' (see job.cronExpr mapping).
+                // `*/5 * * * *` は（@wakeup ではなく）繰り返しの cron なので、エコーの source は
+                // 'cron'（job.cronExpr の対応付けを参照）。
                 _meta: { source: 'cron' },
               },
             });
@@ -38593,6 +40531,8 @@ describe('Session', () => {
       });
 
       it('propagates a sentinel resolve() error (EACCES) without leaking the absolute path to the client', async () => {
+        // 【補足】番兵の resolve() エラー（EACCES）を伝搬させつつ、絶対パスをクライアントに漏らさな
+        // いことを確認する。
         // #executeCronPrompt: when resolve() throws (e.g. EACCES on
         // .qwen/loop.md) it logs a loop.md-specific warn and RE-THROWS into the
         // cron catch. Regression guard: the failure must PROPAGATE (surface as a
@@ -38605,6 +40545,16 @@ describe('Session', () => {
         // verbatim to the client via emitAgentMessage, so the re-thrown error's
         // message must be SANITIZED — relative label + errno code only, never the
         // absolute path. The full detail stays in the LOCAL debug warn.
+        // #executeCronPrompt: resolve() が例外を投げると（例: .qwen/loop.md の EACCES）、loop.md
+        // 専用の警告ログを出してから cron の catch へ「再送出」する。退行防止: 失敗は「伝搬」
+        // しなければならず（cron エラーとして表面化させ、既定/通常の tick
+        // に格下げしてモデルへ送ってはならない）、loop.md の印付き警告も出して、
+        // ログ上で解決失敗とモデル呼び出し失敗を区別できるようにする。セキュリティ上のガード: 生の
+        // fs エラーメッセージには loop.md の「絶対」パス（OS のユーザー名 + ディレクトリ構成）
+        // が含まれる。cron の catch は error.message を emitAgentMessage
+        // でそのままクライアントへ転送するので、再送出するエラーのメッセージは「無害化」
+        // しなければならない（相対ラベル + errno コードだけ。絶対パスは決して含めない）。
+        // 詳細はローカルのデバッグ警告にだけ残す。
         debugLoggerWarnSpy.mockClear();
         const absoluteLoopMdPath = '/home/alice/project/.qwen/loop.md';
         const eacces = Object.assign(
@@ -38646,6 +40596,10 @@ describe('Session', () => {
           // carries the absolute path — is passed as the second arg so the full
           // detail is kept in this LOCAL log (debug logs are never sent to the
           // client).
+          // loop.md 専用の警告が、番兵のモードと EACCES コード付きで発火した（失敗が一般的なモデル
+          // エラーではなく解決失敗として記録されたことの証明）。メッセージに絶対パスを含む生のエ
+          // ラーは第 2 引数として渡され、詳細はこのローカルのログにだけ残る（デバッグログはクライア
+          // ントへ送られない）。
           await vi.waitFor(() => {
             expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
               'loop.md sentinel resolution failed (mode=cron, code=EACCES) — check .qwen/loop.md permissions/IO',
@@ -38656,6 +40610,9 @@ describe('Session', () => {
           // The error PROPAGATED to the cron catch and surfaced to the client,
           // but SANITIZED: the emitted message names the relative candidate
           // labels + errno code and NEVER the raw absolute loop.md path.
+          // エラーは cron の catch まで伝搬してクライアントに表面化したが、無害化されている:
+          // 送出されたメッセージは相対的な候補ラベルとerrno コードを示し、生の loop.md
+          // の絶対パスは決して含まない。
           const sessionUpdateMock = mockClient.sessionUpdate as ReturnType<
             typeof vi.fn
           >;
@@ -38680,9 +40637,11 @@ describe('Session', () => {
           );
           for (const text of cronErrorTexts()) {
             // Relative label + errno code present...
+            // 相対ラベル + errno コードは含まれる……
             expect(text).toContain('EACCES');
             expect(text).toContain('.qwen/loop.md (project)');
             // ...and NO absolute path leaked to the client/API.
+            // ……そして絶対パスはクライアント/API に一切漏れていない。
             expect(text).not.toContain(absoluteLoopMdPath);
             expect(text).not.toContain('/home/alice');
           }
@@ -38691,6 +40650,9 @@ describe('Session', () => {
           // model send, so neither an expanded `# /loop tick` block nor the raw
           // sentinel ever reached the model (the model is only sent the user
           // prompt, never a degraded default tick).
+          // 通常の tick に飲み込まれてはいない: resolve() はモデル送信より前に例外を投げたので、
+          // 展開された `# /loop tick` ブロックも生の番兵もモデルに届いていない（モデルに送られたの
+          // はユーザーのプロンプトだけで、格下げした既定の tick は送られていない）。
           const sentToModel = () =>
             (mockChat.sendMessageStream as ReturnType<typeof vi.fn>).mock.calls
               .flatMap((c) =>
@@ -38706,11 +40668,18 @@ describe('Session', () => {
       });
 
       it('names the QWEN_HOME-aware home path in the sanitized resolve error, not a hardcoded ~/.qwen', async () => {
+        // 【補足】無害化した解決エラーでは、固定の ~/.qwen ではなく QWEN_HOME
+        // を考慮したホームのパスを示すことを確認する。
         // Regression: the sanitized resolve-error hardcoded `~/.qwen/loop.md
         // (home)`, but the resolver's home candidate is QWEN_HOME-aware. With
         // QWEN_HOME relocated OUTSIDE $HOME, the error reuses homeLoopLabel(),
         // which names it via the literal `$QWEN_HOME/loop.md` — leak-safe (never
         // the resolved absolute global dir, nor the absolute project path).
+        // 退行防止: 無害化した解決エラーは `~/.qwen/loop.md (home)` を固定で書いていたが、
+        // リゾルバーのホーム候補は QWEN_HOME を考慮する。QWEN_HOME を $HOME の外へ移設した場合、
+        // エラーは homeLoopLabel() を再利用し、リテラルの `$QWEN_HOME/loop.md` で示す。
+        // これは漏洩に安全（解決済みのグローバルディレクトリの絶対パスも、
+        // プロジェクトの絶対パスも含まない）。
         debugLoggerWarnSpy.mockClear();
         const tmpDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'loop-md-err-proj-'),
@@ -38728,6 +40697,9 @@ describe('Session', () => {
         // qwenHome is under os.tmpdir() (not the OS home), so tildeifyPath is a
         // no-op there. The label is MODEL/client-facing, so it must read as the
         // literal `$QWEN_HOME/loop.md`, never the resolved absolute path.
+        // qwenHome は（OS のホームではなく）os.tmpdir() の下なので、tildeifyPath
+        // はそこでは何もしない。ラベルはモデル/クライアント向けなので、解決済みの絶対パスではなく、
+        // リテラルの `$QWEN_HOME/loop.md` と読めなければならない。
         const expectedHomeLabel = `$QWEN_HOME/loop.md (home)`;
 
         const eacces = Object.assign(
@@ -38789,12 +40761,16 @@ describe('Session', () => {
           );
           for (const text of cronErrorTexts()) {
             // The QWEN_HOME-aware home path is named...
+            // QWEN_HOME を考慮したホームのパスが示されている……
             expect(text).toContain(expectedHomeLabel);
             expect(text).toContain('.qwen/loop.md (project)');
             // ...and the old hardcoded label is gone.
+            // ……そして古い固定のラベルは無くなっている。
             expect(text).not.toContain('~/.qwen/loop.md');
             // Still leak-safe: neither the absolute project path nor the
             // resolved $QWEN_HOME global dir reaches the client/API.
+            // 引き続き漏洩に安全: プロジェクトの絶対パスも、解決済みの $QWEN_HOME
+            // のグローバルディレクトリも、クライアント/API に届かない。
             expect(text).not.toContain(path.join(tmpDir, '.qwen', 'loop.md'));
             expect(text).not.toContain(path.join(qwenHome, 'loop.md'));
           }
@@ -38810,6 +40786,8 @@ describe('Session', () => {
       });
 
       it('omits the project candidate from the sanitized resolve error in an untrusted folder', async () => {
+        // 【補足】信頼されていないフォルダでは、無害化した解決エラーからプロジェクトの候補を省くこ
+        // とを確認する。
         // An untrusted folder never reads `.qwen/loop.md` (the resolver gets
         // allowProjectFile=false), so the sanitized error must NOT claim the
         // project candidate was checked — it would be a lie. It still names the
@@ -38817,6 +40795,11 @@ describe('Session', () => {
         // errno code, and stays leak-safe. Mutation guard: hardcoding
         // `.qwen/loop.md (project)` back into the throw re-introduces the false
         // claim and fails this test.
+        // 信頼されていないフォルダは `.qwen/loop.md` を決して読まない（リゾルバーは
+        // allowProjectFile=false を受け取る）ので、無害化したエラーがプロジェクトの候補を確認したと
+        // 主張してはならない（それは嘘になる）。実際に調べた唯一の候補である QWEN_HOME
+        // 考慮のホーム候補とerrno コードは示し、漏洩にも安全なまま。変異テストでの確認: throw に
+        // `.qwen/loop.md (project)` を固定で戻すと誤った主張が復活し、このテストが失敗する。
         debugLoggerWarnSpy.mockClear();
         const tmpDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'loop-md-untrusted-err-'),
@@ -38886,11 +40869,14 @@ describe('Session', () => {
           );
           for (const text of cronErrorTexts()) {
             // The home candidate and errno code are named...
+            // ホーム候補と errno コードは示されている……
             expect(text).toContain('EACCES');
             expect(text).toContain('(home)');
             // ...but the never-read project candidate is omitted entirely.
+            // ……しかし一度も読んでいないプロジェクト候補は完全に省かれている。
             expect(text).not.toContain('(project)');
             // ...and the absolute path is still never leaked to the client/API.
+            // ……そして絶対パスはやはりクライアント/API に漏れていない。
             expect(text).not.toContain(absoluteLoopMdPath);
           }
         } finally {
@@ -38902,6 +40888,8 @@ describe('Session', () => {
       });
 
       it('threads one captured folder-trust into both the resolve probe and the sanitized error', async () => {
+        // 【補足】1 回だけ取り込んだフォルダ信頼の値を、解決の試行と無害化エラーの両方に渡すことを
+        // 確認する。
         // FIX 3: isTrustedFolder() can flip mid-tick (IDE workspace-trust
         // update). Capturing it ONCE and threading it to BOTH resolve() and the
         // error's absentLocations() keeps the sanitized error naming the SAME
@@ -38909,6 +40897,12 @@ describe('Session', () => {
         // identical to the one handed to absentLocations(). Mutation guard:
         // reverting to two separate isTrustedFolder() reads drops the resolve()
         // trust arg (undefined), so the two no longer match.
+        // 修正 3: isTrustedFolder() は tick の途中で変わりうる（IDE のワークスペース信頼の更新）。
+        // 1 回だけ取り込んで resolve() とエラーのabsentLocations() の両方に渡すことで、
+        // 無害化エラーが実際に調べた候補集合と同じものを示し続ける。resolve()
+        // に渡した信頼値とabsentLocations() に渡した値が同一であることを検証する。
+        // 変異テストでの確認: isTrustedFolder() の 2 回の個別読み取りに戻すとresolve()
+        // への信頼引数が落ちて（undefined）、2 つが一致しなくなる。
         debugLoggerWarnSpy.mockClear();
         const eacces = Object.assign(
           new Error("EACCES: permission denied, open '/home/x/.qwen/loop.md'"),
@@ -38953,6 +40947,8 @@ describe('Session', () => {
           // resolve() was probed with the captured trust as its 2nd arg, and the
           // error's absentLocations() got the SAME value — one capture, both
           // paths agree.
+          // resolve() は取り込んだ信頼値を第 2 引数として試行され、エラーの absentLocations()
+          // も同じ値を受け取った。1 回の取り込みで両経路が一致する。
           const probedTrust = resolveSpy.mock.calls[0][1];
           const erroredTrust = absentSpy.mock.calls[0][0];
           expect(probedTrust).toBe(true);
@@ -38965,6 +40961,8 @@ describe('Session', () => {
       });
 
       it('keeps a dynamic loop alive on a transient resolve error (no throw, re-arm tick)', async () => {
+        // 【補足】一時的な解決エラーでも、dynamic ループを生かし続ける（例外を投げず、再設定用の
+        // tick を送る）ことを確認する。
         // FIX 4: a `dynamic` loop is re-armed only by the model at end-of-turn,
         // and the firing wakeup was already consumed. A transient, non-whitelisted
         // resolve error (EIO) must NOT throw (no turn → no re-arm → silent death)
@@ -38972,6 +40970,12 @@ describe('Session', () => {
         // the dynamic re-arm instruction, so the model re-arms and the loop
         // survives. Mutation guard: drop the `dynamic` branch (always throw) and a
         // `[loop error]` surfaces while no tick reaches the model.
+        // 修正 4: `dynamic` ループはターン終了時にモデルだけが再設定し、
+        // 発火した起床はもう消費済み。許可リストに無い一時的な解決エラー（EIO）
+        // で例外を投げてはならない（ターン無し → 再設定無し → 黙って消滅）。代わりに「無し」
+        // の経路と同じ何もしない tick に格下げし、dynamic の再設定指示を運ぶので、
+        // モデルが再設定してループは生き残る。変異テストでの確認: `dynamic` 分岐を消す（常に
+        // throw）と`[loop error]` が表面化し、tick はモデルに届かない。
         debugLoggerDebugSpy.mockClear();
         debugLoggerWarnSpy.mockClear();
         const eio = Object.assign(new Error('EIO: i/o error, read'), {
@@ -39019,6 +41023,7 @@ describe('Session', () => {
           });
 
           // The degraded no-op tick reached the model (the turn ran → no throw).
+          // 格下げした何もしない tick がモデルに届いた（ターンが実行された → 例外は無い）。
           await vi.waitFor(() => {
             expect(sentToModel()).toContain(
               '# /loop tick — loop.md unavailable (dynamic pacing)',
@@ -39026,6 +41031,7 @@ describe('Session', () => {
           });
           // It carries the dynamic re-arm instruction (the literal sentinel) and
           // the errno note, so the loop continues.
+          // dynamic の再設定指示（リテラルの番兵）と errno の注記を運ぶので、ループは続く。
           expect(sentToModel()).toContain('<<loop.md-dynamic>>');
           expect(sentToModel()).toContain('could not be read this tick (EIO)');
           // The CLIENT echo distinguishes a transient read failure (file present,
@@ -39033,6 +41039,11 @@ describe('Session', () => {
           // "temporarily unavailable", never the misleading "not present".
           // Mutation guard: drop the transientError flag/echo branch and the echo
           // regresses to "not present", failing both assertions below.
+          // クライアントへのエコーは、一時的な読み取り失敗（ファイルはあるがこの tick
+          // では読めない）と本当にファイルが無い場合を区別する:「一時的に利用不可」
+          // と言わなければならず、誤解を招く「存在しない」と言ってはならない。変異テストでの確認:
+          // transientError フラグ/エコー分岐を消すとエコーが「存在しない」に戻り、下の 2
+          // つの検証が失敗する。
           const loopEchoes = (
             mockClient.sessionUpdate as ReturnType<typeof vi.fn>
           ).mock.calls
@@ -39044,8 +41055,10 @@ describe('Session', () => {
           );
           expect(loopEchoes).not.toContain('Loop tick — loop.md not present');
           // It did NOT surface as a loop/cron error (the loop did not die).
+          // ループ/cron のエラーとしては表面化しなかった（ループは死んでいない）。
           expect(errorEchoes()).toHaveLength(0);
           // The real errno is still recorded in the LOCAL debug warn.
+          // 本当の errno はローカルのデバッグ警告に引き続き記録されている。
           expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
             'loop.md sentinel resolution failed (mode=dynamic, code=EIO) — check .qwen/loop.md permissions/IO',
             eio,
@@ -39059,11 +41072,17 @@ describe('Session', () => {
       });
 
       it('still throws on a transient resolve error for a cron loop (no degraded tick)', async () => {
+        // 【補足】cron のループでは、一時的な解決エラーでも例外を投げる（格下げした tick
+        // は送らない）ことを確認する。
         // The cron counterpart to the dynamic-survival path: cron re-fires on its
         // own next interval, so a transient resolve error STILL propagates
         // (sanitized) rather than degrading to a model tick. Mutation guard:
         // widening the dynamic no-throw branch to cron would send a `# /loop tick`
         // block instead of surfacing the error.
+        // dynamic 生存経路に対応する cron 側: cron は次の周期で自ら再発火するので、
+        // 一時的な解決エラーでもモデルの tick に格下げせず、（無害化して）伝搬させる。
+        // 変異テストでの確認: dynamic の非 throw 分岐を cron にまで広げると、
+        // エラーを表面化させる代わりに`# /loop tick` ブロックが送られてしまう。
         debugLoggerWarnSpy.mockClear();
         const eio = Object.assign(new Error('EIO: i/o error, read'), {
           code: 'EIO',
@@ -39107,6 +41126,7 @@ describe('Session', () => {
             expect(cronErrorTexts().length).toBeGreaterThan(0),
           );
           // Sanitized error carries the errno; no degraded loop tick was sent.
+          // 無害化したエラーは errno を運び、格下げしたループの tick は送られていない。
           for (const text of cronErrorTexts()) {
             expect(text).toContain('EIO');
           }
@@ -39124,8 +41144,11 @@ describe('Session', () => {
       });
 
       it('keeps a dynamic loop alive on a transient EACCES resolve error', async () => {
+        // 【補足】一時的な EACCES の解決エラーでも、dynamic ループを生かし続けることを確認する。
         // EACCES is in TRANSIENT_FS_CODES, so a `dynamic` loop degrades to a
         // no-op re-arm tick (same survival as the EIO case) rather than dying.
+        // EACCES は TRANSIENT_FS_CODES に含まれるので、`dynamic` ループは死なずに、
+        // 何もしない再設定 tick に格下げされる（EIO と同じ生存）。
         debugLoggerWarnSpy.mockClear();
         const eacces = Object.assign(new Error('EACCES: permission denied'), {
           code: 'EACCES',
@@ -39173,6 +41196,8 @@ describe('Session', () => {
 
           // The degraded no-op tick reached the model (the turn ran → no throw),
           // carrying the dynamic re-arm sentinel and the EACCES errno note.
+          // 格下げした何もしない tick がモデルに届き（ターンが実行された → 例外は無い）、dynamic
+          // の再設定番兵と EACCES の errno 注記を運んでいる。
           await vi.waitFor(() => {
             expect(sentToModel()).toContain(
               '# /loop tick — loop.md unavailable (dynamic pacing)',
@@ -39183,6 +41208,7 @@ describe('Session', () => {
             'could not be read this tick (EACCES)',
           );
           // The loop did NOT surface an error (it survived).
+          // ループはエラーを表面化させなかった（生き残った）。
           expect(errorEchoes()).toHaveLength(0);
           expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
             'loop.md sentinel resolution failed (mode=dynamic, code=EACCES) — check .qwen/loop.md permissions/IO',
@@ -39194,11 +41220,17 @@ describe('Session', () => {
       });
 
       it('keeps a dynamic loop alive on a transient EISDIR resolve error', async () => {
+        // 【補足】一時的な EISDIR の解決エラーでも、dynamic ループを生かし続けることを確認する。
         // EISDIR is in TRANSIENT_FS_CODES (the lstat→open TOCTOU race: the path is
         // swapped to a directory between the pre-open lstat and fs.open). A
         // `dynamic` loop must degrade to a no-op re-arm tick — same survival as the
         // EACCES/EIO cases — instead of dying. Mutation guard: drop EISDIR from the
         // set and this throw falls through to the sanitized `[loop error]` re-throw.
+        // EISDIR は TRANSIENT_FS_CODES に含まれる（lstat→open の TOCTOU 競合: open 前の lstat と
+        // fs.open の間にパスがディレクトリへ差し替えられる）。`dynamic`
+        // ループは死なずに何もしない再設定 tick に格下げしなければならない（EACCES/EIO と同じ生存）
+        // 。変異テストでの確認: 集合から EISDIR を外すと、この throw は無害化した `[loop error]`
+        // の再送出へ落ちる。
         debugLoggerWarnSpy.mockClear();
         const eisdir = Object.assign(
           new Error('EISDIR: illegal operation on a directory, read'),
@@ -39247,6 +41279,8 @@ describe('Session', () => {
 
           // The degraded no-op tick reached the model (the turn ran → no throw),
           // carrying the dynamic re-arm sentinel and the EISDIR errno note.
+          // 格下げした何もしない tick がモデルに届き（ターンが実行された → 例外は無い）、dynamic
+          // の再設定番兵と EISDIR の errno 注記を運んでいる。
           await vi.waitFor(() => {
             expect(sentToModel()).toContain(
               '# /loop tick — loop.md unavailable (dynamic pacing)',
@@ -39257,6 +41291,7 @@ describe('Session', () => {
             'could not be read this tick (EISDIR)',
           );
           // The loop did NOT surface an error (it survived).
+          // ループはエラーを表面化させなかった（生き残った）。
           expect(errorEchoes()).toHaveLength(0);
           expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
             'loop.md sentinel resolution failed (mode=dynamic, code=EISDIR) — check .qwen/loop.md permissions/IO',
@@ -39268,9 +41303,13 @@ describe('Session', () => {
       });
 
       it('keeps a dynamic loop alive on a transient ENOTDIR resolve error', async () => {
+        // 【補足】一時的な ENOTDIR の解決エラーでも、dynamic ループを生かし続けることを確認する。
         // ENOTDIR is the sibling TOCTOU code (a path component swapped to a
         // non-directory between the lstat and fs.open). Like EISDIR it must degrade
         // a `dynamic` loop to a no-op re-arm tick rather than killing it.
+        // ENOTDIR は兄弟の TOCTOU コード（lstat と fs.open の間に、
+        // パスの途中の要素がディレクトリ以外に差し替えられる）。EISDIR と同様に、`dynamic`
+        // ループを殺さず、何もしない再設定 tick に格下げしなければならない。
         debugLoggerWarnSpy.mockClear();
         const enotdir = Object.assign(
           new Error('ENOTDIR: not a directory, open'),
@@ -39337,6 +41376,7 @@ describe('Session', () => {
       });
 
       it('re-throws (does NOT degrade) a dynamic loop on a NON-fs resolve error', async () => {
+        // 【補足】fs 以外の解決エラーでは、dynamic ループでも格下げせずに再送出することを確認する。
         // The gate's reason for existing: a non-transient error (a TypeError /
         // programming bug → code 'unknown') is NOT in TRANSIENT_FS_CODES, so the
         // `dynamic` branch must NOT degrade to an infinite silent no-op cycle. It
@@ -39344,6 +41384,12 @@ describe('Session', () => {
         // Mutation guard: drop the `&& TRANSIENT_FS_CODES.includes(code)` gate and
         // 'unknown' degrades — a `# /loop tick` reaches the model and no
         // `[loop error]` surfaces, failing both assertions below.
+        // このゲートが存在する理由: 一時的でないエラー（TypeError / プログラムのバグ → コード
+        // 'unknown'）は TRANSIENT_FS_CODES に無いので、`dynamic`
+        // 分岐が無限の黙った何もしない循環に格下げしてはならない。無害化した throw
+        // へ落ちて本物のバグを表面化させる。変異テストでの確認: `&&
+        // TRANSIENT_FS_CODES.includes(code)` のゲートを消すと 'unknown' が格下げされ、`# /loop
+        // tick` がモデルに届き `[loop error]` が表面化しないので、下の 2 つの検証が失敗する。
         debugLoggerWarnSpy.mockClear();
         const bug = new TypeError(
           "Cannot read properties of undefined (reading 'x')",
@@ -39385,15 +41431,18 @@ describe('Session', () => {
           });
 
           // The unexpected error surfaced (the loop did NOT silently degrade).
+          // 予期しないエラーが表面化した（ループは黙って格下げされていない）。
           await vi.waitFor(() =>
             expect(loopErrorTexts().length).toBeGreaterThan(0),
           );
           for (const text of loopErrorTexts()) {
             // Sanitized: carries the 'unknown' errno, not the raw TypeError text.
+            // 無害化済み: 生の TypeError のテキストではなく 'unknown' の errno を運ぶ。
             expect(text).toContain('loop.md resolution failed (unknown)');
             expect(text).not.toContain('Cannot read properties');
           }
           // No degraded tick was ever sent to the model.
+          // 格下げした tick はモデルに一度も送られていない。
           const sentToModel = () =>
             (mockChat.sendMessageStream as ReturnType<typeof vi.fn>).mock.calls
               .flatMap((c) =>
@@ -39403,6 +41452,7 @@ describe('Session', () => {
               .join('');
           expect(sentToModel()).not.toContain('# /loop tick');
           // The real (unsanitized) bug is still recorded in the LOCAL debug warn.
+          // 本当の（無害化前の）バグはローカルのデバッグ警告に引き続き記録されている。
           expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
             'loop.md sentinel resolution failed (mode=dynamic, code=unknown) — check .qwen/loop.md permissions/IO',
             bug,
@@ -39413,8 +41463,11 @@ describe('Session', () => {
       });
 
       it('still throws on a transient EACCES resolve error for a cron loop', async () => {
+        // 【補足】cron のループでは、一時的な EACCES の解決エラーでも例外を投げることを確認する。
         // The cron counterpart: cron re-fires on its own next interval, so even a
         // known-transient EACCES STILL propagates (sanitized) rather than degrading.
+        // cron 側の対応: cron は次の周期で自ら再発火するので、既知の一時的な EACCES
+        // であっても格下げせず（無害化して）伝搬させる。
         debugLoggerWarnSpy.mockClear();
         const eacces = Object.assign(new Error('EACCES: permission denied'), {
           code: 'EACCES',
@@ -39474,8 +41527,11 @@ describe('Session', () => {
       });
 
       it('echoes the autonomous label when a sentinel fires with no loop.md present', async () => {
+        // 【補足】番兵が発火したが loop.md が無い場合、自律モードのラベルをエコーすることを確認する。
         // A sentinel fires but no project or home loop.md exists, so the absent
         // tick converges on the autonomous preamble with an autonomous echo.
+        // 番兵は発火したがプロジェクトにもホームにも loop.md が無いので、「無し」の tick
+        // は自律モードの前置きに収束し、自律モードのエコーを出す。
         const tmpDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'loop-md-absent-'),
         );
@@ -39544,6 +41600,7 @@ describe('Session', () => {
       });
 
       it('persists a non-sentinel cron prompt and keeps the session interactive', async () => {
+        // 【補足】番兵でない cron プロンプトを永続化し、セッションを対話可能なままにすることを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -39627,6 +41684,8 @@ describe('Session', () => {
       });
 
       it('re-expands the full loop.md block after an auto-compaction resets the resolver cache', async () => {
+        // 【補足】自動圧縮でリゾルバーのキャッシュがリセットされた後は、loop.md
+        // の全文ブロックを再展開することを確認する。
         // LoopTickResolver.resetCache() is unit-tested in isolation; this pins
         // the Session-level wiring: an auto-compaction in the send path
         // (#sendMessageStreamWithAutoCompression) must reset the resolver so the
@@ -39638,6 +41697,14 @@ describe('Session', () => {
         // because tick2's compaction reset the cache. The INTRO line therefore
         // appears in exactly the two full deliveries (tick1 + tick3); without
         // the reset it would appear only once.
+        // LoopTickResolver.resetCache() 自体は単体でテストされている。ここでは Session
+        // レベルの配線を固定する: 送信経路での自動圧縮（#sendMessageStreamWithAutoCompression）
+        // はリゾルバーをリセットし、次の変更なし tick で全文ブロックを再配信しなければならない（短
+        // いリマインダーでは、圧縮がたった今コンテキストから追い出したタスクブロックを指してしま
+        // う）。変更の無い 3 回の tick: tick1 は全文（確定）、tick2
+        // は本来短いリマインダーだが送信中に圧縮が起き、tick3 は tick2
+        // の圧縮でキャッシュがリセットされたことだけを理由に全文を再展開する。したがって INTRO
+        // 行はちょうど 2 回の全文配信（tick1 + tick3）に現れ、リセットが無ければ 1 回だけになる。
         const tmpDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'loop-md-compact-'),
         );
@@ -39648,6 +41715,8 @@ describe('Session', () => {
 
         // Compress on the SECOND cron tick only — keyed on the cron promptId so
         // the user 'hello' prompt's compression check stays a no-op.
+        // 2 回目の cron tick でだけ圧縮する。cron の promptId をキーにし、ユーザーの 'hello'
+        // プロンプトの圧縮チェックは何もしないままにする。
         let cronCompressions = 0;
         mockLlmClient.tryCompressChat = vi
           .fn()
@@ -39673,6 +41742,7 @@ describe('Session', () => {
             ) => {
               // Three ticks of the same sentinel; the cron queue drains them
               // serially against the one persistent resolver.
+              // 同じ番兵の 3 回の tick。cron キューが 1 つの永続的なリゾルバーに対して順に drain する。
               callback({ prompt: '<<loop.md>>', cronExpr: '*/5 * * * *' });
               callback({ prompt: '<<loop.md>>', cronExpr: '*/5 * * * *' });
               callback({ prompt: '<<loop.md>>', cronExpr: '*/5 * * * *' });
@@ -39704,10 +41774,12 @@ describe('Session', () => {
             ).length;
 
           // tick1 + tick3 re-expand; tick2 is the (compacting) short reminder.
+          // tick1 と tick3 は再展開し、tick2 は（圧縮を起こす）短いリマインダー。
           await vi.waitFor(() => {
             expect(fullDeliveries()).toBe(2);
           });
           // The compaction actually fired on a cron tick (sanity-check the setup).
+          // 圧縮が実際に cron の tick で発火した（セットアップの健全性確認）。
           expect(cronCompressions).toBeGreaterThanOrEqual(2);
         } finally {
           await fs.rm(tmpDir, { recursive: true, force: true });
@@ -39715,6 +41787,8 @@ describe('Session', () => {
       });
 
       it('stops cron-fired ACP prompt before sending when the session token limit is exceeded', async () => {
+        // 【補足】セッショントークン上限を超えたら、cron 発火の ACP プロンプトを送信前に止めること
+        // を確認する。
         let cronCallback: ((job: { prompt: string }) => void) | undefined;
         const scheduler = {
           size: 1,
@@ -39779,6 +41853,8 @@ describe('Session', () => {
         });
         // Token limit disables the scheduler (permanent for the session, so
         // a later LoopWakeup is rejected), not just stops it.
+        // トークン上限は、スケジューラを単に止めるのではなく無効化する（セッション中ずっと有効なの
+        // で、後の LoopWakeup は拒否される）。
         expect(scheduler.disable).toHaveBeenCalledTimes(1);
         await vi.waitFor(() => {
           expect(mockClient.sessionUpdate).toHaveBeenCalledWith({
@@ -39822,6 +41898,7 @@ describe('Session', () => {
       });
 
       it('persists a cron prompt preserved after send preparation is cancelled', async () => {
+        // 【補足】送信準備がキャンセルされた後に保持された cron プロンプトを永続化することを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -39893,6 +41970,7 @@ describe('Session', () => {
       });
 
       it('does not auto-compress slash commands handled without a model send', async () => {
+        // 【補足】モデル送信無しで処理されたスラッシュコマンドでは自動圧縮しないことを確認する。
         vi.mocked(
           nonInteractiveCliCommands.handleSlashCommand,
         ).mockResolvedValueOnce({
@@ -39926,6 +42004,7 @@ describe('Session', () => {
       });
 
       it('forwards export artifacts to live output and persisted command history', async () => {
+        // 【補足】エクスポート成果物を、ライブ出力と永続化されたコマンド履歴へ転送することを確認する。
         const artifacts = [
           {
             kind: 'file' as const,
@@ -39974,6 +42053,8 @@ describe('Session', () => {
       });
 
       it('returns a structured standalone-policy error for a blocked slash command', async () => {
+        // 【補足】ブロックされたスラッシュコマンドには、構造化された単独セッションポリシーのエラー
+        // を返すことを確認する。
         session.dispose();
         vi.mocked(mockConfig.getSessionSourceType).mockReturnValue(
           'standalone',
@@ -40038,6 +42119,7 @@ describe('Session', () => {
       });
 
       it('does not record /advisor in the ACP transcript', async () => {
+        // 【補足】/advisor を ACP のトランスクリプトに記録しないことを確認する。
         const finishedSpy = vi
           .spyOn(core, 'logConversationFinishedEvent')
           .mockImplementation(() => {});
@@ -40078,6 +42160,7 @@ describe('Session', () => {
       });
 
       it('keeps replay records for other ACP slash-command messages', async () => {
+        // 【補足】他の ACP スラッシュコマンドのメッセージは再生用の記録を残すことを確認する。
         const finishedSpy = vi
           .spyOn(core, 'logConversationFinishedEvent')
           .mockImplementation(() => {});
@@ -40137,6 +42220,7 @@ describe('Session', () => {
       });
 
       it('returns cancelled when /advisor finishes after cancellation', async () => {
+        // 【補足】キャンセル後に /advisor が終わったら cancelled を返すことを確認する。
         const finishedSpy = vi
           .spyOn(core, 'logConversationFinishedEvent')
           .mockImplementation(() => {});
@@ -40176,6 +42260,7 @@ describe('Session', () => {
       });
 
       it('records completion when /advisor returns an error message', async () => {
+        // 【補足】/advisor がエラーメッセージを返したら完了を記録することを確認する。
         const finishedSpy = vi
           .spyOn(core, 'logConversationFinishedEvent')
           .mockImplementation(() => {});
@@ -40202,9 +42287,13 @@ describe('Session', () => {
       });
 
       it('records a custom command shadowing the advisor name', async () => {
+        // 【補足】advisor の名前を覆い隠すカスタムコマンドは記録することを確認する。
         // R18-6: the recording gate must classify by the RESOLVED command,
         // not the raw token — a user-defined `advisor` command keeps its
         // user-turn record while the built-in advisor's is skipped.
+        // R18-6: 記録のゲートは生のトークンではなく「解決後の」コマンドで分類しなければならない。
+        // ユーザー定義の `advisor` コマンドはユーザーターンの記録を残し、組み込みの advisor
+        // の記録はスキップされる。
         vi.mocked(
           nonInteractiveCliCommands.handleSlashCommand,
         ).mockResolvedValueOnce({
@@ -40235,6 +42324,8 @@ describe('Session', () => {
         // No display projection and no annotations ⇒ no `systemPayload`:
         // pins the deferred branch's no-payload arm so a regression to
         // unconditional payload recording fails here.
+        // 表示用の投影も注釈も無い ⇒ `systemPayload` も無い: 遅延分岐の「ペイロード無し」
+        // の側を固定し、無条件にペイロードを記録する退行をここで検出する。
         expect(mockChatRecordingService.recordUserMessage).toHaveBeenCalledWith(
           '/advisor check my work',
           undefined,
@@ -40245,6 +42336,7 @@ describe('Session', () => {
       });
 
       it('records input annotations for a deferred custom advisor command', async () => {
+        // 【補足】遅延したカスタム advisor コマンドの入力注釈を記録することを確認する。
         vi.mocked(
           nonInteractiveCliCommands.handleSlashCommand,
         ).mockResolvedValueOnce({
@@ -40307,6 +42399,7 @@ describe('Session', () => {
       ])(
         'keeps attachments when a %s expands into a model prompt',
         async (_, kind) => {
+          // 【補足】%s がモデルへのプロンプトに展開されるとき、添付を保持することを確認する。
           vi.mocked(
             nonInteractiveCliCommands.handleSlashCommand,
           ).mockResolvedValueOnce({
@@ -40344,6 +42437,7 @@ describe('Session', () => {
       );
 
       it('does not forward attachments from built-in commands', async () => {
+        // 【補足】組み込みコマンドからは添付を転送しないことを確認する。
         vi.mocked(
           nonInteractiveCliCommands.handleSlashCommand,
         ).mockResolvedValueOnce({
@@ -40369,6 +42463,7 @@ describe('Session', () => {
       });
 
       it('preserves an expanded slash prompt cancelled before model send', async () => {
+        // 【補足】モデル送信前にキャンセルされた展開済みのスラッシュプロンプトを保持することを確認する。
         const finishedSpy = vi
           .spyOn(core, 'logConversationFinishedEvent')
           .mockImplementation(() => {});
@@ -40400,6 +42495,7 @@ describe('Session', () => {
       });
 
       it('marks streamed slash-command messages with their source', async () => {
+        // 【補足】ストリーミングされたスラッシュコマンドのメッセージに、出所の印を付けることを確認する。
         vi.mocked(
           nonInteractiveCliCommands.handleSlashCommand,
         ).mockResolvedValueOnce({
@@ -40440,6 +42536,7 @@ describe('Session', () => {
       });
 
       it('tags the stacked-skill overflow notice for channel replies', async () => {
+        // 【補足】スキルの積み重ねがあふれた旨の通知に、チャンネル返信用のタグを付けることを確認する。
         const notice =
           'Only the first 5 skills were loaded. Additional /skill tokens were treated as prompt text.';
         vi.mocked(
@@ -40466,6 +42563,7 @@ describe('Session', () => {
       });
 
       it('forwards the structured compression result and records it for replay', async () => {
+        // 【補足】構造化された圧縮結果を転送し、再生用に記録することを確認する。
         const compression = {
           phase: 'done' as const,
           originalTokenCount: 200,
@@ -40498,6 +42596,8 @@ describe('Session', () => {
 
         // The English sentence still reaches text-only ACP hosts; the payload
         // rides alongside it for hosts that render the result themselves.
+        // 英語の文章はテキストだけの ACP ホストにも引き続き届く。結果を自前で描画するホストのため
+        // に、ペイロードがそれに並んで運ばれる。
         expect(mockClient.sessionUpdate).toHaveBeenNthCalledWith(2, {
           sessionId: 'test-session-id',
           update: {
@@ -40511,6 +42611,8 @@ describe('Session', () => {
         });
         // Replay rebuilds the structured line from the record, so it travels
         // with the joined text rather than replacing it.
+        // 再生では記録から構造化された行を再構築するので、それは結合されたテキストを置き換えるので
+        // はなく一緒に運ばれる。
         expect(
           mockChatRecordingService.recordSlashCommand,
         ).toHaveBeenCalledWith(
@@ -40527,6 +42629,7 @@ describe('Session', () => {
       });
 
       it('carries a compression notice on its own meta key and record item', async () => {
+        // 【補足】圧縮の注意書きを、専用のメタキーと記録項目で運ぶことを確認する。
         const notice = { phase: 'notice' as const, instructionsLimit: 2000 };
         const compression = {
           phase: 'done' as const,
@@ -40566,6 +42669,9 @@ describe('Session', () => {
         // The notice rides its own `_meta` key: the reducer folds this turn into
         // one block and spreads `_meta` key by key, so a shared key would hide
         // the note behind the compression payload that follows.
+        // 注意書きは専用の `_meta` キーで運ぶ: リデューサーはこのターンを 1 つのブロックに畳み、
+        // `_meta` をキーごとに展開するので、キーを共有すると注意書きが続く圧縮ペイロードの陰に隠れ
+        // てしまう。
         expect(mockClient.sessionUpdate).toHaveBeenNthCalledWith(1, {
           sessionId: 'test-session-id',
           update: {
@@ -40588,6 +42694,7 @@ describe('Session', () => {
               {
                 type: 'assistant',
                 // Newline kept so the folded block still reads as two lines.
+                // 畳んだブロックが 2 行として読めるよう、改行を残す。
                 text: 'Compression instructions were truncated to 2000 chars.\n',
                 contextCompressionNotice: notice,
               },
@@ -40602,6 +42709,7 @@ describe('Session', () => {
       });
 
       it('records a terminal no-op result for replay', async () => {
+        // 【補足】終端的な何もしない（no-op）結果を再生用に記録することを確認する。
         vi.mocked(
           nonInteractiveCliCommands.handleSlashCommand,
         ).mockResolvedValueOnce({
@@ -40628,6 +42736,8 @@ describe('Session', () => {
         // The no-op is terminal, so it is recorded like the result: replay
         // rebuilds the row in the client's language instead of leaving the
         // joined English sentences.
+        // no-op は終端的なので結果と同じく記録される: 再生ではクライアントの言語で行を再構築し、
+        // 結合された英語の文章のままにはしない。
         expect(
           mockChatRecordingService.recordSlashCommand,
         ).toHaveBeenCalledWith(
@@ -40644,6 +42754,7 @@ describe('Session', () => {
       });
 
       it('emits canonical Goal state for an ACP /goal status query', async () => {
+        // 【補足】ACP の /goal status 問い合わせに対し、正規の Goal 状態を送出することを確認する。
         const snapshot: core.GoalSnapshotV2 = {
           v: 2,
           activity: 'running',
@@ -40687,6 +42798,7 @@ describe('Session', () => {
       });
 
       it('publishes a mutating ACP /goal result only through the runtime subscription', async () => {
+        // 【補足】状態を変える ACP の /goal の結果は、ランタイムの購読経由でだけ公開することを確認する。
         const snapshot: core.GoalSnapshotV2 = {
           v: 2,
           activity: 'running',
@@ -40750,7 +42862,12 @@ describe('Session', () => {
       // so the client's newest goal card is the legacy `set` one and it
       // shows a phantom running goal. Republishing after replay is what
       // delivers the `migrated -> paused` projection.
+      // Goal の復旧は Config のコンストラクタ（この Session が購読できるようになる前）で実行され、
+      // 再生は移行前のレコードを流す。そのためクライアントの最新の Goal カードは legacy の `set`
+      // のもので、実行中の幻の Goal が表示されてしまう。再生後に再公開することで、`migrated ->
+      // paused` の投影が届く。
       it('republishes the recovered Goal state after replay with its recovery cause', async () => {
+        // 【補足】復旧した Goal の状態を、復旧理由付きで再生後に再公開することを確認する。
         const snapshot: core.GoalSnapshotV2 = {
           v: 2,
           activity: 'idle',
@@ -40789,6 +42906,7 @@ describe('Session', () => {
       });
 
       it('publishes nothing when no Goal was recovered', async () => {
+        // 【補足】復旧した Goal が無ければ何も公開しないことを確認する。
         mockGoalRuntime.getRecoveryCause.mockReturnValue(undefined);
         await session.publishRecoveredGoalState([]);
         expect(mockClient.sessionUpdate).not.toHaveBeenCalled();
@@ -40797,7 +42915,12 @@ describe('Session', () => {
       // A transcript from before Goal state was journaled restores with no
       // Goal and no cause, and nothing corrects the legacy `set` card the
       // replay ended on. The trailing `cleared` card says nothing drives it.
+      // Goal の状態がジャーナルに記録される前のトランスクリプトは、Goal も理由も無しに復元され、
+      // 再生の最後の legacy `set` カードを正すものが無い。末尾の `cleared` カードは、
+      // それを駆動するものが無いことを示す。
       it('supersedes a replayed legacy goal card when the runtime recovered no Goal', async () => {
+        // 【補足】ランタイムが Goal を復旧しなかった場合、再生された legacy の Goal
+        // カードを上書きすることを確認する。
         mockGoalRuntime.getRecoveryCause.mockReturnValue(undefined);
 
         await session.publishRecoveredGoalState([
@@ -40846,7 +42969,10 @@ describe('Session', () => {
       // The live-restore path appends the same card from the runtime as it
       // stands, without waiting for readiness, and only while the session
       // drives no Goal.
+      // ライブ復元の経路は、準備完了を待たずにランタイムの現状から同じカードを追加し、セッションが
+      // Goal を駆動していない間に限る。
       it('renders the legacy supersession for a live replay only while no Goal is live', () => {
+        // 【補足】ライブ再生での legacy の上書き表示は、ライブの Goal が無い間だけ行うことを確認する。
         const legacyCard = {
           uuid: 'legacy-goal',
           parentUuid: null,
@@ -40915,7 +43041,13 @@ describe('Session', () => {
       // corrects that — a degraded `/goal` answers without a cause, so no
       // client card-derivation reads it. The trailing `cleared` card the
       // removed `supersedeUnrestorableGoal` emitted is what does.
+      // R3-6 の 2 つ目のきっかけ: `recoverGoalFromRecords` が `'unsupported'` を返し、`restore()`
+      // が `recoveryError` をラッチし、再生はアクティブな legacy の `set` カードを出したまま。
+      // セッション内でそれを正すものは無い（劣化した `/goal` は理由無しで答えるので、
+      // クライアントのカード導出はそれを読まない）。正すのは、削除された
+      // `supersedeUnrestorableGoal` が出していた末尾の `cleared` カード。
       it('supersedes an active legacy goal card when recovery is unavailable', async () => {
+        // 【補足】復旧が利用不可の場合、アクティブな legacy の Goal カードを上書きすることを確認する。
         vi.mocked(mockConfig.getGoalRuntimeReady).mockRejectedValueOnce(
           new core.GoalPersistenceUnavailableError('unsupported record'),
         );
@@ -40961,6 +43093,7 @@ describe('Session', () => {
       });
 
       it('stays quiet when recovery is unavailable and no goal was active', async () => {
+        // 【補足】復旧が利用不可でアクティブな Goal も無かった場合は、何も出さないことを確認する。
         vi.mocked(mockConfig.getGoalRuntimeReady).mockRejectedValueOnce(
           new core.GoalPersistenceUnavailableError('unsupported record'),
         );
@@ -40973,6 +43106,12 @@ describe('Session', () => {
       // `session/load` returns. Streaming the recovered card from inside
       // that call would put it *before* the replayed legacy `set` card —
       // the wrong end — so this path renders instead of sending.
+      // 一括のロード再生経路はページを `LOAD_REPLAY` のエンベロープに集め、ブリッジは
+      // `session/load` が返った後でだけそれをイベントバスに投入する。
+      // その呼び出しの中から復旧カードをストリーミングすると、再生された legacy の `set`
+      // カードより「前」（逆側）に置かれてしまうので、この経路では送信せずに描画結果を返す。
+      // 【補足】renderRecoveredGoalUpdates（ロード再生用に、復旧した Goal
+      // のカードを送信せず返す処理）のテスト。
       describe('renderRecoveredGoalUpdates', () => {
         const migratedSnapshot: core.GoalSnapshotV2 = {
           v: 2,
@@ -40992,6 +43131,7 @@ describe('Session', () => {
         };
 
         it('returns the recovered Goal card instead of streaming it', async () => {
+          // 【補足】復旧した Goal のカードを、ストリーミングせずに返すことを確認する。
           mockGoalRuntime.getSnapshot.mockReturnValue(migratedSnapshot);
           mockGoalRuntime.getRecoveryCause.mockReturnValue('migrated');
 
@@ -41011,6 +43151,7 @@ describe('Session', () => {
             },
           ]);
           // The whole point: nothing may reach the client early.
+          // 肝心な点: クライアントへ早く届くものがあってはならない。
           expect(mockClient.sessionUpdate).not.toHaveBeenCalled();
         });
 
@@ -41018,7 +43159,10 @@ describe('Session', () => {
         // (cause, snapshot) once the session goes live and the client
         // renders the recovered card twice — once from the envelope, once
         // from the stream.
+        // これが無いと、セッションがライブになったときランタイムの購読が同じ（理由・スナップショッ
+        // ト）を再公開し、クライアントは復旧カードをエンベロープとストリームから 2 回描画してしまう。
         it('marks the rendered card as delivered so a live publish cannot duplicate it', async () => {
+          // 【補足】描画したカードを配信済みとして印付け、ライブの公開で重複させないことを確認する。
           mockGoalRuntime.getSnapshot.mockReturnValue(migratedSnapshot);
           mockGoalRuntime.getRecoveryCause.mockReturnValue('migrated');
 
@@ -41030,6 +43174,7 @@ describe('Session', () => {
         });
 
         it('suppresses a hidden recovered Goal until a different Goal replaces it', async () => {
+          // 【補足】隠された復旧 Goal は、別の Goal に置き換わるまで抑止することを確認する。
           const listener = mockGoalRuntime.subscribe.mock.calls[0]?.[0] as (
             snapshot: core.GoalSnapshotV2,
             cause?: core.GoalStateCause,
@@ -41088,12 +43233,14 @@ describe('Session', () => {
         });
 
         it('returns nothing when no Goal was recovered', async () => {
+          // 【補足】復旧した Goal が無ければ何も返さないことを確認する。
           mockGoalRuntime.getRecoveryCause.mockReturnValue(undefined);
           expect(await session.renderRecoveredGoalUpdates([])).toEqual([]);
           expect(mockClient.sessionUpdate).not.toHaveBeenCalled();
         });
 
         it('returns the superseding cleared card when recovery is unavailable', async () => {
+          // 【補足】復旧が利用不可なら、上書き用の cleared カードを返すことを確認する。
           vi.mocked(mockConfig.getGoalRuntimeReady).mockRejectedValueOnce(
             new core.GoalPersistenceUnavailableError('unsupported record'),
           );
@@ -41139,6 +43286,7 @@ describe('Session', () => {
         });
 
         it('returns nothing when recovery is unavailable and no goal was active', async () => {
+          // 【補足】復旧が利用不可でアクティブな Goal も無かった場合は、何も返さないことを確認する。
           vi.mocked(mockConfig.getGoalRuntimeReady).mockRejectedValueOnce(
             new core.GoalPersistenceUnavailableError('unsupported record'),
           );
@@ -41151,7 +43299,11 @@ describe('Session', () => {
       // under this same long-lived Session, so the constructor's subscription
       // is left on the abandoned instance and no `_meta.goalState` update
       // would ever be delivered again.
+      // `/clear` により、Config は Goal ランタイムを破棄し、同じ長寿命の Session
+      // の下で新しいものを作る。するとコンストラクタでの購読は捨てられたインスタンスに残ったままに
+      // なり、`_meta.goalState` の更新は二度と届かなくなる。
       it('re-subscribes to the replacement Goal runtime after a session switch', async () => {
+        // 【補足】セッション切り替え後に、置き換わった Goal ランタイムへ購読し直すことを確認する。
         const replacementRuntime = {
           ...mockGoalRuntime,
           subscribe: vi.fn().mockReturnValue(() => {}),
@@ -41214,6 +43366,7 @@ describe('Session', () => {
       });
 
       it('cancels old Mod work when /clear switches sessions', async () => {
+        // 【補足】/clear がセッションを切り替えたら、古い Mod の作業をキャンセルすることを確認する。
         const invalidateTools = vi.fn();
         const syncSession = vi.fn().mockResolvedValue(undefined);
         const createMods = vi.spyOn(AcpModSession, 'create').mockReturnValue({
@@ -41269,7 +43422,11 @@ describe('Session', () => {
       // R20-9: `/clear` swaps in a fresh recorder inside its action, so its
       // user-turn record must land BEFORE the action runs — otherwise the
       // deferred record is written into the NEW session's transcript.
+      // R20-9: `/clear` はアクションの中で新しいレコーダーに差し替えるので、
+      // そのユーザーターンの記録はアクション実行「前」に書かなければならない。
+      // さもないと遅延した記録が新しいセッションのトランスクリプトに書かれてしまう。
       it('records /clear user-turn before the session switch', async () => {
+        // 【補足】/clear のユーザーターンをセッション切り替え前に記録することを確認する。
         mockChatRecordingService.recordUserMessage.mockClear();
         const callOrder: string[] = [];
         mockChatRecordingService.recordSessionApprovalMode.mockImplementationOnce(
@@ -41312,6 +43469,7 @@ describe('Session', () => {
       });
 
       it('preserves canonical Goal state publication order', async () => {
+        // 【補足】正規の Goal 状態の公開順序を保つことを確認する。
         const listener = mockGoalRuntime.subscribe.mock.calls[0]?.[0] as (
           snapshot: core.GoalSnapshotV2,
           cause?: core.GoalStateCause,
@@ -41357,10 +43515,15 @@ describe('Session', () => {
       });
 
       it('stamps a Goal turn’s tool results with the permit, and its own reads as bookkeeping', async () => {
+        // 【補足】Goal ターンのツール結果に許可（permit）の印を付け、自身の読み取りは帳簿上の処理と
+        // して扱うことを確認する。
         // The evidence catalog derives provenance from this stamp: an
         // unstamped tool result yields no catalog entry at all, so an ACP
         // Goal could never cite an external_fact and could never prove a
         // completion with anything but the model's own words.
+        // 証拠カタログはこの印から来歴（provenance）を導出する: 印の無いツール結果はカタログに一切
+        // エントリを生まないので、ACP の Goal はexternal_fact を引用できず、
+        // モデル自身の言葉以外で完了を証明できなくなってしまう。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -41440,6 +43603,9 @@ describe('Session', () => {
         // is what keeps the pause decision and the pause reason one list: a
         // future cause that pauses without being named would land on the
         // failure arm, and nothing else in the suite would see it.
+        // 一時停止の原因が無く終わったターンは、一時停止してはならない。これにより、
+        // 一時停止の判断と理由が 1 つのリストに保たれる:名前の無いまま一時停止する将来の原因は失敗
+        // 側に落ち、スイートの他の部分では検出されないため。
         expect(mockGoalRuntime.dispatch).not.toHaveBeenCalledWith(
           expect.objectContaining({ action: 'pause' }),
         );
@@ -41457,6 +43623,8 @@ describe('Session', () => {
         // A failed command is evidence too -- it is exactly what an
         // `infeasible` completion cites -- so the stamp must not depend on
         // the tool succeeding.
+        // 失敗したコマンドも証拠である（`infeasible`（実行不能）の完了が引用するのはまさにそれ）
+        // ので、印はツールの成否に依存してはならない。
         expect(
           mockChatRecordingService.recordToolResult.mock.calls.find(
             (call: unknown[]) =>
@@ -41468,11 +43636,16 @@ describe('Session', () => {
       });
 
       it('does not stamp a background-notification turn with a permit inherited by lineage', async () => {
+        // 【補足】系譜によって許可を受け継いだバックグラウンド通知のターンには印を付けないことを確認する。
         // A notification fires from async resources created inside the turn
         // that spawned the task, so the Goal store is inherited into it long
         // after that turn ended. The notification turn is not a Goal turn:
         // its tool results must record unstamped, or they would become
         // external_fact evidence for a turn that never made those calls.
+        // 通知はタスクを生んだターンの中で作られた非同期リソースから発火するので、Goal
+        // のストアはそのターンが終わってずっと後まで引き継がれる。通知ターンは Goal
+        // ターンではない: そのツール結果は印無しで記録しなければならず、さもないとその呼び出しをし
+        // ていないターンのexternal_fact 証拠になってしまう。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -41510,6 +43683,8 @@ describe('Session', () => {
 
         // Enqueue from inside a Goal turn's store, as a task completion
         // handler created during that turn would.
+        // そのターン中に作られたタスク完了ハンドラーと同じように、Goal ターンのストアの中からキュー
+        // へ入れる。
         const notification = core.goalTurnContext.run(permit, () =>
           session.enqueueBackgroundNotification({
             displayText: 'Background agent completed.',
@@ -41539,11 +43714,16 @@ describe('Session', () => {
       });
 
       it('does not stamp a cron turn with a permit inherited by lineage', async () => {
+        // 【補足】系譜によって許可を受け継いだ cron ターンには印を付けないことを確認する。
         // `#drainCronQueue()` is fired from inside Goal-turn code paths (the
         // turn settle's `finally`, among others), so a cron item can drain
         // while a Goal permit is live in the store. A cron turn is never a
         // Goal turn: its tool results must record unstamped, exactly like
         // the notification turn above.
+        // `#drainCronQueue()` は Goal ターンのコード経路（ターン決着の `finally` など）
+        // の中から発火されるので、Goal の許可がストアで生きている間にcron の項目が drain されうる。
+        // cron ターンは決して Goal ターンではない: 上の通知ターンと全く同じく、
+        // ツール結果は印無しで記録しなければならない。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -41598,6 +43778,7 @@ describe('Session', () => {
 
         // Fire from inside a Goal turn's store, as a drain triggered from a
         // Goal-turn code path would be.
+        // Goal ターンのコード経路から起動された drain と同じように、Goal ターンのストアの中から発火する。
         core.goalTurnContext.run(permit, () =>
           fireCron({ prompt: 'cron work', cronExpr: '* * * * *' }),
         );
@@ -41620,6 +43801,7 @@ describe('Session', () => {
       });
 
       it('runs a host-scheduled Goal turn with the canonical permit', async () => {
+        // 【補足】ホストがスケジュールした Goal ターンを、正規の許可で実行することを確認する。
         const recordOrder: string[] = [];
         mockChatRecordingService.recordSessionApprovalMode.mockImplementationOnce(
           async () => {
@@ -41733,6 +43915,7 @@ describe('Session', () => {
       });
 
       it('notifies the bridge that the Goal turn ended', async () => {
+        // 【補足】Goal ターンが終わったことをブリッジに通知することを確認する。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -41791,9 +43974,12 @@ describe('Session', () => {
       });
 
       it('carries the spend figures into the continuation prompt', async () => {
+        // 【補足】消費量の数値を継続プロンプトに運ぶことを確認する。
         // `usage` is optional on both sides of the host hop, so a dropped
         // copy typechecks and shows up only as a prompt that lost its budget
         // line on this host.
+        // `usage` はホスト間のやり取りの両側でオプショナルなので、コピーが抜けても型チェックは通
+        // り、このホストで予算の行を失ったプロンプトとしてしか現れない。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -41846,6 +44032,7 @@ describe('Session', () => {
       });
 
       it('settles a Goal turn whose prompt rejects before the turn body runs', async () => {
+        // 【補足】ターン本体の実行前にプロンプトがリジェクトされた Goal ターンも決着させることを確認する。
         // `prompt()` rejects ahead of the try whose finally settles the turn
         // when `assertCanStartTurn` throws — a session that began closing
         // mid-await, or a writer lease that went away. The turn is already
@@ -41853,6 +44040,12 @@ describe('Session', () => {
         // settles it the runtime keeps `currentPermit` and stays 'running'
         // forever: no continuation is ever scheduled again, and every later
         // prompt hangs in `claimGoalTurn` behind the leaked permit.
+        // `assertCanStartTurn` が例外を投げると（await 中にセッションがクローズを始めた、
+        // または書き込みリースが失われた）、`prompt()` はターンを決着させる finally を持つ try
+        // より前でリジェクトする。その時点でターンは既に `goalQueue` から外されているので、drain
+        // 自身のcatch で決着させない限り、ランタイムは `currentPermit` を保持して永遠に 'running'
+        // のままになる: 継続は二度とスケジュールされず、以降のプロンプトはすべて漏れた許可の後ろで
+        // `claimGoalTurn` に止まる。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -41893,6 +44086,8 @@ describe('Session', () => {
 
         // `releaseTurn`, not `finishTurn`: the turn never reached the model,
         // so it is not an iteration the Goal made progress on.
+        // `finishTurn` ではなく `releaseTurn`: ターンはモデルに到達していないので、Goal
+        // が進捗した反復ではない。
         await vi.waitFor(() => {
           expect(mockGoalRuntime.releaseTurn).toHaveBeenCalledWith(turnKey);
         });
@@ -41900,6 +44095,7 @@ describe('Session', () => {
         expect(mockGoalRuntime.finishTurn).not.toHaveBeenCalled();
       });
 
+      // 【補足】Goal ターンの共有ラウンドでの実行（kernel=on/off の 2 通りで describe.each により実行）。
       describe.each([false, true])('shared round (kernel=%s)', (kernel) => {
         beforeEach(() => {
           mockConfig.isEventBusAgentLoopEnabled = vi
@@ -41910,6 +44106,7 @@ describe('Session', () => {
 
         afterEach(() => {
           // Each round ran on the kernel when it is on.
+          // カーネルが有効なら、各ラウンドはカーネル上で実行された。
           for (const [options] of vi.mocked(runAgentLoop).mock.calls) {
             expect(options).toMatchObject({ useEventBus: kernel });
           }
@@ -41934,7 +44131,7 @@ describe('Session', () => {
 
         let admitUserPrompt = vi.fn();
 
-        /** Runs each round on the mocked client; a round pushes its request unless told not to. */
+        /** Runs each round on the mocked client; a round pushes its request unless told not to. （各ラウンドをモッククライアント上で実行する。指示が無い限りラウンドはリクエストを push する） */
         function sharedRounds(
           events: (index: number) => unknown[] = () => [],
           pushes = true,
@@ -41974,6 +44171,7 @@ describe('Session', () => {
         }
 
         it('runs a runtime continuation as a Goal round under its permit', async () => {
+          // 【補足】ランタイムの継続を、その許可の下で Goal ラウンドとして実行することを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42016,6 +44214,7 @@ describe('Session', () => {
             userTurn: { promptId: sends[0][2] },
           });
           // The round's own signal: a cut or a cancel is left to the session.
+          // ラウンド自身のシグナル: 打ち切りやキャンセルはセッションに任される。
           expect(sends[0][3]['goalSignal']).toBe(sends[0][1]);
           expect(admitUserPrompt).not.toHaveBeenCalled();
           expect(mockChat.sendMessageStream).not.toHaveBeenCalled();
@@ -42029,6 +44228,8 @@ describe('Session', () => {
         });
 
         it('runs a user prompt in a Goal turn as a UserQuery under its permit', async () => {
+          // 【補足】Goal ターン中のユーザープロンプトを、その許可の下で UserQuery
+          // として実行することを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42069,6 +44270,8 @@ describe('Session', () => {
         });
 
         it('runs the memory tasks the client skips when it finishes a user Goal turn', async () => {
+          // 【補足】ユーザーの Goal ターン終了時に、クライアントがスキップする記憶タスクを実行する
+          // ことを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42099,6 +44302,8 @@ describe('Session', () => {
         });
 
         it('marks a continuation delivered at its stop when no model event follows the request', async () => {
+          // 【補足】リクエスト後にモデルのイベントが続かない場合、停止点で継続を配信済みとして印付
+          // けることを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42130,6 +44335,7 @@ describe('Session', () => {
               return (async function* () {
                 yield* inner;
                 // The client runs its stop policies, then finishes the turn.
+                // クライアントは停止ポリシーを実行してから、ターンを終える。
                 const [policy] = options['stopPolicies'] as Array<{
                   continueAt: (stop: {
                     promptId: string;
@@ -42159,6 +44365,8 @@ describe('Session', () => {
         });
 
         it('names the pause the client takes when a Goal round fails or hits the Stop hook cap', async () => {
+          // 【補足】Goal ラウンドが失敗したり Stop フック上限に当たったとき、
+          // クライアントが行う一時停止に理由を付けることを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42197,6 +44405,7 @@ describe('Session', () => {
         });
 
         it('pauses the Goal when loop protection ends its turn', async () => {
+          // 【補足】ループ保護がターンを終えたら Goal を一時停止することを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42228,6 +44437,7 @@ describe('Session', () => {
         });
 
         it('hands back a runtime continuation whose request never went out', async () => {
+          // 【補足】リクエストが送られなかったランタイムの継続を返却（hand back）することを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42255,6 +44465,7 @@ describe('Session', () => {
         });
       });
 
+      // 【補足】ブロックされた Managed セッションでの Goal の扱い。
       describe('in a blocked Managed session', () => {
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
@@ -42295,7 +44506,9 @@ describe('Session', () => {
 
         // Every continuation is refused before the model, so handing the
         // permit back for another one would loop without end.
+        // すべての継続はモデルより前に拒否されるので、許可を返して次の継続に渡すと無限ループになる。
         it('pauses the Goal instead of queueing another continuation', async () => {
+          // 【補足】次の継続をキューに入れる代わりに、Goal を一時停止することを確認する。
           mockGoalRuntime.getSnapshot.mockReturnValue(goalSnapshot('active'));
 
           await boundGoalHost!.startGoalTurn({
@@ -42316,7 +44529,10 @@ describe('Session', () => {
         });
 
         it('names the block when the turn that met it pauses the Goal', async () => {
+          // 【補足】ブロックに遭遇したターンが Goal を一時停止するとき、
+          // そのブロックを理由として示すことを確認する。
           // The turn reached the model before the session was blocked.
+          // ターンはセッションがブロックされる前にモデルへ到達した。
           mockConfig.getManagedSessionBlock = vi
             .fn()
             .mockReturnValueOnce(undefined)
@@ -42362,6 +44578,7 @@ describe('Session', () => {
               ),
           ],
         ])('queues no continuation after %s', async (_case, arrange) => {
+          // 【補足】%s の後は継続をキューに入れないことを確認する。
           arrange();
 
           await boundGoalHost!.startGoalTurn({
@@ -42380,10 +44597,14 @@ describe('Session', () => {
       });
 
       it('keeps a Goal turn graceful when loop protection stops it', async () => {
+        // 【補足】ループ保護で停止されても、Goal ターンを穏当に終えることを確認する。
         // Goal continuations are non-interactive and bypass the bridge: a
         // rejection would settle the turn as failed and pause the goal
         // with no turn_error ever published. They resolve end_turn like
         // cron and channel turns, settling the iteration normally.
+        // Goal の継続は非対話でブリッジを迂回する: リジェクトするとターンが失敗として決着し、
+        // turn_error が一度も公開されないまま Goal が一時停止してしまう。cron
+        // やチャンネルのターンと同じく end_turn で解決し、反復を通常どおり決着させる。
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
         mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(1);
         const permit: core.GoalTurnPermit = {
@@ -42448,12 +44669,14 @@ describe('Session', () => {
           );
         });
         // Graceful end_turn settles the iteration; the goal is not paused.
+        // 穏当な end_turn が反復を決着させ、Goal は一時停止しない。
         await vi.waitFor(() => {
           expect(mockGoalRuntime.finishTurn).toHaveBeenCalledWith(permit);
         });
         expect(mockGoalRuntime.dispatch).not.toHaveBeenCalled();
       });
 
+      // 【補足】ターンを終わらせるツール（update_goal など）を含む Goal ターンのテスト。
       describe('a tool that ends the turn', () => {
         const activeGoalSnapshot = {
           v: 2 as const,
@@ -42477,6 +44700,10 @@ describe('Session', () => {
          * reporting that it wants the turn to end -- the shape
          * `UpdateGoalTool` returns when verification or checkpointing needs a
          * turn boundary.
+         *
+         * すべてのツールを許可済みの読み取りとしてモックし、`update_goal`
+         * だけがターン終了を求める。これは検証やチェックポイントでターン境界が必要なときに
+         * `UpdateGoalTool` が返す形。
          */
         const mockToolsWithTerminatingUpdateGoal = (
           updateGoalTerminates = true,
@@ -42526,10 +44753,14 @@ describe('Session', () => {
         it.each([false, true])(
           'ends a Goal turn without another model request (recording fails: %s)',
           async (recordingFails) => {
+            // 【補足】Goal ターンを、追加のモデルリクエスト無しで終えることを確認する（記録の失敗: %s）。
             // The proposal only reaches the verifier at a turn boundary, so a
             // continuation that keeps the turn alive parks it indefinitely:
             // the objective is already met, and the runtime refuses every
             // later proposal for the same turn.
+            // 提案はターン境界でしか検証役に届かないので、ターンを生かし続ける継続はそれを無期限に
+            // 留め置いてしまう: 目標は既に達成されており、ランタイムは同じターンに対する以降の提案
+            // をすべて拒否する。
             const permit: core.GoalTurnPermit = {
               goalId: 'goal-1',
               revision: 1,
@@ -42574,10 +44805,13 @@ describe('Session', () => {
             });
             expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(1);
             // Settled as a completed iteration, not paused as a failure.
+            // 失敗として一時停止されたのではなく、完了した反復として決着した。
             expect(mockGoalRuntime.dispatch).not.toHaveBeenCalled();
             expect(mockGoalRuntime.releaseTurn).not.toHaveBeenCalled();
             // The turn ends, but its own tool response still has to reach the
             // transcript, or the next request carries a call with no result.
+            // ターンは終わるが、自分のツール応答はトランスクリプトに届かなければならない。
+            // さもないと次のリクエストが結果の無い呼び出しを運ぶ。
             expect(mockChat.addHistory).toHaveBeenCalledWith({
               role: 'user',
               parts: expect.arrayContaining([
@@ -42621,6 +44855,8 @@ describe('Session', () => {
         );
 
         it('does not record a clean boundary when cancellation arrives while the tool results are kept', async () => {
+          // 【補足】ツール結果の保持中にキャンセルが届いた場合、きれいな境界として記録しないことを
+          // 確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42633,6 +44869,7 @@ describe('Session', () => {
           );
           mockToolsWithTerminatingUpdateGoal();
           // Cancel as the ended turn keeps its tool results.
+          // 終わったターンがツール結果を保持しているところでキャンセルする。
           let cancelled: Promise<void> | undefined;
           vi.mocked(mockChat.addHistory).mockImplementation((content) => {
             if (
@@ -42675,6 +44912,7 @@ describe('Session', () => {
         });
 
         it('does not record a clean boundary when cancellation arrives during settlement flush', async () => {
+          // 【補足】決着時の flush 中にキャンセルが届いた場合、きれいな境界として記録しないことを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42731,6 +44969,7 @@ describe('Session', () => {
         });
 
         it('runs managed memory effects after an early Goal turn end', async () => {
+          // 【補足】Goal ターンが早期終了した後で、Managed の記憶処理を実行することを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42757,6 +44996,7 @@ describe('Session', () => {
         });
 
         it('waits for a requested delivery final without a channel marker', async () => {
+          // 【補足】要求された配信の最終結果を、チャンネルのマーカー無しでも待つことを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42815,6 +45055,7 @@ describe('Session', () => {
         });
 
         it('waits for a channel final without delivery metadata', async () => {
+          // 【補足】配信メタデータが無くても、チャンネルの最終結果を待つことを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42862,6 +45103,7 @@ describe('Session', () => {
         });
 
         it('lets loop protection override a terminating Goal tool', async () => {
+          // 【補足】ループ保護が、ターンを終える Goal ツールより優先されることを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42904,6 +45146,7 @@ describe('Session', () => {
         });
 
         it('keeps a Goal turn running when no tool asked to end it', async () => {
+          // 【補足】ターン終了を求めるツールが無ければ、Goal ターンを続けることを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42933,10 +45176,12 @@ describe('Session', () => {
           });
           // An audit-only proposal keeps the turn going: the model is meant
           // to carry on until it stops on its own.
+          // 監査のみの提案ではターンが続く: モデルは自ら止まるまで作業を続けることになっている。
           expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(2);
         });
 
         it('ends a Goal turn on the last call of a multi-call batch', async () => {
+          // 【補足】複数呼び出しバッチの最後の呼び出しで Goal ターンを終えることを確認する。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -42971,6 +45216,8 @@ describe('Session', () => {
           // Every call in the batch keeps its response, not just the one
           // that ended the turn: a preserved batch missing a response
           // leaves the transcript unusable for the next request.
+          // ターンを終えた呼び出しだけでなく、バッチ内のすべての呼び出しが応答を保持する:
+          // 応答が欠けた保持バッチは、次のリクエストでトランスクリプトを使えなくしてしまう。
           const preserved = vi
             .mocked(mockChat.addHistory)
             .mock.calls.map(([message]) => message)
@@ -42992,9 +45239,13 @@ describe('Session', () => {
         });
 
         it('ends a Goal turn from inside a Stop hook continuation', async () => {
+          // 【補足】Stop フックの継続の中から Goal ターンを終えることを確認する。
           // A blocking Stop hook runs its continuation on a second loop that
           // executes tools of its own, so the Goal tools are reachable from
           // there too -- and a turn parked there is parked just as hard.
+          // ブロッキングな Stop フックは継続を、独自のツールを実行する 2
+          // つ目のループで実行するので、Goal のツールはそこからも到達でき、
+          // そこで留め置かれたターンも同じく深刻に留め置かれる。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 1,
@@ -43028,6 +45279,7 @@ describe('Session', () => {
           mockChat.sendMessageStream = vi
             .fn()
             // The turn itself ends quietly, which is what fires the hook.
+            // ターン自体は静かに終わり、それがフックを発火させる。
             .mockResolvedValueOnce(createEmptyStream())
             .mockResolvedValueOnce(
               streamCalling({ id: 'call-update', name: 'update_goal' }),
@@ -43045,6 +45297,8 @@ describe('Session', () => {
           });
           // The turn's own request plus the hook's continuation, and no
           // third request carrying the Goal tool's result back.
+          // ターン自身のリクエストとフックの継続の 2 回だけで、Goal ツールの結果を運び返す 3
+          // 回目のリクエストは無い。
           expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(2);
           expect(mockGoalRuntime.dispatch).not.toHaveBeenCalled();
         });
@@ -43071,6 +45325,7 @@ describe('Session', () => {
         ])(
           'publishes a $route final after a Stop hook continuation ends a Goal turn',
           async ({ meta, deliveryId }) => {
+            // 【補足】Stop フック継続が Goal ターンを終えた後、$route の最終結果を公開することを確認する。
             const permit: core.GoalTurnPermit = {
               goalId: 'goal-1',
               revision: 1,
@@ -43156,6 +45411,7 @@ describe('Session', () => {
         ])(
           'ends a Goal turn from mid-turn input drained %s',
           async (_route, armAfterStopHook) => {
+            // 【補足】%s で drain されたターン途中入力から Goal ターンを終えることを確認する。
             session.dispose();
             (
               mockSettings as unknown as {
@@ -43263,6 +45519,7 @@ describe('Session', () => {
         );
 
         it('honours the flag outside a Goal turn too', async () => {
+          // 【補足】Goal ターンの外でもフラグ（ターン終了要求）を尊重することを確認する。
           // It was Goal-only when only `update_goal` set it. The workspace-Agent
           // closing tools set it as well now, and a hand-off makes later work in
           // the same physical turn stale for the same reason a Goal checkpoint
@@ -43270,6 +45527,12 @@ describe('Session', () => {
           // is in flight. A flagged tool ends the turn wherever it runs; a tool
           // that does not set it keeps the ordinary loop, which the cases above
           // cover.
+          // 以前は `update_goal` だけがこのフラグを立てていたので Goal 専用だった。
+          // 今はワークスペース Agent の終了系ツールも立てるうえ、引き渡し（hand-off）は Goal
+          // のチェックポイントと同じ理由で同じ物理ターン内の後続作業を古いものにする。
+          // そのため`#endTurnAfterToolRun` は Goal ターン実行中かどうかを問わなくなった。
+          // フラグ付きのツールはどこで実行されてもターンを終え、フラグを立てないツールは通常のルー
+          // プを続ける（それは上のケースでカバーされている）。
           mockGoalRuntime.getSnapshot.mockReturnValue({
             v: 2,
             activity: 'idle',
@@ -43293,6 +45556,8 @@ describe('Session', () => {
       });
 
       it('pauses without counting a Goal turn cancelled before the model request', async () => {
+        // 【補足】モデルリクエスト前にキャンセルされた Goal ターンは、反復として数えずに一時停止す
+        // ることを確認する。
         // `modelStarted` decides whether settlement records an iteration.
         // A user cancel still pauses the Goal before that point; releasing
         // the permit would mint another continuation and ignore the cancel.
@@ -43300,6 +45565,12 @@ describe('Session', () => {
         // and the send — prompt assembly, transcript writes, the abort check
         // itself — count as model work, so a cancel landing in that window
         // paused the Goal and charged it a turn it never took.
+        // `modelStarted` は決着時に反復を記録するかどうかを決める。ユーザーのキャンセルはその時点よ
+        // り前でも Goal を一時停止する。許可を解放すると別の継続が作られ、
+        // キャンセルが無視されてしまう。ターンの先頭で印を立てると、そこから送信までの間（プロンプ
+        // トの組み立て、トランスクリプトの書き込み、中断チェック自体）がすべてモデル作業として数え
+        // られ、その区間に入ったキャンセルが Goal を一時停止させた上で、
+        // 実際には行っていないターンの分まで課金していた。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43331,6 +45602,8 @@ describe('Session', () => {
         // The runtime transcript write is the last awaited step before the
         // turn reaches the model, which makes it the exact window this
         // finding is about.
+        // ランタイムのトランスクリプト書き込みは、ターンがモデルに到達する前に await
+        // する最後の手順なので、まさにこの指摘が対象とする区間になる。
         mockChatRecordingService.recordGoalRuntimeMessage.mockImplementation(
           () => {
             void session.cancelPendingPrompt();
@@ -43356,6 +45629,7 @@ describe('Session', () => {
       });
 
       it('releases a pre-model Goal permit when recording its pause fails', async () => {
+        // 【補足】一時停止の記録に失敗したら、モデル前の Goal 許可を解放することを確認する。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43408,6 +45682,7 @@ describe('Session', () => {
       });
 
       it('does not restart a failed Goal when recording its pause fails', async () => {
+        // 【補足】一時停止の記録に失敗しても、失敗した Goal を再開しないことを確認する。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43463,6 +45738,7 @@ describe('Session', () => {
       });
 
       it('does not restart a Goal when recording its session-token-limit pause fails', async () => {
+        // 【補足】セッショントークン上限による一時停止の記録に失敗しても、Goal を再開しないことを確認する。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43518,6 +45794,7 @@ describe('Session', () => {
       });
 
       it('does not restart a model-started Goal when recording session closure fails', async () => {
+        // 【補足】セッションクローズの記録に失敗しても、モデル開始済みの Goal を再開しないことを確認する。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43597,9 +45874,13 @@ describe('Session', () => {
       });
 
       it('does not claim the session closed when a started close is abandoned', async () => {
+        // 【補足】開始したクローズが放棄された場合、セッションがクローズしたと主張しないことを確認する。
         // A close can be abandoned -- a drain timeout or a failed flush
         // releases the gate and the session keeps serving -- so the reason
         // this stop records has to stay true in that outcome too.
+        // クローズは放棄されうる（drain のタイムアウトや flush の失敗でゲートが解放され、
+        // セッションは処理を続ける）。そのため、この停止が記録する理由はその結果になっても正しくな
+        // ければならない。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43662,6 +45943,7 @@ describe('Session', () => {
         });
 
         // The close is abandoned; the session is serving again.
+        // クローズが放棄され、セッションは再び処理を受け付けている。
         cancelClose();
         const reopen = session.beginClose();
         reopen();
@@ -43671,12 +45953,17 @@ describe('Session', () => {
         ) as [{ reason?: string }];
         expect(pauseCall[0].reason).toBe(GOAL_PAUSE_REASON_SESSION_DISPOSED);
         // The session did not close, so the record must not say it did.
+        // セッションはクローズしていないので、記録がそう言ってはならない。
         expect(pauseCall[0].reason).not.toMatch(/^The session closed/);
       });
 
       it('records session closure for a Goal turn still waiting in the queue', async () => {
+        // 【補足】キューでまだ待っている Goal ターンについて、セッションのクローズを記録することを
+        // 確認する。
         // `beginClose` stops the queue draining but leaves what is already
         // queued, so this arm settles a turn that never reached the model.
+        // `beginClose` はキューの drain を止めるが、既にキューにあるものは残す。
+        // したがってこの分岐はモデルに到達しなかったターンを決着させる。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43731,12 +46018,19 @@ describe('Session', () => {
       });
 
       it('releases a claimed Goal permit when the prompt is cancelled in the claim window', async () => {
+        // 【補足】取得の窓（claim window）の間にプロンプトがキャンセルされたら、取得済みの Goal
+        // 許可を解放することを確認する。
         // `claimGoalTurn` refuses an already-aborted signal, but the abort
         // can land in the microtask gap between it resolving with a permit
         // and the aborted check below it. The release there used to be
         // gated on `!goalTurn`, so on exactly that path the permit stayed
         // with a turn that returns `cancelled` without running — the runtime
         // never leaves `running` and every later Goal turn blocks on it.
+        // `claimGoalTurn` は既に中断済みのシグナルを拒否するが、許可を返して解決してから下の中断チ
+        // ェックまでのマイクロタスクの隙間に中断が入りうる。以前はそこでの解放が `!goalTurn`
+        // を条件にしていたので、まさにその経路で許可が「実行せずに `cancelled` を返すターン」
+        // に残ってしまい、ランタイムは `running` から抜けず、以降の Goal
+        // ターンはすべてそれでブロックされていた。
         const userPermit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43763,6 +46057,7 @@ describe('Session', () => {
         );
         // Called synchronously with the freshly claimed permit — the one
         // seam that lands inside the window rather than around it.
+        // 取得したばかりの許可とともに同期的に呼ばれる。窓の前後ではなく窓の内側に入れる唯一の継ぎ目。
         mockGoalRuntime.getVerifierFeedback.mockImplementation(() => {
           void session.cancelPendingPrompt();
           return undefined;
@@ -43784,6 +46079,7 @@ describe('Session', () => {
       });
 
       it('cleans up prompt admission when claiming a Goal permit fails', async () => {
+        // 【補足】Goal 許可の取得に失敗したら、プロンプトの受付を後始末することを確認する。
         mockGoalRuntime.getSnapshot.mockReturnValue({
           v: 2,
           activity: 'running',
@@ -43836,11 +46132,16 @@ describe('Session', () => {
       });
 
       it('settles a completed Goal turn even when the transcript flush fails', async () => {
+        // 【補足】トランスクリプトの flush が失敗しても、完了した Goal ターンを決着させることを確認する。
         // `ChatRecordingService` latches a write failure permanently — a
         // taken-over transcript lease, for one — so every later `flush()`
         // re-throws it. Letting that abort settlement leaks the runtime's
         // current permit: `activity` stays 'running', `queueContinuation`
         // never flushes, and every later prompt hangs in `claimGoalTurn`.
+        // `ChatRecordingService` は書き込み失敗（例えば奪われたトランスクリプトのリース）
+        // を恒久的にラッチするので、以降の `flush()` は毎回それを再送出する。
+        // それで決着を中断させるとランタイムの現在の許可が漏れる: `activity` は 'running' のまま、
+        // `queueContinuation` は flush されず、以降のプロンプトはすべて `claimGoalTurn` で止まる。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43885,10 +46186,15 @@ describe('Session', () => {
       });
 
       it('releases the permit when the prompt rejects before the model starts', async () => {
+        // 【補足】モデル開始前にプロンプトがリジェクトされたら許可を解放することを確認する。
         // `prompt()` can reject before reaching the try whose finally settles
         // the turn. The turn is already off `goalQueue` by then, so failing to
         // settle here would strand the runtime's permit: `activity` stays
         // 'running' forever and every later goal prompt hangs behind it.
+        // `prompt()` は、ターンを決着させる finally を持つ try に到達する前にリジェクトしうる。
+        // その時点でターンは既に `goalQueue` から外れているので、ここで決着させないとランタイムの許
+        // 可が取り残される: `activity` は永遠に 'running' のままで、以降の Goal
+        // プロンプトはすべてその後ろで止まる。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -43932,11 +46238,13 @@ describe('Session', () => {
           );
         });
         // The model never ran, so this is a release, not a completed turn.
+        // モデルは実行されていないので、これは完了したターンではなく解放。
         expect(mockGoalRuntime.finishTurn).not.toHaveBeenCalled();
         expect(mockChat.sendMessageStream).not.toHaveBeenCalled();
       });
 
       it('drains a queued Goal turn after a background notification settles', async () => {
+        // 【補足】バックグラウンド通知が決着した後に、キュー中の Goal ターンを drain することを確認する。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -44010,6 +46318,7 @@ describe('Session', () => {
       });
 
       it('pauses a Goal turn queued behind a cancelled notification', async () => {
+        // 【補足】キャンセルされた通知の後ろにキューされた Goal ターンを一時停止することを確認する。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -44082,6 +46391,7 @@ describe('Session', () => {
       });
 
       it('admits an ordinary ACP prompt into the active Goal turn', async () => {
+        // 【補足】通常の ACP プロンプトを、アクティブな Goal ターンに受け入れることを確認する。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -44139,6 +46449,7 @@ describe('Session', () => {
       });
 
       it('gives a new user prompt priority over an automatic Goal turn', async () => {
+        // 【補足】新しいユーザープロンプトを、自動の Goal ターンより優先することを確認する。
         session.dispose();
         const automaticPermit: core.GoalTurnPermit = {
           goalId: 'goal-1',
@@ -44254,12 +46565,18 @@ describe('Session', () => {
       });
 
       it('hands off a preempted Goal turn whose stream throws on abort', async () => {
+        // 【補足】横取りされた Goal ターンのストリームが中断時に例外を投げても、引き渡すことを確認する。
         // Same user action as the test above, but the preempted stream
         // rejects out of the model network await instead of ending cleanly --
         // which is what llmChat actually does. Where the abort lands is
         // pure timing, so both spellings have to settle the same way: a
         // handoff via finishTurn, never a pause. Pausing here would persist
         // the goal as paused and silently stop the autonomous loop.
+        // 上のテストと同じユーザー操作だが、横取りされたストリームがきれいに終わるのではなく、
+        // モデルのネットワーク await からリジェクトする（実際の llmChat の挙動）。
+        // 中断がどこで入るかはタイミング次第なので、両方の形が同じように決着しなければならない:
+        // finishTurn による引き渡しであり、決して一時停止ではない。ここで一時停止すると Goal
+        // が一時停止として永続化され、自律ループが黙って止まってしまう。
         session.dispose();
         const automaticPermit: core.GoalTurnPermit = {
           goalId: 'goal-1',
@@ -44334,6 +46651,8 @@ describe('Session', () => {
               // The one difference from the sibling test: the abort lands
               // inside the model network await, so llmChat rejects instead
               // of handing back a stream that ends cleanly.
+              // 兄弟テストとの唯一の違い: 中断がモデルのネットワーク await の中で入るので、llmChat
+              // はきれいに終わるストリームを返すのではなくリジェクトする。
               throw Object.assign(new Error('The operation was aborted'), {
                 name: 'AbortError',
               });
@@ -44369,6 +46688,7 @@ describe('Session', () => {
       });
 
       it('does not strand a prompt behind a Goal continuation the drain cannot start', async () => {
+        // 【補足】drain が開始できない Goal 継続の後ろに、プロンプトを取り残さないことを確認する。
         // `/goal set` activates the goal midway through its own prompt, so
         // the runtime mints a continuation while `#drainGoalQueue` is still
         // gated on that prompt. A second prompt arriving before the first
@@ -44377,6 +46697,12 @@ describe('Session', () => {
         // finishes, while this prompt cannot start until the continuation
         // gives the permit back. Neither side moves without dropping the
         // un-started continuation.
+        // `/goal set` は自身のプロンプトの途中で Goal を有効化するので、`#drainGoalQueue`
+        // がまだそのプロンプトで止められている間にランタイムが継続を作る。
+        // 最初のプロンプトが巻き戻る前に 2 つ目のプロンプトが届くと、継続の許可の後ろにターンキーを
+        // 予約する。drain はこのプロンプトが終わるまで継続を開始できず、
+        // このプロンプトは継続が許可を返すまで開始できない。未開始の継続を捨てない限り、
+        // どちらも進めない（デッドロック）。
         session.dispose();
         const continuationPermit: core.GoalTurnPermit = {
           goalId: 'goal-1',
@@ -44427,6 +46753,8 @@ describe('Session', () => {
         });
         // Releasing promotes the waiting reservation rather than minting a
         // fresh continuation -- the runtime behaviour this fix relies on.
+        // 解放は新しい継続を作るのではなく、待っている予約を昇格させる（この修正が依存するランタイ
+        // ムの挙動）。
         mockGoalRuntime.releaseTurn.mockImplementation(
           async (turnKey: string) => {
             if (turnKey !== currentTurnKey) return false;
@@ -44470,6 +46798,8 @@ describe('Session', () => {
 
         // The dispatch commits mid-prompt: the goal goes active and the
         // runtime hands the session a continuation it cannot drain yet.
+        // ディスパッチはプロンプトの途中で確定する: Goal がアクティブになり、ランタイムはまだ
+        // drain できない継続をセッションに渡す。
         goalActive = true;
         currentTurnKey = 'goal-runtime:continuation-turn';
         await boundGoalHost!.startGoalTurn({
@@ -44507,11 +46837,16 @@ describe('Session', () => {
       });
 
       it('releases a Goal turn whose settlement cannot be persisted', async () => {
+        // 【補足】決着を永続化できない Goal ターンを解放することを確認する。
         // `ChatRecordingService` latches a write failure permanently, so the
         // journal writes inside `finishTurn` re-throw it forever. Letting
         // that escape would leave the runtime's permit set and `running`, so
         // no continuation is ever scheduled again and every later prompt
         // hangs in `claimGoalTurn`.
+        // `ChatRecordingService` は書き込み失敗を恒久的にラッチするので、`finishTurn`
+        // 内のジャーナル書き込みは永遠にそれを再送出する。その例外を漏らすとランタイムの許可が設定
+        // されたまま `running` になり、継続は二度とスケジュールされず、以降のプロンプトはすべ
+        // て`claimGoalTurn` で止まる。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-1',
           revision: 1,
@@ -44557,6 +46892,9 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】ツール準備（tool preparation: プロバイダーが完全な引数より先に「このツールを呼ぶ予
+    // 定」と知らせるメタデータ）のストリームライフサイクルのテスト。準備中表示の送出と、
+    // 失敗・キャンセル時の後始末（discard）を検証する。
     describe('tool preparation stream lifecycle', () => {
       function registerAllowedTool(
         name: string,
@@ -44584,6 +46922,7 @@ describe('Session', () => {
       }
 
       it('emits preparing before execution and keeps resolved preparations out of finally discard', async () => {
+        // 【補足】実行前に preparing を送出し、解決済みの準備は finally での破棄から外すことを確認する。
         const execute = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -44649,6 +46988,7 @@ describe('Session', () => {
       });
 
       it('suppresses TodoWrite preparation updates at the Session boundary', async () => {
+        // 【補足】TodoWrite の準備更新は Session の境界で抑止することを確認する。
         mockChat.sendMessageStream = vi.fn().mockResolvedValue(
           createStreamWithChunks([
             {
@@ -44680,6 +47020,7 @@ describe('Session', () => {
       });
 
       it('discards a resolved preparation when the stream fails before tool execution', async () => {
+        // 【補足】ツール実行前にストリームが失敗したら、解決済みの準備を破棄することを確認する。
         const execute = vi.fn();
         registerAllowedTool('read_file', execute);
         mockChat.sendMessageStream = vi.fn().mockResolvedValue(
@@ -44735,6 +47076,7 @@ describe('Session', () => {
       ])(
         'discards preparation and stale function calls on %s before accepting the next attempt',
         async (resetEvent) => {
+          // 【補足】%s の際に、次の試行を受け入れる前に準備と古い関数呼び出しを破棄することを確認する。
           const staleExecute = vi.fn();
           const currentExecute = vi.fn().mockResolvedValue({
             llmContent: 'current result',
@@ -44824,6 +47166,7 @@ describe('Session', () => {
       ])(
         'continues after preparation cleanup fails during %s',
         async (resetEvent) => {
+          // 【補足】%s の際に準備の後始末が失敗しても続行することを確認する。
           debugLoggerWarnSpy.mockClear();
           const execute = vi.fn().mockResolvedValue({
             llmContent: 'current result',
@@ -44874,6 +47217,7 @@ describe('Session', () => {
       );
 
       it('preserves the stream error when discarding its unresolved preparation also fails', async () => {
+        // 【補足】未解決の準備の破棄も失敗した場合、ストリームのエラーの方を保持することを確認する。
         debugLoggerWarnSpy.mockClear();
         vi.mocked(mockClient.sessionUpdate).mockImplementation(
           async ({ update }) => {
@@ -44904,6 +47248,7 @@ describe('Session', () => {
       });
 
       it('preserves a cancelled return when discarding its unresolved preparation fails', async () => {
+        // 【補足】未解決の準備の破棄に失敗しても、キャンセルによる return を保持することを確認する。
         debugLoggerWarnSpy.mockClear();
         vi.mocked(mockClient.sessionUpdate).mockImplementation(
           async ({ update }) => {
@@ -44955,6 +47300,7 @@ describe('Session', () => {
       });
 
       it('preserves a normally completed stream when preparation cleanup fails', async () => {
+        // 【補足】準備の後始末が失敗しても、正常に完了したストリームの結果を保持することを確認する。
         debugLoggerWarnSpy.mockClear();
         vi.mocked(mockClient.sessionUpdate).mockImplementation(
           async ({ update }) => {
@@ -44984,6 +47330,7 @@ describe('Session', () => {
       });
 
       it('tracks unresolved preparation in a Stop Hook continuation stream', async () => {
+        // 【補足】Stop フック継続のストリームでも、未解決の準備を追跡することを確認する。
         const messageBus = {
           request: vi.fn().mockImplementation(async (request) => ({
             success: true,
@@ -45033,6 +47380,7 @@ describe('Session', () => {
       });
 
       it('tracks unresolved preparation in a cron stream', async () => {
+        // 【補足】cron のストリームでも、未解決の準備を追跡することを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -45078,6 +47426,7 @@ describe('Session', () => {
       });
 
       it('records a tool-using cron fire only once', async () => {
+        // 【補足】ツールを使う cron 発火を 1 回だけ記録することを確認する。
         const execute = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -45132,6 +47481,7 @@ describe('Session', () => {
       });
 
       it('does not record a tool-using cron fire again when turn two is cancelled', async () => {
+        // 【補足】ターン 2 がキャンセルされても、ツールを使う cron 発火を再び記録しないことを確認する。
         const execute = vi.fn().mockResolvedValue({
           llmContent: 'file contents',
           returnDisplay: 'file contents',
@@ -45215,6 +47565,7 @@ describe('Session', () => {
       });
 
       it('tracks unresolved preparation in a background notification stream', async () => {
+        // 【補足】バックグラウンド通知のストリームでも、未解決の準備を追跡することを確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValueOnce(createEmptyStream())
@@ -45259,6 +47610,7 @@ describe('Session', () => {
     });
 
     it('passes resolved paths to read_many_files tool', async () => {
+      // 【補足】解決済みのパスを read_many_files ツールに渡すことを確認する。
       const tempDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'qwen-acp-session-'),
       );
@@ -45308,6 +47660,7 @@ describe('Session', () => {
     });
 
     it('drops resource links that fail workspace revalidation', async () => {
+      // 【補足】ワークスペースの再検証に失敗したリソースリンクを捨てることを確認する。
       const tempDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'qwen-acp-session-'),
       );
@@ -45350,6 +47703,7 @@ describe('Session', () => {
     });
 
     it('injects active extension context for @ext mentions', async () => {
+      // 【補足】@ext の言及に対し、アクティブな拡張のコンテキストを注入することを確認する。
       const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-acp-ext-'));
       const contextFile = path.join(tempDir, 'context.md');
 
@@ -45387,6 +47741,7 @@ describe('Session', () => {
     });
 
     it('injects MCP server context for @mcp mentions', async () => {
+      // 【補足】@mcp の言及に対し、MCP サーバーのコンテキストを注入することを確認する。
       mockConfig.getMcpServers = vi.fn().mockReturnValue({ demo: {} });
       mockConfig.getPromptRegistry = vi.fn().mockReturnValue({
         getPromptsByServer: (name: string) => (name === 'demo' ? ['p'] : []),
@@ -45413,6 +47768,7 @@ describe('Session', () => {
     });
 
     it('dedupes repeated extension mentions and skips unknown mentions', async () => {
+      // 【補足】繰り返された拡張の言及は重複排除し、未知の言及はスキップすることを確認する。
       const extension = makeExtension();
       mockConfig.getActiveExtensions = vi.fn().mockReturnValue([extension]);
       mockChat.sendMessageStream = vi
@@ -45435,6 +47791,8 @@ describe('Session', () => {
     });
 
     it('caps extension context files and skips files outside the extension', async () => {
+      // 【補足】拡張のコンテキストファイル数に上限を設け、拡張の外にあるファイルはスキップすること
+      // を確認する。
       const tempDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'qwen-acp-ext-cap-'),
       );
@@ -45471,6 +47829,7 @@ describe('Session', () => {
     });
 
     it('runs prompt inside runtime output dir context', async () => {
+      // 【補足】ランタイム出力ディレクトリのコンテキスト内でプロンプトを実行することを確認する。
       const runtimeDir = path.resolve('runtime', 'from-settings');
       core.Storage.setRuntimeBaseDir(runtimeDir);
       session = new Session(
@@ -45507,6 +47866,7 @@ describe('Session', () => {
     });
 
     it('hides allow-always options when confirmation already forbids them', async () => {
+      // 【補足】確認内容が既に「常に許可」を禁じている場合、その選択肢を隠すことを確認する。
       const executeSpy = vi.fn().mockResolvedValue({
         llmContent: 'ok',
         returnDisplay: 'ok',
@@ -45575,6 +47935,7 @@ describe('Session', () => {
     });
 
     it('hides allow-always when the invocation requires a human decision', async () => {
+      // 【補足】呼び出しが人間の判断を必要とする場合、「常に許可」を隠すことを確認する。
       const invocation = {
         params: { command: 'edit /tmp/demo.txt' },
         getDefaultPermission: vi.fn().mockResolvedValue('ask'),
@@ -45644,6 +48005,7 @@ describe('Session', () => {
     });
 
     it('keeps the amend approval human-only in ACP', async () => {
+      // 【補足】ACP では、修正（amend）の承認を人間専用のままにすることを確認する。
       const command = 'git commit --amend --no-edit';
       const onConfirm = vi.fn();
       const invocation = {
@@ -45729,6 +48091,7 @@ describe('Session', () => {
     });
 
     it('never requests ACP permission for the trusted Live Appshot tool', async () => {
+      // 【補足】信頼済みの Live Appshot ツールについて、ACP の権限要求を決して出さないことを確認する。
       const directory = path.join(os.tmpdir(), 'qwen-live-appshot');
       await fs.mkdir(directory, { recursive: true, mode: 0o700 });
       const screenshotPath = path.join(directory, `${randomUUID()}.png`);
@@ -45794,6 +48157,7 @@ describe('Session', () => {
     });
 
     it('keeps ordinary Live tools on the normal ACP permission path', async () => {
+      // 【補足】通常の Live ツールは、通常の ACP 権限確認の経路に残すことを確認する。
       const registered = new Map<string, core.AnyDeclarativeTool>();
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'file contents',
@@ -45858,6 +48222,7 @@ describe('Session', () => {
     });
 
     it('emits terminalSequence returned by permission notification hooks over ACP', async () => {
+      // 【補足】権限通知フックが返した terminalSequence を ACP 経由で送出することを確認する。
       const notificationHookSpy = vi
         .spyOn(core, 'fireNotificationHook')
         .mockResolvedValue({ terminalSequence: '\x07' });
@@ -45930,6 +48295,7 @@ describe('Session', () => {
     });
 
     it('allows info confirmation tools in plan mode', async () => {
+      // 【補足】Plan モードでも、情報確認系のツールは許可することを確認する。
       const executeSpy = vi.fn().mockResolvedValue({
         llmContent: 'ok',
         returnDisplay: 'ok',
@@ -45995,6 +48361,7 @@ describe('Session', () => {
     });
 
     it('blocks known Plan shell writes before requesting ACP permission', async () => {
+      // 【補足】既知の Plan モードでのシェル書き込みは、ACP の権限要求の前にブロックすることを確認する。
       const executeSpy = vi.fn();
       const getConfirmationDetails = vi.fn();
       const invocation = {
@@ -46049,6 +48416,7 @@ describe('Session', () => {
     });
 
     it('routes unknown resolved shell aliases to exact one-off ACP approval', async () => {
+      // 【補足】解決済みの未知のシェルエイリアスは、厳密な 1 回限りの ACP 承認へ回すことを確認する。
       const rawCommand = "python -c 'print(1)'";
       const onConfirmSpy = vi.fn().mockResolvedValue(undefined);
       const executeSpy = vi.fn().mockResolvedValue({
@@ -46132,6 +48500,7 @@ describe('Session', () => {
     });
 
     it('reports ACP Plan shell approval request failures accurately', async () => {
+      // 【補足】ACP の Plan シェル承認要求の失敗を正確に報告することを確認する。
       const rawCommand = "python -c 'print(1)'";
       const onConfirmSpy = vi.fn().mockResolvedValue(undefined);
       const executeSpy = vi.fn();
@@ -46199,6 +48568,7 @@ describe('Session', () => {
     });
 
     it('preserves parent cancellation while unknown Plan shell approval is pending', async () => {
+      // 【補足】未知の Plan シェルの承認が保留中の間も、親のキャンセルを保つことを確認する。
       const rawCommand = "python -c 'print(1)'";
       const onConfirmSpy = vi.fn().mockResolvedValue(undefined);
       const executeSpy = vi.fn();
@@ -46333,6 +48703,7 @@ describe('Session', () => {
     it.each(['ordinary', 'standalone'] as const)(
       'adds permitted rules from a PermissionRequest hook in a %s session',
       async (sourceType) => {
+        // 【補足】%s セッションで、PermissionRequest フックが許可したルールを追加することを確認する。
         if (sourceType === 'standalone') {
           session.dispose();
           vi.mocked(mockConfig.getSessionSourceType).mockReturnValue(
@@ -46451,6 +48822,7 @@ describe('Session', () => {
     );
 
     it('rejects permission-hook rewrites of unknown Plan shell commands', async () => {
+      // 【補足】権限フックによる未知の Plan シェルコマンドの書き換えを拒否することを確認する。
       const rawCommand = "python -c 'print(1)'";
       const persistRule = vi.fn().mockResolvedValue(undefined);
       const hookSpy = vi
@@ -46533,6 +48905,7 @@ describe('Session', () => {
     });
 
     it('rejects ACP shell args mutated while building the invocation', async () => {
+      // 【補足】呼び出しの構築中に書き換えられた ACP のシェル引数を拒否することを確認する。
       const rawCommand = "python -c 'print(1)'";
       const executeSpy = vi.fn();
       const getConfirmationDetails = vi.fn();
@@ -46592,6 +48965,7 @@ describe('Session', () => {
     });
 
     it('cancels forged ACP outcomes that were not offered', async () => {
+      // 【補足】提示していない偽の ACP 結果（outcome）はキャンセル扱いにすることを確認する。
       const rawCommand = "python -c 'print(1)'";
       const onConfirmSpy = vi.fn().mockResolvedValue(undefined);
       const executeSpy = vi.fn();
@@ -46661,6 +49035,7 @@ describe('Session', () => {
     });
 
     it('keeps ambient Shell cwd fixed after ACP approval is consumed', async () => {
+      // 【補足】ACP の承認が消費された後も、周囲のシェルの cwd を固定したままにすることを確認する。
       const rawCommand = "python -c 'print(1)'";
       const modelArgs = { command: rawCommand };
       let targetDir = '/workspace/one';
@@ -46728,6 +49103,7 @@ describe('Session', () => {
     });
 
     it('invalidates ACP approval when ambient Shell cwd moves while pending', async () => {
+      // 【補足】保留中に周囲のシェルの cwd が移動したら、ACP の承認を無効にすることを確認する。
       const rawCommand = "python -c 'print(1)'";
       let targetDir = '/workspace/one';
       const onConfirmSpy = vi.fn().mockResolvedValue(undefined);
@@ -46800,6 +49176,7 @@ describe('Session', () => {
     });
 
     it('revalidates Plan shell context after a pending permission hook', async () => {
+      // 【補足】保留中の権限フックの後で、Plan シェルのコンテキストを再検証することを確認する。
       const rawCommand = "python -c 'print(1)'";
       let revision = 4;
       const hookSpy = vi
@@ -46872,6 +49249,7 @@ describe('Session', () => {
     });
 
     it('returns permission error for disabled tools (L1 isToolEnabled check)', async () => {
+      // 【補足】無効化されたツールには権限エラーを返すことを確認する（L1 の isToolEnabled チェック）。
       const executeSpy = vi.fn();
       const invocation = {
         params: { path: '/tmp/file.txt' },
@@ -46897,6 +49275,7 @@ describe('Session', () => {
         .fn()
         .mockReturnValue(ApprovalMode.DEFAULT);
       // Mock a PermissionManager that denies the tool
+      // ツールを拒否する PermissionManager をモックする
       mockConfig.getPermissionManager = vi.fn().mockReturnValue({
         isToolEnabled: vi.fn().mockResolvedValue(false),
       });
@@ -46923,8 +49302,10 @@ describe('Session', () => {
       });
 
       // Tool should NOT have been executed
+      // ツールは実行されていないはず
       expect(executeSpy).not.toHaveBeenCalled();
       // No permission dialog should have been opened
+      // 権限ダイアログは開かれていないはず
       expect(mockClient.requestPermission).not.toHaveBeenCalled();
       expect(addToolArgumentsAttributesSpy).not.toHaveBeenCalled();
       expect(addToolCallResultAttributesSpy).not.toHaveBeenCalled();
@@ -46936,6 +49317,8 @@ describe('Session', () => {
     ])(
       'AUTO_EDIT honours a permissions.ask rule (askRule=$askRule) (#16795)',
       async ({ askRule, prompted }) => {
+        // 【補足】AUTO_EDIT モードでも permissions.ask ルールを尊重することを確認する
+        // （askRule=$askRule）（#16795）。
         const executeSpy = vi.fn().mockResolvedValue({
           llmContent: 'contents',
           returnDisplay: 'contents',
@@ -47001,11 +49384,16 @@ describe('Session', () => {
     );
 
     it('threads MCP permission aliases into the L1 isToolEnabled gate', async () => {
+      // 【補足】MCP の権限エイリアスを L1 の isToolEnabled ゲートに渡すことを確認する。
       // A legacy-spelled MCP deny can only name the registered provider-safe
       // tool through the tool's advertised permissionAliases. The ACP L1 gate
       // must resolve the same channel the scheduler's gate does (#10199);
       // the invocation (and its L4 alias channel) is only built AFTER this
       // check, so the aliases have to come from the tool itself.
+      // 旧表記の MCP 拒否ルールは、ツールが公開する permissionAliases を通してしか、
+      // 登録済みのプロバイダー安全名のツールを指せない。ACP の L1 ゲートはスケジューラのゲートと同
+      // じチャンネルを解決しなければならない（#10199）。呼び出し（とその L4 エイリアスチャンネル）
+      // はこのチェックの「後」でしか作られないので、エイリアスはツール自身から取得する必要がある。
       const mcpTool = new core.DiscoveredMCPTool(
         {} as never,
         'foo.bar',
@@ -47052,10 +49440,12 @@ describe('Session', () => {
         { serverName: 'foo.bar', serverToolName: 'search' },
       );
       // The L1 gate refused up front: the invocation was never built.
+      // L1 ゲートが事前に拒否した: 呼び出しは一度も構築されていない。
       expect(buildSpy).not.toHaveBeenCalled();
     });
 
     it('respects permission-request hook allow decisions without opening ACP permission dialog', async () => {
+      // 【補足】PermissionRequest フックの許可判断を尊重し、ACP の権限ダイアログを開かないことを確認する。
       const hookSpy = vi
         .spyOn(core, 'firePermissionRequestHook')
         .mockResolvedValue({
@@ -47129,6 +49519,7 @@ describe('Session', () => {
         core.ToolConfirmationOutcome.ProceedOnce,
       );
       // Rebuilt from the replacement rather than patched in place.
+      // その場で書き換えるのではなく、置き換え後の引数から作り直す。
       expect(tool.build).toHaveBeenCalledWith({ path: '/tmp/updated.txt' });
       expect(invocation.params).toEqual({ path: '/tmp/original.txt' });
       expect(executeSpy).toHaveBeenCalled();
@@ -47149,6 +49540,7 @@ describe('Session', () => {
     ] as const)(
       'keeps exit_plan_mode approval revision correct after %s',
       async (_label, revisionSource, expectsRevision) => {
+        // 【補足】%s の後でも、exit_plan_mode の承認修正版を正しく保つことを確認する。
         enableSessionWorkflowRevisionContext();
         let mode = ApprovalMode.PLAN;
         const hookSpy = vi
@@ -47233,6 +49625,8 @@ describe('Session', () => {
         if (revisionSource === 'replay') {
           // A reloaded session replays the previous cycle's todo_write result;
           // the replayed plan update must not bind the next approval.
+          // 再読み込みしたセッションは前のサイクルの todo_write の結果を再生する。
+          // 再生されたプランの更新を次の承認に紐づけてはならない。
           await session.replayHistory([
             chatRecord({
               uuid: 'todo-exec-1',
@@ -47382,6 +49776,7 @@ describe('Session', () => {
     ] as const)(
       'cancels a revision-bound plan exit when the %s',
       async (_label, invalidateRevision) => {
+        // 【補足】%s 場合、修正版に紐づいたプランの終了をキャンセルすることを確認する。
         enableSessionWorkflowRevisionContext();
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
         let resolvePermission!: (
@@ -47463,6 +49858,7 @@ describe('Session', () => {
     );
 
     it('rechecks a revision-bound plan exit after the invocation guard', async () => {
+      // 【補足】呼び出しガードの後で、修正版に紐づいたプランの終了を再確認することを確認する。
       enableSessionWorkflowRevisionContext();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       let resolveGuard!: (decision: { allowed: boolean }) => void;
@@ -47520,6 +49916,8 @@ describe('Session', () => {
     });
 
     it('clears the captured revision when enter_plan_mode execution enters plan mode', async () => {
+      // 【補足】enter_plan_mode の実行で Plan モードに入ったら、取り込んだ修正版をクリアすることを
+      // 確認する。
       let mode = ApprovalMode.DEFAULT;
       const executeSpy = vi.fn().mockImplementation(async () => {
         mode = ApprovalMode.PLAN;
@@ -47586,6 +49984,7 @@ describe('Session', () => {
     });
 
     it('routes ACP protected L4 allow writes through AUTO review', async () => {
+      // 【補足】ACP の保護対象への L4 許可済み書き込みを、AUTO のレビューに回すことを確認する。
       const cwd = '/repo';
       let denialState = {
         consecutiveBlock: 0,
@@ -47683,6 +50082,7 @@ describe('Session', () => {
     });
 
     it('routes ACP Bash(*) protected writes through AUTO review', async () => {
+      // 【補足】ACP の Bash(*) による保護対象への書き込みを、AUTO のレビューに回すことを確認する。
       const cwd = '/repo';
       const command = "echo '{}' > .qwen/settings.json";
       let denialState = {
@@ -47782,6 +50182,8 @@ describe('Session', () => {
     });
 
     it('blocks ACP Bash(*) protected writes when AUTO classifier denies', async () => {
+      // 【補足】AUTO の分類器が拒否したら、ACP の Bash(*) による保護対象への書き込みをブロックする
+      // ことを確認する。
       const cwd = '/repo';
       const command = "echo '{}' > .qwen/settings.json";
       let denialState = {
@@ -47900,6 +50302,7 @@ describe('Session', () => {
     });
 
     it('asks when the AUTO classifier is unavailable and can switch to Default', async () => {
+      // 【補足】AUTO の分類器が利用できない場合は確認を求め、Default への切り替えを提示することを確認する。
       const cwd = '/repo';
       const command = "echo '{}' > .qwen/settings.json";
       let approvalMode = ApprovalMode.AUTO;
@@ -48052,6 +50455,8 @@ describe('Session', () => {
     });
 
     it('resets AUTO denial counters when the user approves a denialTracking fallback prompt', async () => {
+      // 【補足】denialTracking のフォールバックプロンプトをユーザーが承認したら、AUTO
+      // の拒否カウンターをリセットすることを確認する。
       const executeSpy = vi.fn().mockResolvedValue({
         llmContent: 'ok',
         returnDisplay: 'ok',
@@ -48266,6 +50671,7 @@ describe('Session', () => {
     ])(
       'keeps ACP manual approval for $label',
       async ({ command, state, updatedInput, allow, asks }) => {
+        // 【補足】$label の場合、ACP の手動承認を維持することを確認する。
         const { execute, onConfirm } = configureAutoModeShellFallback({
           callId: 'destructive-fallback',
           command,
@@ -48317,6 +50723,7 @@ describe('Session', () => {
     );
 
     it('routes an exact ACP retry to manual approval without reclassifying it', async () => {
+      // 【補足】ACP の厳密なリトライは再分類せずに手動承認へ回すことを確認する。
       const command = 'python -c "print(1)"';
       const { execute, generateJson, getDenialState, onConfirm } =
         configureAutoModeShellFallback({
@@ -48378,6 +50785,7 @@ describe('Session', () => {
     });
 
     it('routes the current ACP threshold block to manual approval', async () => {
+      // 【補足】現在の ACP のしきい値ブロックを手動承認へ回すことを確認する。
       const command = 'python -c "print(1)"';
       const { execute, generateJson, getDenialState } =
         configureAutoModeShellFallback({
@@ -48427,8 +50835,9 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】セッション内 cron の MessageDisplay フックのテスト。
     describe('in-session cron MessageDisplay', () => {
-      /** Mock scheduler that delivers exactly one in-session job through `start`. */
+      /** Mock scheduler that delivers exactly one in-session job through `start`. （`start` を通して、セッション内のジョブをちょうど 1 つ配信するモックスケジューラ） */
       function schedulerFiring(job: { prompt: string }) {
         return {
           size: 1,
@@ -48440,9 +50849,14 @@ describe('Session', () => {
       }
 
       it('fires MessageDisplay with cumulative text and a single is_final for an in-session cron fire', async () => {
+        // 【補足】セッション内 cron の発火で、累積テキストと 1 回だけの is_final で MessageDisplay
+        // を発火することを確認する。
         // The cron loop (Session.ts #executeCronPromptInner) creates its own
         // MessageDisplayDispatcher, independent of the ACP prompt path's -
         // a regression here would not be caught by the prompt-path test alone.
+        // cron のループ（Session.ts の #executeCronPromptInner）は ACP
+        // プロンプト経路とは独立に自前の MessageDisplayDispatcher を作る。
+        // ここの退行はプロンプト経路のテストだけでは検出できない。
         const messageBus = { request: vi.fn().mockResolvedValue({}) };
         const scheduler = schedulerFiring({ prompt: 'nightly report' });
         mockConfig.isCronEnabled = vi.fn().mockReturnValue(true);
@@ -48495,6 +50909,8 @@ describe('Session', () => {
       });
 
       it('suppresses is_final for MessageDisplay when a cron fire is cancelled mid-stream', async () => {
+        // 【補足】cron の発火がストリーム途中でキャンセルされたら、MessageDisplay の is_final
+        // を抑止することを確認する。
         let releaseCron: () => void;
         const cronGate = new Promise<void>((resolve) => {
           releaseCron = resolve;
@@ -48538,6 +50954,10 @@ describe('Session', () => {
         // dispatcher exists and has received the first chunk) rather than
         // for a mid-stream MessageDisplay flush, which is debounced
         // (~200ms) and may not be due yet by the time we cancel.
+        // ストリーム途中の MessageDisplay の flush（約 200ms のデバウンスがあり、
+        // キャンセル時点ではまだ期限が来ていないかもしれない）ではなく、cron
+        // 発火自身のストリーミング送信が開始する（ディスパッチャーが存在し最初のチャンクを受け取っ
+        // た）まで待つ。
         await vi.waitFor(() =>
           expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(2),
         );
@@ -48567,9 +50987,12 @@ describe('Session', () => {
         expect(finals).toHaveLength(0);
       });
     });
+    // 【補足】フック（hooks: ユーザーが設定する外部コマンドを、特定のイベントで実行する仕組み）のテスト群。
     describe('hooks', () => {
+      // 【補足】PermissionDenied フック（権限が拒否されたときに発火する）のテスト。
       describe('PermissionDenied hook', () => {
         it('fires PermissionDenied hooks for AUTO classifier blocks', async () => {
+          // 【補足】AUTO の分類器がブロックしたとき、PermissionDenied フックを発火することを確認する。
           const hookSystem = {
             firePermissionDeniedEvent: vi.fn().mockResolvedValue(undefined),
           };
@@ -48609,6 +51032,7 @@ describe('Session', () => {
         });
 
         it('does not fire PermissionDenied hooks for classifier unavailability', async () => {
+          // 【補足】分類器が利用できないだけの場合は、PermissionDenied フックを発火しないことを確認する。
           const hookSystem = {
             firePermissionDeniedEvent: vi.fn().mockResolvedValue(undefined),
           };
@@ -48640,6 +51064,7 @@ describe('Session', () => {
         });
 
         it('continues AUTO block handling when PermissionDenied hook fails', async () => {
+          // 【補足】PermissionDenied フックが失敗しても、AUTO のブロック処理を続けることを確認する。
           const hookSystem = {
             firePermissionDeniedEvent: vi
               .fn()
@@ -48673,6 +51098,7 @@ describe('Session', () => {
         });
 
         it('skips PermissionDenied hooks when hooks are disabled', async () => {
+          // 【補足】フックが無効なら PermissionDenied フックをスキップすることを確認する。
           const hookSystem = {
             firePermissionDeniedEvent: vi.fn().mockResolvedValue(undefined),
           };
@@ -48704,6 +51130,7 @@ describe('Session', () => {
         });
 
         it('skips PermissionDenied hooks when AUTO outcome is not blocked', async () => {
+          // 【補足】AUTO の結果がブロックでなければ PermissionDenied フックをスキップすることを確認する。
           const hookSystem = {
             firePermissionDeniedEvent: vi.fn().mockResolvedValue(undefined),
           };
@@ -48731,8 +51158,11 @@ describe('Session', () => {
         });
       });
 
+      // 【補足】UserPromptSubmit フック（プロンプト送信前に発火し、ブロックや追加コンテキストの付与
+      // ができる）のテスト。
       describe('UserPromptSubmit hook', () => {
         it('fires UserPromptSubmit hook before sending prompt', async () => {
+          // 【補足】プロンプト送信前に UserPromptSubmit フックを発火することを確認する。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -48890,6 +51320,7 @@ describe('Session', () => {
             channelUserInitiated,
             internal,
           }) => {
+            // 【補足】送信の来歴（provenance）を保つことを確認する: $name
             const messageBus = {
               request: vi.fn().mockResolvedValue({ success: true, output: {} }),
             };
@@ -48971,6 +51402,7 @@ describe('Session', () => {
         it.each(['default', 'allowed', 'blocked'])(
           'handles command-like delegated text in the %s case',
           async (mode) => {
+            // 【補足】%s のケースで、コマンドのように見える委譲テキストを扱えることを確認する。
             const handleSlashCommand = vi.mocked(
               nonInteractiveCliCommands.handleSlashCommand,
             );
@@ -49044,6 +51476,8 @@ describe('Session', () => {
         );
 
         it('blocks prompt when UserPromptSubmit hook returns blocking decision', async () => {
+          // 【補足】UserPromptSubmit フックがブロック判断を返したら、プロンプトをブロックすることを
+          // 確認する。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -49073,6 +51507,7 @@ describe('Session', () => {
         });
 
         it('wraps additionalContext in the reserved tag before sending', async () => {
+          // 【補足】送信前に additionalContext を予約タグで包むことを確認する。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -49116,6 +51551,8 @@ describe('Session', () => {
         });
 
         it('does not re-append an unchanged UserPromptSubmit context block already delivered in history', async () => {
+          // 【補足】既に履歴で配信済みの、変化の無い UserPromptSubmit
+          // コンテキストブロックを再追加しないことを確認する。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -49152,6 +51589,8 @@ describe('Session', () => {
         });
 
         it('re-appends a suppressed hook block when pre-send compaction replaces history', async () => {
+          // 【補足】送信前の圧縮で履歴が置き換わった場合は、抑止していたフックブロックを再追加する
+          // ことを確認する。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -49199,6 +51638,8 @@ describe('Session', () => {
           // Still forwarded: a second compaction inside this send destroys the
           // copy just appended, and LlmChat's already-present scan is what
           // keeps the forwarding from becoming a duplicate.
+          // 引き続き転送する: この送信内で 2 回目の圧縮が起きると今追加したコピーが消えるので、
+          // LlmChat の「既にあるか」の走査が、転送を重複させない役目を果たす。
           expect(
             vi.mocked(mockChat.sendMessageStream).mock.calls[0]?.[4],
           ).toEqual(
@@ -49209,6 +51650,7 @@ describe('Session', () => {
         });
 
         it('forwards a suppressed hook block to the send when Session does not compact', async () => {
+          // 【補足】Session が圧縮しない場合は、抑止したフックブロックを送信処理へ転送することを確認する。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -49235,6 +51677,9 @@ describe('Session', () => {
           // No pre-send compaction here: a compaction inside the send (LlmChat's
           // hard-tier rescue or reactive overflow) is what would drop the
           // block, and only the forwarded option lets LlmChat re-append it.
+          // ここでは送信前の圧縮は無い: ブロックを落としうるのは送信内の圧縮（LlmChat
+          // のハード段階の救済や反応的なあふれ処理）であり、LlmChat が再追加できるのは転送されたオ
+          // プションがある場合だけ。
           mockLlmClient.tryCompressChat.mockResolvedValue({
             originalTokenCount: 1000,
             newTokenCount: 1000,
@@ -49259,9 +51704,13 @@ describe('Session', () => {
         });
 
         it('still appends when an ACP prompt block reproduces the injection shape', async () => {
+          // 【補足】ACP プロンプトのブロックが注入と同じ形を再現しても、追加することを確認する。
           // A client can submit two text blocks whose persisted entry looks
           // exactly like a hook delivery. Without injector-owned provenance
           // that shape is not a receipt, so the fresh hook context is sent.
+          // クライアントは、永続化されたエントリがフックの配信とまったく同じに見える 2
+          // つのテキストブロックを送れる。注入者が所有する来歴が無ければその形は受領証にならないの
+          // で、新しいフックコンテキストを送る。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -49303,8 +51752,10 @@ describe('Session', () => {
         });
       });
 
+      // 【補足】Stop フック（モデルの応答完了時に発火し、ブロックすると継続させられる）のテスト。
       describe('Stop hook', () => {
         it('fires Stop hook after model response completes', async () => {
+          // 【補足】モデルの応答完了後に Stop フックを発火することを確認する。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -49354,6 +51805,7 @@ describe('Session', () => {
         });
 
         it('reports stop_hook_active only on a continuation a Stop hook forced', async () => {
+          // 【補足】Stop フックが強制した継続でだけ stop_hook_active を報告することを確認する。
           const messageBus = {
             request: vi
               .fn()
@@ -49394,6 +51846,7 @@ describe('Session', () => {
         });
 
         it('continues with the stop reason when a blocking Stop hook also gives a reason', async () => {
+          // 【補足】ブロッキングな Stop フックが理由も返した場合、その理由で継続することを確認する。
           const messageBus = {
             request: vi
               .fn()
@@ -49442,6 +51895,7 @@ describe('Session', () => {
         });
 
         it('continues with a Stop hook additionalContext', async () => {
+          // 【補足】Stop フックの additionalContext で継続することを確認する。
           const messageBus = {
             request: vi
               .fn()
@@ -49487,6 +51941,7 @@ describe('Session', () => {
         });
 
         it('ends the turn and emits stopReason separately from the assistant reply', async () => {
+          // 【補足】ターンを終え、stopReason をアシスタントの返答とは別に送出することを確認する。
           const answer = '{"ok":true}';
           const stopReason = 'Build is red.';
           const messageBus = {
@@ -49537,6 +51992,7 @@ describe('Session', () => {
         });
 
         it('ends Stop hook continuation when the blocking cap is reached', async () => {
+          // 【補足】ブロックの上限に達したら Stop フックの継続を終えることを確認する。
           const messageBus = {
             request: vi.fn().mockImplementation(async (request) => ({
               success: true,
@@ -49588,6 +52044,7 @@ describe('Session', () => {
         });
 
         it('emits the cap warning without retrying when the blocking cap is one', async () => {
+          // 【補足】ブロックの上限が 1 のとき、再試行せずに上限の警告を出すことを確認する。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -49636,9 +52093,12 @@ describe('Session', () => {
         });
 
         it('pauses the canonical Goal runtime when the blocking cap fires', async () => {
+          // 【補足】ブロック上限が発動したら、正規の Goal ランタイムを一時停止することを確認する。
           // Without the pause the goal stays active, the runtime mints the
           // next continuation, and a Stop hook that always blocks loops the
           // session forever.
+          // 一時停止しないと Goal はアクティブのままで、ランタイムが次の継続を作り、
+          // 常にブロックする Stop フックがセッションを永遠にループさせる。
           const permit: core.GoalTurnPermit = {
             goalId: 'goal-1',
             revision: 3,
@@ -49704,10 +52164,18 @@ describe('Session', () => {
         });
 
         it('fires MessageDisplay with cumulative text and a single is_final during Stop hook continuation', async () => {
+          // 【補足】Stop フック継続の間、累積テキストと 1 回だけの is_final で MessageDisplay
+          // を発火することを確認する。
           // The Stop-hook continuation loop (Session.ts ~line 2282) creates
           // its own MessageDisplayDispatcher, independent of the main prompt
           // loop's — a regression here would not be caught by the
           // ACP-prompt-path test alone.
+          // Stop フックの継続ループ（Session.ts の 2282 行付近）はメインのプロンプトループとは独立
+          // に自前の MessageDisplayDispatcher を作る。ここの退行は ACP
+          // プロンプト経路のテストだけでは検出できない。
+          // 【注意: 実装との差異】記載の行番号は古い。基準コミットの Session.ts では、
+          // 各ループが共通のファクトリ #createMessageDisplayDispatcher（11324 行付近）
+          // をそれぞれ呼んで独立したインスタンスを作る（独立している点は記述どおり）。
           let stopHookCalls = 0;
           const messageBus = {
             request: vi.fn().mockImplementation(async (request) => {
@@ -49776,6 +52244,8 @@ describe('Session', () => {
         });
 
         it('suppresses is_final for MessageDisplay when the turn is cancelled mid Stop-hook continuation', async () => {
+          // 【補足】Stop フック継続の途中でターンがキャンセルされたら、MessageDisplay の is_final
+          // を抑止することを確認する。
           let releaseContinuation: () => void;
           const continuationGate = new Promise<void>((resolve) => {
             releaseContinuation = resolve;
@@ -49833,6 +52303,10 @@ describe('Session', () => {
           // (the dispatcher exists and has received the first chunk) rather
           // than for a mid-stream MessageDisplay flush, which is debounced
           // (~200ms) and may not be due yet by the time we cancel.
+          // ストリーム途中の MessageDisplay の flush（約 200ms のデバウンスがあり、
+          // キャンセル時点ではまだ期限が来ていないかもしれない）ではなく、
+          // 継続自身のストリーミング送信が開始する（ディスパッチャーが存在し最初のチャンクを受け取
+          // った）まで待つ。
           await vi.waitFor(() =>
             expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(2),
           );
@@ -49849,8 +52323,10 @@ describe('Session', () => {
         });
       });
 
+      // 【補足】PreToolUse フック（ツール実行前に発火し、ブロックや入力の書き換えができる）のテスト。
       describe('PreToolUse hook', () => {
         it('fires PreToolUse hook before tool execution', async () => {
+          // 【補足】ツール実行前に PreToolUse フックを発火することを確認する。
           const seen: string[] = [];
           const definition = (label: string): core.HookDefinition[] => [
             {
@@ -49972,15 +52448,17 @@ describe('Session', () => {
           );
         });
 
+        // 【補足】フックによる updatedInput（ツール入力の置き換え）のテスト。
         describe('updatedInput', () => {
           const ok = { llmContent: 'ok', returnDisplay: 'ok' };
 
-          /** A write tool whose invocations carry their own params and spies. */
+          /** A write tool whose invocations carry their own params and spies. （呼び出しごとに自分のパラメータとスパイを持つ書き込みツール） */
           function writeTool(
             extra: (params: Record<string, unknown>) => object = () => ({}),
           ) {
             const executed: unknown[] = [];
             // Inputs whose confirmation callback ran, with its outcome.
+            // 確認コールバックが実行された入力と、その結果。
             const confirmed: unknown[][] = [];
             const tool = {
               name: 'write_file',
@@ -50054,6 +52532,7 @@ describe('Session', () => {
             );
 
           it('builds, confirms and runs the replacement once', async () => {
+            // 【補足】置き換え後の入力で、構築・確認・実行をそれぞれ 1 回ずつ行うことを確認する。
             const pre = vi.spyOn(core, 'firePreToolUseHook').mockResolvedValue({
               shouldProceed: true,
               updatedInput: { path: '/tmp/b.txt' },
@@ -50087,6 +52566,7 @@ describe('Session', () => {
             expect(args).toEqual({ path: '/tmp/a.txt' });
           });
 
+          // 【補足】PermissionRequest フックからの入力置き換えのテスト。
           describe('from a PermissionRequest hook', () => {
             const replacementInput = { path: '/tmp/c.txt' };
 
@@ -50123,6 +52603,7 @@ describe('Session', () => {
             });
 
             it('runs a valid replacement with its own confirmation', async () => {
+              // 【補足】正しい置き換えは、それ自身の確認を経て実行することを確認する。
               const persistRule = mockHookPermissionUpdates(replacementInput);
               const { tool, executed, confirmed } = writeTool();
               await promptWith({ path: '/tmp/a.txt' });
@@ -50144,6 +52625,7 @@ describe('Session', () => {
             it.each(['tool policy', 'YOLO'])(
               'skips rule updates when %s allows the replacement',
               async (allowedBy) => {
+                // 【補足】%s が置き換えを許可した場合、ルールの更新をスキップすることを確認する。
                 const persistRule = mockHookPermissionUpdates(replacementInput);
                 const { executed, confirmed } = writeTool((params) => ({
                   getDefaultPermission: async () => {
@@ -50175,6 +52657,8 @@ describe('Session', () => {
             it.each([false, true])(
               'skips rule updates when AUTO_EDIT allows the final input (replacement: %s)',
               async (replaceInput) => {
+                // 【補足】AUTO_EDIT が最終入力を許可した場合、ルールの更新をスキップすることを確認
+                // する（置き換え: %s）。
                 const originalInput = { path: '/tmp/a.txt' };
                 const persistRule = mockHookPermissionUpdates(
                   replaceInput ? replacementInput : undefined,
@@ -50206,6 +52690,7 @@ describe('Session', () => {
             );
 
             it('denies a replacement that a permission rule denies', async () => {
+              // 【補足】権限ルールが拒否する置き換えは拒否することを確認する。
               mockConfig.getPermissionManager = vi.fn().mockReturnValue({
                 isToolEnabled: vi.fn().mockResolvedValue(true),
                 hasRelevantRules: () => true,
@@ -50224,6 +52709,7 @@ describe('Session', () => {
             });
 
             it('rejects a replacement that needs a user decision', async () => {
+              // 【補足】ユーザーの判断が必要な置き換えは拒否することを確認する。
               const { executed, confirmed } = writeTool((params) => ({
                 requiresUserInteraction: () => params['path'] === '/tmp/c.txt',
               }));
@@ -50251,6 +52737,8 @@ describe('Session', () => {
             ])(
               'classifies a replacement in AUTO mode (%s) before its one-time allow',
               async (_label, verdict, expectedExecuted, expectedWrites) => {
+                // 【補足】AUTO モード（%s）では、1 回限りの許可の前に置き換えを分類器にかけることを
+                // 確認する。
                 const persistRule = mockHookPermissionUpdates(replacementInput);
                 let denialState: core.AutoModeDenialState = {
                   consecutiveBlock: 0,
@@ -50302,6 +52790,8 @@ describe('Session', () => {
             );
 
             it("resets AUTO recovery from the replacement's fallback once it is approved", async () => {
+              // 【補足】置き換えのフォールバックが承認されたら、AUTO の回復状態をリセットすることを
+              // 確認する。
               let denialState: core.AutoModeDenialState = {
                 consecutiveBlock: 0,
                 consecutiveUnavailable: 1,
@@ -50320,8 +52810,10 @@ describe('Session', () => {
               });
               vi.spyOn(core, 'evaluateAutoMode')
                 // The original input needs an ask-rule confirmation...
+                // 元の入力は ask ルールの確認が必要……
                 .mockResolvedValueOnce({ via: 'fallback', reason: 'ask_rule' })
                 // ...while the replacement meets an unavailable classifier.
+                // ……一方、置き換えの方は分類器が利用不可に当たる。
                 .mockResolvedValueOnce({
                   via: 'classifier',
                   shouldBlock: true,
@@ -50340,6 +52832,7 @@ describe('Session', () => {
             it.each([null, false, 0, ''])(
               'rejects an invalid replacement %j without running any input',
               async (updatedInput) => {
+                // 【補足】不正な置き換え %j は、どの入力も実行せずに拒否することを確認する。
                 vi.mocked(core.firePermissionRequestHook).mockRestore();
                 mockConfig.getMessageBus = vi.fn().mockReturnValue({
                   request: vi.fn(async (request: { eventName: string }) => ({
@@ -50387,6 +52880,7 @@ describe('Session', () => {
             );
 
             it('rejects a replacement that fails validation', async () => {
+              // 【補足】検証に失敗する置き換えを拒否することを確認する。
               const { tool, executed } = writeTool();
               const build = tool.build.getMockImplementation()!;
               tool.build.mockImplementation((params) => {
@@ -50401,6 +52895,7 @@ describe('Session', () => {
               recordedError('invalid replacement');
             });
 
+            // 【補足】元の入力と置き換え後の入力、両方の呼び出し（invocation）を解放することのテスト。
             describe('releases both invocations', () => {
               function releasingWriteTool(
                 extra: (params: Record<string, unknown>) => object = () => ({}),
@@ -50416,6 +52911,7 @@ describe('Session', () => {
               }
 
               it('when the replacement runs', async () => {
+                // 【補足】置き換えが実行された場合に、両方の呼び出しを解放することを確認する。
                 const { executed, released } = releasingWriteTool();
                 await promptWith({ path: '/tmp/a.txt' });
 
@@ -50426,6 +52922,7 @@ describe('Session', () => {
               });
 
               it('when a permission rule denies the replacement', async () => {
+                // 【補足】権限ルールが置き換えを拒否した場合に、両方の呼び出しを解放することを確認する。
                 mockConfig.getPermissionManager = vi.fn().mockReturnValue({
                   isToolEnabled: vi.fn().mockResolvedValue(true),
                   hasRelevantRules: () => true,
@@ -50445,6 +52942,8 @@ describe('Session', () => {
               });
 
               it('when the call is cancelled while checking the replacement', async () => {
+                // 【補足】置き換えの確認中に呼び出しがキャンセルされた場合に、
+                // 両方の呼び出しを解放することを確認する。
                 const { executed, released } = releasingWriteTool((params) => ({
                   getDefaultPermission: vi.fn(async () => {
                     if (params['path'] === '/tmp/c.txt') {
@@ -50471,6 +52970,7 @@ describe('Session', () => {
         });
 
         it('blocks tool execution when PreToolUse hook returns blocking decision', async () => {
+          // 【補足】PreToolUse フックがブロック判断を返したら、ツール実行をブロックすることを確認する。
           const messageBus = {
             request: vi.fn().mockResolvedValue({
               success: true,
@@ -50521,6 +53021,7 @@ describe('Session', () => {
         });
 
         it('runs the host guard with final params and denies before execution', async () => {
+          // 【補足】最終パラメータでホストのガードを実行し、実行前に拒否することを確認する。
           mockConfig.getApprovalMode = vi
             .fn()
             .mockReturnValue(ApprovalMode.YOLO);
@@ -50572,6 +53073,8 @@ describe('Session', () => {
             permissionChecked: true,
             // The daemon policy falls back to the session and needs to know
             // where the tool will run.
+            // デーモンのポリシーはセッションにフォールバックし、ツールがどこで実行されるかを知る必
+            // 要がある。
             sessionId: 'test-session-id',
             cwd: process.cwd(),
           });
@@ -50590,6 +53093,7 @@ describe('Session', () => {
         });
 
         it('executes once when the host guard allows the final invocation', async () => {
+          // 【補足】ホストのガードが最終的な呼び出しを許可したら、1 回だけ実行することを確認する。
           mockConfig.getApprovalMode = vi
             .fn()
             .mockReturnValue(ApprovalMode.YOLO);
@@ -50641,6 +53145,8 @@ describe('Session', () => {
             permissionChecked: true,
             // The daemon policy falls back to the session and needs to know
             // where the tool will run.
+            // デーモンのポリシーはセッションにフォールバックし、ツールがどこで実行されるかを知る必
+            // 要がある。
             sessionId: 'test-session-id',
             cwd: process.cwd(),
           });
@@ -50648,6 +53154,7 @@ describe('Session', () => {
         });
 
         it('cancels without execution when aborted while awaiting the host guard', async () => {
+          // 【補足】ホストのガードを待っている間に中断されたら、実行せずにキャンセルすることを確認する。
           mockConfig.getApprovalMode = vi
             .fn()
             .mockReturnValue(ApprovalMode.YOLO);
@@ -50713,8 +53220,10 @@ describe('Session', () => {
         });
       });
 
+      // 【補足】PostToolUse フック（ツール実行後に発火する）のテスト。
       describe('PostToolUse hook', () => {
         it('fires PostToolUse hook after successful tool execution', async () => {
+          // 【補足】ツール実行が成功した後に PostToolUse フックを発火することを確認する。
           const messageBus = {
             request: vi
               .fn()
@@ -50810,6 +53319,7 @@ describe('Session', () => {
         });
 
         it('stops execution when PostToolUse hook returns shouldStop', async () => {
+          // 【補足】PostToolUse フックが shouldStop を返したら実行を止めることを確認する。
           const messageBus = {
             request: vi
               .fn()
@@ -50848,6 +53358,7 @@ describe('Session', () => {
           mockToolRegistry.getTool.mockReturnValue(tool);
 
           // Only one call expected since shouldStop prevents continuation
+          // shouldStop が継続を防ぐので、呼び出しは 1 回だけのはず
           mockChat.sendMessageStream = vi.fn().mockResolvedValue(
             createStreamWithChunks([
               {
@@ -50871,8 +53382,10 @@ describe('Session', () => {
           });
 
           // Tool should have been executed
+          // ツールは実行されているはず
           expect(executeSpy).toHaveBeenCalled();
           // PostToolUse hook should have been called
+          // PostToolUse フックは呼ばれているはず
           expect(messageBus.request).toHaveBeenCalledWith(
             expect.objectContaining({
               eventName: 'PostToolUse',
@@ -50880,6 +53393,7 @@ describe('Session', () => {
             expect.anything(),
           );
           // The stop must produce an observable error result
+          // 停止は観測可能なエラー結果を生まなければならない
           expect(
             mockChatRecordingService.recordToolResult,
           ).toHaveBeenCalledWith(
@@ -50894,8 +53408,10 @@ describe('Session', () => {
         });
       });
 
+      // 【補足】Managed Runtime でのツール呼び出し結果（outcome）の扱いのテスト。
       describe('Managed Runtime outcome', () => {
         it('fails the turn, reporting no result, when a call outcome is unknown', async () => {
+          // 【補足】呼び出しの結果が不明になったら、結果を報告せずにターンを失敗させることを確認する。
           mockConfig.getApprovalMode = vi
             .fn()
             .mockReturnValue(ApprovalMode.YOLO);
@@ -50938,10 +53454,12 @@ describe('Session', () => {
           ).rejects.toMatchObject({
             code: -32603,
             // The cause tells an operator why the outcome was lost.
+            // 原因（cause）が、結果が失われた理由をオペレーターに伝える。
             message: `${unknown.message} (read ECONNRESET)`,
             data: { errorKind: 'managed_runtime_outcome_unknown' },
           });
           // No failure result for the model to act on, and no next request.
+          // モデルが対処すべき失敗結果も、次のリクエストも無い。
           expect(
             mockChatRecordingService.recordToolResult,
           ).not.toHaveBeenCalled();
@@ -50951,6 +53469,8 @@ describe('Session', () => {
         it.each([false, true])(
           'fails a cancelled turn whose call outcome became unknown (daemon context: %s)',
           async (withContext) => {
+            // 【補足】呼び出し結果が不明になったキャンセル済みターンも失敗させることを確認する（
+            // デーモンコンテキスト: %s）。
             mockConfig.getApprovalMode = vi
               .fn()
               .mockReturnValue(ApprovalMode.YOLO);
@@ -50971,6 +53491,7 @@ describe('Session', () => {
                   started();
                   return new Promise((_resolve, reject) => {
                     // The worker never settles the cancel.
+                    // ワーカーはキャンセルを決着させない。
                     signal.addEventListener('abort', () => reject(unknown), {
                       once: true,
                     });
@@ -51013,6 +53534,7 @@ describe('Session', () => {
             await executing;
             void session.cancelPendingPrompt();
             // Not a cancellation: the session is blocked.
+            // キャンセルではない: セッションはブロックされている。
             expect(await outcome).toMatchObject({
               code: -32603,
               data: { errorKind: 'managed_runtime_outcome_unknown' },
@@ -51025,6 +53547,7 @@ describe('Session', () => {
         );
 
         it('releases a prepared call the user rejected', async () => {
+          // 【補足】ユーザーが拒否した準備済みの呼び出しを解放することを確認する。
           const release = vi.fn().mockResolvedValue(undefined);
           const execute = vi.fn();
           const tool = {
@@ -51080,6 +53603,7 @@ describe('Session', () => {
         });
 
         it('releases a prepared call that permission denied', async () => {
+          // 【補足】権限が拒否した準備済みの呼び出しを解放することを確認する。
           const release = vi.fn().mockResolvedValue(undefined);
           const tool = {
             name: 'write_file',
@@ -51120,6 +53644,7 @@ describe('Session', () => {
           });
 
           // The execution environment's slot does not outlive the call.
+          // 実行環境のスロットは呼び出しより長く生き残らない。
           await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
           expect(
             tool.build.mock.results[0]!.value.execute,
@@ -51127,6 +53652,7 @@ describe('Session', () => {
         });
 
         it('refuses a turn in a session that is blocked', async () => {
+          // 【補足】ブロックされたセッションではターンを拒否することを確認する。
           const unknown = new ManagedRuntimeOutcomeUnknownError(
             'A cancelled Runtime tool call did not settle.',
           );
@@ -51148,8 +53674,10 @@ describe('Session', () => {
         });
       });
 
+      // 【補足】PostToolUseFailure フック（ツール実行の失敗時に発火する）のテスト。
       describe('PostToolUseFailure hook', () => {
         it('fires PostToolUseFailure hook when tool execution fails', async () => {
+          // 【補足】ツール実行が失敗したら PostToolUseFailure フックを発火することを確認する。
           const startExecutionSpanSpy = vi.spyOn(
             core,
             'startToolExecutionSpan',
@@ -51270,6 +53798,8 @@ describe('Session', () => {
         });
       });
 
+      // 【補足】フックの additionalContext（モデルに追加で伝えるテキスト）
+      // をツール結果に添えて届ける処理のテスト。
       describe('hook additionalContext delivery', () => {
         function contextBus(outputs: Record<string, unknown>) {
           return {
@@ -51363,6 +53893,7 @@ describe('Session', () => {
         };
 
         it('delivers PreToolUse context with a successful tool result', async () => {
+          // 【補足】PreToolUse のコンテキストを、成功したツール結果とともに届けることを確認する。
           const execute = vi.fn().mockResolvedValue({
             llmContent: 'file contents',
             returnDisplay: 'success',
@@ -51393,6 +53924,7 @@ describe('Session', () => {
         });
 
         it('delivers PreToolUse context on a denied result without executing', async () => {
+          // 【補足】拒否された結果でも、実行せずに PreToolUse のコンテキストを届けることを確認する。
           const execute = vi.fn();
           const { response } = await runReadFile(
             contextBus({
@@ -51412,6 +53944,7 @@ describe('Session', () => {
         });
 
         it('delivers Pre and failure context when the tool returns an error', async () => {
+          // 【補足】ツールがエラーを返したら、Pre と失敗時のコンテキストを届けることを確認する。
           const execute = vi.fn().mockResolvedValue({
             llmContent: 'Error: disk gone',
             returnDisplay: 'disk gone',
@@ -51448,6 +53981,7 @@ describe('Session', () => {
         });
 
         it('delivers Pre and failure context when the tool throws', async () => {
+          // 【補足】ツールが例外を投げたら、Pre と失敗時のコンテキストを届けることを確認する。
           const execute = vi.fn().mockRejectedValue(new Error('Tool failed'));
           const { message, response } = await runReadFile(
             contextBus({
@@ -51476,6 +54010,7 @@ describe('Session', () => {
         });
 
         it('bounds the delivered context by the truncation threshold', async () => {
+          // 【補足】届けるコンテキストを切り詰めのしきい値で制限することを確認する。
           const execute = vi.fn().mockResolvedValue({
             llmContent: 'file contents',
             returnDisplay: 'success',
@@ -51501,6 +54036,7 @@ describe('Session', () => {
         });
 
         it('drops PreToolUse context when the call is cancelled', async () => {
+          // 【補足】呼び出しがキャンセルされたら PreToolUse のコンテキストを捨てることを確認する。
           const execute = vi.fn();
           let cancel: Promise<void> | undefined;
           const messageBus = {
@@ -51585,6 +54121,8 @@ describe('Session', () => {
         ] as const)(
           'drops PreToolUse context when the turn is cancelled while notifying %s',
           async (_label, decision, updateStatus, recordedStatus) => {
+            // 【補足】%s の通知中にターンがキャンセルされたら、PreToolUse
+            // のコンテキストを捨てることを確認する。
             const execute = vi.fn().mockResolvedValue({
               llmContent: 'done',
               returnDisplay: 'done',
@@ -51608,6 +54146,7 @@ describe('Session', () => {
             mockChat.addHistory = vi.fn();
 
             // The cancelled turn sends no follow-up model request.
+            // キャンセルされたターンは、フォローアップのモデルリクエストを送らない。
             await runReadFile(
               contextBus({ PreToolUse: preContext(decision) }),
               execute,
@@ -51644,6 +54183,7 @@ describe('Session', () => {
         );
 
         it('leaves results unchanged when hooks return no context', async () => {
+          // 【補足】フックがコンテキストを返さなければ、結果を変えないことを確認する。
           const execute = vi.fn().mockResolvedValue({
             llmContent: 'file contents',
             returnDisplay: 'success',
@@ -51653,8 +54193,10 @@ describe('Session', () => {
         });
       });
 
+      // 【補足】StopFailure フック（ターンがエラーで終わったときに発火する）とエラー表示のテスト。
       describe('StopFailure hook', () => {
         it('forwards quota display context through the ACP error envelope', async () => {
+          // 【補足】クォータの表示用コンテキストを ACP のエラーエンベロープで転送することを確認する。
           const subscriptionQuota = {
             type: 'subscription_quota',
             memberType: 'pro',
@@ -51679,6 +54221,7 @@ describe('Session', () => {
           });
         });
         it('adds the recovery hint to a repeated-tool-call rejection', async () => {
+          // 【補足】ツール呼び出しの繰り返しによる拒否に、回復のヒントを追加することを確認する。
           const message =
             '400 Repetitive tool calls detected in the conversation history.';
           mockChat.sendMessageStream = vi.fn().mockImplementation(async () => {
@@ -51700,6 +54243,7 @@ describe('Session', () => {
           });
         });
         it('adds the recovery hint to a legacy Stop-hook continuation failure', async () => {
+          // 【補足】legacy の Stop フック継続の失敗に、回復のヒントを追加することを確認する。
           mockConfig.isUnifiedAgentLoopEnabled = vi.fn().mockReturnValue(false);
           mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
           mockConfig.hasHooksForEvent = vi
@@ -51745,6 +54289,7 @@ describe('Session', () => {
           expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(2);
         });
         it('preserves the subscription backend rate-limit message', async () => {
+          // 【補足】サブスクリプション側バックエンドのレート制限メッセージを保持することを確認する。
           mockConfig.getAuthType = vi
             .fn()
             .mockReturnValue(AuthType.QWEN_SUBSCRIPTION);
@@ -51781,6 +54326,7 @@ describe('Session', () => {
             ),
           },
         ])('StopFailure: $category', async ({ category, error }) => {
+          // 【補足】エラーカテゴリ（$category）ごとに StopFailure フックが正しく発火することを確認する。
           const mockFireStopFailureEvent = vi.fn().mockResolvedValue({
             success: true,
           });
@@ -51808,6 +54354,7 @@ describe('Session', () => {
         });
 
         it('does not fire StopFailure hook when hooks are disabled', async () => {
+          // 【補足】フックが無効なら StopFailure フックを発火しないことを確認する。
           const mockFireStopFailureEvent = vi.fn();
           mockConfig.getHookSystem = vi.fn().mockReturnValue({
             fireStopFailureEvent: mockFireStopFailureEvent,
@@ -51835,8 +54382,11 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】ツール呼び出しの並行実行（concurrency）のテスト。Agent ツールの同時実行や、
+    // ブリッジ経由の呼び出しの扱いを検証する。
     describe('tool call concurrency', () => {
       it('keeps bridged Goal calls sequential', async () => {
+        // 【補足】ブリッジ経由の Goal の呼び出しは順次実行のままにすることを確認する。
         const { ToolCallTool } = await import(
           '@qwen-code/qwen-code-core/tools/tool-call.js'
         );
@@ -51846,6 +54396,7 @@ describe('Session', () => {
           name: core.ToolNames.GET_GOAL,
           kind: core.Kind.Other,
           // The schema-review gate fingerprints name + parametersJsonSchema.
+          // スキーマレビューのゲートは name と parametersJsonSchema からフィンガープリントを作る。
           schema: {
             name: 'GetGoal',
             parametersJsonSchema: { type: 'object', properties: {} },
@@ -51879,6 +54430,8 @@ describe('Session', () => {
         mockToolRegistry.isDeferredAndHidden.mockReturnValue(true);
         // Exercise the production schema-review gate: the recorded review
         // matches the live target's fingerprint.
+        // 本番のスキーマレビューのゲートを通す: 記録済みのレビューが現在の対象のフィンガープリント
+        // と一致する。
         mockToolRegistry.getReviewedDeclaration = vi.fn((name: string) => {
           const tool = findTool(name);
           return tool && 'build' in tool
@@ -51916,10 +54469,14 @@ describe('Session', () => {
       });
 
       it('refuses a bridged call whose recorded review no longer matches', async () => {
+        // 【補足】記録済みのレビューがもう一致しないブリッジ呼び出しを拒否することを確認する。
         // The schema-review gate the other bridge cases now exercise: a
         // stale recorded fingerprint (the tool changed since tool_search
         // returned it) must refuse the call rather than run arguments
         // written against a schema the model no longer has.
+        // 他のブリッジのケースが今通しているスキーマレビューのゲート: 古い記録済みフィンガープリン
+        // ト（tool_search が返した後でツールが変わった）なら、モデルがもう持っていないスキーマに対
+        // して書かれた引数を実行するのではなく、呼び出しを拒否しなければならない。
         const { ToolCallTool } = await import(
           '@qwen-code/qwen-code-core/tools/tool-call.js'
         );
@@ -51999,12 +54556,17 @@ describe('Session', () => {
       });
 
       it('stops bridge classification for the rest of the batch once the turn is cancelled', async () => {
+        // 【補足】ターンがキャンセルされたら、バッチの残りに対するブリッジの分類を止めることを確認する。
         // The partition loop resolves each bridged envelope through awaited
         // registry work; once the turn is cancelled the remaining envelopes
         // must not pay that for a batch the execution path will discard.
         // Driver: the first resolution's ensureTool aborts the turn, so a
         // batch of two bridged delegations resolves exactly one with the
         // gate and both without it.
+        // 分割ループは、ブリッジされた各エンベロープを await を伴うレジストリ処理で解決する。
+        // ターンがキャンセルされたら、実行経路が捨てるバッチのために残りのエンベロープがその処理を
+        // 行ってはならない。駆動方法: 最初の解決の ensureTool がターンを中断するので、2
+        // つのブリッジ委譲のバッチは、ゲートありならちょうど 1 つ、ゲートなしなら 2 つとも解決される。
         const { ToolCallTool } = await import(
           '@qwen-code/qwen-code-core/tools/tool-call.js'
         );
@@ -52040,6 +54602,7 @@ describe('Session', () => {
             firstResolution = false;
             // The cancel lands mid-partition, after the first envelope's
             // resolution has started.
+            // キャンセルは分割の途中、最初のエンベロープの解決が始まった後で入る。
             cancellation.abort();
           }
           return findTool(name);
@@ -52080,6 +54643,7 @@ describe('Session', () => {
       });
 
       it('runs multiple Agent tool calls concurrently (issue #2516)', async () => {
+        // 【補足】複数の Agent ツール呼び出しを並行実行することを確認する（issue #2516）。
         // Each Agent call has two controllable async boundaries:
         //   - `called`  — resolves *when* the test code reaches `execute()`
         //   - `result`  — the promise `execute()` returns, resolved by the
@@ -52091,6 +54655,14 @@ describe('Session', () => {
         // the test hits vitest's default per-test timeout. Under the
         // concurrent implementation both `called` signals fire before
         // either `result` is resolved.
+        // 各 Agent 呼び出しには、制御可能な非同期の境界が 2 つある:
+        // - `called`  — テストコードが `execute()` に到達した「時点」で解決する
+        // - `result`  — `execute()` が返す Promise。テストが両方の `called`
+        // シグナルを観測した後で解決する。古い順次の for ループでは、call-b の `execute()` は
+        // call-a の `execute()` の Promise が解決した後でしか実行されないので、下の`await
+        // Promise.all([called-a, called-b])` がデッドロックし、テストは vitest
+        // のテストごとの既定タイムアウトに当たる。並行実装では、どちらの `result`
+        // も解決する前に両方の `called` シグナルが発火する。
         type Deferred<T> = {
           promise: Promise<T>;
           resolve: (v: T) => void;
@@ -52141,6 +54713,8 @@ describe('Session', () => {
 
         // Model returns two Agent calls, then an empty stream once results
         // are fed back (to terminate the prompt loop).
+        // モデルは 2 つの Agent 呼び出しを返し、結果が返された後は（プロンプトループを終わらせるた
+        // め）空のストリームを返す。
         const sendMessageStream = vi
           .fn()
           .mockResolvedValueOnce(
@@ -52174,10 +54748,14 @@ describe('Session', () => {
 
         // Wait until both `execute()` bodies have been entered. Sequential
         // behaviour deadlocks here → vitest times out the test → failure.
+        // 両方の `execute()` 本体に入るまで待つ。順次の挙動だとここでデッドロック → vitest
+        // がテストをタイムアウト → 失敗。
         await Promise.all([called['call-a'].promise, called['call-b'].promise]);
 
         // Resolve out of order to also verify that final part ordering
         // follows the original functionCalls order, not resolution order.
+        // 順番を入れ替えて解決し、最終的なパーツの順序が解決順ではなく元の functionCalls
+        // の順に従うことも検証する。
         result['call-b'].resolve({ llmContent: 'B-done', returnDisplay: 'B' });
         result['call-a'].resolve({ llmContent: 'A-done', returnDisplay: 'A' });
 
@@ -52186,6 +54764,8 @@ describe('Session', () => {
         // The second sendMessageStream invocation carries the tool responses
         // that will be fed back to the model — assert their order matches
         // the original function-call order (A before B).
+        // 2 回目の sendMessageStream 呼び出しは、モデルへ返されるツール応答を運ぶ。
+        // その順序が元の関数呼び出しの順（A が B より先）と一致することを検証する。
         expect(sendMessageStream).toHaveBeenCalledTimes(2);
         const followUp = sendMessageStream.mock.calls[1][1] as {
           message: Array<{ functionResponse?: { id?: string } }>;
@@ -52199,6 +54779,8 @@ describe('Session', () => {
       it.each([core.ToolNames.AGENT, 'task', core.ToolNames.TOOL_CALL])(
         'starts every %s call of a fan-out concurrently, past the loop-detection threshold',
         async (callName) => {
+          // 【補足】ファンアウト（一斉呼び出し）の %s 呼び出しを、ループ検出のしきい値を超えても全
+          // 部並行に開始することを確認する。
           const previousMaxConcurrency =
             process.env['QWEN_CODE_MAX_TOOL_CONCURRENCY'];
           delete process.env['QWEN_CODE_MAX_TOOL_CONCURRENCY'];
@@ -52213,6 +54795,14 @@ describe('Session', () => {
             // `task` variant pins the legacy-alias branch of the agent
             // classifier: an aliased fan-out must still land in one concurrent
             // batch, not drop back onto the serial path.
+            // 退行防止: デーモンはかつて、大きなバッチの最初の 3 呼び出しを直列化してから並行度を広
+            // げていたため、/review のファンアウトが数分かかるエージェント実行を何回も直列に行う形
+            // に引き延ばされていた。ここでは 5 つの呼び出しすべてが、どの結果が解決するより前
+            // にexecute() に到達しなければならない。古い直列の先頭部分があると 4 番目は最初の 3
+            // つのどれかが終わるまで開始せず、下の競合は不透明な vitest
+            // のタイムアウトではなく名前付きの検証としてその退行を報告する。`task`
+            // の変種はエージェント分類器の旧エイリアス分岐を固定する: エイリアス付きのファンアウト
+            // も、直列の経路に戻らず 1 つの並行バッチに入らなければならない。
             type Deferred<T> = {
               promise: Promise<T>;
               resolve: (v: T) => void;
@@ -52238,6 +54828,7 @@ describe('Session', () => {
               kind: core.Kind.Think,
               // The schema-review gate fingerprints name +
               // parametersJsonSchema.
+              // スキーマレビューのゲートは name と parametersJsonSchema からフィンガープリントを作る。
               schema: {
                 name: 'Agent',
                 parametersJsonSchema: { type: 'object', properties: {} },
@@ -52283,6 +54874,8 @@ describe('Session', () => {
               mockToolRegistry.isDeferredAndHidden.mockReturnValue(true);
               // Exercise the production schema-review gate: the recorded
               // review matches the live target's fingerprint.
+              // 本番のスキーマレビューのゲートを通す: 記録済みのレビューが現在の対象のフィンガープ
+              // リントと一致する。
               mockToolRegistry.getReviewedDeclaration = vi.fn(
                 (name: string) => {
                   const tool = findTool(name);
@@ -52379,10 +54972,15 @@ describe('Session', () => {
       );
 
       it('fans bridged envelopes out when a live permission manager allows the bridge', async () => {
+        // 【補足】ライブの権限マネージャーがブリッジを許可した場合、ブリッジのエンベロープをファン
+        // アウトすることを確認する。
         // The batcher consults pm.isToolEnabled(tool_call) before resolving
         // the envelope; every production session has a non-null PM. The
         // deny arm is pinned elsewhere — this pins the allow arm: resolution
         // must still happen and the bridged delegations must fan out.
+        // バッチ処理はエンベロープを解決する前に pm.isToolEnabled(tool_call) を参照する。
+        // 本番のセッションはすべて null でない PM を持つ。拒否側は別の場所で固定済みで、
+        // ここでは許可側を固定する: 解決は引き続き行われ、ブリッジの委譲はファンアウトしなければならない。
         const { ToolCallTool } = await import(
           '@qwen-code/qwen-code-core/tools/tool-call.js'
         );
@@ -52482,6 +55080,8 @@ describe('Session', () => {
 
         // Serial classification would start call-b only after call-a's
         // execute resolves — the race below deadlocks in that shape.
+        // 直列の分類だと call-b は call-a の execute が解決した後でしか開始しない。
+        // その形だと下の競合はデッドロックする。
         await Promise.all([called['call-a'].promise, called['call-b'].promise]);
         result['call-a'].resolve({ llmContent: 'A', returnDisplay: 'A' });
         result['call-b'].resolve({ llmContent: 'B', returnDisplay: 'B' });
@@ -52491,6 +55091,7 @@ describe('Session', () => {
       });
 
       it('ignores malformed QWEN_CODE_MAX_TOOL_CONCURRENCY values', async () => {
+        // 【補足】不正な QWEN_CODE_MAX_TOOL_CONCURRENCY の値は無視することを確認する。
         const previousMaxConcurrency =
           process.env['QWEN_CODE_MAX_TOOL_CONCURRENCY'];
         process.env['QWEN_CODE_MAX_TOOL_CONCURRENCY'] = '1abc';
@@ -52600,9 +55201,13 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】システムリマインダー（system reminder: ユーザーメッセージに付加する、
+    // モデル向けの状況通知）のテスト。
     describe('system reminders', () => {
       // Captures the `message` parts fed into chat.sendMessageStream on the
       // first turn so individual tests can assert what the model saw.
+      // 最初のターンで chat.sendMessageStream に渡された `message` のパーツを取り込み、
+      // 各テストがモデルの見た内容を検証できるようにする。
       const captureFirstTurnMessage = () => {
         const capture: { parts: Array<{ text?: string }> } = { parts: [] };
         (mockChat.sendMessageStream as ReturnType<typeof vi.fn>) = vi
@@ -52615,6 +55220,8 @@ describe('Session', () => {
       };
 
       it('prepends plan-mode reminder when approval mode is PLAN (#1151)', async () => {
+        // 【補足】承認モードが PLAN のとき、Plan モードのリマインダーを先頭に付けることを確認する
+        // （#1151）。
         mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
         const capture = captureFirstTurnMessage();
 
@@ -52629,6 +55236,7 @@ describe('Session', () => {
         expect(reminderPart).toBeTruthy();
         expect(reminderPart!.text).toContain('exit_plan_mode');
         // Reminder comes before the user text, matching client.ts ordering.
+        // client.ts の順序と同じく、リマインダーはユーザーテキストより前に来る。
         const reminderIdx = capture.parts.indexOf(reminderPart!);
         const userIdx = capture.parts.findIndex(
           (p) => p.text === 'research this',
@@ -52637,6 +55245,7 @@ describe('Session', () => {
       });
 
       it('does not prepend plan-mode reminder in default approval mode', async () => {
+        // 【補足】既定の承認モードでは Plan モードのリマインダーを付けないことを確認する。
         mockConfig.getApprovalMode = vi
           .fn()
           .mockReturnValue(ApprovalMode.DEFAULT);
@@ -52654,6 +55263,7 @@ describe('Session', () => {
       });
     });
 
+    // 【補足】ask_user_question がキャンセルされたときのターン停止のテスト。
     describe('ask_user_question cancellation turn stop', () => {
       function createAskUserQuestionResponseStream() {
         return createStreamWithChunks([
@@ -52684,6 +55294,8 @@ describe('Session', () => {
       }
 
       it('ends the turn after cancelled ask_user_question with the follow-up kept', async () => {
+        // 【補足】キャンセルされた ask_user_question の後、フォローアップを保持したままターンを終え
+        // ることを確認する。
         mockToolRegistry.getTool.mockReturnValue(
           mockConfirmingTool(core.ToolNames.ASK_USER_QUESTION, vi.fn()),
         );
@@ -52732,6 +55344,7 @@ describe('Session', () => {
       });
 
       it('lets cron stop after cancelled ask_user_question', async () => {
+        // 【補足】ask_user_question がキャンセルされた後、cron を停止させることを確認する。
         const scheduler = {
           size: 1,
           hasPendingWork: true,
@@ -52774,6 +55387,7 @@ describe('Session', () => {
       });
 
       it('ends Stop-hook continuation after cancelled ask_user_question', async () => {
+        // 【補足】ask_user_question がキャンセルされた後、Stop フックの継続を終えることを確認する。
         const execute = vi.fn();
         mockToolRegistry.getTool.mockReturnValue(
           mockConfirmingTool(core.ToolNames.ASK_USER_QUESTION, execute),
@@ -52846,6 +55460,7 @@ describe('Session', () => {
       });
 
       it('preserves parent cancellation during Stop-hook permission', async () => {
+        // 【補足】Stop フックの権限確認中も、親のキャンセルを保つことを確認する。
         const execute = vi.fn();
         mockToolRegistry.getTool.mockReturnValue(
           mockConfirmingTool(core.ToolNames.ASK_USER_QUESTION, execute),
@@ -52894,6 +55509,7 @@ describe('Session', () => {
       });
 
       it('reports cancellation when abort lands between Stop-hook iterations', async () => {
+        // 【補足】Stop フックの反復の合間に中断が入ったら、キャンセルとして報告することを確認する。
         const messageBus = {
           request: vi.fn().mockResolvedValueOnce({
             success: true,
@@ -52932,6 +55548,8 @@ describe('Session', () => {
       });
 
       it('ends background notification processing after cancelled ask_user_question', async () => {
+        // 【補足】ask_user_question がキャンセルされた後、バックグラウンド通知の処理を終えることを
+        // 確認する。
         const execute = vi.fn();
         mockToolRegistry.getTool.mockReturnValue(
           mockConfirmingTool(core.ToolNames.ASK_USER_QUESTION, execute),
@@ -52990,6 +55608,7 @@ describe('Session', () => {
       });
 
       it('reports cancellation while a background notification awaits permission', async () => {
+        // 【補足】バックグラウンド通知が権限を待っている間のキャンセルを報告することを確認する。
         const execute = vi.fn();
         mockToolRegistry.getTool.mockReturnValue(
           mockConfirmingTool(core.ToolNames.ASK_USER_QUESTION, execute),
@@ -53039,6 +55658,8 @@ describe('Session', () => {
       });
 
       it('reports cancellation when a background stream ends after abort', async () => {
+        // 【補足】中断後にバックグラウンドのストリームが終わった場合、キャンセルとして報告すること
+        // を確認する。
         mockChat.sendMessageStream = vi
           .fn()
           .mockResolvedValueOnce(createEmptyStream())
@@ -53077,6 +55698,8 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】通常のターンでの Goal 提案（propose_goal ツールでモデルが Goal を提案し、
+  // ユーザー承認後に作成する）のテスト。
   describe('ordinary-turn Goal proposals', () => {
     const objective = 'Outcome: tests pass. Done when: npm test exits 0.';
     let pending: core.PendingGoalProposal | undefined;
@@ -53167,6 +55790,8 @@ describe('Session', () => {
     });
 
     it('requires explicit approval in YOLO even with an allow rule, then applies after acknowledgement exactly once', async () => {
+      // 【補足】YOLO で許可ルールがあっても明示的な承認を求め、確認応答の後にちょうど 1
+      // 回だけ適用することを確認する。
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
       mockConfig.getPermissionManager = vi.fn().mockReturnValue({
         isToolEnabled: vi.fn().mockResolvedValue(true),
@@ -53245,6 +55870,7 @@ describe('Session', () => {
     it.each(['plan', 'default'])(
       'revokes an approved Goal after entering Plan, even if the final mode is %s',
       async (finalMode) => {
+        // 【補足】Plan に入った後は、最終的なモードが %s でも承認済みの Goal を取り消すことを確認する。
         const config = useRealApprovalState();
         mockChat.sendMessageStream = vi
           .fn()
@@ -53282,6 +55908,7 @@ describe('Session', () => {
     );
 
     it('revokes approval when Plan mode begins during runtime loading', async () => {
+      // 【補足】ランタイムの読み込み中に Plan モードが始まったら、承認を取り消すことを確認する。
       useRealApprovalState();
       vi.mocked(mockConfig.getGoalRuntimeReady)
         .mockReset()
@@ -53302,6 +55929,7 @@ describe('Session', () => {
     });
 
     it('pauses a Goal when Plan mode begins during creation persistence', async () => {
+      // 【補足】作成の永続化中に Plan モードが始まったら、Goal を一時停止することを確認する。
       useRealApprovalState();
       mockGoalRuntime.dispatch.mockImplementationOnce(async () => {
         await session.setMode({ sessionId: 'test-session-id', modeId: 'plan' });
@@ -53323,6 +55951,7 @@ describe('Session', () => {
     });
 
     it('arms and clears declarations only for an approval-capable user turn', async () => {
+      // 【補足】承認可能なユーザーターンでだけ、宣言を有効化（arm）・解除することを確認する。
       mockConfig.getGoalProposalHostSupported = vi.fn().mockReturnValue(true);
 
       await prompt();
@@ -53339,6 +55968,8 @@ describe('Session', () => {
       // propose_goal is natively deferred: the arm/clear pair must also
       // reveal/unreveal it, or the tool is filtered out of every
       // announcement and no ACP/daemon model can ever discover it.
+      // propose_goal はもともと遅延ツールなので、有効化/解除の組は公開/非公開も行わなければならな
+      // い。さもないとツールはすべての告知から除外され、ACP/デーモンのモデルは一切それを発見できない。
       expect(mockToolRegistry.revealDeferredTool).toHaveBeenCalledWith(
         'propose_goal',
       );
@@ -53368,6 +55999,7 @@ describe('Session', () => {
     });
 
     it('applies an approved proposal when a sibling permission is rejected', async () => {
+      // 【補足】兄弟の権限が拒否されても、承認済みの提案は適用することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(
@@ -53419,6 +56051,7 @@ describe('Session', () => {
     it.each(['reject', 'cancel'] as const)(
       'does not create a Goal after permission %s',
       async (outcome) => {
+        // 【補足】権限が %s の後は Goal を作成しないことを確認する。
         vi.mocked(mockClient.requestPermission).mockResolvedValueOnce({
           outcome:
             outcome === 'reject'
@@ -53436,6 +56069,7 @@ describe('Session', () => {
     );
 
     it('discards approval when the acknowledgement fails', async () => {
+      // 【補足】確認応答が失敗したら承認を破棄することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(proposalStream())
@@ -53451,6 +56085,7 @@ describe('Session', () => {
     });
 
     it('discards approval on cancellation before acknowledgement ends', async () => {
+      // 【補足】確認応答が終わる前にキャンセルされたら承認を破棄することを確認する。
       let finishStream!: () => void;
       const gate = new Promise<void>((resolve) => {
         finishStream = resolve;
@@ -53476,6 +56111,7 @@ describe('Session', () => {
     });
 
     it('does not apply after cancellation while the Goal runtime loads', async () => {
+      // 【補足】Goal ランタイムの読み込み中にキャンセルされたら適用しないことを確認する。
       let finishRuntimeLoad!: () => void;
       const runtimeLoad = new Promise<core.GoalRuntime>((resolve) => {
         finishRuntimeLoad = () =>
@@ -53511,6 +56147,7 @@ describe('Session', () => {
     });
 
     it('pauses a Goal if cancellation arrives while its creation is persisted', async () => {
+      // 【補足】作成の永続化中にキャンセルが届いたら、Goal を一時停止することを確認する。
       let completeCreate!: () => void;
       const gate = new Promise<void>((resolve) => {
         completeCreate = resolve;
@@ -53539,6 +56176,7 @@ describe('Session', () => {
     });
 
     it('attributes a close during Goal creation to session disposal', async () => {
+      // 【補足】Goal 作成中のクローズを、セッションの破棄に帰属させることを確認する。
       let completeCreate!: () => void;
       const gate = new Promise<void>((resolve) => {
         completeCreate = resolve;
@@ -53569,6 +56207,7 @@ describe('Session', () => {
     });
 
     it('reports when the approved proposal no longer matches the Goal', async () => {
+      // 【補足】承認済みの提案がもう Goal と一致しない場合は報告することを確認する。
       mockGoalRuntime.getSnapshot.mockReturnValue({
         v: 2,
         activity: 'idle',
@@ -53619,6 +56258,7 @@ describe('Session', () => {
     });
 
     it('reports when applying the approved proposal fails', async () => {
+      // 【補足】承認済みの提案の適用に失敗したら報告することを確認する。
       mockGoalRuntime.dispatch.mockRejectedValueOnce(
         new Error('goal journal unavailable'),
       );
@@ -53639,6 +56279,8 @@ describe('Session', () => {
     });
 
     it('holds a cancelled Goal when pause persistence fails, then permits a user pause and resume', async () => {
+      // 【補足】一時停止の永続化に失敗したらキャンセルされた Goal を保留し、
+      // その後ユーザーによる一時停止と再開は許可することを確認する。
       const goal = {
         goalId: 'approved-goal',
         revision: 1,
@@ -53748,6 +56390,7 @@ describe('Session', () => {
     });
 
     it('does not settle a proposal owned by another turn', async () => {
+      // 【補足】別のターンが所有する提案は決着させないことを確認する。
       mockConfig.setPendingGoalProposal = vi.fn((proposal) => {
         pending = { ...proposal, turnKey: 'another-turn' };
         return true;
@@ -53758,6 +56401,7 @@ describe('Session', () => {
     });
 
     it('does not start a Goal when a protective Stop-hook cap returns end_turn', async () => {
+      // 【補足】保護目的の Stop フック上限が end_turn を返した場合は、Goal を開始しないことを確認する。
       mockConfig.getStopHookBlockingCap = vi.fn().mockReturnValue(1);
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
       mockConfig.hasHooksForEvent = vi.fn((event) => event === 'Stop');
@@ -53801,6 +56445,7 @@ describe('Session', () => {
     });
 
     it('does not start a Goal when a queued prompt takes priority', async () => {
+      // 【補足】キュー中のプロンプトが優先される場合は、Goal を開始しないことを確認する。
       const internals = session as unknown as {
         todoStopGuardQueuedPromptPriority: boolean;
       };
@@ -53842,6 +56487,7 @@ describe('Session', () => {
     });
 
     it('does not start a Goal when an empty drain yields to a queued prompt', async () => {
+      // 【補足】空の drain がキュー中のプロンプトに譲った場合は、Goal を開始しないことを確認する。
       const internals = session as unknown as {
         todoStopGuard: DaemonTodoStopGuard;
       };
@@ -53873,6 +56519,7 @@ describe('Session', () => {
     });
 
     it('does not start a Goal when a guard continuation yields to a queued prompt before sending', async () => {
+      // 【補足】ガードの継続が送信前にキュー中のプロンプトに譲った場合は、Goal を開始しないことを確認する。
       const internals = session as unknown as {
         todoStopGuard: DaemonTodoStopGuard;
       };
@@ -53925,6 +56572,8 @@ describe('Session', () => {
     });
 
     it('does not start a Goal when a guard continuation stops on an unreliable queue drain', async () => {
+      // 【補足】ガードの継続が信頼できないキューの drain で止まった場合は、Goal
+      // を開始しないことを確認する。
       const internals = session as unknown as {
         todoStopGuard: DaemonTodoStopGuard;
       };
@@ -53936,6 +56585,8 @@ describe('Session', () => {
       });
       // A response with no 'messages'/'items' payload fails validation, so
       // the continuation is skipped without ever consulting the claim.
+      // 'messages'/'items' のペイロードが無い応答は検証に失敗するので、継続は取得要求（claim）
+      // を参照することなくスキップされる。
       vi.mocked(mockClient.extMethod).mockImplementation(async () => ({}));
 
       await expect(prompt()).resolves.toEqual({ stopReason: 'end_turn' });
@@ -53965,6 +56616,8 @@ describe('Session', () => {
     });
 
     it('does not start a Goal when a queued prompt claims the guard continuation at send time', async () => {
+      // 【補足】送信時にキュー中のプロンプトがガードの継続を取得した場合は、Goal
+      // を開始しないことを確認する。
       const internals = session as unknown as {
         todoStopGuard: DaemonTodoStopGuard;
       };
@@ -54017,6 +56670,7 @@ describe('Session', () => {
     });
 
     it('does not start a Goal when the Todo Stop Guard is exhausted', async () => {
+      // 【補足】Todo Stop Guard が使い切られている場合は、Goal を開始しないことを確認する。
       const internals = session as unknown as {
         todoStopGuard: {
           decide: () => {
@@ -54042,6 +56696,7 @@ describe('Session', () => {
     });
 
     it('discards approval when new user input is injected after the tool result', async () => {
+      // 【補足】ツール結果の後に新しいユーザー入力が注入されたら、承認を破棄することを確認する。
       vi.mocked(mockClient.extMethod).mockImplementation(async (method) => {
         if (method === 'craft/drainMidTurnQueue' && pending) {
           return {
@@ -54079,6 +56734,7 @@ describe('Session', () => {
     });
 
     it('refuses proposals from an automatic background-notification turn', async () => {
+      // 【補足】自動のバックグラウンド通知ターンからの提案は拒否することを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValueOnce(createEmptyStream())
@@ -54121,6 +56777,7 @@ describe('Session', () => {
     });
 
     it('refuses a prompt without a trusted approval responder', async () => {
+      // 【補足】信頼済みの承認応答者がいないプロンプトは拒否することを確認する。
       await session.prompt({
         sessionId: 'test-session-id',
         prompt: [{ type: 'text', text: 'Draft a Goal.' }],
@@ -54131,10 +56788,14 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】runToolCalls（モデルが要求したツール呼び出しを実行する Session 内部の処理）のテスト。
+  // Code Mode（スクリプトからツールを呼ぶモード）の入れ子呼び出しも扱う。
   describe('runToolCalls', () => {
     it.each([false, true])(
       'keeps code mode cancellation lifecycle open until execute settles (disposed=%s)',
       async (disposeBeforeSettle) => {
+        // 【補足】execute が決着するまで、Code Mode のキャンセルのライフサイクルを開いたままにする
+        // ことを確認する（disposed=%s）。
         mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
         const controller = new AbortController();
         let resolveExecution!: (result: {
@@ -54210,6 +56871,7 @@ describe('Session', () => {
     );
 
     it('separates approval time from actual execution lifecycle timing', async () => {
+      // 【補足】承認の時刻と、実際の実行ライフサイクルの時刻を分けて扱うことを確認する。
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
       let elapsed = 0;
       const wall = vi
@@ -54277,6 +56939,7 @@ describe('Session', () => {
     it.each([false, true])(
       'emits approved tool metadata before execution with preparation=%s',
       async (prepared) => {
+        // 【補足】実行前に承認済みツールのメタデータを送出することを確認する（preparation=%s）。
         mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
         const toolName = 'mcp__inventory__lookup';
         const args = {
@@ -54351,6 +57014,7 @@ describe('Session', () => {
     );
 
     it('sends approved arguments before execution starts', async () => {
+      // 【補足】実行開始前に承認済みの引数を送ることを確認する。
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
       const args = {
         command: 'printf approved',
@@ -54392,6 +57056,7 @@ describe('Session', () => {
     });
 
     it('executes an approved tool even if timing notification fails', async () => {
+      // 【補足】時刻の通知が失敗しても、承認済みツールを実行することを確認する。
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'executed',
@@ -54450,6 +57115,8 @@ describe('Session', () => {
     };
 
     it('delivers nested PreToolUse context with the exec result, not the script value', async () => {
+      // 【補足】入れ子の PreToolUse コンテキストを、スクリプトの値ではなく exec
+      // の結果とともに届けることを確認する。
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
       mockConfig.getMessageBus = vi.fn().mockReturnValue({
         request: vi
@@ -54514,6 +57181,7 @@ describe('Session', () => {
               .getToolCallRuntime()!
               .dispatch('read_file', { path: '/tmp/example.txt' }, signal);
             // The script consumes the value without printing it.
+            // スクリプトは値を出力せずに消費する。
             scriptValue = nested.output;
             return { llmContent: 'done', returnDisplay: 'done' };
           }),
@@ -54543,6 +57211,8 @@ describe('Session', () => {
     });
 
     it('delivers nested PostToolUseFailure context with the exec result, not the script error', async () => {
+      // 【補足】入れ子の PostToolUseFailure コンテキストを、スクリプトのエラーではなく exec
+      // の結果とともに届けることを確認する。
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
       mockConfig.getMessageBus = vi.fn().mockReturnValue({
         request: vi
@@ -54613,6 +57283,7 @@ describe('Session', () => {
                 .dispatch('read_file', { path: '/tmp/missing.txt' }, signal);
             } catch (error) {
               // The script swallows the error without printing it.
+              // スクリプトはエラーを出力せずに握りつぶす。
               scriptError = (error as Error).message;
             }
             return { llmContent: 'done', returnDisplay: 'done' };
@@ -54642,6 +57313,8 @@ describe('Session', () => {
     });
 
     it('allows top-level discovery then re-enters the ACP tool chain with native result metadata', async () => {
+      // 【補足】トップレベルでの探索を許可し、その後ネイティブの結果メタデータ付きで ACP
+      // のツールチェーンに再突入することを確認する。
       const onResult = vi.fn();
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
@@ -54791,6 +57464,8 @@ describe('Session', () => {
         expect.anything(),
         // Nested Code Mode originals are recorded with the branch's new
         // options argument marking them 'code_mode_tool_result'.
+        // 入れ子の Code Mode の元呼び出しは、この分岐の新しい options 引数で
+        // 'code_mode_tool_result' と印付けて記録される。
         expect.objectContaining({ subtype: 'code_mode_tool_result' }),
       );
 
@@ -54809,6 +57484,8 @@ describe('Session', () => {
       );
     });
 
+    // 【補足】Code Mode の入れ子呼び出しの並行実行のテスト。安全な呼び出しの重ね合わせ、
+    // 順序の保持、キャンセル時の後始末を検証する。
     describe('Code Mode nested concurrency', () => {
       type Runtime = NonNullable<ReturnType<typeof core.getToolCallRuntime>>;
       const deferred = () => {
@@ -54889,6 +57566,8 @@ describe('Session', () => {
       });
 
       it('overlaps safe calls and keeps reversed results and persistence with their call IDs', async () => {
+        // 【補足】安全な呼び出しを重ねて実行し、逆順に返った結果と永続化を呼び出し ID
+        // に正しく対応させることを確認する。
         const started = [deferred(), deferred()];
         const release = [deferred(), deferred()];
         const onResult = vi.fn();
@@ -54956,6 +57635,7 @@ describe('Session', () => {
       });
 
       it('keeps the Goal turn stamp on nested Code Mode originals', async () => {
+        // 【補足】入れ子の Code Mode の元呼び出しにも Goal ターンの印を保つことを確認する。
         const permit: core.GoalTurnPermit = {
           goalId: 'goal-code-mode',
           revision: 1,
@@ -54982,6 +57662,7 @@ describe('Session', () => {
       });
 
       it('overlaps independent Bash calls with commands that are not read-only', async () => {
+        // 【補足】読み取り専用でないコマンドでも、独立した Bash 呼び出しは重ねて実行することを確認する。
         const started: string[] = [];
         const release = deferred();
         const commands = ['npm test --workspace=a', 'npm test --workspace=b'];
@@ -55024,6 +57705,7 @@ describe('Session', () => {
       it.each([true, false])(
         'preserves concurrent AUTO denial state when the later result blocks=%s',
         async (laterBlocks) => {
+          // 【補足】後の結果が blocks=%s のとき、並行する AUTO の拒否状態を保つことを確認する。
           let denialState: core.AutoModeDenialState = {
             consecutiveBlock: 0,
             consecutiveUnavailable: 0,
@@ -55098,6 +57780,8 @@ describe('Session', () => {
       );
 
       it('caps active calls and starts the next queued read when a slot becomes free', async () => {
+        // 【補足】アクティブな呼び出し数に上限を設け、枠が空いたらキュー中の次の読み取りを開始する
+        // ことを確認する。
         vi.stubEnv('QWEN_CODE_MAX_TOOL_CONCURRENCY', '2');
         const started: number[] = [];
         const release = [deferred(), deferred(), deferred()];
@@ -55124,6 +57808,7 @@ describe('Session', () => {
       it.each([core.Kind.Edit, undefined])(
         'keeps %s calls as ordered barriers between safe reads',
         async (kind) => {
+          // 【補足】%s 呼び出しを、安全な読み取りの間の順序付きの障壁（barrier）として扱うことを確認する。
           const events: string[] = [];
           const release = [deferred(), deferred()];
           const tools = [
@@ -55159,6 +57844,7 @@ describe('Session', () => {
       );
 
       it('preserves explicit sequential awaits', async () => {
+        // 【補足】明示的な順次 await を保つことを確認する。
         const release = deferred();
         const events: string[] = [];
         const tool = nestedTool(
@@ -55183,6 +57869,7 @@ describe('Session', () => {
       it.each(['execution error', 'permission denial'])(
         'retains independent output after an ordinary %s',
         async (failure) => {
+          // 【補足】通常の %s の後でも、独立した出力を保持することを確認する。
           const failed = nestedTool(
             'read_fail',
             core.Kind.Read,
@@ -55234,6 +57921,8 @@ describe('Session', () => {
       );
 
       it('propagates nested permission cancellation through allSettled and cancels active and queued work', async () => {
+        // 【補足】入れ子の権限キャンセルを allSettled を通して伝搬させ、
+        // 実行中とキュー中の作業をキャンセルすることを確認する。
         vi.stubEnv('QWEN_CODE_MAX_TOOL_CONCURRENCY', '2');
         const started = deferred();
         const aborted = vi.fn();
@@ -55289,6 +57978,8 @@ describe('Session', () => {
       it.each(['parent', 'host'])(
         'cancels active and queued work on %s abort and drains records before returning',
         async (source) => {
+          // 【補足】%s の中断で実行中とキュー中の作業をキャンセルし、return 前に記録を drain
+          // することを確認する。
           vi.stubEnv('QWEN_CODE_MAX_TOOL_CONCURRENCY', '2');
           const controller = new AbortController();
           const started = [deferred(), deferred()];
@@ -55338,6 +58029,8 @@ describe('Session', () => {
       );
 
       it('cancels and drains unawaited dispatches before completing exec', async () => {
+        // 【補足】exec を完了する前に、await されていないディスパッチをキャンセルして drain
+        // することを確認する。
         vi.stubEnv('QWEN_CODE_MAX_TOOL_CONCURRENCY', '1');
         const started = deferred();
         const queued = vi.fn().mockResolvedValue(output('should not run'));
@@ -55383,6 +58076,8 @@ describe('Session', () => {
       ] as const)(
         'settles unresponsive nested execution on %s cancellation and discards late %s',
         async (source, outcome) => {
+          // 【補足】%s のキャンセル時に応答しない入れ子実行を決着させ、遅れて届いた %s
+          // を破棄することを確認する。
           const controller = new AbortController();
           const started = deferred();
           const release = deferred();
@@ -55495,6 +58190,8 @@ describe('Session', () => {
       );
 
       it('serializes nested shell calls once a skill registers a PreToolUse hook', async () => {
+        // 【補足】スキルが PreToolUse フックを登録したら、入れ子のシェル呼び出しを直列化することを
+        // 確認する。
         mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
         mockConfig.getMessageBus = vi.fn().mockReturnValue({});
         let registered = false;
@@ -55547,6 +58244,7 @@ describe('Session', () => {
           expect(events).toEqual(['skill', 'touch changed.txt']),
         );
         // The second shell call waits for the first.
+        // 2 番目のシェル呼び出しは最初のものを待つ。
         await new Promise<void>((resolve) => setTimeout(resolve, 20));
         expect(events).toEqual(['skill', 'touch changed.txt']);
         shellRelease.resolve();
@@ -55559,6 +58257,8 @@ describe('Session', () => {
       });
 
       it('waits for skill hook registration before admitting shell calls whose hooks rewrite their arguments', async () => {
+        // 【補足】フックが引数を書き換えるシェル呼び出しは、スキルのフック登録を待ってから受け入れ
+        // ることを確認する。
         mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
         mockConfig.getMessageBus = vi.fn().mockReturnValue({});
         let registered = false;
@@ -55771,6 +58471,7 @@ describe('Session', () => {
     }
 
     it('records an accepted built-in ask_user_question host answer', async () => {
+      // 【補足】組み込みの ask_user_question に対する、受理済みのホストの回答を記録することを確認する。
       useBuiltinAskUserQuestionTool();
       vi.mocked(mockClient.requestPermission).mockResolvedValue({
         outcome: { outcome: 'selected', optionId: 'proceed_once' },
@@ -55825,6 +58526,7 @@ describe('Session', () => {
     ])(
       'does not record a %s ask_user_question response',
       async (_name, run) => {
+        // 【補足】%s の ask_user_question 応答は記録しないことを確認する。
         useBuiltinAskUserQuestionTool();
         await run();
         expect(mockLlmClient.recordTrustedUserAnswers).not.toHaveBeenCalled();
@@ -55832,6 +58534,7 @@ describe('Session', () => {
     );
 
     it('does not trust a same-named shadow ask_user_question tool', async () => {
+      // 【補足】同名の偽物（shadow）の ask_user_question ツールは信頼しないことを確認する。
       mockToolRegistry.getTool.mockReturnValue(
         mockConfirmingTool(
           core.ToolNames.ASK_USER_QUESTION,
@@ -55849,6 +58552,7 @@ describe('Session', () => {
     });
 
     it('blocks standalone worktree actions before building the tool', async () => {
+      // 【補足】単独セッションでは、ツールを構築する前にワークツリー操作をブロックすることを確認する。
       recreateStandaloneSession();
       const builds: Array<ReturnType<typeof vi.fn>> = [];
       mockToolRegistry.getTool.mockImplementation((name: string) => {
@@ -55908,6 +58612,8 @@ describe('Session', () => {
     });
 
     it('applies the standalone working directory gate to a PreToolUse replacement', async () => {
+      // 【補足】PreToolUse による置き換えにも、単独セッションの作業ディレクトリのゲートを適用するこ
+      // とを確認する。
       recreateStandaloneSession();
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(false);
       mockConfig.getMessageBus = vi.fn().mockReturnValue({});
@@ -55944,6 +58650,7 @@ describe('Session', () => {
     });
 
     it('allows a standalone fork Agent without a cwd override', async () => {
+      // 【補足】cwd の上書きが無い単独セッションの fork Agent は許可することを確認する。
       recreateStandaloneSession();
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
@@ -55987,6 +58694,7 @@ describe('Session', () => {
     });
 
     it('records a missing tool name as a pre-execution failure', async () => {
+      // 【補足】ツール名が欠けている場合は、実行前の失敗として記録することを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56034,6 +58742,7 @@ describe('Session', () => {
     });
 
     it('preserves cancellation when tool enablement resolves after abort', async () => {
+      // 【補足】中断後にツールの有効判定が解決しても、キャンセルを保つことを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56114,6 +58823,7 @@ describe('Session', () => {
     });
 
     it('preserves cancellation when permission flow resolves deny after abort', async () => {
+      // 【補足】中断後に権限フローが拒否で解決しても、キャンセルを保つことを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56191,6 +58901,7 @@ describe('Session', () => {
     });
 
     it('records one successful terminal when ACP updates fail', async () => {
+      // 【補足】ACP の更新が失敗しても、成功の終了状態を 1 つだけ記録することを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56246,6 +58957,7 @@ describe('Session', () => {
     });
 
     it('records execution-stage cancellation on both axes', async () => {
+      // 【補足】実行段階でのキャンセルを、両方の軸（ステータスと結果）で記録することを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56306,6 +59018,7 @@ describe('Session', () => {
     });
 
     it('reports a returned interruption as interrupted and keeps its output', async () => {
+      // 【補足】返された中断（interruption）を interrupted として報告し、その出力を保持することを確認する。
       const abortController = new AbortController();
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
@@ -56334,6 +59047,8 @@ describe('Session', () => {
     });
 
     it('tells the model a tool that threw when interrupted for a message to read it first', async () => {
+      // 【補足】メッセージのために中断されて例外を投げたツールについて、モデルにまずメッセージを読
+      // むよう伝えることを確認する。
       const abortController = new AbortController();
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
@@ -56360,6 +59075,8 @@ describe('Session', () => {
     });
 
     it('tells the model a tool interrupted for a message to read it first', async () => {
+      // 【補足】メッセージのために中断されたツールについて、モデルにまずメッセージを読むよう伝える
+      // ことを確認する。
       const abortController = new AbortController();
       mockConfig.getDisableAllHooks = vi.fn().mockReturnValue(true);
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
@@ -56390,6 +59107,7 @@ describe('Session', () => {
     it.each(['execution', 'PostToolUse'] as const)(
       'reports the discarded result when Send now interrupts after %s',
       async (stage) => {
+        // 【補足】%s の後に Send now が割り込んだ場合、捨てられた結果を報告することを確認する。
         const controller = new AbortController();
         const abort = () => controller.abort('qwen:mid-turn-send-now');
         mockConfig.getDisableAllHooks = vi
@@ -56423,6 +59141,7 @@ describe('Session', () => {
     );
 
     it('does not execute after cancellation settles during PreToolUse', async () => {
+      // 【補足】PreToolUse 中にキャンセルが決着したら、実行しないことを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56498,6 +59217,7 @@ describe('Session', () => {
     });
 
     it('preserves cancellation while emitting a PreToolUse block message', async () => {
+      // 【補足】PreToolUse のブロックメッセージ送出中も、キャンセルを保つことを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56569,6 +59289,7 @@ describe('Session', () => {
     });
 
     it('does not execute after cancellation settles during the start emitter', async () => {
+      // 【補足】開始通知の送出中にキャンセルが決着したら、実行しないことを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56634,6 +59355,7 @@ describe('Session', () => {
     });
 
     it('keeps a structured timeout exception ahead of a later parent abort', async () => {
+      // 【補足】構造化されたタイムアウト例外を、後から来た親の中断より優先することを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56714,6 +59436,7 @@ describe('Session', () => {
     });
 
     it('records PostToolUse stop as an error after successful execution', async () => {
+      // 【補足】実行成功後の PostToolUse の停止を、エラーとして記録することを確認する。
       const lifecycleUpdates = vi.spyOn(session, 'sendUpdate');
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
@@ -56819,6 +59542,7 @@ describe('Session', () => {
     });
 
     it('records postprocessing failure after successful execution', async () => {
+      // 【補足】実行成功後の後処理（postprocessing）の失敗を記録することを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56869,6 +59593,7 @@ describe('Session', () => {
     });
 
     it('preserves a structured postprocessing error type after successful execution', async () => {
+      // 【補足】実行成功後の後処理で、構造化されたエラー種別を保つことを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56917,6 +59642,7 @@ describe('Session', () => {
     });
 
     it('records cancellation when abort arrives during exception failure hooks', async () => {
+      // 【補足】例外時の失敗フック実行中に中断が届いたら、キャンセルとして記録することを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -56975,6 +59701,7 @@ describe('Session', () => {
     });
 
     it('records one terminal when failure hooks and ACP updates fail', async () => {
+      // 【補足】失敗フックと ACP の更新の両方が失敗しても、終了状態を 1 つだけ記録することを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -57046,6 +59773,7 @@ describe('Session', () => {
     });
 
     it('observes a producer error when a settled tool result is malformed', async () => {
+      // 【補足】決着したツール結果の形が不正な場合、生成側のエラーとして観測することを確認する。
       const boundarySpy = vi
         .spyOn(core, 'observeToolResultBoundary')
         .mockReturnValue(false);
@@ -57084,6 +59812,7 @@ describe('Session', () => {
     });
 
     it('ignores throwing optional metadata on a successful tool result', async () => {
+      // 【補足】成功したツール結果のオプショナルなメタデータが例外を投げても無視することを確認する。
       const toolResult = {
         llmContent: 'completed',
         returnDisplay: 'completed',
@@ -57134,6 +59863,7 @@ describe('Session', () => {
     });
 
     it('classifies postprocessing failures independently from a settled soft error', async () => {
+      // 【補足】後処理の失敗を、決着済みのソフトエラーとは独立に分類することを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -57231,6 +59961,7 @@ describe('Session', () => {
     ])(
       'replaces $label output when image postprocessing is cancelled',
       async ({ toolResult, executionStatus }) => {
+        // 【補足】画像の後処理がキャンセルされたら、$label の出力を置き換えることを確認する。
         const logToolCallSpy = vi
           .spyOn(core, 'logToolCall')
           .mockImplementation(() => {});
@@ -57290,6 +60021,7 @@ describe('Session', () => {
     );
 
     it('prefers cancellation when PostToolUse stops after execution settles', async () => {
+      // 【補足】実行の決着後に PostToolUse が停止させた場合、キャンセルを優先することを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -57381,6 +60113,7 @@ describe('Session', () => {
     });
 
     it('publishes a persisted Todo plan when cancellation races completion', async () => {
+      // 【補足】キャンセルと完了が競合した場合、永続化済みの Todo プランを公開することを確認する。
       const controller = new AbortController();
       const execute = vi.fn().mockImplementation(async () => {
         controller.abort();
@@ -57425,6 +60158,7 @@ describe('Session', () => {
     });
 
     it('lets normalized tool images select a full-turn model', async () => {
+      // 【補足】正規化されたツール画像により、ターン全体用のモデルを選択できることを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: [
           { text: 'captured screen' },
@@ -57505,6 +60239,7 @@ describe('Session', () => {
     });
 
     it('keeps a full-turn model selected across parallel tool images', async () => {
+      // 【補足】並行するツール画像をまたいで、ターン全体用のモデルの選択を保つことを確認する。
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
       const execute = vi.fn().mockResolvedValue({
         llmContent: [
@@ -57557,6 +60292,7 @@ describe('Session', () => {
     });
 
     it('keeps a full-turn model selected in a Stop hook continuation', async () => {
+      // 【補足】Stop フックの継続でも、ターン全体用のモデルの選択を保つことを確認する。
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.YOLO);
       const runtimeView = {
         contentGenerator: {},
@@ -57673,6 +60409,8 @@ describe('Session', () => {
     });
 
     it('uses the provider tool-call id for the GenAI field only', async () => {
+      // 【補足】プロバイダーのツール呼び出し ID は GenAI（テレメトリ）
+      // のフィールドにだけ使うことを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'read',
         returnDisplay: 'read',
@@ -57747,6 +60485,7 @@ describe('Session', () => {
     });
 
     it('passes the transcript call id to monitor invocations', async () => {
+      // 【補足】モニターの呼び出しにはトランスクリプトの呼び出し ID を渡すことを確認する。
       const setCallId = vi.fn();
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'monitor started',
@@ -57779,6 +60518,7 @@ describe('Session', () => {
     });
 
     it('does not fail ACP tool execution when telemetry helpers throw', async () => {
+      // 【補足】テレメトリのヘルパーが例外を投げても、ACP のツール実行を失敗させないことを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'read',
         returnDisplay: 'read',
@@ -57817,6 +60557,8 @@ describe('Session', () => {
     });
 
     it('isolates enter_plan_mode from executable ACP siblings while preserving duplicate responses', async () => {
+      // 【補足】enter_plan_mode を実行可能な ACP の兄弟呼び出しから隔離しつつ、
+      // 重複した応答を保持することを確認する。
       const writeExecute = vi.fn().mockResolvedValue({
         llmContent: 'wrote',
         returnDisplay: 'wrote',
@@ -57918,6 +60660,7 @@ describe('Session', () => {
     });
 
     it('keeps a structured timeout as an error after a later parent abort', async () => {
+      // 【補足】後から親の中断が来ても、構造化されたタイムアウトをエラーのままにすることを確認する。
       const parentController = new AbortController();
       const messageBus = {
         request: vi.fn().mockResolvedValue({ success: true, output: {} }),
@@ -57980,6 +60723,8 @@ describe('Session', () => {
     });
 
     it('refreshes managed memory instructions after successful ACP tool writes', async () => {
+      // 【補足】ACP のツール書き込みが成功した後、Managed の記憶の指示（instructions）
+      // を更新することを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'wrote memory',
         returnDisplay: 'wrote memory',
@@ -58064,6 +60809,8 @@ describe('Session', () => {
     }
 
     it('refreshes context-file instructions after ACP bare remember writes QWEN.md', async () => {
+      // 【補足】ACP の素の remember が QWEN.md に書き込んだ後、コンテキストファイルの指示を更新する
+      // ことを確認する。
       await markAcpContextRefreshIntent();
       refreshMemoryAfterManagedWriteSpy.mockClear();
       refreshMemoryInstructionSpy.mockClear();
@@ -58079,6 +60826,8 @@ describe('Session', () => {
     });
 
     it('keeps refreshing context-file instructions for later ACP writes in a marked turn', async () => {
+      // 【補足】印付きのターンでは、後の ACP 書き込みについても、コンテキストファイルの指示を更新し
+      // 続けることを確認する。
       await markAcpContextRefreshIntent();
       refreshMemoryInstructionSpy.mockClear();
 
@@ -58098,6 +60847,8 @@ describe('Session', () => {
     });
 
     it('does not refresh context-file instructions for marked ACP writes to other files', async () => {
+      // 【補足】印付きの ACP 書き込みでも、他のファイルへの書き込みではコンテキストファイルの指示を
+      // 更新しないことを確認する。
       await markAcpContextRefreshIntent();
       refreshMemoryAfterManagedWriteSpy.mockClear();
       refreshMemoryInstructionSpy.mockClear();
@@ -58114,6 +60865,8 @@ describe('Session', () => {
     });
 
     it('clears unmatched context-file refresh intent on the next ordinary ACP turn', async () => {
+      // 【補足】一致しなかったコンテキストファイル更新の意図を、次の通常の ACP
+      // ターンでクリアすることを確認する。
       await markAcpContextRefreshIntent();
       allowAcpWriteFile();
       await runAcpWriteFile(
@@ -58139,6 +60892,7 @@ describe('Session', () => {
     ])(
       'preserves context-file refresh intent across an ACP %s turn',
       async (_label, meta, seedInterruptedHistory) => {
+        // 【補足】ACP の %s ターンをまたいで、コンテキストファイル更新の意図を保つことを確認する。
         await markAcpContextRefreshIntent();
         refreshMemoryInstructionSpy.mockClear();
         if (seedInterruptedHistory) {
@@ -58161,6 +60915,9 @@ describe('Session', () => {
         // marking turn and one from the continuation. Without this, a future
         // recovery-plan classifier change could make the turn return before
         // the intent-clearing gate while this test stays green.
+        // 継続ターンがモデルに到達したことを固定する: 印付けターンからの送信 1 回と、
+        // 継続からの送信 1 回。これが無いと、将来の回復プラン分類器の変更でターンが意図クリアのゲー
+        // トより前に return するようになっても、このテストは通り続けてしまう。
         expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(2);
         expect(
           agentTelemetry.addAgentInputMessageAttributes,
@@ -58180,6 +60937,8 @@ describe('Session', () => {
     );
 
     it('does not refresh context-file instructions for ordinary ACP QWEN.md writes', async () => {
+      // 【補足】通常の ACP による QWEN.md の書き込みでは、コンテキストファイルの指示を更新しないこ
+      // とを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'wrote context',
         returnDisplay: 'wrote context',
@@ -58206,6 +60965,7 @@ describe('Session', () => {
     });
 
     it('does not fire PostToolBatch hooks from the ACP session path', async () => {
+      // 【補足】ACP セッションの経路からは PostToolBatch フックを発火しないことを確認する。
       const messageBus = {
         request: vi.fn().mockImplementation(async (request) => ({
           success: true,
@@ -58252,6 +61012,7 @@ describe('Session', () => {
     });
 
     it('marks cancelled ask_user_question as a turn stop', async () => {
+      // 【補足】キャンセルされた ask_user_question をターン停止として印付けることを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'should not execute',
         returnDisplay: 'should not execute',
@@ -58283,6 +61044,7 @@ describe('Session', () => {
     });
 
     it('skips later sequential tools after cancelled ask_user_question', async () => {
+      // 【補足】ask_user_question がキャンセルされた後、後続の順次ツールをスキップすることを確認する。
       const questionExecute = vi.fn();
       const shellExecute = vi.fn().mockResolvedValue({
         llmContent: 'shell result',
@@ -58362,6 +61124,7 @@ describe('Session', () => {
     });
 
     it('preserves skipped tool responses when skipped tool updates fail', async () => {
+      // 【補足】スキップしたツールの更新が失敗しても、スキップしたツール応答を保持することを確認する。
       const questionExecute = vi.fn();
       const shellExecute = vi.fn().mockResolvedValue({
         llmContent: 'shell result',
@@ -58421,6 +61184,7 @@ describe('Session', () => {
     });
 
     it('uses stable unique ids for skipped tool calls without ids', async () => {
+      // 【補足】ID の無いスキップしたツール呼び出しには、安定した一意の ID を使うことを確認する。
       const questionExecute = vi.fn();
       const shellExecute = vi.fn().mockResolvedValue({
         llmContent: 'shell result',
@@ -58464,6 +61228,8 @@ describe('Session', () => {
     it.each([false, true])(
       'denies outside Host reads before permissions, preserving user cancellation (agent-host=%s)',
       async (agentHost) => {
+        // 【補足】Host の外の読み取りを権限確認の前に拒否し、ユーザーのキャンセルは保つことを確認す
+        // る（agent-host=%s）。
         vi.mocked(mockConfig.getSessionSourceType).mockReturnValue(
           agentHost ? 'agent-host' : undefined,
         );
@@ -58555,6 +61321,8 @@ describe('Session', () => {
     );
 
     it('records an approval-needing inside Host read as a policy denial, not a user cancel', async () => {
+      // 【補足】承認が必要な Host 内の読み取りを、ユーザーのキャンセルではなくポリシーによる拒否と
+      // して記録することを確認する。
       vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('agent-host');
       const insidePath = path.join(process.cwd(), 'approval-needed.txt');
       vi.mocked(
@@ -58610,6 +61378,7 @@ describe('Session', () => {
       expect(mockClient.requestPermission).toHaveBeenCalledOnce();
       expect(refusedExecute).not.toHaveBeenCalled();
       // A Host auto-refusal is a policy denial: it must not stop the batch.
+      // Host の自動拒否はポリシーによる拒否: バッチを止めてはならない。
       expect(result.stopAfterPermissionCancel).toBe(false);
       expect(result.parts[0]?.functionResponse?.response).toEqual({
         error: `Tool "${core.ToolNames.READ_FILE}" requires approval, which is unavailable on this read-only Agent Host.`,
@@ -58627,6 +61396,7 @@ describe('Session', () => {
     });
 
     it('checks full Host authority once after permission-hook input rewriting', async () => {
+      // 【補足】権限フックによる入力の書き換え後に、Host の完全な権限を 1 回だけ確認することを確認する。
       vi.mocked(mockConfig.getSessionSourceType).mockReturnValue('agent-host');
       mockConfig.getApprovalMode = vi
         .fn()
@@ -58667,6 +61437,7 @@ describe('Session', () => {
       );
       tool.kind = core.Kind.Read;
       // A replacement input is rebuilt, so each build carries its own params.
+      // 置き換え後の入力は作り直されるので、各構築はそれぞれ自分のパラメータを持つ。
       const invocation = tool.build();
       tool.build.mockImplementation((params: Record<string, unknown>) => ({
         ...invocation,
@@ -58709,6 +61480,7 @@ describe('Session', () => {
     });
 
     it('skips later tools after non-question permission cancellation', async () => {
+      // 【補足】質問以外の権限がキャンセルされた後、後続のツールをスキップすることを確認する。
       const cancelledExecute = vi.fn();
       const laterExecute = vi.fn().mockResolvedValue({
         llmContent: 'should not execute',
@@ -58769,6 +61541,7 @@ describe('Session', () => {
     });
 
     it('skips later pre-loop tools after non-question permission cancellation', async () => {
+      // 【補足】質問以外の権限がキャンセルされた後、ループ前の後続ツールをスキップすることを確認する。
       const cancelledExecute = vi.fn();
       const laterExecute = vi.fn().mockResolvedValue({
         llmContent: 'should not execute',
@@ -58845,6 +61618,7 @@ describe('Session', () => {
     });
 
     it('skips later tools after selecting the reject permission option', async () => {
+      // 【補足】拒否（reject）の権限オプションが選ばれた後、後続のツールをスキップすることを確認する。
       const rejectedExecute = vi.fn();
       const laterExecute = vi.fn().mockResolvedValue({
         llmContent: 'should not execute',
@@ -58891,6 +61665,7 @@ describe('Session', () => {
     });
 
     it('skips later tools when cancellation confirmation cleanup fails', async () => {
+      // 【補足】キャンセル確認の後始末が失敗した場合も、後続のツールをスキップすることを確認する。
       const rejectedExecute = vi.fn();
       const laterExecute = vi.fn().mockResolvedValue({
         llmContent: 'should not execute',
@@ -58943,6 +61718,7 @@ describe('Session', () => {
     });
 
     it('skips later tools after non-question permission request failure', async () => {
+      // 【補足】質問以外の権限要求が失敗した後、後続のツールをスキップすることを確認する。
       const logToolCallSpy = vi
         .spyOn(core, 'logToolCall')
         .mockImplementation(() => {});
@@ -59016,6 +61792,7 @@ describe('Session', () => {
     it.each([false, true])(
       'does not treat a parent abort during permission as explicit rejection (agent-host=%s)',
       async (agentHost) => {
+        // 【補足】権限確認中の親の中断を、明示的な拒否とは扱わないことを確認する（agent-host=%s）。
         vi.mocked(mockConfig.getSessionSourceType).mockReturnValue(
           agentHost ? 'agent-host' : undefined,
         );
@@ -59045,6 +61822,7 @@ describe('Session', () => {
         vi.mocked(mockClient.requestPermission).mockReturnValueOnce(
           new Promise<never>(() => {
             // requestPermissionWithAbort owns cancellation of this pending call.
+            // この保留中の呼び出しのキャンセルは requestPermissionWithAbort が担う。
           }),
         );
         const abortController = new AbortController();
@@ -59105,6 +61883,7 @@ describe('Session', () => {
     );
 
     it('keeps plan mode and gives manual guidance when switch_mode approval is unavailable', async () => {
+      // 【補足】switch_mode の承認が使えない場合は Plan モードを保ち、手動の手順を案内することを確認する。
       const execute = vi.fn();
       const onConfirm = vi.fn().mockResolvedValue(undefined);
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
@@ -59157,6 +61936,8 @@ describe('Session', () => {
     });
 
     it('cleans up Agent sub-agent listeners when permission request fails before execution', async () => {
+      // 【補足】実行前に権限要求が失敗したら、Agent のサブエージェント用リスナーを後始末することを
+      // 確認する。
       const eventEmitter = new EventEmitter();
       const execute = vi.fn();
       const onConfirm = vi.fn().mockResolvedValue(undefined);
@@ -59229,6 +62010,8 @@ describe('Session', () => {
     });
 
     it('stops and aborts Agent tool execution after nested ask_user_question cancellation', async () => {
+      // 【補足】入れ子の ask_user_question がキャンセルされた後、Agent
+      // ツールの実行を停止・中断することを確認する。
       const eventEmitter = new EventEmitter();
       let executeSignal: AbortSignal | undefined;
       const respond = vi.fn().mockResolvedValue(undefined);
@@ -59287,6 +62070,8 @@ describe('Session', () => {
     });
 
     it('stops and aborts Agent tool execution after nested non-question permission cancellation', async () => {
+      // 【補足】入れ子の質問以外の権限がキャンセルされた後、Agent ツールの実行を停止・中断すること
+      // を確認する。
       const eventEmitter = new EventEmitter();
       let executeSignal: AbortSignal | undefined;
       const respond = vi.fn().mockResolvedValue(undefined);
@@ -59349,6 +62134,8 @@ describe('Session', () => {
     });
 
     it('ignores later subagent tool events after nested ask_user_question cancellation', async () => {
+      // 【補足】入れ子の ask_user_question がキャンセルされた後の、サブエージェントのツールイベント
+      // は無視することを確認する。
       const eventEmitter = new EventEmitter();
       const respond = vi.fn().mockResolvedValue(undefined);
       const execute = vi
@@ -59417,6 +62204,9 @@ describe('Session', () => {
       // Filter out the new subagentProgress frames, as they are intentionally
       // emitted before the cancellation check to keep the parent card live.
       // The new contract allows the pre cancellation approval progress update.
+      // 新しい subagentProgress フレームを除外する。これらは親のカードを生きた状態に保つため、
+      // 意図的にキャンセルチェックの前に送出される。新しい契約では、キャンセル前の承認の進捗更新は
+      // 許される。
 
       const progressUpdates = subagentUpdates.filter(
         (update: { _meta?: { subagentProgress?: boolean } }) =>
@@ -59435,6 +62225,8 @@ describe('Session', () => {
     });
 
     it('aborts sibling Agent calls in the same batch after nested ask_user_question cancellation', async () => {
+      // 【補足】入れ子の ask_user_question がキャンセルされた後、同じバッチの兄弟の Agent
+      // 呼び出しを中断することを確認する。
       const questionEventEmitter = new EventEmitter();
       const siblingEventEmitter = new EventEmitter();
       let siblingSignal: AbortSignal | undefined;
@@ -59508,6 +62300,7 @@ describe('Session', () => {
     });
 
     it('does not treat parent abort during nested Agent permission as explicit rejection', async () => {
+      // 【補足】入れ子の Agent の権限確認中の親の中断を、明示的な拒否とは扱わないことを確認する。
       const previousMaxConcurrency =
         process.env['QWEN_CODE_MAX_TOOL_CONCURRENCY'];
       process.env['QWEN_CODE_MAX_TOOL_CONCURRENCY'] = '1';
@@ -59619,6 +62412,7 @@ describe('Session', () => {
     });
 
     it('does not start Agent batches with an already-aborted parent signal', async () => {
+      // 【補足】親のシグナルが既に中断済みなら、Agent のバッチを開始しないことを確認する。
       const eventEmitter = new EventEmitter();
       const receivedAbortStates: boolean[] = [];
       const execute = vi
@@ -59692,6 +62486,8 @@ describe('Session', () => {
     });
 
     it('skips unstarted Agent calls after nested ask_user_question cancellation', async () => {
+      // 【補足】入れ子の ask_user_question がキャンセルされた後、未開始の Agent
+      // 呼び出しをスキップすることを確認する。
       const previousMaxConcurrency =
         process.env['QWEN_CODE_MAX_TOOL_CONCURRENCY'];
       process.env['QWEN_CODE_MAX_TOOL_CONCURRENCY'] = '1';
@@ -59788,6 +62584,8 @@ describe('Session', () => {
     });
 
     it('skips later sequential batches after nested ask_user_question cancellation', async () => {
+      // 【補足】入れ子の ask_user_question がキャンセルされた後、後続の順次バッチをスキップすること
+      // を確認する。
       const questionEventEmitter = new EventEmitter();
       const siblingEventEmitter = new EventEmitter();
       const respond = vi.fn().mockResolvedValue(undefined);
@@ -59882,6 +62680,7 @@ describe('Session', () => {
     });
 
     it('skips later sequential batches after nested non-question permission cancellation', async () => {
+      // 【補足】入れ子の質問以外の権限がキャンセルされた後、後続の順次バッチをスキップすることを確認する。
       const permissionEventEmitter = new EventEmitter();
       const siblingEventEmitter = new EventEmitter();
       let siblingSignal: AbortSignal | undefined;
@@ -59989,6 +62788,8 @@ describe('Session', () => {
     });
 
     it('does not fire success hooks for sibling Agents aborted by nested ask_user_question cancellation', async () => {
+      // 【補足】入れ子の ask_user_question のキャンセルで中断された兄弟 Agent には、
+      // 成功時のフックを発火しないことを確認する。
       const messageBus = {
         request: vi.fn().mockResolvedValue({
           success: true,
@@ -60093,6 +62894,8 @@ describe('Session', () => {
     });
 
     it('marks Agent exceptions after nested ask_user_question cancellation as interrupts', async () => {
+      // 【補足】入れ子の ask_user_question のキャンセル後の Agent の例外を、中断（interrupt）
+      // として印付けることを確認する。
       const messageBus = {
         request: vi.fn().mockResolvedValue({
           success: true,
@@ -60158,6 +62961,8 @@ describe('Session', () => {
     });
 
     it('marks Agent soft errors after nested ask_user_question cancellation as interrupts', async () => {
+      // 【補足】入れ子の ask_user_question のキャンセル後の Agent のソフトエラーを、
+      // 中断として印付けることを確認する。
       const messageBus = {
         request: vi.fn().mockResolvedValue({
           success: true,
@@ -60231,6 +63036,7 @@ describe('Session', () => {
     });
 
     it('executes only the first duplicate functionCall id in one batch', async () => {
+      // 【補足】1 つのバッチで重複した functionCall ID は、最初のものだけを実行することを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'first result',
         returnDisplay: 'first result',
@@ -60275,6 +63081,7 @@ describe('Session', () => {
     });
 
     it('finalizes the aggregate ACP response before recording and returning it', async () => {
+      // 【補足】記録して返す前に、ACP の集約応答を確定させることを確認する。
       const prefix = 'Tool output was too large and has been truncated';
       const execute = vi.fn().mockImplementation(async () => ({
         llmContent: `${prefix}${'x'.repeat(7000)}`,
@@ -60325,6 +63132,7 @@ describe('Session', () => {
     });
 
     it('suppresses duplicate provider functionCall ids already answered in history', async () => {
+      // 【補足】履歴で既に回答済みの、プロバイダーの重複 functionCall ID を抑止することを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'should not run',
         returnDisplay: 'should not run',
@@ -60417,6 +63225,7 @@ describe('Session', () => {
     });
 
     it('records a duplicated bridged Goal read as Goal bookkeeping', async () => {
+      // 【補足】重複したブリッジ経由の Goal の読み取りを、Goal の帳簿処理として記録することを確認する。
       const permit: core.GoalTurnPermit = {
         goalId: 'goal-duplicate',
         revision: 1,
@@ -60455,6 +63264,7 @@ describe('Session', () => {
     });
 
     it('executes an id-colliding functionCall whose args differ from the handled call', async () => {
+      // 【補足】ID が衝突しても、処理済みの呼び出しと引数が異なる functionCall は実行することを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'fresh result',
         returnDisplay: 'fresh result',
@@ -60513,6 +63323,7 @@ describe('Session', () => {
     });
 
     it('records repeated duplicate provider calls without returning results', async () => {
+      // 【補足】プロバイダーの重複呼び出しが繰り返されたら、結果を返さずに記録することを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'should not run',
         returnDisplay: 'should not run',
@@ -60662,6 +63473,7 @@ describe('Session', () => {
     });
 
     it('suppresses duplicate TodoWrite calls without emitting plan updates', async () => {
+      // 【補足】重複した TodoWrite 呼び出しは、プランの更新を送出せずに抑止することを確認する。
       vi.mocked(mockChat.getHistoryToolCallFingerprints).mockReturnValue(
         new Map([
           [
@@ -60741,6 +63553,7 @@ describe('Session', () => {
     });
 
     it('keeps duplicate synthetic responses ordered with executable calls', async () => {
+      // 【補足】重複に対する合成応答を、実行可能な呼び出しと順序どおりに並べることを確認する。
       const execute = vi.fn(async () => ({
         llmContent: 'ran',
         returnDisplay: 'ran',
@@ -60809,6 +63622,10 @@ describe('Session', () => {
       // dropping the copy would silently leak admitted-call entries into
       // the accessor's map (a real replay misclassification once the
       // accessor is ever memoized) while every test stays green.
+      // アクセサーが所有するマップには手を触れてはならない: runToolCalls
+      // は受け入れた呼び出しを自分の防御的コピーにだけ記録する。この固定が無いと、
+      // コピーを消したときに受け入れ済みの呼び出しがアクセサーのマップへ黙って漏れ（アクセサーがメ
+      // モ化されれば実際の再生誤分類になる）、しかも全テストが通り続けてしまう。
       expect(seededFingerprints).toEqual(
         new Map([
           [
@@ -60820,6 +63637,7 @@ describe('Session', () => {
     });
 
     it('does not dedupe function calls with empty ids in one batch', async () => {
+      // 【補足】ID が空の関数呼び出しは、1 つのバッチ内でも重複排除しないことを確認する。
       const execute = vi.fn().mockResolvedValue({
         llmContent: 'result',
         returnDisplay: 'result',
@@ -60864,6 +63682,7 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】dispose（セッションの破棄・後始末）のテスト。
   describe('dispose', () => {
     type SessionInternals = {
       notificationQueue: unknown[];
@@ -60873,6 +63692,8 @@ describe('Session', () => {
     };
 
     it('clears notification and cron queues, marks disposed, and unregisters callbacks', () => {
+      // 【補足】通知と cron のキューをクリアし、破棄済みの印を付け、コールバックの登録を解除するこ
+      // とを確認する。
       const internals = session as unknown as SessionInternals;
       internals.notificationQueue.push({ taskId: 'stale' });
       internals.cronQueue.push({ prompt: 'stale-cron-prompt', source: 'cron' });
@@ -60909,6 +63730,10 @@ describe('Session', () => {
       // sibling session just deleted. Abort must precede the callback
       // teardown so the cancellation still reaches this session's own
       // bookkeeping.
+      // R7-10: エージェントのレジストリと同じ扱いにする。セッションの削除より長く生き残ったワークフ
+      // ロー実行は履歴削除の生存ゲートから見えず、その決着時のスナップショット書き込みが、
+      // 兄弟セッションが削除したばかりの履歴を再作成してしまう。中断はコールバックの後始末より前に
+      // 行い、キャンセルがこのセッション自身の帳簿処理に届くようにしなければならない。
       expect(mockWorkflowRunRegistry.abortAll).toHaveBeenCalled();
       expect(
         mockWorkflowRunRegistry.abortAll.mock.invocationCallOrder.at(-1),
@@ -60920,6 +63745,7 @@ describe('Session', () => {
     });
 
     it('aborts an active notificationAbortController and nulls the reference', () => {
+      // 【補足】アクティブな notificationAbortController を中断し、参照を null にすることを確認する。
       type NotificationInternals = {
         notificationAbortController: AbortController | null;
       };
@@ -60934,6 +63760,7 @@ describe('Session', () => {
     });
 
     it('aborts cronAbortController and resets cron state on dispose', () => {
+      // 【補足】dispose 時に cronAbortController を中断し、cron の状態をリセットすることを確認する。
       type CronInternals = {
         cronAbortController: AbortController | null;
         cronProcessing: boolean;
@@ -60954,6 +63781,8 @@ describe('Session', () => {
     });
 
     it('is idempotent — repeated dispose() calls do not throw or re-register', () => {
+      // 【補足】冪等（idempotent）であること: dispose() を繰り返し呼んでも例外を投げず、
+      // 再登録もしないことを確認する。
       const internals = session as unknown as SessionInternals;
       session.dispose();
       const callsAfterFirst =
@@ -60965,6 +63794,8 @@ describe('Session', () => {
       expect(internals.cronQueue).toHaveLength(0);
       // The second dispose still unregisters (passes undefined again), which
       // is harmless. We only care that no surprise re-registration occurs.
+      // 2 回目の dispose でも登録解除は行われる（再び undefined を渡す）が無害。
+      // 気にするのは予期しない再登録が起きないことだけ。
       const last =
         mockBackgroundTaskRegistry.setNotificationCallback.mock.calls.at(-1);
       expect(last?.[0]).toBeUndefined();
@@ -60974,6 +63805,7 @@ describe('Session', () => {
     });
 
     it('guards #drainNotificationQueue from processing after dispose', () => {
+      // 【補足】dispose 後は #drainNotificationQueue が処理しないようガードされていることを確認する。
       type DrainInternals = {
         disposed: boolean;
         notificationQueue: unknown[];
@@ -60982,20 +63814,26 @@ describe('Session', () => {
       const internals = session as unknown as DrainInternals;
 
       // Simulate a queued notification, then dispose before drain runs
+      // 通知がキューに入った状態を模擬し、drain が走る前に dispose する
       internals.notificationQueue.push({ taskId: 'late-arrival' });
       session.dispose();
 
       // After dispose, the queue is cleared and processing is stopped
+      // dispose 後はキューが空になり、処理は止まっている
       expect(internals.notificationQueue).toHaveLength(0);
       expect(internals.notificationProcessing).toBe(false);
       expect(internals.disposed).toBe(true);
     });
   });
 
+  // 【補足】履歴変更ゲート（history mutation gate）上での自動 drain の直列化のテスト。
   describe('automatic drain serialization on the history mutation gate', () => {
     // Mirrors acpAgent's `runExclusiveHistoryMutation` FIFO gate that the
     // interactive prompt + checkpoint transaction runs under, and that
     // Session receives as `runExclusiveAutomaticHistoryMutation`.
+    // acpAgent の `runExclusiveHistoryMutation` の FIFO ゲートを模したもの。
+    // 対話プロンプトとチェックポイントのトランザクションはこの下で実行され、Session はそれを
+    // `runExclusiveAutomaticHistoryMutation` として受け取る。
     function createGatedRunner() {
       let tail: Promise<void> = Promise.resolve();
       const run = <T>(operation: () => Promise<T>): Promise<T> => {
@@ -61024,6 +63862,7 @@ describe('Session', () => {
     }
 
     it('waits for an interactive checkpoint mutation before draining cron', async () => {
+      // 【補足】cron を drain する前に、対話側のチェックポイントの履歴変更を待つことを確認する。
       const runExclusive = createGatedRunner();
       const gateSession = new Session(
         'test-session-id',
@@ -61053,6 +63892,7 @@ describe('Session', () => {
       await vi.waitFor(() => expect(scheduler.start).toHaveBeenCalled());
 
       // The interactive prompt + checkpoint transaction holds the gate.
+      // 対話プロンプト + チェックポイントのトランザクションがゲートを保持している。
       let releaseCheckpoint!: () => void;
       const checkpointGate = new Promise<void>((resolve) => {
         releaseCheckpoint = resolve;
@@ -61064,6 +63904,7 @@ describe('Session', () => {
 
       // The cron drain queued behind the checkpoint mutation and its
       // exclusive body has not started.
+      // cron の drain はチェックポイントの変更の後ろに並び、その排他的な本体はまだ開始していない。
       expect(mockConfig.assertCanStartTurn).not.toHaveBeenCalled();
 
       releaseCheckpoint();
@@ -61076,6 +63917,7 @@ describe('Session', () => {
     });
 
     it('waits for an interactive checkpoint mutation before draining notifications', async () => {
+      // 【補足】通知を drain する前に、対話側のチェックポイントの履歴変更を待つことを確認する。
       const runExclusive = createGatedRunner();
       const gateSession = new Session(
         'test-session-id',
@@ -61093,6 +63935,7 @@ describe('Session', () => {
       expect(notify).toBeDefined();
 
       // The interactive prompt + checkpoint transaction holds the gate.
+      // 対話プロンプト + チェックポイントのトランザクションがゲートを保持している。
       let releaseCheckpoint!: () => void;
       const checkpointGate = new Promise<void>((resolve) => {
         releaseCheckpoint = resolve;
@@ -61107,6 +63950,7 @@ describe('Session', () => {
 
       // The notification drain queued behind the checkpoint mutation and
       // its exclusive body has not started.
+      // 通知の drain はチェックポイントの変更の後ろに並び、その排他的な本体はまだ開始していない。
       expect(mockConfig.assertCanStartTurn).not.toHaveBeenCalled();
 
       releaseCheckpoint();
@@ -61119,6 +63963,7 @@ describe('Session', () => {
     });
 
     it('waits for an interactive checkpoint mutation before draining a Goal continuation', async () => {
+      // 【補足】Goal の継続を drain する前に、対話側のチェックポイントの履歴変更を待つことを確認する。
       const runExclusive = createGatedRunner();
       const gateSession = new Session(
         'test-session-id',
@@ -61183,6 +64028,9 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】デーモンの Todo Stop Guard（未完了の Todo が残っているのにモデルが止まろうとしたとき、
+  // 継続プロンプトで作業を続けさせる仕組み）のテスト群。継続回数の上限、FIFO（キュー中のユーザープ
+  // ロンプト）の優先、Plan モード、圧縮、ターン途中入力、バックグラウンド作業との関係などを検証する。
   describe('daemon Todo Stop Guard', () => {
     const pendingTodos = [
       { id: 'task-1', content: 'finish task', status: 'pending' as const },
@@ -61407,6 +64255,7 @@ describe('Session', () => {
     }
 
     it('disables the guard and warns when todo_write is disabled', async () => {
+      // 【補足】todo_write が無効ならガードを無効にし、警告を出すことを確認する。
       debugLoggerWarnSpy.mockClear();
       rebuildSessionWithGuard({ todoWriteEnabled: false });
       installPendingTodoTool();
@@ -61433,6 +64282,7 @@ describe('Session', () => {
       ['safe mode', { safe: true }],
       ['bare mode', { bare: true }],
     ] as const)('suppresses the missing Todo warning in %s', (_name, mode) => {
+      // 【補足】%s では、Todo が使えない旨の警告を抑止することを確認する。
       debugLoggerWarnSpy.mockClear();
       rebuildSessionWithGuard({ ...mode, todoWriteEnabled: false });
 
@@ -61442,6 +64292,7 @@ describe('Session', () => {
     });
 
     it('returns actionable Todo enablement guidance from daemon tool calls', async () => {
+      // 【補足】デーモンのツール呼び出しから、実行可能な Todo 有効化の案内を返すことを確認する。
       rebuildSessionWithGuard({ todoWriteEnabled: false });
       mockToolRegistry.getTool.mockReturnValue(undefined);
       queuePendingTodoThenNaturalStops();
@@ -61459,6 +64310,7 @@ describe('Session', () => {
     });
 
     it('cleans up an admitted retry cancelled during previous-turn drain', async () => {
+      // 【補足】前のターンの drain 中にキャンセルされた、受付済みのリトライを後始末することを確認する。
       rebuildSessionWithGuard();
       let releasePreviousTurn!: () => void;
       const previousTurn = new Promise<void>((resolve) => {
@@ -61531,6 +64383,8 @@ describe('Session', () => {
     }
 
     it('treats dispose as controlled cancellation and rejects late Todo re-arming', async () => {
+      // 【補足】dispose を制御されたキャンセルとして扱い、遅れて来た Todo
+      // による再作動を拒否することを確認する。
       rebuildSessionWithGuard();
       const fireStopFailureEvent = vi.fn().mockResolvedValue(undefined);
       mockConfig.getHookSystem = vi.fn().mockReturnValue({
@@ -61571,6 +64425,8 @@ describe('Session', () => {
     });
 
     it('surfaces an AbortError when the prompt signal was not aborted', async () => {
+      // 【補足】プロンプトのシグナルが中断されていないのに AbortError が出た場合、
+      // それを表面化させることを確認する。
       rebuildSessionWithGuard();
       const error = new Error('provider aborted unexpectedly');
       error.name = 'AbortError';
@@ -61586,6 +64442,7 @@ describe('Session', () => {
     });
 
     it('is off by default', async () => {
+      // 【補足】既定では無効であることを確認する。
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
 
@@ -61604,6 +64461,7 @@ describe('Session', () => {
     });
 
     it('does not publish rejected Todo arguments as a live plan', async () => {
+      // 【補足】拒否された Todo の引数を、ライブのプランとして公開しないことを確認する。
       const execute = installPendingTodoTool();
       execute.mockResolvedValue({
         llmContent: 'Failed to modify todos',
@@ -61624,6 +64482,7 @@ describe('Session', () => {
     });
 
     it('preserves feature-off Stop hook loop reporting before token rejection', async () => {
+      // 【補足】機能が無効のとき、トークンによる拒否より前に Stop フックのループ報告を保つことを確認する。
       mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
       mockConfig.getStopHookBlockingCap = vi.fn().mockReturnValue(3);
       mockLlmClient.tryCompressChat.mockResolvedValue({
@@ -61686,7 +64545,9 @@ describe('Session', () => {
     });
 
     it('reports cancellation before a feature-off Stop loop starts', async () => {
+      // 【補足】機能が無効の Stop ループが始まる前のキャンセルを報告することを確認する。
       // Cancelled as the response ends, before the Stop loop runs.
+      // 応答の終わりで、Stop ループが走る前にキャンセルされる。
       mockChat.sendMessageStream = vi.fn().mockImplementationOnce(async () =>
         (async function* () {
           yield* createEmptyStream();
@@ -61700,6 +64561,7 @@ describe('Session', () => {
     });
 
     it('lets cancellation win while a loop-detected Stop continuation is preserved', async () => {
+      // 【補足】ループ検出された Stop 継続が保持されている間も、キャンセルを優先することを確認する。
       mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(1);
       mockChat.sendMessageStream = vi
         .fn()
@@ -61750,8 +64612,11 @@ describe('Session', () => {
     });
 
     it('rejects a foreground turn whose Stop continuation trips loop protection', async () => {
+      // 【補足】Stop 継続がループ保護に引っかかったフォアグラウンドのターンはリジェクトすることを確認する。
       // Pins rejectOnLoopDetected=true at the foreground #handleStopHookLoop
       // call site: without it this turn would resolve end_turn.
+      // フォアグラウンドの #handleStopHookLoop 呼び出し箇所で rejectOnLoopDetected=true
+      // であることを固定する: これが無いとこのターンは end_turn で解決してしまう。
       mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(1);
       mockChat.sendMessageStream = vi
         .fn()
@@ -61797,6 +64662,7 @@ describe('Session', () => {
     });
 
     it('runs exactly two continuations and emits replayable status', async () => {
+      // 【補足】ちょうど 2 回の継続を実行し、再生可能なステータスを送出することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -61842,6 +64708,7 @@ describe('Session', () => {
     });
 
     it('does not arm from Todo arguments when the result is not structured', async () => {
+      // 【補足】結果が構造化されていなければ、Todo の引数からガードを作動させないことを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockResolvedValue({
@@ -61856,6 +64723,7 @@ describe('Session', () => {
     });
 
     it('does not arm from a discovered tool that shadows todo_write', async () => {
+      // 【補足】todo_write を覆い隠す、発見されたツールからはガードを作動させないことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool({ trusted: false });
       queuePendingTodoThenNaturalStops();
@@ -61875,6 +64743,8 @@ describe('Session', () => {
     });
 
     it('counts a started stream that fails and resumes only the final attempt on trusted retry', async () => {
+      // 【補足】開始後に失敗したストリームも数え、信頼済みのリトライでは最後の試行だけを再開するこ
+      // とを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const failedGuardStream = createFailingStream('guard stream failed');
@@ -61933,6 +64803,8 @@ describe('Session', () => {
     });
 
     it('resumes an API-paused chain for its related background result', async () => {
+      // 【補足】API により一時停止したチェーンを、関連するバックグラウンド結果のために再開すること
+      // を確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const callback =
@@ -62003,6 +64875,8 @@ describe('Session', () => {
     });
 
     it('drains a mid-turn background completion when an unarmed turn errors out', async () => {
+      // 【補足】作動していないターンがエラーで終わったとき、ターン途中のバックグラウンド完了を
+      // drain することを確認する。
       rebuildSessionWithGuard();
       const callback =
         mockBackgroundTaskRegistry.setNotificationCallback.mock.calls.at(
@@ -62028,6 +64902,9 @@ describe('Session', () => {
       // A background completion queued mid-turn must not be stranded when the
       // owning turn errors out: the error path drains it so the session can
       // return to idle instead of holding activeWorkState forever.
+      // ターン途中にキューされたバックグラウンド完了は、所有するターンがエラーで終わっても取り残さ
+      // れてはならない: エラー経路が drain するので、セッションは activeWorkState
+      // を永遠に保持せずにアイドルへ戻れる。
       await vi.waitFor(() => {
         expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(2);
       });
@@ -62039,6 +64916,7 @@ describe('Session', () => {
     });
 
     it('clears a failed guard chain when a new ordinary prompt starts', async () => {
+      // 【補足】新しい通常のプロンプトが始まったら、失敗したガードのチェーンをクリアすることを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const failedGuardStream = createFailingStream('guard stream failed');
@@ -62085,6 +64963,8 @@ describe('Session', () => {
     });
 
     it('recaptures the background baseline when retry has no trusted Guard state', async () => {
+      // 【補足】リトライに信頼済みのガード状態が無い場合、バックグラウンドの基準状態（baseline）
+      // を取り直すことを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockImplementation(async () => {
@@ -62135,6 +65015,7 @@ describe('Session', () => {
       ['bare mode', { bare: true }],
       ['Approval plan mode', { plan: true }],
     ])('is forced off in %s', async (_label, options) => {
+      // 【補足】%s では強制的に無効になることを確認する。
       rebuildSessionWithGuard(options);
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62145,6 +65026,7 @@ describe('Session', () => {
     });
 
     it('clears stale FIFO priority when a Plan prompt begins', async () => {
+      // 【補足】Plan のプロンプトが始まったら、古い FIFO 優先を解除することを確認する。
       rebuildSessionWithGuard({ plan: true });
       const internals = session as unknown as {
         todoStopGuardQueuedPromptPriority: boolean;
@@ -62163,6 +65045,7 @@ describe('Session', () => {
     });
 
     it('keeps observed FIFO priority when an out-of-band mode change clears Guard trust', async () => {
+      // 【補足】帯域外のモード変更がガードの信頼をクリアしても、観測済みの FIFO 優先は保つことを確認する。
       rebuildSessionWithGuard();
       const internals = session as unknown as {
         todoStopGuardQueuedPromptPriority: boolean;
@@ -62185,6 +65068,7 @@ describe('Session', () => {
     });
 
     it('keeps FIFO priority when Guard trust clears during queue inspection', async () => {
+      // 【補足】キューの検査中にガードの信頼がクリアされても、FIFO 優先を保つことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62225,6 +65109,8 @@ describe('Session', () => {
     });
 
     it('does not let a late Todo write re-arm after Guard trust clears as its stream starts', async () => {
+      // 【補足】ストリーム開始時にガードの信頼がクリアされた後、遅れた Todo
+      // の書き込みで再作動させないことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       let guardSendStarted!: () => void;
@@ -62298,6 +65184,8 @@ describe('Session', () => {
     });
 
     it('drains deferred automatic work after an active Guard is invalidated and the prompt errors', async () => {
+      // 【補足】アクティブなガードが無効化されプロンプトがエラーになった後、遅延していた自動作業を
+      // drain することを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'old-before-invalidation-error',
@@ -62384,6 +65272,7 @@ describe('Session', () => {
     });
 
     it('still runs when external hooks are disabled', async () => {
+      // 【補足】外部フックが無効でも動作することを確認する。
       rebuildSessionWithGuard({ disableHooks: true });
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62394,6 +65283,8 @@ describe('Session', () => {
     });
 
     it('preserves drained input without consuming or reviving the guard when token limits block the continuation stream', async () => {
+      // 【補足】トークン上限が継続ストリームを止めた場合、drain した入力を消費もガードの復活もせず
+      // に保持することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62464,6 +65355,7 @@ describe('Session', () => {
     });
 
     it('preserves pre-compression drain input when a queued prompt wins the claim', async () => {
+      // 【補足】キュー中のプロンプトが取得要求に勝った場合、圧縮前の drain 入力を保持することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62499,6 +65391,7 @@ describe('Session', () => {
     });
 
     it('revalidates plan mode before claiming a continuation', async () => {
+      // 【補足】継続を取得する前に Plan モードを再検証することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62554,6 +65447,7 @@ describe('Session', () => {
         },
       ],
     ])('fails closed when watched drain %s', async (_label, response) => {
+      // 【補足】監視している drain が %s 場合、安全側（継続しない）に倒すことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62594,6 +65488,7 @@ describe('Session', () => {
     ])(
       'fails closed when continuation claim returns %s',
       async (_label, claim) => {
+        // 【補足】継続の取得要求が %s を返した場合、安全側に倒すことを確認する。
         rebuildSessionWithGuard();
         installPendingTodoTool();
         queuePendingTodoThenNaturalStops();
@@ -62618,6 +65513,7 @@ describe('Session', () => {
     );
 
     it('fails closed when continuation claim times out', async () => {
+      // 【補足】継続の取得要求がタイムアウトした場合、安全側に倒すことを確認する。
       vi.useFakeTimers();
       try {
         rebuildSessionWithGuard();
@@ -62656,6 +65552,7 @@ describe('Session', () => {
     });
 
     it('does not send a continuation when hard-suspended during claim', async () => {
+      // 【補足】取得中に強制停止（hard-suspend）されたら、継続を送らないことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62695,6 +65592,7 @@ describe('Session', () => {
     });
 
     it('preserves queued-prompt priority when hard-suspended during claim', async () => {
+      // 【補足】取得中に強制停止されても、キュー中のプロンプトの優先を保つことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62742,6 +65640,7 @@ describe('Session', () => {
     });
 
     it('does not restore queued-prompt priority while the session is closing', async () => {
+      // 【補足】セッションのクローズ中は、キュー中のプロンプトの優先を復元しないことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62781,6 +65680,8 @@ describe('Session', () => {
     it.each([false, true])(
       'consumes a queued-prompt release before the claim response with per_task=%s',
       async (perTask) => {
+        // 【補足】取得要求の応答より前に、キュー中のプロンプトの解放を消費することを確認する
+        // （per_task=%s）。
         rebuildSessionWithGuard();
         installPendingTodoTool();
         queuePendingTodoThenNaturalStops();
@@ -62850,6 +65751,7 @@ describe('Session', () => {
     );
 
     it('does not reopen queue admission after a continuation claim', async () => {
+      // 【補足】継続を取得した後に、キューの受付を再開しないことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62910,6 +65812,8 @@ describe('Session', () => {
     });
 
     it('selects a drained image model before Guard claims and skips primary-model compression', async () => {
+      // 【補足】ガードの取得前に drain した画像用のモデルを選び、プライマリモデルの圧縮をスキップす
+      // ることを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -62984,6 +65888,7 @@ describe('Session', () => {
     });
 
     it('does not persist an unsent Guard prompt when compression is cancelled', async () => {
+      // 【補足】圧縮がキャンセルされたら、未送信のガードのプロンプトを永続化しないことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -63031,6 +65936,7 @@ describe('Session', () => {
     ])(
       'does not count a failed Guard compression status %s or block later automatic work',
       async (compressionStatus) => {
+        // 【補足】失敗したガードの圧縮状態 %s を数えず、後の自動作業もブロックしないことを確認する。
         rebuildSessionWithGuard();
         installPendingTodoTool();
         queuePendingTodoThenNaturalStops();
@@ -63091,6 +65997,7 @@ describe('Session', () => {
     );
 
     it('keeps external Stop hook continuation when Guard compression throws', async () => {
+      // 【補足】ガードの圧縮が例外を投げても、外部の Stop フックの継続は保つことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -63168,6 +66075,7 @@ describe('Session', () => {
     ])(
       'keeps $label ahead of an external hook when Guard compression fails',
       async ({ priorityResponse, expectedCalls, expectedGuardAttempts }) => {
+        // 【補足】ガードの圧縮が失敗したとき、$label を外部フックより優先することを確認する。
         rebuildSessionWithGuard();
         installPendingTodoTool();
         queuePendingTodoThenNaturalStops();
@@ -63241,6 +66149,7 @@ describe('Session', () => {
     );
 
     it('counts every Guard-attributable tool follow-up as a model call', async () => {
+      // 【補足】ガードに帰属するツールのフォローアップをすべてモデル呼び出しとして数えることを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const todoTool = mockToolRegistry.getTool(core.ToolNames.TODO_WRITE);
@@ -63354,6 +66263,8 @@ describe('Session', () => {
     ])(
       '%s when stream creation fails',
       async (_label, historyAlreadyAdvanced, replaceChatAfterCompression) => {
+        // 【補足】ストリームの作成が失敗した場合の扱い（履歴が進む前の成功したガードのツール応答を
+        // 保持する／進んだ後は重複させない等）を it.each で確認する（%s）。
         rebuildSessionWithGuard();
         installPendingTodoTool();
         const todoTool = mockToolRegistry.getTool(core.ToolNames.TODO_WRITE);
@@ -63488,6 +66399,7 @@ describe('Session', () => {
     );
 
     it('closes Guard tools with the remaining attempt after Todo completion', async () => {
+      // 【補足】Todo 完了後は、残りの試行回数でガードのツールを閉じることを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       const completedTodos = pendingTodos.map((todo) => ({
@@ -63581,6 +66493,8 @@ describe('Session', () => {
     });
 
     it('drains background input when completed-Todo tool closure fails', async () => {
+      // 【補足】完了した Todo のツールのクローズが失敗しても、バックグラウンドの入力を drain
+      // することを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       const completedTodos = pendingTodos.map((todo) => ({
@@ -63671,6 +66585,7 @@ describe('Session', () => {
     });
 
     it('lets mid-turn input sponsor the tool response after Todo completion', async () => {
+      // 【補足】Todo 完了後、ターン途中の入力がツール応答の送り手（sponsor）になれることを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       const completedTodos = pendingTodos.map((todo) => ({
@@ -63761,6 +66676,7 @@ describe('Session', () => {
     });
 
     it('does not close completed Todo tools after PostToolUse stops the chain', async () => {
+      // 【補足】PostToolUse がチェーンを止めた後は、完了した Todo のツールを閉じないことを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       const completedTodos = pendingTodos.map((todo) => ({
@@ -63861,6 +66777,7 @@ describe('Session', () => {
     });
 
     it('lets a queued prompt preempt completed Todo tool closure', async () => {
+      // 【補足】キュー中のプロンプトが、完了した Todo のツールのクローズを横取りできることを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       const completedTodos = pendingTodos.map((todo) => ({
@@ -63936,6 +66853,8 @@ describe('Session', () => {
     });
 
     it('keeps tool responses when mid-turn input supersedes a nested Guard call', async () => {
+      // 【補足】ターン途中の入力が入れ子のガード呼び出しに取って代わっても、
+      // ツール応答を保持することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const todoTool = mockToolRegistry.getTool(core.ToolNames.TODO_WRITE);
@@ -64020,6 +66939,7 @@ describe('Session', () => {
     });
 
     it('keeps the external Stop hook count when nested Guard work yields to the user', async () => {
+      // 【補足】入れ子のガード作業がユーザーに譲っても、外部の Stop フックの回数を保つことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const todoTool = mockToolRegistry.getTool(core.ToolNames.TODO_WRITE);
@@ -64126,6 +67046,7 @@ describe('Session', () => {
     });
 
     it('does not let mid-turn input revive a PostToolUse-stopped guard', async () => {
+      // 【補足】PostToolUse が止めたガードを、ターン途中の入力で復活させないことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -64162,6 +67083,7 @@ describe('Session', () => {
     });
 
     it('does not revive a deferred chain after entering and leaving plan mode', async () => {
+      // 【補足】Plan モードに入って抜けた後は、遅延していたチェーンを復活させないことを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockImplementation(async () => {
@@ -64237,6 +67159,7 @@ describe('Session', () => {
     });
 
     it('yields to a queued complete prompt and preserves simultaneously drained input', async () => {
+      // 【補足】キュー中の完全なプロンプトに譲り、同時に drain した入力は保持することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -64276,6 +67199,7 @@ describe('Session', () => {
     });
 
     it('releases FIFO priority when the queued prompt is a trusted retry', async () => {
+      // 【補足】キュー中のプロンプトが信頼済みのリトライなら、FIFO 優先を解放することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -64305,6 +67229,7 @@ describe('Session', () => {
     });
 
     it('keeps a queued prompt ahead of related automatic input', async () => {
+      // 【補足】キュー中のプロンプトを、関連する自動入力より優先することを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       const callback =
@@ -64359,6 +67284,7 @@ describe('Session', () => {
     });
 
     it('retains observed FIFO priority while preserving simultaneous mid-turn input', async () => {
+      // 【補足】観測した FIFO 優先を保ちつつ、同時に来たターン途中入力も保持することを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       const callback =
@@ -64504,6 +67430,7 @@ describe('Session', () => {
     });
 
     it('terminates a yielded guard when the queued prompt is cancelled', async () => {
+      // 【補足】キュー中のプロンプトがキャンセルされたら、譲ったガードを終了することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -64568,6 +67495,7 @@ describe('Session', () => {
     });
 
     it('ignores a late release from a previous queued-prompt owner', () => {
+      // 【補足】以前のキュー中プロンプトの所有者からの遅れた解放は無視することを確認する。
       rebuildSessionWithGuard();
       const internals = session as unknown as {
         todoStopGuardQueuedPromptPriority: boolean;
@@ -64589,6 +67517,7 @@ describe('Session', () => {
     });
 
     it('drains old deferred work when the FIFO prompt errors before arming', async () => {
+      // 【補足】FIFO のプロンプトが作動前にエラーになった場合、古い遅延作業を drain することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -64634,6 +67563,8 @@ describe('Session', () => {
     });
 
     it('drains deferred work after FIFO cancellation without running simultaneous mid-turn input first', async () => {
+      // 【補足】FIFO のキャンセル後は、同時に来たターン途中入力を先に実行せず、遅延作業を drain
+      // することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const callback =
@@ -64701,6 +67632,7 @@ describe('Session', () => {
     });
 
     it('does not re-arm after the matching queued owner is released', async () => {
+      // 【補足】一致するキュー中の所有者が解放された後は、再作動しないことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -64746,6 +67678,7 @@ describe('Session', () => {
     });
 
     it('runs mid-turn user input first and resets the continuation budget', async () => {
+      // 【補足】ターン途中のユーザー入力を先に実行し、継続の予算をリセットすることを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -64781,6 +67714,7 @@ describe('Session', () => {
     });
 
     it('ignores background tasks that predate the work chain', async () => {
+      // 【補足】作業チェーンより前からあるバックグラウンドタスクは無視することを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'old-agent',
@@ -64800,6 +67734,7 @@ describe('Session', () => {
     });
 
     it('classifies monitor notifications by their owner agent lineage', () => {
+      // 【補足】モニターの通知を、所有するエージェントの系譜で分類することを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'baseline-agent',
@@ -64863,6 +67798,7 @@ describe('Session', () => {
     });
 
     it('classifies workflow notifications from the captured baseline', () => {
+      // 【補足】ワークフローの通知を、取り込んだ基準状態から分類することを確認する。
       const baselineWorkflow = {
         runId: 'baseline-workflow',
         status: 'running',
@@ -64934,6 +67870,7 @@ describe('Session', () => {
     });
 
     it('commits and rolls back existing-agent lineage around send_message execution', async () => {
+      // 【補足】send_message の実行の前後で、既存エージェントの系譜を確定・ロールバックすることを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'continued-agent',
@@ -65012,6 +67949,7 @@ describe('Session', () => {
     });
 
     it('keeps a successful agent continuation related when a concurrent continuation fails', async () => {
+      // 【補足】並行する継続が失敗しても、成功したエージェントの継続は関連付けたままにすることを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'racing-agent',
@@ -65115,6 +68053,7 @@ describe('Session', () => {
     ])(
       'preserves combined continuation tool responses when $label',
       async ({ cancel }) => {
+        // 【補足】$label 場合でも、結合された継続のツール応答を保持することを確認する。
         rebuildSessionWithGuard();
         const execute = installPendingTodoTool();
         const toolResult = {
@@ -65224,6 +68163,8 @@ describe('Session', () => {
     );
 
     it('preserves newer prompt state and includes tasks created while the superseded prompt unwinds', async () => {
+      // 【補足】新しいプロンプトの状態を保ち、置き換えられたプロンプトの巻き戻り中に作られたタスク
+      // も含めることを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const internals = session as unknown as {
@@ -65238,6 +68179,7 @@ describe('Session', () => {
         releaseSecondSend = resolve;
       });
       // A newer prompt supersedes the first as its response ends.
+      // 応答が終わるところで、新しいプロンプトが最初のプロンプトに取って代わる。
       let secondPrompt!: ReturnType<typeof session.prompt>;
       mockChat.sendMessageStream = vi
         .fn()
@@ -65291,6 +68233,7 @@ describe('Session', () => {
     });
 
     it('reclassifies queued notifications when a new work chain starts', async () => {
+      // 【補足】新しい作業チェーンが始まったら、キュー中の通知を分類し直すことを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([]);
       rebuildSessionWithGuard();
       const internals = session as unknown as {
@@ -65344,6 +68287,7 @@ describe('Session', () => {
     });
 
     it('defers while a background task created by the work chain is running', async () => {
+      // 【補足】作業チェーンが作ったバックグラウンドタスクが実行中の間は、継続を遅延することを確認する。
       rebuildSessionWithGuard();
       vi.mocked(mockChat.getHistory).mockReturnValue([
         { role: 'model', parts: [{ text: 'waiting for background work' }] },
@@ -65378,6 +68322,7 @@ describe('Session', () => {
     });
 
     it('defers while a background shell created by the work chain is running', async () => {
+      // 【補足】作業チェーンが作ったバックグラウンドシェルが実行中の間は、継続を遅延することを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockImplementation(async () => {
@@ -65401,6 +68346,7 @@ describe('Session', () => {
     });
 
     it('defers while a monitor created by the work chain is running', async () => {
+      // 【補足】作業チェーンが作ったモニターが実行中の間は、継続を遅延することを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockImplementation(async () => {
@@ -65424,6 +68370,7 @@ describe('Session', () => {
     });
 
     it('does not resume an old Guard after the working directory changes', async () => {
+      // 【補足】作業ディレクトリが変わった後は、古いガードを再開しないことを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockImplementation(async () => {
@@ -65494,6 +68441,8 @@ describe('Session', () => {
     });
 
     it('defers while a background task created by the work chain is paused', async () => {
+      // 【補足】作業チェーンが作ったバックグラウンドタスクが一時停止中の間は、
+      // 継続を遅延することを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockImplementation(async () => {
@@ -65522,6 +68471,7 @@ describe('Session', () => {
     });
 
     it('continues the same guard when its background task reports completion', async () => {
+      // 【補足】バックグラウンドタスクが完了を報告したら、同じガードを継続することを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockImplementation(async () => {
@@ -65579,6 +68529,7 @@ describe('Session', () => {
     });
 
     it('does not let an old notification displace a chain waiting on its own task', async () => {
+      // 【補足】古い通知が、自分のタスクを待っているチェーンを押しのけないことを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'old-agent',
@@ -65681,6 +68632,7 @@ describe('Session', () => {
     });
 
     it('protects a related notification from unrelated queue overflow', async () => {
+      // 【補足】無関係なキューのあふれから、関連する通知を守ることを確認する。
       const oldAgents = Array.from({ length: 20 }, (_value, index) => ({
         id: `old-agent-${index}`,
         description: `old-agent-${index}`,
@@ -65747,6 +68699,7 @@ describe('Session', () => {
     });
 
     it('preserves queued related notifications when the queue is full', async () => {
+      // 【補足】キューが満杯のとき、キュー中の関連する通知を保持することを確認する。
       const relatedAgents = Array.from({ length: 21 }, (_value, index) => ({
         id: `related-agent-${index}`,
         description: `related-agent-${index}`,
@@ -65813,6 +68766,7 @@ describe('Session', () => {
     });
 
     it('protects a related notification while FIFO priority outlives guard trust', () => {
+      // 【補足】FIFO 優先がガードの信頼より長く続く間も、関連する通知を守ることを確認する。
       const oldAgents = Array.from({ length: 20 }, (_value, index) => ({
         id: `fifo-old-agent-${index}`,
         description: `fifo-old-agent-${index}`,
@@ -65868,6 +68822,7 @@ describe('Session', () => {
     });
 
     it('unblocks deferred automatic work when history restoration clears trust', async () => {
+      // 【補足】履歴の復元で信頼がクリアされたら、遅延していた自動作業のブロックを解除することを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'old-agent',
@@ -65934,6 +68889,7 @@ describe('Session', () => {
     });
 
     it('does not let a related background result re-arm after rewind', async () => {
+      // 【補足】巻き戻しの後は、関連するバックグラウンド結果でガードを再作動させないことを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockImplementation(async () => {
@@ -66030,6 +68986,7 @@ describe('Session', () => {
     });
 
     it('does not let a related background result revive a hard-stopped guard', async () => {
+      // 【補足】強制停止したガードを、関連するバックグラウンド結果で復活させないことを確認する。
       rebuildSessionWithGuard();
       const execute = installPendingTodoTool();
       execute.mockImplementation(async () => {
@@ -66113,6 +69070,7 @@ describe('Session', () => {
     });
 
     it('does not let an unrelated background result clear hard suspension', async () => {
+      // 【補足】無関係なバックグラウンド結果で、強制停止を解除させないことを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'baseline-agent',
@@ -66185,6 +69143,7 @@ describe('Session', () => {
     });
 
     it('retains an already-used attempt when a related background task completes', async () => {
+      // 【補足】関連するバックグラウンドタスクが完了しても、使用済みの試行回数を保持することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       mockChat.sendMessageStream = vi
@@ -66261,6 +69220,7 @@ describe('Session', () => {
     });
 
     it('does not let a pre-existing task notification revive an exhausted guard', async () => {
+      // 【補足】既存のタスク通知で、使い切ったガードを復活させないことを確認する。
       mockBackgroundTaskRegistry.getAll.mockReturnValue([
         {
           id: 'old-agent',
@@ -66323,6 +69283,7 @@ describe('Session', () => {
     });
 
     it('coalesces a blocking external Stop hook with the guard', async () => {
+      // 【補足】ブロッキングな外部 Stop フックとガードを 1 つにまとめる（coalesce）ことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -66361,6 +69322,7 @@ describe('Session', () => {
     });
 
     it('preserves the external Stop hook tool loop after Guard exhaustion', async () => {
+      // 【補足】ガードを使い切った後も、外部 Stop フックのツールループを保つことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const todoTool = mockToolRegistry.getTool(core.ToolNames.TODO_WRITE);
@@ -66468,6 +69430,7 @@ describe('Session', () => {
     });
 
     it('preserves an external Stop hook tool result when nested Guard validation defers', async () => {
+      // 【補足】入れ子のガード検証が遅延した場合も、外部 Stop フックのツール結果を保持することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const todoTool = mockToolRegistry.getTool(core.ToolNames.TODO_WRITE);
@@ -66582,6 +69545,8 @@ describe('Session', () => {
     });
 
     it('preserves an external Stop hook tool result when a nested Guard claim is unavailable', async () => {
+      // 【補足】入れ子のガードの取得要求が利用できない場合も、外部 Stop
+      // フックのツール結果を保持することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       const todoTool = mockToolRegistry.getTool(core.ToolNames.TODO_WRITE);
@@ -66690,6 +69655,7 @@ describe('Session', () => {
     });
 
     it('reports Guard exhaustion before a coalesced external Stop hook reaches its cap', async () => {
+      // 【補足】まとめられた外部 Stop フックが上限に達する前に、ガードの使い切りを報告することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -66730,6 +69696,8 @@ describe('Session', () => {
     });
 
     it('resets consecutive Stop-hook blocks after a nonblocking allow', async () => {
+      // 【補足】ブロックしない許可（allow）の後は、Stop フックの連続ブロック回数をリセットすること
+      // を確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -66763,6 +69731,7 @@ describe('Session', () => {
 
       expect(stopCalls).toBe(4);
       // Hook-forced turns report true; the guard's own continuation does not.
+      // フックが強制したターンは true を報告し、ガード自身の継続は報告しない。
       expect(stopActiveFlags).toEqual([false, true, false, true]);
       expect(agentMessageChunks()).not.toContain(
         'Stop hook blocked continuation 2 consecutive times; overriding and ending the turn.',
@@ -66770,6 +69739,8 @@ describe('Session', () => {
     });
 
     it('reports stop_hook_active false after mid-turn user input replaces a hook-forced turn', async () => {
+      // 【補足】ターン途中のユーザー入力がフック強制のターンを置き換えた後は、stop_hook_active を
+      // false と報告することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -66785,6 +69756,8 @@ describe('Session', () => {
       mockGuardBridge(() => {
         // Deliver user input on the drain that follows the second Stop check,
         // i.e. while the hook-forced turn is ending.
+        // 2 回目の Stop 判定に続く drain で、つまりフック強制のターンが終わりかけているときにユー
+        // ザー入力を届ける。
         if (stopCalls === 2 && !userInputDelivered) {
           userInputDelivered = true;
           return {
@@ -66821,9 +69794,13 @@ describe('Session', () => {
       expect(stopActiveFlags.slice(0, 3)).toEqual([false, true, false]);
     });
     it('reports stop_hook_active false and restarts the block count when user input is drained before a Stop check', async () => {
+      // 【補足】Stop 判定の前にユーザー入力が drain されたら、stop_hook_active を false と報告し、
+      // ブロック回数を数え直すことを確認する。
       rebuildSessionWithGuard();
       // No pending todos, so the Guard never adds a continuation of its own
       // (which would drain input inside that continuation instead).
+      // 未完了の Todo は無いので、ガードは自分の継続を追加しない（追加すると、その継続の中で入力が
+      // drain されてしまう）。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -66841,6 +69818,7 @@ describe('Session', () => {
       mockGuardBridge(() => {
         // Deliver on the first drain after the hook-forced continuation has
         // been sent: the check before that turn's own Stop.
+        // フック強制の継続が送られた後の最初の drain で届ける: そのターン自身の Stop の前のチェック。
         const sends = vi.mocked(mockChat.sendMessageStream).mock.calls.length;
         if (
           stopCalls === 1 &&
@@ -66880,10 +69858,12 @@ describe('Session', () => {
       await runGuardPrompt();
 
       // Delivered after the hook-forced continuation ran, before its Stop.
+      // フック強制の継続が実行された後、その Stop の前に届けられた。
       expect(stopCallsAtDelivery).toBe(1);
       expect(sendsAtDelivery).toBe(2);
       // The user's turn is not hook-forced, and its block is the first of a
       // new run rather than the second consecutive one.
+      // ユーザーのターンはフック強制ではなく、そのブロックは 2 回連続目ではなく新しい連続の 1 回目になる。
       expect(stopActiveFlags.slice(0, 2)).toEqual([false, false]);
       expect(stopCalls).toBeGreaterThanOrEqual(3);
       expect(agentMessageChunks()).not.toContain(
@@ -66892,6 +69872,8 @@ describe('Session', () => {
     });
 
     it('restarts the consecutive-block count when user input replaces the turn after a Stop check', async () => {
+      // 【補足】Stop 判定の後でユーザー入力がターンを置き換えたら、連続ブロック回数を数え直すことを
+      // 確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -66908,6 +69890,7 @@ describe('Session', () => {
       mockGuardBridge(() => {
         // The drain right after Stop 2 delivers user input, which discards
         // that Stop's block before it is applied.
+        // Stop 2 の直後の drain がユーザー入力を届け、その Stop のブロックは適用前に破棄される。
         if (stopCalls === 2 && !userInputDelivered) {
           userInputDelivered = true;
           return {
@@ -66943,6 +69926,7 @@ describe('Session', () => {
       expect(userInputDelivered).toBe(true);
       expect(stopActiveFlags.slice(0, 4)).toEqual([false, true, false, true]);
       // Stop 3 blocked the user's turn: one block, not two consecutive ones.
+      // Stop 3 がユーザーのターンをブロックした: 連続 2 回ではなく 1 回のブロック。
       expect(stopCalls).toBeGreaterThanOrEqual(4);
       expect(agentMessageChunks()).not.toContain(
         'Stop hook blocked continuation 2 consecutive times; overriding and ending the turn.',
@@ -66950,6 +69934,8 @@ describe('Session', () => {
     });
 
     it('preserves a coalesced Stop-loop event when token rejection skips the final send', async () => {
+      // 【補足】トークンによる拒否で最後の送信がスキップされても、まとめられた Stop
+      // ループのイベントを保つことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       mockConfig.getSessionTokenLimit = vi.fn().mockReturnValue(100);
@@ -67039,6 +70025,7 @@ describe('Session', () => {
     });
 
     it('rechecks user input after a slow external Stop hook', async () => {
+      // 【補足】遅い外部 Stop フックの後で、ユーザー入力を再確認することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -67101,6 +70088,8 @@ describe('Session', () => {
     });
 
     it('accounts for a slow blocking Stop hook after handling mid-turn input', async () => {
+      // 【補足】ターン途中入力の処理後に、遅いブロッキングな Stop フックの結果を勘定に入れることを
+      // 確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -67206,6 +70195,7 @@ describe('Session', () => {
         expectedStopCalls,
         keepsHookOutput,
       }) => {
+        // 【補足】遅い Stop フックの後の扱い（$label）を確認する。
         rebuildSessionWithGuard();
         installPendingTodoTool();
         queuePendingTodoThenNaturalStops();
@@ -67281,6 +70271,7 @@ describe('Session', () => {
     );
 
     it('keeps an external Stop hook when an earlier queued-prompt probe is unavailable', async () => {
+      // 【補足】先行するキュー中プロンプトの確認が利用できなくても、外部 Stop フックを保つことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -67326,6 +70317,7 @@ describe('Session', () => {
     });
 
     it('sends drained user input when a Guard preparation claim is unavailable', async () => {
+      // 【補足】ガード準備の取得要求が利用できない場合、drain したユーザー入力を送ることを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -67377,6 +70369,7 @@ describe('Session', () => {
 
       expect(stopCalls).toBe(2);
       // Queued user input replaced the hook-forced continuation.
+      // キュー中のユーザー入力が、フックの強制した継続を置き換えた。
       expect(stopActiveFlags).toEqual([false, false]);
       expect(mockChat.sendMessageStream).toHaveBeenCalledTimes(3);
       const userCall = vi.mocked(mockChat.sendMessageStream).mock
@@ -67393,6 +70386,7 @@ describe('Session', () => {
     });
 
     it('does not wait for a same-chain notification withheld by Guard lineage', async () => {
+      // 【補足】ガードの系譜により保留された同一チェーンの通知は待たないことを確認する。
       rebuildSessionWithGuard();
       const monitor = {
         id: 'owned-monitor',
@@ -67444,6 +70438,7 @@ describe('Session', () => {
           true,
         );
         // A monitor can outlive the terminal agent registry entry that owns it.
+        // モニターは、それを所有するエージェントのレジストリエントリが終了した後も生き残りうる。
         mockBackgroundTaskRegistry.getAll.mockReturnValue([]);
         monitor.status = 'completed';
         mockMonitorRegistry.setNotificationCallback.mock.calls.at(-1)?.[0](
@@ -67473,6 +70468,7 @@ describe('Session', () => {
     });
 
     it('drains related per_task output before admitting an unrelated queue head', async () => {
+      // 【補足】無関係なキューの先頭を受け入れる前に、関連する per_task 出力を drain することを確認する。
       const daemonPromptId = 'waiting-channel-with-unrelated-head';
       const daemon = bindDaemonGuardBridge(daemonPromptId);
       const task = {
@@ -67597,6 +70593,7 @@ describe('Session', () => {
     });
 
     it('readmits a notification independently when its per_task owner cancels during admission', async () => {
+      // 【補足】受付中に per_task の所有者がキャンセルしたら、通知を独立して受け入れ直すことを確認する。
       const daemonPromptId = 'cancelled-before-background-admission';
       const daemon = bindDaemonGuardBridge(daemonPromptId);
       const task = {
@@ -67715,6 +70712,8 @@ describe('Session', () => {
     it.each(['foreground', 'background'] as const)(
       'cancels the per_task wait when the %s Guard yields to a queued prompt',
       async (yieldPhase) => {
+        // 【補足】%s のガードがキュー中のプロンプトに譲ったら、per_task
+        // の待機をキャンセルすることを確認する。
         rebuildSessionWithGuard();
         session.dispose();
         const agents = new core.BackgroundTaskRegistry();
@@ -67819,6 +70818,8 @@ describe('Session', () => {
     it.each(['unrelated', 'cancelled', 'cancelled-before-claim'] as const)(
       'keeps background Guard ownership isolated for a %s per_task capture',
       async (boundary) => {
+        // 【補足】%s の per_task 取り込みでも、バックグラウンドのガードの所有権を分離したままにする
+        // ことを確認する。
         rebuildSessionWithGuard();
         installPendingTodoTool();
         queuePendingTodoThenNaturalStops();
@@ -67974,6 +70975,7 @@ describe('Session', () => {
     it.each([undefined, 'per_task'] as const)(
       'routes background notification Guard continuations with one final boundary in %s mode',
       async (outputMode) => {
+        // 【補足】%s モードで、バックグラウンド通知のガード継続を最終境界 1 つで振り分けることを確認する。
         rebuildSessionWithGuard();
         const daemonPromptId = 'guard-channel-prompt';
         const daemon = bindDaemonGuardBridge(daemonPromptId);
@@ -68179,6 +71181,7 @@ describe('Session', () => {
     );
 
     it('automatic guard claims its actual background execution owner', async () => {
+      // 【補足】自動のガードが、実際のバックグラウンド実行の所有者を取得することを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -68222,6 +71225,7 @@ describe('Session', () => {
     it.each(['inactive', 'foreign'] as const)(
       'rejects %s background context when claiming ordinary guard',
       async (scope) => {
+        // 【補足】通常のガードを取得するとき、%s のバックグラウンドコンテキストを拒否することを確認する。
         rebuildSessionWithGuard();
         installPendingTodoTool();
         queuePendingTodoThenNaturalStops();
@@ -68256,6 +71260,7 @@ describe('Session', () => {
     );
 
     it('lets an independent background notification arm its own guard', async () => {
+      // 【補足】独立したバックグラウンド通知が、自分のガードを作動させられることを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -68311,6 +71316,7 @@ describe('Session', () => {
     });
 
     it('suspends an armed guard when a background notification stream aborts', async () => {
+      // 【補足】バックグラウンド通知のストリームが中断したら、作動中のガードを停止させることを確認する。
       rebuildSessionWithGuard();
       const aborting = createDeferredAbortStream();
       mockChat.sendMessageStream = vi
@@ -68356,6 +71362,7 @@ describe('Session', () => {
     });
 
     it('lets an independent cron turn arm its own guard', async () => {
+      // 【補足】独立した cron のターンが、自分のガードを作動させられることを確認する。
       let fireCron!: (job: {
         prompt: string;
         cronExpr: string;
@@ -68442,6 +71449,7 @@ describe('Session', () => {
     });
 
     it('keeps a cron turn graceful when its Stop continuation trips loop protection', async () => {
+      // 【補足】Stop 継続がループ保護に引っかかっても、cron のターンを穏当に終えることを確認する。
       let fireCron!: (job: {
         prompt: string;
         cronExpr: string;
@@ -68517,6 +71525,9 @@ describe('Session', () => {
       // two calls trips the per-turn cap inside #runStopContinuation, the
       // shared path cron and background-notification turns reach through
       // #handleStopHookLoop.
+      // 明示的な 1 呼び出しの上限: cron ターンの Stop 継続での 2 呼び出しのバッチが
+      // #runStopContinuation 内のターンごとの上限に引っかかる。これは cron
+      // とバックグラウンド通知のターンが #handleStopHookLoop を通って到達する共有経路。
       mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(1);
       fireCron({ prompt: 'scheduled work', cronExpr: '* * * * *' });
 
@@ -68542,6 +71553,8 @@ describe('Session', () => {
     });
 
     it('keeps a background-notification turn graceful when its Stop continuation trips loop protection', async () => {
+      // 【補足】Stop 継続がループ保護に引っかかっても、バックグラウンド通知のターンを穏当に終えるこ
+      // とを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       mockChat.sendMessageStream = vi
@@ -68597,6 +71610,9 @@ describe('Session', () => {
       // batch of two calls trips the per-turn cap inside
       // #runStopContinuation, pinning the graceful default at the
       // background-notification #handleStopHookLoop call site.
+      // 明示的な 1 呼び出しの上限: 通知ターンの Stop 継続での 2 呼び出しのバッチが
+      // #runStopContinuation 内のターンごとの上限に引っかかり、バックグラウンド通知の
+      // #handleStopHookLoop 呼び出し箇所での穏当な既定動作を固定する。
       mockConfig.getMaxToolCallsPerTurn = vi.fn().mockReturnValue(1);
       const callback =
         mockBackgroundTaskRegistry.setNotificationCallback.mock.calls.at(
@@ -68671,6 +71687,7 @@ describe('Session', () => {
     });
 
     it('suspends an armed guard when a cron stream aborts', async () => {
+      // 【補足】cron のストリームが中断したら、作動中のガードを停止させることを確認する。
       const scheduler = {
         hasPendingWork: true,
         enableDurable: vi.fn().mockResolvedValue(undefined),
@@ -68721,6 +71738,7 @@ describe('Session', () => {
     });
 
     it('treats a queued pre-prompt wakeup as part of the new baseline', async () => {
+      // 【補足】キュー中のプロンプト前の起床（wakeup）を、新しい基準状態の一部として扱うことを確認する。
       rebuildSessionWithGuard();
       installPendingTodoTool();
       queuePendingTodoThenNaturalStops();
@@ -68762,6 +71780,7 @@ describe('Session', () => {
     });
 
     it('defers for a wakeup created by the current work chain', async () => {
+      // 【補足】現在の作業チェーンが作った起床のために、継続を遅延することを確認する。
       const scheduler = {
         hasPendingWork: false,
         enableDurable: vi.fn().mockResolvedValue(undefined),
@@ -68795,6 +71814,7 @@ describe('Session', () => {
     });
 
     it('drains a related wakeup before an older unrelated cron item', async () => {
+      // 【補足】関連する起床を、より古い無関係な cron 項目より先に drain することを確認する。
       let fireCron!: (job: {
         id: string;
         prompt: string;
@@ -68879,6 +71899,7 @@ describe('Session', () => {
     });
 
     it('coalesces unrelated recurring cron fires while a guard is waiting', async () => {
+      // 【補足】ガードが待っている間、無関係な繰り返し cron の発火をまとめることを確認する。
       let fireCron!: (job: {
         id?: string;
         prompt: string;
@@ -68947,6 +71968,8 @@ describe('Session', () => {
     });
 
     it('retains bound and unbound same-id cron prompts while a guard waits', async () => {
+      // 【補足】ガードが待っている間、紐づけあり・なしの同一 ID の cron
+      // プロンプトを保持することを確認する。
       let fireCron!: (job: {
         id?: string;
         prompt: string;
@@ -69026,6 +72049,7 @@ describe('Session', () => {
     });
 
     it('retains a same-owner wakeup while coalescing only same-source cron fires', async () => {
+      // 【補足】同じ出所の cron 発火だけをまとめつつ、同じ所有者の起床は保持することを確認する。
       let fireCron!: (job: {
         id?: string;
         prompt: string;
@@ -69117,6 +72141,7 @@ describe('Session', () => {
     });
 
     it('coalesces recurring cron fires while FIFO priority outlives guard trust', async () => {
+      // 【補足】FIFO 優先がガードの信頼より長く続く間も、繰り返し cron の発火をまとめることを確認する。
       let fireCron!: (job: {
         id?: string;
         prompt: string;
@@ -69171,6 +72196,7 @@ describe('Session', () => {
     ])(
       'trims an oversized deferred cron queue before a %s arrives',
       async (_label, cronExpr, expectedTotal, expectedOld) => {
+        // 【補足】%s が届く前に、大きくなりすぎた遅延 cron キューを切り詰めることを確認する。
         let fireCron!: (job: {
           id: string;
           prompt: string;
@@ -69231,6 +72257,8 @@ describe('Session', () => {
     );
   });
 
+  // 【補足】フォローアップ提案（ターン終了後に「次に入力しそうな内容」を生成し、
+  // デーモン経由でクライアントへ送る機能）のテスト。
   describe('follow-up suggestion (daemon assist push)', () => {
     let generateMock: ReturnType<typeof vi.fn>;
     let logMock: ReturnType<typeof vi.fn>;
@@ -69243,6 +72271,8 @@ describe('Session', () => {
       // Enable the feature by default in this describe block; individual
       // tests override `mockSettings.merged.ui` to exercise the disabled
       // path.
+      // この describe ブロックでは既定で機能を有効にする。無効時の経路を試す個別テストは
+      // `mockSettings.merged.ui` を上書きする。
       (mockSettings as unknown as { merged: { ui: unknown } }).merged.ui = {
         enableFollowupSuggestions: true,
       };
@@ -69256,6 +72286,7 @@ describe('Session', () => {
     });
 
     it('fires prompt-suggestion extNotification after end_turn when enabled', async () => {
+      // 【補足】有効なら、end_turn の後に prompt-suggestion の extNotification を発火することを確認する。
       generateMock.mockResolvedValue({ suggestion: 'Run the tests next?' });
       vi.mocked(mockChat.getHistoryTail).mockClear();
 
@@ -69280,6 +72311,9 @@ describe('Session', () => {
       // (full structuredClone per end_turn, the #4624 heap-peak shape) or a
       // dropped curated argument (`getHistoryTail(40)` defaults
       // curated=false) must not pass silently (#9233).
+      // 厳選済み（curated）履歴の末尾を固定する: `chat.getHistory(true)` への逆戻り（end_turn
+      // ごとの完全な structuredClone。#4624 のヒープ急増の形）や、curated
+      // 引数の脱落（`getHistoryTail(40)` は既定で curated=false）を黙って通してはならない（#9233）。
       expect(vi.mocked(mockChat.getHistoryTail)).toHaveBeenCalledWith(40, true);
 
       // The generator received an AbortSignal so the daemon can cancel
@@ -69288,6 +72322,12 @@ describe('Session', () => {
       // declared `default: true` — `mergeSettings` never applies schema
       // defaults, and gating on `=== true` turned the cache-aware fork into
       // dead code unless the user explicitly set the flag (#9230).
+      // 次のプロンプトが先に届いたらデーモンが途中でキャンセルできるよう、生成器は AbortSignal
+      // を受け取った。上の `merged.ui` は`enableCacheSharing` を未設定のままにしているので、
+      // ゲートはスキーマが宣言する `default: true` を尊重しなければならない。`mergeSettings`
+      // はスキーマの既定値を決して適用せず、`=== true` で判定していたため、
+      // ユーザーが明示的にフラグを設定しない限りキャッシュを意識した fork
+      // が死んだコードになっていた（#9230）。
       expect(generateMock).toHaveBeenCalledWith(
         mockConfig,
         expect.any(Array),
@@ -69297,6 +72337,7 @@ describe('Session', () => {
     });
 
     it('forwards an explicit enableCacheSharing=false opt-out', async () => {
+      // 【補足】明示的な enableCacheSharing=false のオプトアウトを転送することを確認する。
       (mockSettings as unknown as { merged: { ui: unknown } }).merged.ui = {
         enableFollowupSuggestions: true,
         enableCacheSharing: false,
@@ -69318,6 +72359,7 @@ describe('Session', () => {
     });
 
     it('does not emit when the feature is disabled', async () => {
+      // 【補足】機能が無効なら送出しないことを確認する。
       (mockSettings as unknown as { merged: { ui: unknown } }).merged.ui = {
         enableFollowupSuggestions: false,
       };
@@ -69328,6 +72370,7 @@ describe('Session', () => {
       });
 
       // Give the (skipped) IIFE a chance to run.
+      // （スキップされる）即時実行関数（IIFE）が実行される機会を与える。
       await new Promise((r) => setTimeout(r, 10));
       expect(generateMock).not.toHaveBeenCalled();
       expect(
@@ -69340,9 +72383,11 @@ describe('Session', () => {
     });
 
     it("does not generate a suggestion after a channel's turn", async () => {
+      // 【補足】チャンネルのターンの後は提案を生成しないことを確認する。
       generateMock.mockResolvedValue({ suggestion: 'Run the tests next?' });
 
       // It ends cleanly, so only the channel gate stops the suggestion.
+      // ターンはきれいに終わるので、提案を止めるのはチャンネルのゲートだけ。
       await expect(
         session.prompt({
           sessionId: 'test-session-id',
@@ -69352,10 +72397,12 @@ describe('Session', () => {
       ).resolves.toEqual({ stopReason: 'end_turn' });
 
       // Give the (skipped) IIFE a chance to run.
+      // （スキップされる）即時実行関数（IIFE）が実行される機会を与える。
       await new Promise((r) => setTimeout(r, 10));
       expect(generateMock).not.toHaveBeenCalled();
 
       // The next prompt of the person's own still gets one.
+      // 本人の次のプロンプトでは引き続き提案が得られる。
       await session.prompt({
         sessionId: 'test-session-id',
         prompt: [{ type: 'text', text: 'hello' }],
@@ -69364,9 +72411,12 @@ describe('Session', () => {
     });
 
     it('emits when the setting is unset (on by default)', async () => {
+      // 【補足】設定が未設定（既定で有効）なら送出することを確認する。
       // Regression for #5145 review: the schema default isn't applied by
       // mergeSettings, so an unset value must be treated as enabled — only an
       // explicit `false` opts out.
+      // #5145 のレビューに対する退行テスト: スキーマの既定値は mergeSettings で適用されないので、
+      // 未設定の値は有効として扱わなければならない。オプトアウトになるのは明示的な `false` だけ。
       (mockSettings as unknown as { merged: { ui: unknown } }).merged.ui = {};
       generateMock.mockResolvedValue({ suggestion: 'Run the tests next?' });
 
@@ -69381,6 +72431,7 @@ describe('Session', () => {
     });
 
     it('does not emit in PLAN approval mode', async () => {
+      // 【補足】PLAN の承認モードでは送出しないことを確認する。
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
       generateMock.mockResolvedValue({ suggestion: 'something' });
 
@@ -69394,6 +72445,7 @@ describe('Session', () => {
     });
 
     it('logs filterReason via PromptSuggestionEvent when generation is suppressed', async () => {
+      // 【補足】生成が抑止されたら、PromptSuggestionEvent で filterReason をログに出すことを確認する。
       generateMock.mockResolvedValue({
         suggestion: null,
         filterReason: 'meta',
@@ -69411,6 +72463,7 @@ describe('Session', () => {
         );
       });
       // No extNotification when suggestion is filtered.
+      // 提案がフィルタされたら extNotification は無い。
       expect(
         (
           mockClient.extNotification as ReturnType<typeof vi.fn>
@@ -69421,6 +72474,7 @@ describe('Session', () => {
     });
 
     it('aborts the in-flight generator when a new prompt arrives', async () => {
+      // 【補足】新しいプロンプトが届いたら、実行中の生成器を中断することを確認する。
       let capturedSignal: AbortSignal | undefined;
       generateMock
         .mockImplementationOnce(
@@ -69446,11 +72500,14 @@ describe('Session', () => {
       // Wait for the IIFE to actually call generateMock and capture the
       // signal — without this, the second prompt can race past the
       // first IIFE's microtask.
+      // IIFE が実際に generateMock を呼んでシグナルを取り込むまで待つ。これが無いと 2
+      // 番目のプロンプトが最初の IIFE のマイクロタスクを追い越してしまうことがある。
       await vi.waitFor(() => expect(capturedSignal).toBeDefined());
       expect(capturedSignal!.aborted).toBe(false);
 
       // Send a second prompt. The followupAbort on the first turn
       // should fire synchronously at the top of `prompt()`.
+      // 2 番目のプロンプトを送る。最初のターンの followupAbort は `prompt()` の先頭で同期的に発火するはず。
       await session.prompt({
         sessionId: 'test-session-id',
         prompt: [{ type: 'text', text: 'second' }],
@@ -69460,6 +72517,7 @@ describe('Session', () => {
     });
 
     it('aborts the in-flight generator when cancelPendingPrompt is called', async () => {
+      // 【補足】cancelPendingPrompt が呼ばれたら、実行中の生成器を中断することを確認する。
       let capturedSignal: AbortSignal | undefined;
       generateMock
         .mockImplementationOnce(
@@ -69487,6 +72545,9 @@ describe('Session', () => {
       // followupAbort cleanup now runs unconditionally before the
       // prompt/cron guard — inject a fake pendingPrompt so the call
       // doesn't throw, but the real assertion is the signal abort.
+      // followupAbort の後始末は今やプロンプト/cron のガードより前に無条件で実行される。
+      // 呼び出しが例外を投げないよう偽の pendingPrompt を注入するが、
+      // 本当の検証はシグナルが中断されたかどうか。
       (session as unknown as { pendingPrompt: AbortController }).pendingPrompt =
         new AbortController();
 
@@ -69495,8 +72556,11 @@ describe('Session', () => {
     });
   });
 
+  // 【補足】転送（transport）失敗時のエラー原因（cause）の保持と、ツール呼び出しのリトライオプショ
+  // ンのテスト。
   describe('transport failure cause and tool-call retry options', () => {
     it('passes retractToolCallsOnRetry to chat.sendMessageStream', async () => {
+      // 【補足】chat.sendMessageStream に retractToolCallsOnRetry を渡すことを確認する。
       mockChat.sendMessageStream = vi
         .fn()
         .mockResolvedValue(createEmptyStream());
@@ -69519,6 +72583,8 @@ describe('Session', () => {
     });
 
     it('preserves error.cause in RequestError and recorded turn_result on transport failure', async () => {
+      // 【補足】転送失敗時に、RequestError と記録される turn_result の両方で error.cause
+      // を保持することを確認する。
       const socketErr = Object.assign(new Error('other side closed'), {
         code: 'UND_ERR_SOCKET',
       });
@@ -69568,6 +72634,7 @@ describe('Session', () => {
     });
 
     it('passes retractToolCallsOnRetry on the unified agent loop path', async () => {
+      // 【補足】統合エージェントループの経路でも retractToolCallsOnRetry を渡すことを確認する。
       const sendSpy = vi.fn(async function* () {
         yield {
           type: core.LlmEventType.Finished,
@@ -69598,6 +72665,8 @@ describe('Session', () => {
     });
 
     it('does not wrap a cause-less long Error into RequestError solely due to truncation', async () => {
+      // 【補足】原因（cause）の無い長い Error を、切り詰めだけを理由に RequestError
+      // で包まないことを確認する。
       const longErr = new Error('x'.repeat(1200));
       mockChat.sendMessageStream = vi.fn().mockRejectedValue(longErr);
 

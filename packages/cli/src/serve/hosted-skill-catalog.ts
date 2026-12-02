@@ -30,7 +30,7 @@ import {
 export const HOSTED_SKILL_CATALOG_MAX_BYTES = 2 * 1024 * 1024;
 // 【補足】skill ツールはユーザー承認を求められない（指示文を読むだけの呼び出しのため）。
 // PreToolUse Hook が承認要求（ask）を返した場合などに使う拒否メッセージ。
-// 呼び出し元: hosted-workspace-tool-turn.ts。
+// 呼び出し元: hosted-workspace-tool-turn.ts、hosted-runtime-recovery.ts。
 export const HOSTED_SKILL_APPROVAL_REFUSAL =
   'Hosted Skill loading cannot request approval; the PreToolUse Hook must allow or deny this instruction-only call.';
 // 【補足】skill ツールと他の Workspace ツールが同じツール呼び出しバッチに混在した場合の拒否メッセージ。

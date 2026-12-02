@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: monitor ツール（tools/monitor.ts の MonitorTool。バックグラウンドで
+// コマンドを実行し出力を監視する）の「起動失敗」が、CoreToolScheduler（coreToolScheduler.ts）を
+// 通したときに正しくエラーとして扱われるかを検証する統合テスト。失敗の原因は 2 種類:
+//   - capacity: 同時実行数の上限（services/monitorRegistry.ts の MAX_CONCURRENT_MONITORS）に到達
+//   - sandbox: シェルのサンドボックス方針で作業ディレクトリが許可されたワークスペース外
+// どちらの場合も、①ツール結果が error（復旧方法を含むメッセージ）、②テレメトリに error として記録、
+// ③PostToolUse ではなく PostToolUseFailure フックが発火、の 3 点がそろうこと、さらに code mode の
+// exec ツール内から `tools.monitor()` を呼んだ場合に Promise が reject され try/catch で捕捉できる
+// ことを確認する。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApprovalMode } from '../config/approval-mode.js';
 import type { ShellExecutionSandboxPolicy } from '../config/config.js';
@@ -24,10 +33,12 @@ import {
   type ToolCall,
 } from './coreToolScheduler.js';
 
+// 【補足】UI テレメトリへのイベント送信をスパイし（実際には何もしない）、記録されたイベントを後で検査する。
 const spyTelemetry = () =>
   vi.spyOn(uiTelemetryService, 'addEvent').mockImplementation(() => {});
 let telemetrySink: ReturnType<typeof spyTelemetry>;
 
+// 【補足】期待するエラーメッセージ。上限到達時は「既存のモニターを止めて」という復旧ガイダンスを含む。
 const limitMessage =
   `Cannot start monitor: maximum concurrent monitors (${MAX_CONCURRENT_MONITORS}) reached. ` +
   'Stop an existing monitor first.';
@@ -35,6 +46,12 @@ const monitorArgs = { command: 'tail -f /dev/null' };
 const sandboxMessage =
   'Monitor failed to start: Shell sandbox cwd must remain inside the admitted workspace.';
 
+// 【補足】テストハーネス生成ヘルパー。YOLO（自動承認）の偽 Config に MonitorTool を登録し、
+// failure に応じて失敗条件を作る:
+//   - 'capacity': レジストリに実行中モニターを上限数まで登録して枠を埋める
+//   - 'sandbox': getShellExecutionSandbox をモックして、ワークスペース外を指すサンドボックス方針を返す
+// codeModeOnly なら exec ツールも登録する。MessageBus はフック実行要求をすべて成功で返すスタブ。
+// 戻り値の run() はツールを 1 件スケジュールし、完了（onAllToolCallsComplete）まで待って結果を返す。
 function setup(
   codeModeOnly = false,
   failure: 'capacity' | 'sandbox' = 'capacity',
@@ -48,6 +65,7 @@ function setup(
   });
   if (failure === 'sandbox') {
     // Reject at the real runtime policy boundary before any process starts.
+    // プロセスが起動する前に、本物の実行時ポリシーの境界で拒否させる。
     const policy: ShellExecutionSandboxPolicy = {
       workspace: '/tmp/qwen-monitor-unadmitted-workspace',
       installation: '/tmp',
@@ -113,6 +131,11 @@ function setup(
   return { monitors, messageBus, run, updates };
 }
 
+// 【補足】monitor ツール呼び出しの失敗を共通に検証するヘルパー。
+// expect.soft は失敗しても即座にテストを止めず、全項目の失敗をまとめて報告する（原因の切り分け用）。
+// 検証項目: ステータス / エラー種別 / モデルに返す functionResponse / 表示用 resultDisplay /
+// テレメトリのイベント / PostToolUseFailure フックが呼ばれ PostToolUse は呼ばれないこと。
+// `ReturnType<typeof setup>['messageBus']` は setup の戻り値の型から messageBus プロパティの型を取り出す書き方。
 function expectMonitorFailure(
   call: CompletedToolCall,
   messageBus: ReturnType<typeof setup>['messageBus'],
@@ -161,6 +184,8 @@ function expectMonitorFailure(
 describe('Monitor startup failure through the scheduler', () => {
   let monitors: ReturnType<typeof setup>['monitors'];
 
+  // 【補足】QwenLogger.getInstance を undefined にして、外部へのテレメトリ送信を無効化する。
+  // afterEach ではモニターレジストリを reset し、テスト間で登録状態を残さない。
   beforeEach(() => {
     telemetrySink = spyTelemetry();
     vi.spyOn(QwenLogger, 'getInstance').mockReturnValue(undefined);
@@ -171,6 +196,7 @@ describe('Monitor startup failure through the scheduler', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】上限到達時、エラーになり、かつ既存の実行中モニターは影響を受けない（数が変わらない）ことの確認。
   it('reports a full registry as a failure with recovery guidance, telemetry, and hooks', async () => {
     const harness = setup();
     monitors = harness.monitors;
@@ -180,6 +206,8 @@ describe('Monitor startup failure through the scheduler', () => {
     expect(monitors.getRunning()).toHaveLength(MAX_CONCURRENT_MONITORS);
   });
 
+  // 【補足】サンドボックスで拒否された場合、詳細な理由がメッセージに保たれ、レジストリには
+  // 'failed' 状態のモニターが 1 件だけ残り、プロセスは起動していない（pid が無い）ことの確認。
   it('preserves full sandbox startup context through the real runtime policy and scheduler', async () => {
     const harness = setup(false, 'sandbox');
     monitors = harness.monitors;
@@ -191,6 +219,10 @@ describe('Monitor startup failure through the scheduler', () => {
     expect(monitors.getAll()[0].pid).toBeUndefined();
   });
 
+  // 【補足】code mode の exec ツール内のスクリプトから tools.monitor() を呼んだ場合、起動失敗が
+  // 成功値として resolve されるのではなく reject され、スクリプトの try/catch で完全なメッセージを
+  // 捕捉できることを確認する。exec 自体は成功し、ネストした monitor 呼び出しも通常と同じく
+  // 失敗として記録される。最後の引数 15_000 はこのテストのタイムアウト（ms）。
   it.each([
     ['capacity', limitMessage],
     ['sandbox', sandboxMessage],

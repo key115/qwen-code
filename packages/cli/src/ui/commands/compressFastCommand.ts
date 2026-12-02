@@ -11,8 +11,18 @@ import type { SlashCommand } from './types.js';
 import { CommandKind } from './types.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/compress-fast` の定義。
+// LLM を使わず、ルールベースで会話コンテキストを高速に圧縮する（古いツール出力や思考（thinking）部分を
+// 取り除く）。実処理は packages/core/src/core/client.ts の tryCompressChatFast()。
+// LLM に要約させる通常の `/compress`（compressCommand.ts）より速く、追加のトークン消費がない。
+// services/BuiltinCommandLoader.ts で登録される。
+
 // Estimated counts (#9309) get a '~' prefix so structured/headless consumers
 // don't treat locally estimated numbers as API-reported token counts.
+//
+// 日本語
+// 推定値のトークン数（#9309）には '~' を前置し、構造化出力やヘッドレス実行の利用側が
+// ローカルで推定した数値を API が報告したトークン数と取り違えないようにする。
 const formatTokenCount = (count: number, isEstimated?: boolean) =>
   isEstimated ? `~${count}` : String(count);
 
@@ -29,6 +39,7 @@ export const compressFastCommand: SlashCommand = {
     const { ui } = context;
     const executionMode = context.executionMode ?? 'interactive';
 
+    // 【補足】対話モードで既に保留中の表示（別の圧縮など）があれば、二重実行を防ぐためエラーにする。
     if (executionMode === 'interactive' && ui.pendingItem) {
       ui.addItem(
         {
@@ -48,6 +59,7 @@ export const compressFastCommand: SlashCommand = {
       };
     }
 
+    // 【補足】圧縮中に表示する「処理中」状態の履歴項目（トークン数はまだ不明なので null）。
     const pendingMessage: HistoryItemCompression = {
       type: MessageType.COMPRESSION,
       compression: {
@@ -70,6 +82,10 @@ export const compressFastCommand: SlashCommand = {
 
     const doCompress = async () => await llmClient.tryCompressChatFast();
 
+    // 【補足】ACP モード（IDE 連携）では、進捗→結果を順に送るために非同期ジェネレーター
+    // （`async function*`、`yield` で値を 1 つずつ非同期に返す関数）を使い、`stream_messages` として返す。
+    // 受け取り側（acp-integration/session/Session.ts 等）は for await で各メッセージを順に送信する。
+    // contextCompression.phase（progress / noop / done）はクライアントが表示行を更新するための情報。
     if (executionMode === 'acp') {
       const messages = async function* () {
         try {
@@ -88,6 +104,10 @@ export const compressFastCommand: SlashCommand = {
               content: t('No compression needed.'),
               // Terminal phase, so the client replaces its "compressing" row
               // instead of leaving it to be merged into this frame's text.
+              //
+              // 日本語
+              // 終端フェーズを示す。こうするとクライアントは「圧縮中」の行をこのフレームの
+              // テキストに統合して残すのではなく、置き換える。
               contextCompression: { phase: 'noop' as const },
             };
             return;
@@ -102,6 +122,11 @@ export const compressFastCommand: SlashCommand = {
               // An omitted flag travels as `false`, which is how the daemon's
               // own banner reads it (`isEstimated ? '~' : ''`). Core is more
               // conservative about an omitted flag (`?? true`, #9309).
+              //
+              // 日本語
+              // フラグが省略されている場合は `false` として送る。これはデーモン自身のバナーが
+              // 読み取る解釈（`isEstimated ? '~' : ''`）と同じ。一方 core 側は省略されたフラグを
+              // より保守的に扱う（`?? true`、#9309）。
               originalTokenCountIsEstimated:
                 compressed.originalTokenCountIsEstimated ?? false,
               newTokenCountIsEstimated:
@@ -121,6 +146,8 @@ export const compressFastCommand: SlashCommand = {
       return { type: 'stream_messages', messages: messages() };
     }
 
+    // 【補足】対話モードと非対話モードの共通処理。対話モードでは結果を履歴に追加して undefined を返し、
+    // 非対話モードでは結果をメッセージとして返す。finally で保留表示を必ず消す。
     try {
       if (executionMode === 'interactive') {
         ui.setPendingItem(pendingMessage);

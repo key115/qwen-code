@@ -139,8 +139,9 @@ export interface TrajectoryPanelProps {
    * 日本語
    * このタブのセッションのトランスクリプトのページを取得する関数。復元されたタブが接続し直されるのを
    * 待っている間は無く、その間は読み込み中として描画する。
-   * 【補足】historyGapRevision: 履歴に欠落（gap）が生じるたびに親が増やす番号。読み込み済みの
-   * 番号より大きければ「履歴に欠落あり」の警告を出す。
+   * 【補足】historyGapRevision: 同じセッションの軌跡タブを保持したままトランスクリプトを読み込み直すとき
+   * （packages/web-shell/client/App.tsx の retainCurrentTrajectory）に増やされる番号。表示中の履歴に
+   * 欠落（gap）があり得ることを示し、再読み込みで反映済みの番号より大きければ警告を出す。
    */
   loadPage?: TrajectoryPageLoader;
   historyGapRevision?: number;
@@ -1125,7 +1126,7 @@ export function TrajectoryPanel({
   }, [focusRecords, focusGrid]);
 
   // 【補足】表（グリッド）のキー操作: Escape で範囲選択解除、Enter で詳細を開く、←/→ でグループの開閉、
-  // ↑/↓/Home/End/PageUp/PageDown で選択移動。
+  // ↑/↓/Home/End で選択移動。PageUp/PageDown/Space はブラウザー既定のスクロールに任せ、追従だけ止める。
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       // Keys pressed on a control inside the grid, such as a boundary row's
@@ -1403,9 +1404,9 @@ export function TrajectoryPanel({
     measureTail();
   }, [measureTail, totalSize, gridShown]);
 
-  /** A span stands for one row: select it and bring it into view. （スパンは 1 行を表す: その行を選択して表示範囲に入れる） */
   // 【補足】行が今の表に見えていなければ、隠している原因（フィルター・範囲・折りたたみ）を必要なだけ解除し、
   // pendingRevealRef に記録して次の描画後にスクロールさせる。
+  /** A span stands for one row: select it and bring it into view. （スパンは 1 行を表す: その行を選択して表示範囲に入れる） */
   const selectSpan = useCallback(
     (rowKey: string) => {
       const index = visualRows.findIndex((row) => row.key === rowKey);

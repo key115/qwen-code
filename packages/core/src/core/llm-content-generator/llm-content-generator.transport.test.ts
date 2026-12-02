@@ -4,11 +4,29 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: llm-content-generator.ts の LlmContentGenerator（Gemini / Vertex AI 用の
+// コンテンツ生成器。@google/genai SDK をラップする）の「HTTP 通信層（transport）」に関する単体テスト。
+// 実際のネットワークには出ず、utils/runtimeFetchOptions.ts の buildRuntimeFetchOptions() をモックして
+// SDK が使う fetch（runtimeFetch）を差し替え、SDK が組み立てた実際の URL・ヘッダー・ボディを検査する。
+// 主な検証対象:
+//   - singleAttempt（分離された 1 回きりの要求）時のリダイレクト禁止と思考（thinking）設定の扱い
+//   - プロキシ / dispatcher の経路、X-Server-Timeout ヘッダーを勝手に付けないこと
+//   - SDK の retryOptions 互換のリトライ、Retry-After ヘッダーの尊重
+//   - AbortSignal のリスナーリーク防止と中断の伝播
+//   - 接続タイムアウト / ボディ受信タイムアウト（既定 600 秒、embed は 300 秒、0 で無効）
+//   - エラーメッセージ中のプロキシ認証情報の伏せ字化（redact）
+//   - 環境変数由来の base URL の正規化と、分離ルートでの暗黙の上書き拒否
+// フェイクタイマー（vi.useFakeTimers）で時間を進め、タイムアウトの境界を決定的に検証している。
 import { getEventListeners } from 'node:events';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Config } from '../../config/config.js';
 import { retryContext } from '../../utils/retryContext.js';
 
+// 【補足】vi.hoisted() は vi.mock() より先に評価される（vi.mock はファイル先頭へ巻き上げられる）ため、
+// モックファクトリ内で参照する値はここで作る必要がある。
+// - dispatcher: undici の Dispatcher の代用品。fetch の init にそのまま渡るかを同一性で確認する
+// - runtimeFetch: SDK が実際に呼ぶ fetch のモック。各テストで応答を差し替える
+// - buildRuntimeFetchOptionsMock: { fetch, fetchOptions } を返す関数のモック
 const { dispatcher, runtimeFetch, buildRuntimeFetchOptionsMock } = vi.hoisted(
   () => ({
     dispatcher: { dispatch: vi.fn() },
@@ -17,6 +35,9 @@ const { dispatcher, runtimeFetch, buildRuntimeFetchOptionsMock } = vi.hoisted(
   }),
 );
 
+// 【補足】runtimeFetchOptions モジュールを部分的にモックする。importOriginal で本物を読み込み、
+// preloadRuntimeFetchModule（undici の事前読み込み）と buildRuntimeFetchOptions だけを差し替える。
+// これにより LlmContentGenerator は本物の @google/genai SDK を使いつつ、通信だけがモックに流れる。
 vi.mock('../../utils/runtimeFetchOptions.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../../utils/runtimeFetchOptions.js')>();
@@ -34,12 +55,15 @@ import {
 } from './llm-content-generator.js';
 import { DISABLED_REQUEST_TIMEOUT_MS } from '../openaiContentGenerator/constants.js';
 
+// 【補足】Gemini の generateContent 成功応答（JSON）を模したレスポンスを作る。text は 'answer'。
 function okResponse(): Response {
   return Response.json({
     candidates: [{ content: { parts: [{ text: 'answer' }], role: 'model' } }],
   });
 }
 
+// 【補足】各テスト前にモックを初期化し、既定では常に成功応答を返すようにする。
+// afterEach では実時間タイマー・環境変数・グローバルのスタブを元に戻す（テスト間の干渉防止）。
 beforeEach(() => {
   runtimeFetch.mockReset().mockImplementation(async () => okResponse());
   buildRuntimeFetchOptionsMock
@@ -53,6 +77,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// 【補足】retryContext.run() で singleAttempt: true（baseLlmClient.ts の分離要求で設定される）を指定した
+// 1 回目の呼び出しでは:
+//   - fetch に redirect: 'error' が付き、リダイレクトを追わない
+//   - 要求側の thinkingConfig { includeThoughts: false }（思考の無効化）がそのまま送られる
+// 通常の 2 回目の呼び出しでは redirect は付かず、モデル設定の reasoning.effort 'high' から
+// thinkingLevel: 'HIGH' が組み立てられる。どちらも同じ dispatcher 経由で送られることも確認する。
 it('keeps the Mod reasoning opt-out and disables redirects on the real Google SDK', async () => {
   const generator = new LlmContentGenerator(
     {
@@ -110,6 +140,8 @@ it('keeps the Mod reasoning opt-out and disables redirects on the real Google SD
   ).toEqual({ includeThoughts: true, thinkingLevel: 'HIGH' });
 });
 
+// 【補足】既に中断済みの AbortSignal を渡した場合、通信を一切行わず AbortError で失敗すること
+// （グローバル fetch も runtimeFetch も呼ばれない）。無駄な課金リクエストを防ぐための確認。
 it('does not send a Google SDK request whose signal was already aborted', async () => {
   const fetch = vi.fn<typeof globalThis.fetch>();
   vi.stubGlobal('fetch', fetch);
@@ -141,6 +173,11 @@ const SINGLE_ATTEMPT = {
   singleAttempt: true,
 };
 
+// 【補足】テスト用に LlmContentGenerator を作るヘルパー。
+// cg: ContentGeneratorConfig に追加する値（timeout, proxy など）
+// opts: SDK オプション（vertexai, baseUrl, retryOptions）
+// cliConfig: 任意の Config（プロキシやセッション ID の取得元）
+// SINGLE_ATTEMPT は retryContext に入れる「1 回きり要求」のコンテキスト値。
 function makeGen(
   cg: Record<string, unknown> = {},
   opts: {
@@ -164,6 +201,10 @@ function makeGen(
   );
 }
 
+// 【補足】公式 Gemini / 独自 Gemini プロキシ / Vertex AI のいずれでも、buildRuntimeFetchOptions('gemini', プロキシ URL)
+// で作った fetch と dispatcher を経由すること、X-Server-Timeout ヘッダーを合成しないこと
+// （サーバー側では RPC 全体の予算と解釈され、長いストリームを途中で切ってしまうため）を検証する。
+// 4 列目 expectBearer は Authorization ヘッダーの有無の期待値で、独自プロキシの場合だけ true。
 it.each([
   [
     'official Gemini',
@@ -203,6 +244,9 @@ it.each([
   },
 );
 
+// 【補足】@google/genai の httpOptions.retryOptions と同じ意味でリトライすることを検証する:
+// 省略時は 1 回だけ、{} なら 5 回、attempts 明示ならその回数（ジッター付き待機）、
+// ただし singleAttempt の文脈ではリトライしない。
 it('preserves opt-in SDK httpOptions.retryOptions semantics (omitted=1, {}=5, explicit, singleAttempt)', async () => {
   vi.useFakeTimers();
   const busy503 = () =>
@@ -212,6 +256,7 @@ it('preserves opt-in SDK httpOptions.retryOptions semantics (omitted=1, {}=5, ex
     });
 
   // Omitting retryOptions performs a single fetch (matching @google/genai).
+  // retryOptions を省略すると fetch は 1 回だけ（@google/genai と同じ）。
   runtimeFetch.mockResolvedValueOnce(busy503());
   await expect(
     makeGen({ timeout: 0 }).generateContent(HELLO_REQ, 'prompt-id'),
@@ -219,6 +264,9 @@ it('preserves opt-in SDK httpOptions.retryOptions semantics (omitted=1, {}=5, ex
   expect(runtimeFetch).toHaveBeenCalledTimes(1);
 
   // Explicit empty retryOptions defaults attempts to 5 (matching @google/genai).
+  // retryOptions に空オブジェクトを明示すると試行回数は既定の 5 回（@google/genai と同じ）。
+  // 【補足】Promise.all で「失敗の待ち受け」と「フェイクタイマーを 30 秒進める」を並行させ、
+  // バックオフ待機を実時間を使わずに消化している。
   runtimeFetch.mockReset().mockImplementation(async () => busy503());
   await Promise.all([
     expect(
@@ -232,7 +280,11 @@ it('preserves opt-in SDK httpOptions.retryOptions semantics (omitted=1, {}=5, ex
   expect(runtimeFetch).toHaveBeenCalledTimes(5);
 
   // Explicit attempts retries with jitter outside singleAttempt and skips inside singleAttempt.
-  const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0); // -30% jitter -> 700ms
+  // attempts を明示すると、singleAttempt の外ではジッター（待ち時間の揺らぎ）付きでリトライし、
+  // singleAttempt の中ではリトライしない。
+  // 【補足】Math.random を 0 に固定してジッターを -30% にし、待機を 700ms に確定させる。
+  // 650ms 時点ではまだ 1 回、750ms 時点で 2 回目が呼ばれていることで待機時間を検証する。
+  const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0); // -30% jitter -> 700ms （ジッター -30% → 700ms）
   try {
     const generator = makeGen(
       { timeout: 0 },
@@ -263,11 +315,14 @@ it('preserves opt-in SDK httpOptions.retryOptions semantics (omitted=1, {}=5, ex
   }
 });
 
+// 【補足】サーバーが返す Retry-After ヘッダー（何秒後に再試行してよいか）を尊重すること。
+// 秒数形式（"5"）ならその秒数待ち、日時形式で遠い未来なら上限 60 秒に切り詰める（clamp）ことを確認する。
 it('honors Retry-After delta-seconds and clamped HTTP-date headers on 429/503 retries', async () => {
   vi.useFakeTimers();
   const generator = makeGen({ timeout: 0 }, { retryOptions: { attempts: 2 } });
 
   // Delta-seconds Retry-After on 429.
+  // 429 応答に秒数形式の Retry-After が付いたケース。
   runtimeFetch
     .mockResolvedValueOnce(
       new Response('rate limited', {
@@ -284,6 +339,7 @@ it('honors Retry-After delta-seconds and clamped HTTP-date headers on 429/503 re
   expect(runtimeFetch).toHaveBeenCalledTimes(2);
 
   // HTTP-date Retry-After on 503 clamped to DEFAULT_SDK_RETRY_MAX_DELAY_MS (60s).
+  // 503 応答に HTTP 日時形式の Retry-After が付いたケース。DEFAULT_SDK_RETRY_MAX_DELAY_MS（60 秒）に切り詰められる。
   const farFuture = new Date(Date.now() + 300_000).toUTCString();
   runtimeFetch
     .mockReset()
@@ -302,6 +358,11 @@ it('honors Retry-After delta-seconds and clamped HTTP-date headers on 429/503 re
   expect(runtimeFetch).toHaveBeenCalledTimes(2);
 });
 
+// 【補足】呼び出し元の AbortSignal に登録した 'abort' リスナーを、要求完了後に必ず外すこと
+// （同じ signal を何ターンも使い回すと、外し忘れでリスナーが溜まりメモリリークや
+// MaxListenersExceededWarning の原因になる）。getEventListeners で残数 0 を確認する。
+// 併せて、処理中の非ストリーミング要求・ストリーミング要求に対して呼び出し元が中断すると、
+// fetch に渡された内部 signal も中断状態になる（中断が伝播する）ことを確認する。
 it('does not leak abort listeners on completed turns/streams and propagates in-flight unary and stream aborts', async () => {
   const shared = new AbortController();
   const generator = makeGen({ timeout: 5_000 });
@@ -314,6 +375,8 @@ it('does not leak abort listeners on completed turns/streams and propagates in-f
   expect(getEventListeners(shared.signal, 'abort')).toHaveLength(0);
 
   // Completed streaming turn (without aborting) must remove its caller listener.
+  // 中断せずに完了したストリーミングのターンも、呼び出し元の signal に付けたリスナーを外さなければならない。
+  // 【補足】SSE（Server-Sent Events）形式の `data: {...}\n\n` を 1 チャンクだけ流す ReadableStream で応答を模している。
   const noAbortController = new AbortController();
   runtimeFetch.mockImplementationOnce(async () => {
     const encoder = new TextEncoder();
@@ -343,6 +406,9 @@ it('does not leak abort listeners on completed turns/streams and propagates in-f
   expect(getEventListeners(noAbortController.signal, 'abort')).toHaveLength(0);
 
   // In-flight non-streaming generateContent must propagate caller aborts.
+  // 処理中の非ストリーミング generateContent は、呼び出し元の中断を伝播しなければならない。
+  // 【補足】モックの fetch は応答を返さず、受け取った signal の abort で AbortError として reject する
+  // （本物の fetch の挙動を再現）。vi.waitFor で fetch が呼ばれるまで待ってから中断する。
   const unaryController = new AbortController();
   let observedUnarySignal: AbortSignal | undefined;
   runtimeFetch.mockImplementationOnce(
@@ -373,6 +439,9 @@ it('does not leak abort listeners on completed turns/streams and propagates in-f
   await expect(pendingUnary).rejects.toMatchObject({ name: 'AbortError' });
   expect(getEventListeners(unaryController.signal, 'abort')).toHaveLength(0);
 
+  // 【補足】ここからはストリーミング要求の途中中断。1 チャンク受け取った後に shared を中断し、
+  // fetch 側の signal が中断状態になること、stream.return() で後始末した後にリスナーが残らないことを確認する。
+  // `let x!: T` の `!` は「明確な代入アサーション」で、後で必ず代入されることをコンパイラに伝える。
   let observedSignal: AbortSignal | undefined;
   let releaseStream!: () => void;
   runtimeFetch.mockImplementationOnce(async (_url, init) => {
@@ -406,6 +475,9 @@ it('does not leak abort listeners on completed turns/streams and propagates in-f
   expect(getEventListeners(shared.signal, 'abort')).toHaveLength(0);
 });
 
+// 【補足】接続タイムアウトが Promise.race で先に勝った（GeminiConnectTimeoutError で失敗した）後に、
+// 遅れて fetch の応答が届いた場合、その Response.body を cancel() して接続資源を解放すること。
+// 放置するとソケットがぶら下がったままになる。
 it('cancels a late Response.body when connect timeout wins Promise.race', async () => {
   vi.useFakeTimers();
   let resolveFetch!: (res: Response) => void;
@@ -432,6 +504,14 @@ it('cancels a late Response.body when connect timeout wins Promise.race', async 
   expect(cancelSpy).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】タイムアウト制御をまとめて検証する大きなテスト。各段落のコメント（R1-1 などはレビュー指摘の番号）ごとに:
+//   - 既定（timeout 未設定）は 600 秒の有限上限。300 秒（Node.js 22 の undici 既定）を超えても切れない
+//   - ヘッダー受信後にボディが止まった場合も GeminiRequestTimeoutError で失敗する
+//   - ボディ段階の期限は「全体の timeout − 接続にかかった時間」の残り
+//   - 要求ごとの httpOptions.timeout がコンストラクター側の設定より優先される
+//   - timeout=0 や DISABLED_REQUEST_TIMEOUT_MS 超はタイムアウト無効
+//   - embedContent も同様に上限（既定 300 秒）を持つ
+// 各段落の最後で vi.getTimerCount() が 0（タイマーの消し忘れが無い）ことも確認している。
 it('bounds non-streaming response body stalls (including elapsed-time remainder), honors default/0/sentinel+1 and request httpOptions.timeout, and bounds embedContent', async () => {
   vi.useFakeTimers();
 
@@ -439,6 +519,11 @@ it('bounds non-streaming response body stalls (including elapsed-time remainder)
   // Gemini/Vertex generation — staying alive past 300s for long reasoning/
   // multimodal turns while still failing closed on stalled unary bodies and
   // hung pre-header streams.
+  //
+  // 日本語
+  // R3-1 + R1-1: 既定（timeout 未設定）では Gemini/Vertex の生成に 600 秒の有限な上限を使う。
+  // 長い推論やマルチモーダルのターンのために 300 秒を超えても生き続けつつ、ボディが止まった
+  // 非ストリーミング応答や、ヘッダー前でハングしたストリームは安全側（fail closed）で失敗させる。
   let defaultSettled = false;
   let resolveDefaultSlow!: (res: Response) => void;
   runtimeFetch.mockImplementationOnce(
@@ -461,6 +546,8 @@ it('bounds non-streaming response body stalls (including elapsed-time remainder)
 
   // R1-1 (non-streaming default): 200 headers followed by a stalled JSON body
   // stays alive past 300s and fails closed at 600s with GeminiRequestTimeoutError.
+  // R1-1（非ストリーミングの既定）: 200 のヘッダーの後に JSON ボディが止まった場合、300 秒を超えても
+  // 生き続け、600 秒で GeminiRequestTimeoutError として失敗する。
   runtimeFetch.mockImplementationOnce(
     async () =>
       new Response(new ReadableStream<Uint8Array>({ start() {} }), {
@@ -486,6 +573,8 @@ it('bounds non-streaming response body stalls (including elapsed-time remainder)
 
   // R1-1 (streaming default): a fetch that never writes headers stays alive
   // past 300s and fails closed at 600s with GeminiConnectTimeoutError.
+  // R1-1（ストリーミングの既定）: ヘッダーを一切返さない fetch は 300 秒を超えても生き続け、
+  // 600 秒で GeminiConnectTimeoutError として失敗する。
   runtimeFetch.mockImplementationOnce(() => new Promise<Response>(() => {}));
   let defaultStreamSettled = false;
   const defaultStreamCaught = makeGen()
@@ -509,6 +598,8 @@ it('bounds non-streaming response body stalls (including elapsed-time remainder)
 
   // R2-2: Body-phase deadline subtracts connect elapsed time from total timeout
   // (timeout=100ms, headers arrive at 60ms -> still pending at 90ms, times out by 105ms).
+  // R2-2: ボディ段階の期限は、全体の timeout から接続に要した時間を差し引いたもの
+  // （timeout=100ms、60ms でヘッダー到着 → 90ms 時点ではまだ保留中、105ms までにタイムアウト）。
   let observedSignal: AbortSignal | undefined;
   runtimeFetch.mockImplementationOnce(
     (_url, init) =>
@@ -545,6 +636,8 @@ it('bounds non-streaming response body stalls (including elapsed-time remainder)
 
   // R2-1: Request-level config.httpOptions.timeout suppresses constructor
   // connectTimeoutMs (both longer positive timeout and explicit timeout=0).
+  // R2-1: 要求単位の config.httpOptions.timeout は、コンストラクター側の connectTimeoutMs を抑止する
+  // （より長い正の timeout の場合も、timeout=0 を明示した場合も）。
   runtimeFetch.mockImplementationOnce(
     () =>
       new Promise<Response>((resolve) => {
@@ -573,6 +666,7 @@ it('bounds non-streaming response body stalls (including elapsed-time remainder)
   expect((await overrideZeroPending).text).toBe('answer');
 
   // timeout=0 disables the body-phase bound as well.
+  // timeout=0 はボディ段階の上限も無効にする。
   let finishZeroBody!: () => void;
   runtimeFetch.mockImplementationOnce(async () => {
     const encoder = new TextEncoder();
@@ -611,6 +705,10 @@ it('bounds non-streaming response body stalls (including elapsed-time remainder)
 
   // R1-5: timeout > DISABLED_REQUEST_TIMEOUT_MS clamps to disabled instead of
   // firing a short timer or falling back to a default timeout.
+  // R1-5: timeout が DISABLED_REQUEST_TIMEOUT_MS を超える場合は、短いタイマーを発火させたり既定の
+  // タイムアウトに戻したりせず、「無効」として扱う。
+  // 【補足】DISABLED_REQUEST_TIMEOUT_MS は setTimeout の最大遅延（2^31 − 1 ms ≈ 24.8 日）。これを超える値は
+  // setTimeout が 1ms に縮めてしまうため、番兵値を超えたら無効として扱う（openaiContentGenerator/constants.ts 参照）。
   let settled = false;
   let resolveSlow!: (res: Response) => void;
   runtimeFetch.mockImplementationOnce(
@@ -635,6 +733,8 @@ it('bounds non-streaming response body stalls (including elapsed-time remainder)
 
   // R3-2: embedContent bounds stalled response bodies with explicit timeout,
   // enforces a 300s default when timeout is omitted, and honors timeout=0.
+  // R3-2: embedContent（埋め込みベクトル生成）は、明示 timeout で止まったボディを打ち切り、
+  // timeout 省略時は既定 300 秒を適用し、timeout=0 なら無効として尊重する。
   const embedReq = { model: 'gemini-embedding-001', contents: 'hello' };
   runtimeFetch.mockImplementationOnce(
     async () =>
@@ -713,6 +813,10 @@ it('bounds non-streaming response body stalls (including elapsed-time remainder)
   expect((await zeroEmbedPending).embeddings).toEqual([{ values: [0.1, 0.2] }]);
 });
 
+// 【補足】fetch が同期的に throw した場合も非同期に reject した場合も、エラーメッセージ中の
+// プロキシ URL の認証情報（user:secret）を `<redacted>` に伏せ字化すること。
+// さらに接続タイマーが残らないこと、未処理の Promise 拒否（unhandledRejection）が発生しないことを
+// process.on('unhandledRejection') で監視して確認する。
 it('redacts sync and async fetch errors without leaking connect timers or unhandled rejections', async () => {
   vi.useFakeTimers();
   const unhandled: unknown[] = [];
@@ -735,6 +839,7 @@ it('redacts sync and async fetch errors without leaking connect timers or unhand
     expect(vi.getTimerCount()).toBe(0);
 
     // Async rejection runs after the connect timer is armed and must clear it in finally.
+    // 非同期の reject は接続タイマーをセットした後に起きるので、finally でタイマーを解除しなければならない。
     runtimeFetch.mockRejectedValueOnce(
       new Error('async connect error http://user:secret@proxy.example:8080'),
     );
@@ -752,6 +857,9 @@ it('redacts sync and async fetch errors without leaking connect timers or unhand
   }
 });
 
+// 【補足】環境変数 GOOGLE_GEMINI_BASE_URL / GOOGLE_VERTEX_BASE_URL で与えた base URL の末尾に
+// API バージョン（/v1beta, /V1BETA1/// など。大文字や余分なスラッシュを含む）が付いていても、
+// SDK がバージョンを二重に付けないよう正規化されることを、実際に組み立てられた URL で検証する。
 it.each([
   [
     false,
@@ -778,6 +886,8 @@ it.each([
   },
 );
 
+// 【補足】cliConfig（CLI 側の Config）が無い場合は contentGeneratorConfig.proxy をプロキシとして使うこと、
+// その際のエラーメッセージでも認証情報が伏せ字化されることを確認する。
 it('falls back to contentGeneratorConfig.proxy when cliConfig is omitted and redacts proxy errors', async () => {
   runtimeFetch.mockRejectedValueOnce(
     new Error('connect ECONNREFUSED http://user:secret@proxy.example:8080'),
@@ -794,6 +904,9 @@ it('falls back to contentGeneratorConfig.proxy when cliConfig is omitted and red
   );
 });
 
+// 【補足】isolatedRoute（分離ルート）のモデル設定では、baseUrl を明示せずに環境変数から暗黙に
+// エンドポイントが上書きされると 'Configure baseUrl explicitly' で拒否すること（意図しない送信先の防止）。
+// 分離ルートでない場合、baseUrl を明示した場合、環境変数が無い場合は例外にならないことも確認する。
 it.each([
   [false, 'GOOGLE_GEMINI_BASE_URL'],
   [true, 'GOOGLE_VERTEX_BASE_URL'],

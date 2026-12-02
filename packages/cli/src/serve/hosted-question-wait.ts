@@ -74,8 +74,8 @@ export function retryableMountHandback(cause: unknown): boolean {
 //   （それらはランタイムを手放すと状態を保てないため、と【推測】）。
 // - toolProfile は列挙した hosted-workspace-files/shell 系のみ許可（未指定は files/1 とみなす）。
 // - lineage（親子関係）が無ければルートセッションで、expectedDepth が未指定または 0 のときのみ許可。
-// - lineage があれば深さ 1 の子エージェントで、shell 系プロファイル・親=ルート・親の childRunId が
-//   非空であることを要求する。
+// - lineage があれば深さ 1 の子エージェントで、publicChildAgentsVersion === 1・expectedDepth が
+//   未指定または 1・shell 系プロファイル・親=ルート・親の childRunId が非空であることを要求する。
 // 呼び出し元: hosted-workspace-tool-turn.ts と hosted-harness-session/turn.ts（再開時の資格確認）。
 export function questionWaitDefinitionAdmitted(
   definition: Record<string, unknown> | null,

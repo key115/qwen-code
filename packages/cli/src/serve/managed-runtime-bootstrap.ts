@@ -543,7 +543,8 @@ async function optionalJson(file: string): Promise<unknown | undefined> {
 //   - INTENT:   起動権がまだ取られていない（他の証拠ファイルがあれば矛盾として拒否）。
 //               退役用の起動権だけがあり clean.json が未作成の場合も INTENT のまま
 //   - RETIRED:  clean.json があり、プロセスが無い/起動しなかった/起動失敗した
-//   - BLOCKED:  clean.json があるのにプロセスが生きている、または PID 不明/プロセス死亡
+//   - BLOCKED:  clean.json があるのに RETIRED の条件を満たさない（プロセスが生きている等）、
+//               または clean.json が無いのに PID 不明/プロセス死亡（終了の証明が無い）
 //   - FAILED:   起動失敗の記録がある
 //   - STARTING: プロセスは生きているが ready.json がまだ無い
 //   - READY:    ready.json があり、boot と一致する

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Live Voice（音声でエージェントと会話する機能）において、デーモンと「Host」
+// （マイク・スピーカー・画面キャプチャを担う音声エンドポイント）との WebSocket 接続を管理する調停役。
+// - Host には 2 種類ある: macOS ネイティブアプリ（/live/host、kind='native'）と Web Shell のブラウザタブ
+//   （/live/web、kind='browser'）。同時に接続できる Host は 1 つだけ（リース: lease）。
+// - server.ts で `new LiveHostCoordinator(...)` が作られ、WebSocket ルートから attachHost() / attachBrowserHost()
+//   が呼ばれる。通話の開始/停止/音声入力は setHandlers() で登録したハンドラー経由で
+//   live-session-coordinator.ts（LiveSessionCoordinator）に渡される。
+// - 主な責務: (1) Host からのメッセージ（hello・操作・音声・画面フィード・Appshot 結果）の厳格な検証、
+//   (2) 準備状況（権限・セルフチェック・プロバイダー）から LiveStatus を計算し Host に配信、
+//   (3) 通話（LiveCall）のライフサイクルを epoch（通話世代番号）で管理、(4) 心拍（ping/pong）による死活監視。
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocket, type RawData } from 'ws';
 import { getErrorMessage } from '../../utils/errors.js';
@@ -38,6 +48,9 @@ import {
   type LiveStatus,
 } from './types.js';
 
+// 【補足】タイムアウトとサイズ上限。Host は外部プロセス/ブラウザなので、すべての入力に上限を設けて
+// メモリ枯渇やログ肥大化を防ぐ。画像の base64 長は「バイト数 / 3 を切り上げて × 4」で求まる。
+// 入力音声フレームは「8 バイトの epoch ヘッダー + PCM16 本体（最大 64 KiB）」。
 const DEFAULT_HELLO_TIMEOUT_MS = 5_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 15_000;
@@ -60,6 +73,7 @@ const MAX_SHORTCUT_LENGTH = 128;
 const MAX_APPSHOT_TEXT_LENGTH = 32_000;
 const DEFAULT_APPSHOT_TIMEOUT_MS = 15_000;
 
+// 【補足】環境変数 QWEN_LIVE_DIAGNOSTICS=1 のときだけ、診断イベントを JSON 1 行で stderr に出す（音声送出のデバッグ用）。
 function writeLiveHostDiagnostic(
   event: string,
   details: Readonly<Record<string, string | number | boolean | undefined>>,
@@ -75,6 +89,10 @@ function writeLiveHostDiagnostic(
   );
 }
 
+// 【補足】進行中の通話 1 件の状態。epoch は通話ごとに単調増加する世代番号で、古い通話宛ての
+// 音声・操作・結果を見分けて捨てるために使う。coordinator は通話を担当する会話セッション、workers はその配下の
+// ワーカーセッション。`Exclude<LiveState, ...>` はユニオン型から指定メンバーを除いた型（通話中は
+// 'unavailable' / 'idle' にならない）。
 interface LiveCall {
   screenFeedId?: string;
   epoch: number;
@@ -89,6 +107,8 @@ interface LiveCall {
   workers: LiveSessionLocator[];
 }
 
+// 【補足】Host 接続 1 本分のリース。hello を受け取るまでは helloTimer が走り、受け取った後は heartbeatTimer で
+// 定期的に ping を送る。lastPongAt / pingId で直近の pong 応答を追跡する。
 interface HostLease {
   kind: LiveHostKind;
   socket: WebSocket;
@@ -99,6 +119,11 @@ interface HostLease {
   pingId?: string;
 }
 
+// 【補足】通話イベントのハンドラー（server.ts の liveCoordinator.setHandlers() で登録）。
+// - beforeStart: 開始前の準備（会話ランタイム確保・discovery の確認）。失敗すれば開始しない。
+// - onStart / onStop: LiveSessionCoordinator の start/stop。onStop は { error } を返して「安全に止められなかった」と伝えられる。
+// - onInputAudio: マイク音声を渡す。false を返すと「取りこぼした」とみなし通話を失敗させる。
+// - onScreenFeed: ブラウザ Host からの画面共有フレーム。
 export interface LiveCallHandlers {
   onScreenFeed?: (message: LiveScreenFeedMessage) => void;
   beforeStart?: () => Promise<void>;
@@ -119,6 +144,8 @@ export interface LiveCallHandlers {
   }) => boolean;
 }
 
+// 【補足】コンストラクターのオプション。getProviderReadiness は音声 LLM プロバイダー（リアルタイム API）の準備状況を返す。
+// now や各タイムアウトはテストで差し替えるための注入ポイント。
 export interface LiveHostCoordinatorOptions {
   daemonInstanceNonce?: string;
   getProviderReadiness: () => LiveProviderReadiness;
@@ -132,6 +159,8 @@ export interface LiveHostCoordinatorOptions {
   now?: () => number;
 }
 
+// 【補足】Appshot（画面のスナップショット）の結果。エージェントが画面について答えるために使う
+// （アプリ名・ウィンドウ名・アクセシビリティテキスト・保存先のスクリーンショットパス）。
 export interface LiveVisualCapture {
   appName: string;
   windowTitle?: string;
@@ -139,6 +168,8 @@ export interface LiveVisualCapture {
   screenshotPath: string;
 }
 
+// 【補足】Host に要求して応答待ちの Appshot / ショートカット変更。Promise の resolve/reject を保持しておき、
+// Host からの結果メッセージ受信時やタイムアウト時に決着させる（要求 ID で応答を対応付ける）。
 interface PendingAppshot {
   epoch: number;
   timer: NodeJS.Timeout;
@@ -154,6 +185,8 @@ interface PendingShortcut {
   reject: (error: Error) => void;
 }
 
+// 【補足】Live が使えない（準備が整っていない）ときのエラー。status を持たせて、呼び出し側（HTTP ルート等）が
+// ブロッカーの詳細をそのまま返せるようにする。`'live_unavailable' as const` でコードをリテラル型に固定する。
 export class LiveUnavailableError extends Error {
   readonly code = 'live_unavailable' as const;
 
@@ -172,6 +205,7 @@ export class LiveBrowserHostUnsupportedError extends Error {
   }
 }
 
+// 【補足】以下は Host から届く JSON（信頼できない入力）を検証する型ガード群。
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -202,6 +236,12 @@ function isHostKind(value: unknown): value is LiveHostKind {
  * hello may omit them; they are normalized to the fail-closed value. The shape
  * is selected by bundle id here and re-checked against the ingress route's
  * kind in `handleHello`.
+ *
+ * 日本語
+ * ブラウザ Host が持つのはマイクとオーディオデバイスだけ。アクセシビリティ、画面収録、グローバルショートカット、
+ * Appshot の機能を持たないので、hello でそれらを省略してよい。省略された項目はフェイルクローズ側の値
+ * （未許可・利用不可）に正規化される。形式の選択はここでバンドル ID によって行い、`handleHello` で
+ * 接続経路（ingress route）の種別と改めて照合する。
  */
 function parseBrowserHello(
   value: Record<string, unknown>,
@@ -244,11 +284,16 @@ function parseBrowserHello(
       appshot: false,
       // Absent on a Host that predates the field, which then never gets asked
       // for a screen.
+      // このフィールドより古い Host では存在しない。その場合、画面を要求されることはない。
       screenShare: selfChecks['screenShare'] === true,
     },
   };
 }
 
+// 【補足】host.hello（接続直後に Host が送る自己紹介: プロトコル版・Host 版・権限状態・セルフチェック結果）を検証する。
+// ブラウザ Host のバンドル ID なら parseBrowserHello() へ委譲する。ネイティブ Host では camera 権限が
+// 後から追加されたため、旧プロトコルの hello に camera が無くても受理し 'not_determined' で補う
+// （その後 handleHello() でプロトコル版不一致として拒否され、「非互換」と表示できる）。
 function parseHello(value: Record<string, unknown>): LiveHostHello | undefined {
   if (
     value['type'] === 'host.hello' &&
@@ -299,6 +344,8 @@ function parseHello(value: Record<string, unknown>): LiveHostHello | undefined {
   };
 }
 
+// 【補足】host.action（ユーザー操作: toggle=開始/停止の切替、new=新規通話、stop=停止、mute=ミュート切替）を検証する。
+// epoch は任意で、指定された場合は handleAction() で現在の通話世代と照合される。
 function parseAction(
   value: Record<string, unknown>,
 ): LiveHostAction | undefined {
@@ -339,6 +386,8 @@ function parseAction(
   return undefined;
 }
 
+// 【補足】画像が「上限サイズ内の正しい base64 で、デコードすると JPEG（先頭 FF D8・末尾 FF D9）」かを検証する。
+// 再エンコードして元の文字列と一致するかも確認し、非正規な base64 を拒否する。
 function isBoundedVisualImage(image: unknown): image is string {
   if (
     typeof image !== 'string' ||
@@ -361,6 +410,7 @@ function isBoundedVisualImage(image: unknown): image is string {
   );
 }
 
+// 【補足】Appshot 結果（host.visual_capture_result）を検証する。失敗結果（success: false + error）も正規の応答として扱う。
 function parseVisualCaptureResult(
   value: Record<string, unknown>,
 ): LiveHostVisualCaptureResult | undefined {
@@ -399,6 +449,9 @@ function parseVisualCaptureResult(
     // A browser Host has no filesystem on this machine and sends no path; the
     // daemon persists the image itself. Which Hosts may omit it is decided in
     // `handleVisualCaptureResult`, where the lease kind is known.
+    // 日本語
+    // ブラウザ Host はこのマシン上にファイルシステムを持たず、パスを送ってこない。画像はデーモン自身が保存する。
+    // どの Host がパスを省略してよいかは、リース種別が分かる `handleVisualCaptureResult` で判断する。
     (value['screenshotPath'] !== undefined &&
       !isBoundedString(value['screenshotPath'], 4_096))
   ) {
@@ -423,6 +476,9 @@ function parseVisualCaptureResult(
   };
 }
 
+// 【補足】Host からのテキストフレームを JSON としてパースし、type ごとに検証して型付きメッセージにする。
+// どの形式にも当てはまらなければ undefined（呼び出し側の handleTextFrame() が接続を切る）。
+// 画面フィード（screen_feed_*）、hello、action、Appshot 結果、pong、ショートカット変更結果、再生開始/完了を扱う。
 function parseHostMessage(text: string): LiveHostMessage | undefined {
   let value: unknown;
   try {
@@ -506,6 +562,7 @@ function parseHostMessage(text: string): LiveHostMessage | undefined {
   return undefined;
 }
 
+// 【補足】OS の権限状態を、UI の「要件」表示（ready / missing / denied）に変換する。
 function permissionRequirement(
   value: LivePermissionState,
 ): 'ready' | 'missing' | 'denied' {
@@ -514,6 +571,9 @@ function permissionRequirement(
   return 'missing';
 }
 
+// 【補足】LiveStatus から Host に送ってよい項目だけを射影（projection）してコピーする。coordinator（会話セッションの位置情報）
+// はブラウザ Host にだけ含める（Web Shell がそのセッションを表示するため）【推測】。
+// `...(cond ? { key } : {})` は条件付きでプロパティを足す TypeScript/JavaScript の定番パターン。
 function projectStatusForHost(
   status: LiveStatus,
   includeCoordinator = false,
@@ -548,6 +608,12 @@ function projectStatusForHost(
   };
 }
 
+// 【補足】調停役本体。主なフィールド:
+// - host: 現在のリース（最大 1 つ）。hadConnectedHost / lastHostFailure は「未接続」「切断」「非互換」の区別用。
+// - call: 進行中の通話。pendingStartMode は「今の通話を止めたら新規通話を始める」予約。
+// - actionGeneration: 開始/停止操作の世代番号。非同期の beforeStart 待ちの間に別操作が来たら古い操作を無効化する。
+// - nextEpoch / nextOutputId / activeOutputId: 通話世代番号と、出力音声（発話単位）の ID。
+// - pendingAppshots / pendingShortcut: Host に要求して応答待ちのもの。inactiveWaiters: 通話終了を待つ Promise の resolve 群。
 export class LiveHostCoordinator {
   readonly daemonInstanceNonce: string;
   private readonly now: () => number;
@@ -579,6 +645,8 @@ export class LiveHostCoordinator {
   private pendingShortcut?: PendingShortcut;
   private readonly inactiveWaiters = new Set<() => void>();
 
+  // 【補足】daemonInstanceNonce はデーモン起動ごとの乱数で、discovery ファイル（discovery.ts）にも書かれる。
+  // ネイティブ Host はこれを接続時のヘッダーで提示し、正しいデーモンに繋いでいることを証明する。
   constructor(private readonly options: LiveHostCoordinatorOptions) {
     this.daemonInstanceNonce = options.daemonInstanceNonce ?? randomUUID();
     this.handlers = options.handlers ?? {};
@@ -613,6 +681,8 @@ export class LiveHostCoordinator {
     return this.getStatus();
   }
 
+  // 【補足】Live Voice を無効化する（server.ts から呼ばれる）。通話中なら停止を開始し、完全に終わる
+  // （notifyInactive() が呼ばれる）まで待ってから Host 接続を閉じる。
   async deactivate(): Promise<void> {
     ++this.actionGeneration;
     this.pendingStartMode = undefined;
@@ -631,6 +701,9 @@ export class LiveHostCoordinator {
     this.detachHost(lease, 'host_disconnected');
   }
 
+  // 【補足】ネイティブ Host の接続を受け付ける（server.ts の /live/host ルート、nonce は x-qwen-live-nonce ヘッダー）。
+  // timingSafeEqual は比較時間が内容に依存しない比較で、タイミング攻撃による nonce 推測を防ぐ。
+  // 長さが違うと timingSafeEqual は例外を投げるので、先に長さを比べている。
   attachHost(socket: WebSocket, daemonNonce: string | undefined): void {
     const expectedNonce = Buffer.from(this.daemonInstanceNonce);
     const presentedNonce = Buffer.from(daemonNonce ?? '');
@@ -650,11 +723,22 @@ export class LiveHostCoordinator {
    * WS upgrade listener (bearer subprotocol, loopback/CSRF) instead, and the
    * page is served by this very daemon, so there is no other instance to
    * confuse it with.
+   *
+   * 日本語
+   * Web Shell を音声エンドポイントとして受け入れる。デーモンインスタンスの nonce はブラウザが設定できない
+   * リクエストヘッダーで渡すものなので、この入口は代わりに WS アップグレードのリスナー（bearer サブプロトコル、
+   * ループバック/CSRF 対策）で認証される。また、ページはまさにこのデーモンが配信しているので、
+   * 取り違える別インスタンスは存在しない。
    */
   attachBrowserHost(socket: WebSocket, options: { takeover?: boolean } = {}) {
     this.acquireLease(socket, 'browser', options.takeover === true);
   }
 
+  // 【補足】リースを取得する。既存の健全なリースがあれば優先順位で判定し、置き換えない場合は新しい接続を 4009 で閉じ、
+  // 置き換える場合は既存の接続を 4010 で閉じる。既存リースが不健全（切断済み・心拍切れ）なら 4008 で切ってから置き換える。その後 hello 待ちタイマーを張り、
+  // socket の message/close/error イベントを購読する。各ハンドラーは `this.host !== lease` なら無視する
+  // （置き換えられた古い接続からのイベントで新しい状態を壊さないため）。
+  // `unref?.()` はタイマーが Node.js プロセスの終了を妨げないようにする呼び出し（`?.` は存在すれば呼ぶ）。
   private acquireLease(
     socket: WebSocket,
     kind: LiveHostKind,
@@ -666,6 +750,11 @@ export class LiveHostCoordinator {
       // shortcut) the user installed on purpose, so it supersedes a browser
       // tab; a browser never displaces a native Host, and displaces another
       // browser only when the user explicitly asked to take over.
+      //
+      // 日本語
+      // リースは 1 つだけ。ネイティブ Host はユーザーが意図的にインストールした上位互換（画面コンテキスト、
+      // グローバルショートカット）なのでブラウザタブより優先する。ブラウザがネイティブ Host を追い出すことはなく、
+      // 別のブラウザを追い出すのはユーザーが明示的に引き継ぎ（takeover）を求めた場合だけ。
       const supersedes =
         current.kind === 'browser' && (kind === 'native' || takeover);
       if (!supersedes) {
@@ -710,6 +799,8 @@ export class LiveHostCoordinator {
     });
   }
 
+  // 【補足】画面共有フィードの状態（開始中/稼働/エラー等）をブラウザ Host に通知する。現在の通話・フィード ID と
+  // 一致しなければ送らない（古いフィード宛ての通知を防ぐ）。
   setScreenFeedState(
     epoch: number,
     feedId: string,
@@ -735,6 +826,13 @@ export class LiveHostCoordinator {
     return this.buildStatus(true);
   }
 
+  // 【補足】現在の LiveStatus を組み立てる中核処理。手順:
+  // 1. 各要件（Host・プロバイダー・マイク・権限・セルフチェック・Appshot）の状態を requirements に集める。
+  //    ブラウザ Host とネイティブ Host で見る項目が異なる。
+  // 2. resolveBlocker() で「使えない理由」を 1 つ決め、available を判定する。
+  // 3. stopOnReadinessLoss=true で、使えなくなったのに通話中なら通話を止める（副作用あり）。ただしプロバイダーが
+  //    'checking'（確認中）なだけなら通話を維持する。
+  // 4. 状態・メッセージ・通話情報・Host 情報をまとめて返す。
   private buildStatus(stopOnReadinessLoss: boolean): LiveStatus {
     const provider = this.readProviderReadiness();
     const appshot = this.appshotReadiness;
@@ -849,6 +947,8 @@ export class LiveHostCoordinator {
     };
   }
 
+  // 【補足】通話開始の要求（HTTP ルートや Host の操作から）。beforeStart() を await している間に別の開始/停止操作が
+  // あれば actionGeneration が変わるので、自分の操作は破棄して現在の状態を返す（後勝ち）。
   async requestStart(mode: 'resume' | 'new'): Promise<LiveStatus> {
     const generation = ++this.actionGeneration;
     this.pendingStartMode = undefined;
@@ -862,6 +962,12 @@ export class LiveHostCoordinator {
     return this.start(mode).status;
   }
 
+  // 【補足】同期的な開始処理。
+  // - 使えなければ LiveUnavailableError。
+  // - 'resume' で通話中なら既存の通話を返す。
+  // - 'new' で通話中なら、今の通話の停止を始めて pendingStartMode='new' を予約する（停止完了時の
+  //   finishStoppingCall() で新規通話が始まる）。
+  // - 通話が無ければ startCall()。
   start(mode: 'resume' | 'new'): {
     epoch: number;
     callId: string;
@@ -890,6 +996,9 @@ export class LiveHostCoordinator {
     return this.startCall(mode);
   }
 
+  // 【補足】新しい epoch と callId で通話を作り、状態を配信してから onStart ハンドラーを呼ぶ。
+  // ハンドラーは同期で例外を投げることも、Promise を reject することもあり得るので両方を捕まえて failCall() する。
+  // `void Promise.resolve(...)` は「結果を待たない（fire-and-forget）」ことを明示する書き方。
   private startCall(mode: 'resume' | 'new'): {
     epoch: number;
     callId: string;
@@ -941,6 +1050,9 @@ export class LiveHostCoordinator {
     return this.getStatus();
   }
 
+  // 【補足】グローバルショートカットを変更する。ネイティブ Host に host.set_shortcut を送り、
+  // host.shortcut_result で登録成功が確認できてから確定する（5 秒でタイムアウト）。同時に 1 件だけ受け付ける。
+  // ブラウザ Host の場合は確認相手がいないので、設定値を保存するだけで即座に確定する。
   setShortcut(shortcut: string): Promise<LiveStatus> {
     const normalized = shortcut.trim();
     if (normalized.length > MAX_SHORTCUT_LENGTH) {
@@ -964,6 +1076,9 @@ export class LiveHostCoordinator {
       // A page cannot register a global shortcut, so there is nothing to
       // confirm. The value is still the user's setting: keep it, and the next
       // native Host picks it up from its welcome.
+      // 日本語
+      // ページはグローバルショートカットを登録できないので、確認すべきことは何もない。それでも値はユーザーの設定
+      // なので保持し、次に接続するネイティブ Host が welcome でそれを受け取る。
       return Promise.resolve(this.setConfiguredShortcut(normalized));
     }
     const requestId = randomUUID();
@@ -995,6 +1110,9 @@ export class LiveHostCoordinator {
     });
   }
 
+  // 【補足】以下の set* 系は LiveSessionCoordinator から呼ばれ、通話の表示状態（状態・担当セッション・権限待ち・
+  // 文字起こし・字幕・ステータス文・ワーカー）を更新して Host に配信する。epoch が現在の通話と違えば false
+  // （古い通話からの更新を無視する）。値が変わらなければ配信しない。
   setCallState(epoch: number, state: LiveCall['state']): boolean {
     if (!this.call || this.call.epoch !== epoch) return false;
     if (this.call.state === state) return true;
@@ -1061,6 +1179,9 @@ export class LiveHostCoordinator {
     );
   }
 
+  // 【補足】Appshot（画面キャプチャ）を Host に要求する。server.ts 経由でエージェントのツールから呼ばれる。
+  // 呼び出し元が現在の通話の担当セッションであり、Host が健全で必要な権限を持つ場合だけ要求を送る。
+  // 結果は handleVisualCaptureResult() で決着し、appshotTimeoutMs（既定 15 秒）で打ち切る。
   captureVisualContext(callerSessionId: string): Promise<LiveVisualCapture> {
     const call = this.call;
     const host = this.host;
@@ -1077,6 +1198,10 @@ export class LiveHostCoordinator {
       // native Host's macOS surface. A browser has none of them: the user's own
       // grant is the screen it chose to share, and it reports that it can be
       // asked through `selfChecks.screenShare`.
+      // 日本語
+      // アクセシビリティ、画面収録、Appshot セルフチェックはネイティブ Host の macOS 機能を表す。ブラウザには
+      // どれも無い。ユーザー自身の許可は「共有すると選んだ画面」そのものであり、要求できるかどうかは
+      // `selfChecks.screenShare` で報告される。
       (!browser &&
         (host.hello.permissions.accessibility !== 'granted' ||
           host.hello.permissions.screenRecording !== 'granted' ||
@@ -1128,6 +1253,7 @@ export class LiveHostCoordinator {
     this.sendState(this.getStatus());
   }
 
+  // 【補足】通話をエラー終了させる。lastCallError に記録して停止処理を開始する（状態表示が 'error' になる）。
   failCall(epoch: number, message = 'Live Voice failed.'): boolean {
     if (!this.call || this.call.epoch !== epoch) return false;
     const call = this.call;
@@ -1137,6 +1263,11 @@ export class LiveHostCoordinator {
     return true;
   }
 
+  // 【補足】LLM の音声応答（PCM16）を Host にバイナリフレームで送る（live-session-coordinator.ts から呼ばれる）。
+  // フレーム形式: [epoch: 8 バイト big-endian][outputId: 8 バイト big-endian][PCM16 本体]。
+  // outputId は発話単位の ID で、clearOutput() されるまで同じ値を使い続ける。
+  // ソケットの送信バッファが 1 MiB を超えていたら（Host が受信しきれていない）false を返し、呼び出し側に伝える。
+  // 出力ミュート中は送らずに true（成功扱い）を返す。
   sendOutputAudio(epoch: number, pcm16: Uint8Array): boolean {
     if (
       !this.call ||
@@ -1174,6 +1305,7 @@ export class LiveHostCoordinator {
     return true;
   }
 
+  // 【補足】再生中の音声を破棄させる（割り込み・停止・ミュート時）。次の音声は新しい outputId になる。
   clearOutput(epoch: number): void {
     if (this.call && this.call.epoch !== epoch) return;
     this.activeOutputId = undefined;
@@ -1181,6 +1313,7 @@ export class LiveHostCoordinator {
     this.sendHost({ type: 'host.clear_output', epoch });
   }
 
+  // 【補足】デーモン終了時の破棄。通話を即座に終わらせ、Host を切断し、待機中の要求をすべて reject する。
   dispose(): void {
     ++this.actionGeneration;
     this.pendingStartMode = undefined;
@@ -1212,6 +1345,9 @@ export class LiveHostCoordinator {
     }
   }
 
+  // 【補足】Live を使えない理由（ブロッカー）を優先順位順に 1 つ決める。プロバイダー → Host 接続 → マイク権限 →
+  // （ブラウザなら）音声入出力 → Appshot、（ネイティブなら）アクセシビリティ → 画面収録 → 音声入出力 →
+  // ショートカット → Appshot。undefined なら利用可能。
   private resolveBlocker(
     provider: LiveProviderReadiness,
     appshot: LiveAppshotReadiness,
@@ -1233,6 +1369,9 @@ export class LiveHostCoordinator {
       // `appshot` readiness doubles as "the Live conversation runtime is
       // bound"; that still gates a browser call. Only the Host-side
       // self-check is native-only.
+      // 日本語
+      // `appshot` の準備状況は「Live の会話ランタイムが結び付いている」ことも兼ねているので、ブラウザでの通話も
+      // これで止められる。ネイティブ専用なのは Host 側のセルフチェックだけ。
       if (appshot.state !== 'ready') return 'appshot';
       return undefined;
     }
@@ -1269,6 +1408,8 @@ export class LiveHostCoordinator {
     ) {
       // A browser Host has no self-check to fail: for it this blocker only
       // ever means the daemon-side Live runtime is not ready yet.
+      // ブラウザ Host には失敗しうるセルフチェックが無いので、このブロッカーは常に
+      // 「デーモン側の Live ランタイムがまだ準備できていない」ことを意味する。
       return appshot.message;
     }
     const messages: Record<NonNullable<LiveStatus['blocker']>, string> = {
@@ -1289,6 +1430,7 @@ export class LiveHostCoordinator {
     return messages[blocker];
   }
 
+  // 【補足】リースが健全か: ソケットが開いていて、最後の pong から心拍タイムアウト（既定 15 秒）以内。
   private isLeaseHealthy(lease: HostLease): boolean {
     return (
       lease.socket.readyState === WebSocket.OPEN &&
@@ -1296,6 +1438,11 @@ export class LiveHostCoordinator {
     );
   }
 
+  // 【補足】Host からのテキスト（JSON）フレームの処理。手順:
+  // 1. RawData（Buffer / Buffer[] / ArrayBuffer のいずれか）を文字列にし、512 KiB 超なら 1009 で切断。
+  // 2. パースできなければエラーを返して 1002（プロトコル違反）で切断。
+  // 3. hello なら handleHello()。hello 前の他メッセージは切断。
+  // 4. pong・画面フィード・Appshot 結果・ショートカット結果をそれぞれ処理し、残りは handleAction() へ。
   private handleTextFrame(lease: HostLease, data: RawData): void {
     const text = Buffer.isBuffer(data)
       ? data.toString('utf8')
@@ -1357,6 +1504,7 @@ export class LiveHostCoordinator {
       }
       if (message.type === 'host.screen_feed_start') {
         // Retransmission must not restart an already admitted feed.
+        // 再送によって、既に受け入れたフィードを再始動してはならない。
         if (call.screenFeedId === message.feedId) return;
         call.screenFeedId = message.feedId;
       } else if (call.screenFeedId !== message.feedId) {
@@ -1384,6 +1532,12 @@ export class LiveHostCoordinator {
     }
     // Standalone extensions are not advertised by the built-in Live daemon
     // and are unreachable because this parser intentionally omits them.
+    // 日本語
+    // スタンドアロン版の拡張メッセージは組み込みの Live デーモンでは対応を告知（advertise）しておらず、
+    // このパーサーが意図的に扱わないため到達しない。
+    // 【補足】visual_frame / visual_settings / memory_action は parseHostMessage() が受理しないので実際には来ないが、
+    // 型の上では LiveHostMessage ユニオンに含まれるため明示的に除外している。playback_started / playback_completed は
+    // パースはされるが、ここでは何もせず無視する。
     if (
       message.type === 'host.playback_started' ||
       message.type === 'host.playback_completed' ||
@@ -1396,6 +1550,7 @@ export class LiveHostCoordinator {
     this.handleAction(message);
   }
 
+  // 【補足】ショートカット変更結果。要求 ID と要求したショートカットが一致し、成功した場合だけ確定する。
   private handleShortcutResult(message: LiveHostShortcutResult): void {
     const pending = this.pendingShortcut;
     if (!pending || message.requestId !== pending.requestId) return;
@@ -1421,6 +1576,8 @@ export class LiveHostCoordinator {
     pending.resolve(status);
   }
 
+  // 【補足】Appshot 結果の処理。要求時と通話（epoch）が変わっていたら破棄。ブラウザ Host の場合は画像を
+  // デーモン自身が保存（visual-capture-store.ts）してそのパスを使い、ネイティブ Host の場合は Host が保存したパスを使う。
   private handleVisualCaptureResult(
     lease: HostLease,
     message: LiveHostVisualCaptureResult,
@@ -1458,6 +1615,9 @@ export class LiveHostCoordinator {
       // remote page chose, so it is dropped unread. The daemon writes the image
       // it has already bounded and checked, and owns the only path that leaves
       // here.
+      // 日本語
+      // ブラウザが指定するパスは、リモートのページが選んだ「このマシン上の」パスになってしまうので、読まずに捨てる。
+      // デーモンは既にサイズ制限と検査を済ませた画像を自ら書き出し、ここから外に出る唯一のパスを自分で所有する。
       this.visualCaptures
         .store(Buffer.from(message.image, 'base64'))
         .then((screenshotPath) => pending.resolve(describe(screenshotPath)))
@@ -1479,6 +1639,9 @@ export class LiveHostCoordinator {
     pending.resolve(describe(message.screenshotPath));
   }
 
+  // 【補足】hello の受理。プロトコル版・バンドル ID（接続経路の種別に対応するもの）・kind が一致し、再 hello なら
+  // instanceNonce が前回と同じであることを要求する。不一致なら「非互換」として 4006 で切断。
+  // 受理したら心拍タイマーを開始し、onHostReady を呼び、host.welcome（デーモン nonce・心拍間隔・epoch・状態）を返す。
   private handleHello(lease: HostLease, hello: LiveHostHello): void {
     if (
       hello.protocolVersion !== LIVE_HOST_PROTOCOL_VERSION ||
@@ -1512,6 +1675,7 @@ export class LiveHostCoordinator {
       );
     } catch {
       /* readiness remains fail-closed until a later Host hello */
+      // 後の Host hello までは、準備状況はフェイルクローズ（利用不可側）のまま。
     }
     const status = this.getStatus();
     this.sendHost({
@@ -1528,6 +1692,8 @@ export class LiveHostCoordinator {
     this.sendState(status);
   }
 
+  // 【補足】Host 上のユーザー操作を実行する。epoch 付きの操作は、通話中ならその epoch、通話外なら次の epoch と
+  // 一致しなければ stale_epoch エラー（古い画面状態に基づく操作を防ぐ）。
   private handleAction(action: LiveHostAction): void {
     if (
       action.epoch !== undefined &&
@@ -1555,6 +1721,7 @@ export class LiveHostCoordinator {
     }
   }
 
+  // 【補足】Host 操作からの開始。例外は投げずに状態として Host に返す（所有権エラーならそのメッセージを表示）。
   private startFromHost(mode: 'resume' | 'new'): void {
     void this.requestStart(mode).catch((error: unknown) => {
       if (error instanceof LiveUnavailableError) {
@@ -1569,6 +1736,9 @@ export class LiveHostCoordinator {
     });
   }
 
+  // 【補足】Host からのバイナリフレーム（マイク音声）の処理。形式: [epoch: 8 バイト big-endian][PCM16 本体]。
+  // サイズ・偶数長（16bit サンプル）を検証し、現在の通話宛てで停止中でも入力ミュート中でもなければ onInputAudio に渡す。
+  // Buffer.from(pcm16) でコピーするのは、subarray が元バッファを共有するため（後続処理で保持しても安全にする）。
   private handleAudioFrame(lease: HostLease, data: RawData): void {
     if (!lease.hello) {
       lease.socket.close(1002, 'host.hello must precede audio.');
@@ -1617,6 +1787,7 @@ export class LiveHostCoordinator {
     }
   }
 
+  // 【補足】心拍: 最後の pong から一定時間経っていれば切断、そうでなければ新しい pingId で ping を送る。
   private heartbeat(lease: HostLease): void {
     if (this.host !== lease) return;
     if (this.now() - lease.lastPongAt > this.heartbeatTimeoutMs) {
@@ -1628,6 +1799,7 @@ export class LiveHostCoordinator {
     this.sendHost({ type: 'host.ping', pingId });
   }
 
+  // 【補足】通話を即座に終わらせる（dispose 用）。onStop の結果は待たない。
   private finishCall(call: LiveCall): void {
     if (this.call !== call) return;
     this.pendingStartMode = undefined;
@@ -1647,10 +1819,13 @@ export class LiveHostCoordinator {
       ).catch(() => {});
     } catch {
       // The call is already stopped. Handler failures cannot restore it.
+      // 通話は既に停止している。ハンドラーの失敗で元に戻すことはできない。
     }
     this.broadcastState();
   }
 
+  // 【補足】通話の停止を開始する。状態を 'stopping' にして音声出力を消し、onStop を呼ぶ。
+  // onStop が同期値を返せば即 finishStoppingCall()、Promise なら決着後に処理する（`'then' in result` で Promise 判定）。
   private beginCallStop(call: LiveCall): void {
     if (this.call !== call || call.state === 'stopping') return;
     call.state = 'stopping';
@@ -1676,6 +1851,8 @@ export class LiveHostCoordinator {
     );
   }
 
+  // 【補足】停止完了。通話を消して epoch を進め、待機者に通知する。pendingStartMode が予約されていて
+  // 利用可能なら新しい通話をそのまま開始する（「新規通話」操作の後半）。
   private finishStoppingCall(
     call: LiveCall,
     outcome: void | { error: string },
@@ -1704,6 +1881,7 @@ export class LiveHostCoordinator {
     this.broadcastState();
   }
 
+  // 【補足】安全に停止できなかった場合。予約された開始は取り消し、エラーとして記録する。
   private failStoppingCall(call: LiveCall, message: string): void {
     if (this.call !== call || call.state !== 'stopping') return;
     this.pendingStartMode = undefined;
@@ -1730,6 +1908,7 @@ export class LiveHostCoordinator {
     this.detachHost(lease, 'host_disconnected');
   }
 
+  // 【補足】リースを外す。タイマー解除、待機中の要求の reject、通話の停止（Host が無ければ通話を続けられないため）。
   private detachHost(
     lease: HostLease,
     failure: 'host_disconnected' | 'host_version',
@@ -1790,6 +1969,8 @@ export class LiveHostCoordinator {
     this.sendHost({ type: 'host.error', code, message });
   }
 
+  // 【補足】Host へ JSON メッセージを送る。送信バッファが溜まりすぎていれば（Host が受信を処理していない）
+  // 切断して false を返す — 遅い相手によるデーモンのメモリ肥大化を防ぐためのバックプレッシャー対策。
   private sendHost(message: LiveDaemonMessage): boolean {
     const lease = this.host;
     const socket = lease?.socket;
@@ -1810,6 +1991,7 @@ export class LiveHostCoordinator {
     return this.nextOutputId;
   }
 
+  // 【補足】通話が無くなったら、deactivate() 等で終了を待っている Promise をすべて解決する。
   private notifyInactive(): void {
     if (this.call) return;
     for (const resolve of this.inactiveWaiters) resolve();

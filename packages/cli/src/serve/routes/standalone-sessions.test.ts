@@ -20,8 +20,23 @@ import { sendBridgeError } from '../server/error-response.js';
 import { InvalidCursorError } from '../server/session-list.js';
 import { registerStandaloneSessionRoutes } from './standalone-sessions.js';
 
+// 【補足】このファイルの役割: ./standalone-sessions.ts の registerStandaloneSessionRoutes() が登録する
+// `/standalone/...` REST ルート群（プロジェクトに属さない単独会話＝スタンドアロンセッションの作成・一覧・
+// 読み込み・再開・名前変更・エクスポート・アーカイブ・削除など）を検証するテスト。
+// - 実処理を担う StandaloneSessionService
+//   （packages/cli/src/serve/conversations/standalone-session-service.ts）は vi.fn() の偽物に置き換え、
+//   ルート層が行う「入力検証」「サービスへの引数の受け渡し」「エラーの HTTP 変換」「応答の秘匿化（redaction）」
+//   「クライアント切断時の後始末」だけを検証する。
+// - 多くのテストは supertest で Express アプリへ直接リクエストを送るが、切断（disconnect）を扱うテストは
+//   実際にポートで listen し、node:http のリクエストを途中で destroy() して接続断を再現している。
+
+// 【補足】UUID v4 形式の固定セッション ID（ルートは UUID 形式を検証するため、形式として正しい値を使う）。
 const sessionId = '11111111-1111-4111-8111-111111111111';
 
+// 【補足】テスト用ハーネス。成功応答を返す偽の StandaloneSessionService、何もしない mutate ミドルウェア
+// （本番では変更系ルートの認可ゲート。../auth.ts の createMutationGate()）、ルート登録済みの Express アプリを返す。
+// isWorkspaceTrusted を false にすると「信頼されていないワークスペース」としてワークフロー情報の秘匿化を検証できる。
+// 引数の `{ ... } = {}` は分割代入＋既定値の構文（Java のオーバーロードの代わりに使われる）。
 function createHarness({
   isWorkspaceTrusted = () => true,
 }: {
@@ -111,6 +126,9 @@ function createHarness({
 describe('standalone session routes', () => {
   beforeEach(() => vi.restoreAllMocks());
 
+  // 【補足】作成時の startupConfig（モデルサービス ID と推論強度）がそのままサービスへ渡されること、
+  // および不正・矛盾する指定（空オブジェクト、257 文字の長すぎる ID、旧形式 modelServiceId との併用、
+  // 未知フィールド）は 400 invalid_startup_config で拒否され、サービスが呼ばれないことを検証する。
   it('forwards startup selection and rejects malformed or conflicting selection before create', async () => {
     const { app, service } = createHarness();
     const startupConfig = {
@@ -138,6 +156,8 @@ describe('standalone session routes', () => {
     expect(service.create).not.toHaveBeenCalled();
   });
 
+  // 【補足】サービスが「この起動設定は確定的に受け付けられない」（SessionStartupConfigError）と判断した場合、
+  // 422（Unprocessable Entity）とエラーコード・メッセージを返すことを検証する。
   it('returns 422 for a definite startup selection rejection', async () => {
     const { app, service } = createHarness();
     service.create.mockRejectedValueOnce(
@@ -159,6 +179,8 @@ describe('standalone session routes', () => {
     });
   });
 
+  // 【補足】過負荷による受付拒否（SystemOverloadedError）が、503 + Retry-After: 15 秒 + 負荷の詳細
+  // （理由・負荷比・イベントループ遅延の p99）付きの応答に変換されることを検証する。
   it('returns 503 system_overloaded with Retry-After 15 for a load refusal', async () => {
     const { app, service } = createHarness();
     service.create.mockRejectedValueOnce(
@@ -177,6 +199,8 @@ describe('standalone session routes', () => {
     });
   });
 
+  // 【補足】load の compactedReplayMode（圧縮済み履歴の再送方式）に不正な値を渡すと 400 になり、
+  // サービスが呼ばれないことを検証する。
   it('rejects invalid standalone compacted replay mode', async () => {
     const { app, service } = createHarness();
     const response = await request(app)
@@ -187,6 +211,8 @@ describe('standalone session routes', () => {
     expect(service.load).not.toHaveBeenCalled();
   });
 
+  // 【補足】作成オプションの取得が成功すること、およびスタンドアロンはワークスペースに属さないため
+  // `cwd` などワークスペース指定のクエリを受け付けず 400 にすることを検証する。
   it('returns session options without accepting workspace inputs', async () => {
     const { app, service } = createHarness();
 
@@ -209,6 +235,8 @@ describe('standalone session routes', () => {
     expect(service.getOptions).toHaveBeenCalledOnce();
   });
 
+  // 【補足】初回プロンプトなしでセッションを作成でき、応答に sourceType: 'standalone' と
+  // context.kind: 'standalone' が付与されることを検証する（ルート層が応答を整形している）。
   it('creates a prompt-less standalone session without workspace inputs', async () => {
     const { app, service } = createHarness();
 
@@ -229,6 +257,11 @@ describe('standalone session routes', () => {
     });
   });
 
+  // 【補足】作成処理がリクエストより長引き、その間にクライアントが切断した場合の後始末を検証する。
+  // 手順: 作成を保留させた状態で生の HTTP リクエストを送り → destroy() で接続を切り → サーバー側の接続数が
+  // 0 になるのを待ってから作成を完了させる。応答を受け取れなかったクライアント（client-1）だけを detach する
+  // cleanupDisconnectedCreate が呼ばれること、かつ 1 回目が失敗（'transient'）しても 1 回だけ再試行して
+  // 合計 2 回呼ばれることを確認する。セッション自体は削除しない（他のクライアントが使える）設計。
   it('detaches only the response client when creation outlives the request', async () => {
     const { app, service } = createHarness();
     service.cleanupDisconnectedCreate.mockRejectedValueOnce(
@@ -252,6 +285,8 @@ describe('standalone session routes', () => {
             });
         }),
     );
+    // 【補足】ポート 0 を指定すると OS が空きポートを割り当てる。supertest では接続を途中で切る制御が
+    // できないため、ここでは実サーバーを起動して node:http で直接リクエストする。
     const server = app.listen(0);
     await new Promise<void>((resolve) => server.once('listening', resolve));
     const { port } = server.address() as AddressInfo;
@@ -297,6 +332,8 @@ describe('standalone session routes', () => {
     );
   });
 
+  // 【補足】作成リクエストのボディ検証: 未知のフィールド（cwd）、オブジェクトでない JSON（配列）、
+  // 未知の承認モードは 400 となり、エラーメッセージに理由が含まれ、サービスが呼ばれないことを検証する。
   it.each([
     [{ sessionId, cwd: '/tmp' }, 'unknown fields'],
     [[], 'JSON object'],
@@ -316,6 +353,9 @@ describe('standalone session routes', () => {
     },
   );
 
+  // 【補足】指定 ID のセッションがまだ作成中（state: 'creating'）なら、200 ではなく 202（Accepted）を返し、
+  // クライアントに「後で再取得すべき」ことを伝えることを検証する。`as never` はモックの戻り値型を
+  // 合わせるためのテスト用キャスト。
   it('returns 202 while an exact session id is still creating', async () => {
     const { app, service } = createHarness();
     service.get.mockResolvedValueOnce({
@@ -331,6 +371,8 @@ describe('standalone session routes', () => {
     expect(response.body).toEqual({ sessionId, state: 'creating' });
   });
 
+  // 【補足】一覧のクエリ（cursor、size、archiveState）が型変換（size は数値化）されてサービスに渡ること、
+  // 中断用の AbortSignal も渡されること、ワークスペース指定（cwd）は 400 で拒否されることを検証する。
   it('validates and forwards list query options', async () => {
     const { app, service } = createHarness();
 
@@ -358,6 +400,12 @@ describe('standalone session routes', () => {
     // The standalone list passes `conversationKind: 'standalone-top-level'`,
     // so its cursor parser reports the metadata kind (see
     // listWorkspaceSessionsByMetadataForResponse).
+    //
+    // 日本語
+    // スタンドアロンの一覧は `conversationKind: 'standalone-top-level'` を渡すので、そのカーソル解析器は
+    // メタデータ種別（metadata）のカーソルとしてエラーを報告する
+    // （listWorkspaceSessionsByMetadataForResponse を参照）。
+    // 【補足】このテストは、サービスが投げた InvalidCursorError が 400 invalid_cursor に変換されることを検証する。
     service.list.mockRejectedValueOnce(
       new InvalidCursorError('invalid', 'metadata'),
     );
@@ -373,6 +421,9 @@ describe('standalone session routes', () => {
     });
   });
 
+  // 【補足】一覧取得（セッションカタログの走査）の途中でクライアントが切断すると、サービスに渡した
+  // AbortSignal が中断状態になることを検証する。無駄なディスク走査を続けないための仕組み。
+  // 偽の list は abort イベントが来るまで完了しないようにしてある。
   it('aborts a standalone catalog scan when the request disconnects', async () => {
     const { app, service } = createHarness();
     let listSignal: AbortSignal | undefined;
@@ -408,6 +459,9 @@ describe('standalone session routes', () => {
     );
   });
 
+  // 【補足】load/resume が復元用オプション（履歴ページサイズ、再送モード、継承履歴の非表示）と
+  // X-Qwen-Client-Id ヘッダーのクライアント ID をサービスへ渡すこと、ワークスペース指定（workspaceCwd）は
+  // 400 で拒否することを検証する。`service[action]` は action 文字列でメソッドを動的に選ぶ書き方。
   it.each(['load', 'resume'] as const)(
     'accepts only restore options on %s',
     async (action) => {
@@ -440,6 +494,9 @@ describe('standalone session routes', () => {
     },
   );
 
+  // 【補足】load/resume がリクエスト切断後に完了した場合も、作成時と同様に cleanupDisconnectedRestore が
+  // 復元結果を引数に呼ばれ、1 回目の失敗後に 1 回だけ再試行される（合計 2 回）ことを検証する。
+  // attached は load では false、resume では true（resume はクライアントを接続する）という違いを表す。
   it.each([
     ['load', false],
     ['resume', true],
@@ -506,6 +563,9 @@ describe('standalone session routes', () => {
     },
   );
 
+  // 【補足】再送（replay）イベント内の `_meta.availableSkillDetails`（スキル本文を含む詳細）が応答から除去され、
+  // スキル名一覧だけが残ることを検証する。応答サイズ削減と内容の漏洩防止のため
+  // （../skill-details-redaction.ts の omitSkillDetailsFromReplayArrays）。
   it('redacts full skill details from standalone restore replay arrays', async () => {
     const { app, service } = createHarness();
     service.load.mockResolvedValueOnce({
@@ -543,6 +603,9 @@ describe('standalone session routes', () => {
     expect(JSON.stringify(response.body)).not.toContain('full skill body');
   });
 
+  // 【補足】ワークスペースが信頼されていない場合、3 種類の再送配列（compactedReplay / liveJournal /
+  // lifecycleReplay）すべてから `workflows` コマンドが取り除かれることを検証する
+  // （../workflow-session-gate.ts の redactWorkflowsFromReplayArrays）。
   it.each(['load', 'resume'] as const)(
     'redacts workflows from untrusted standalone %s replay arrays',
     async (action) => {
@@ -590,6 +653,8 @@ describe('standalone session routes', () => {
     },
   );
 
+  // 【補足】作業ディレクトリの修復（repair-directory）は空ボディでのみ受け付け、余計なフィールド
+  // （prompt など）があれば 400 にすることを検証する。
   it('repairs an exact directory only with an empty object body', async () => {
     const { app, service } = createHarness();
 
@@ -607,6 +672,9 @@ describe('standalone session routes', () => {
     expect(service.repairDirectory).toHaveBeenCalledOnce();
   });
 
+  // 【補足】セキュリティ検証: JSON に `__proto__` キー（プロトタイプ汚染攻撃に使われる）が含まれる場合、
+  // 黙って取り除いて処理を続けるのではなく、未知フィールドとして 400 で拒否することを確認する。
+  // 生の JSON 文字列を送っているのは、JS オブジェクト経由だと `__proto__` がキーとして残らないため。
   it('rejects prototype keys instead of dropping them during body cleanup', async () => {
     const { app, service } = createHarness();
 
@@ -620,6 +688,7 @@ describe('standalone session routes', () => {
     expect(service.create).not.toHaveBeenCalled();
   });
 
+  // 【補足】表示名の変更（PATCH metadata）で、リクエストヘッダーのクライアント ID がサービスへ渡されることを検証する。
   it('renames with the request client identity', async () => {
     const { app, service } = createHarness();
 
@@ -636,6 +705,8 @@ describe('standalone session routes', () => {
     );
   });
 
+  // 【補足】エクスポートで、サービスが返した MIME タイプとファイル名が Content-Type /
+  // Content-Disposition（ダウンロード用ヘッダー）に反映され、本文がそのまま返ることを検証する。
   it('streams an export with the existing renderer metadata', async () => {
     const { app, service } = createHarness();
 
@@ -652,6 +723,8 @@ describe('standalone session routes', () => {
     expect(service.export).toHaveBeenCalledWith(sessionId, 'md');
   });
 
+  // 【補足】一括操作（アーカイブ・アーカイブ解除・削除）が sessionIds 配列をそのまま（重複も含めて）
+  // サービスへ渡すこと、空配列は 400 で拒否することを検証する。
   it.each(['archive', 'unarchive', 'delete'] as const)(
     'forwards validated %s batches',
     async (action) => {
@@ -672,6 +745,8 @@ describe('standalone session routes', () => {
     },
   );
 
+  // 【補足】サービス固有のエラー（StandaloneSessionServiceError）が、共通のエラー直列化処理によって
+  // ステータス 409 と error / code / errorKind / retryable / sessionId を持つ応答に変換されることを検証する。
   it('uses the centralized standalone error serializer', async () => {
     const { app, service } = createHarness();
     service.get.mockRejectedValueOnce(

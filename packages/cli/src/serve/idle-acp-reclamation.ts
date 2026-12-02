@@ -10,6 +10,8 @@
 // - server.ts の createServeApp() 内で createIdleAcpReclaimer() が呼ばれ、結果が reclaimIdleAcp に入る。
 // - 同じ server.ts の defaultBridgeChannels() で createSpawnChannelFactory() に渡す reclaimIdleChild から、
 //   子プロセス起動前（容量不足時）に呼ばれる。
+// - run-qwen-serve.ts でも app.locals['reclaimIdleAcp'] を idleReclaimerRef に取り出し、
+//   ランタイム用 spawn ファクトリの reclaimIdleChild から同様に呼んでいる。
 // - 実際の停止処理は acp-bridge 側（session-control-plane.ts の reclaimIdleChannel()）が行う。
 import type { BridgeIdleChannelCandidate } from '@qwen-code/acp-bridge/bridgeTypes';
 import type { ChildHeapPolicy } from '@qwen-code/acp-bridge/childHeapPolicy';

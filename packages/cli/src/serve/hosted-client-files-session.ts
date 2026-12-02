@@ -158,7 +158,7 @@ export class HostedClientFilesSession {
       // fails the registration closed instead of inflating every Turn.
       //
       // 日本語
-      // nextCursor を社内基準のページ上限まで追いかけ、設置前にカタログのバイト上限を
+      // nextCursor をこのコードベース共通のページ上限まで追いかけ、設置前にカタログのバイト上限を
       // 強制する（永続 MCP ランタイムと同じ）。ページ分割された tools/list を黙って
       // 切り詰めてはならず、大きすぎるカタログは毎 Turn を膨らませる代わりに
       // 登録を安全側（fail closed）で失敗させる。

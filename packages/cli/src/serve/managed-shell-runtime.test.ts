@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-shell-runtime.ts の ManagedShellRuntime（バックグラウンドシェルの
+// 状態照会 shell-status と終了 shell-terminate に応答するワーカー側実装）と、その土台である
+// managed-background-shell-registry.ts の ManagedBackgroundShellRegistry の単体テスト。
+// 中心となる設計原則は「証明できない終了は unknown と答え、終了したと主張しない」こと。
+// 実プロセスの代わりに EventEmitter と PassThrough ストリームで作った偽の子プロセス（fakeChild）と、
+// 何もしないキャプチャシンク/パブリッシャー（doubles）を使う。
+
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
@@ -24,11 +31,14 @@ import {
   ManagedShellRuntime,
 } from './managed-shell-runtime.js';
 
+// 【補足】テスト共通の定数。UNIT は操作 ID から導出されるユニット名（shellUnitNameOf）で、
+// レジストリはこの名前でバックグラウンドシェルを識別する。
 const SESSION = 'runtime-session-1';
 const TARGET = 'abc.def-ghi';
 const UNIT = shellUnitNameOf(TARGET);
 const SCOPE = { tenantId: 'tenant', sessionId: 'session' };
 
+// 【補足】shell 保守ルートに送る操作エンベロープ（kind = 'shell-status' / 'shell-terminate' 等）を作る。
 function operation(kind: string, extra: Record<string, unknown> = {}) {
   return {
     kind,
@@ -39,6 +49,8 @@ function operation(kind: string, extra: Record<string, unknown> = {}) {
   };
 }
 
+// 【補足】偽の ChildProcess。stdout/stderr は即座に終端（end）した PassThrough で、resume() により
+// データを読み捨てる。'exit' イベントはテスト側から emit して終了を模擬する。
 function fakeChild(): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
   const stdout = new PassThrough();
@@ -52,6 +64,8 @@ function fakeChild(): ChildProcess {
   return child;
 }
 
+// 【補足】すでに終了済み（exited = true）で、終了証拠（exitCode/exitSignal）を常に返す監視対象プロセスの偽物。
+// `as unknown as T` は互換性のない型への二段階キャスト（テスト用に必要なメンバーだけ実装しているため）。
 function fakeProcess(evidence: ChildRunExitEvidence): ManagedChildRunProcess {
   return {
     unitName: UNIT,
@@ -71,6 +85,8 @@ function fakeProcess(evidence: ChildRunExitEvidence): ManagedChildRunProcess {
   } as unknown as ManagedChildRunProcess;
 }
 
+// 【補足】テストダブル（スタブ）の組を返す。sink は書き込み等を全て無視し、finalize は capture なしの
+// 結果を返すだけ。publisher の prepare/accept はこのテストでは使われない想定なので例外を投げる。
 function doubles() {
   const sink: ManagedShellCaptureSink & {
     identity: unknown;
@@ -114,6 +130,7 @@ function doubles() {
   };
 }
 
+// 【補足】レジストリに監視対象プロセスを登録するヘルパー（既定は終了コード 0 の終了済みプロセス）。
 function registerLive(
   registry: ManagedBackgroundShellRegistry,
   sessionId = SESSION,
@@ -135,6 +152,9 @@ function registerLive(
 }
 
 describe('ManagedShellRuntime', () => {
+  // 【補足】入力検証: 空の operationId、kind と操作の不一致、未知のキー（extra）、必須項目の欠落、
+  // sessionKey の不完全さなど、閉じたキー集合（closed key set）から外れる入力はすべて
+  // ManagedShellError で拒否されることを検証。
   it('refuses envelopes and operations outside the closed key set', async () => {
     const runtime = new ManagedShellRuntime(
       new ManagedBackgroundShellRegistry(),
@@ -152,6 +172,7 @@ describe('ManagedShellRuntime', () => {
     }
   });
 
+  // 【補足】レジストリが物理的に把握していない対象への shell-status は unknown になる。
   it('answers unknown for anything it does not own physically', async () => {
     const runtime = new ManagedShellRuntime(
       new ManagedBackgroundShellRegistry(),
@@ -160,6 +181,8 @@ describe('ManagedShellRuntime', () => {
     expect(view).toEqual({ operationId: 'abc.def-ghi', state: 'unknown' });
   });
 
+  // 【補足】登録したセッションからの照会には running を返すが、別セッションからは unknown
+  // （他セッションのシェルの存在を漏らさない）。
   it('answers running only for the registered Session scope', async () => {
     const registry = new ManagedBackgroundShellRegistry();
     registerLive(registry);
@@ -174,6 +197,8 @@ describe('ManagedShellRuntime', () => {
     ).toEqual({ operationId: 'abc.def-ghi', state: 'unknown' });
   });
 
+  // 【補足】shell-terminate で終了証拠（exitCode 7）が得られれば exited とその証拠を返し、
+  // セッションの保持（hold: Runtime を解放させないための参照）も外れることを検証。
   it('terminates with evidence and answers exited with it', async () => {
     const registry = new ManagedBackgroundShellRegistry();
     registerLive(registry, SESSION, { exitCode: 7, exitSignal: null });
@@ -188,6 +213,8 @@ describe('ManagedShellRuntime', () => {
     expect(registry.hasHolds(SESSION)).toBe(false);
   });
 
+  // 【補足】terminate が証拠を返せない（null）場合は exited と主張せず unknown を返し、
+  // 保持も残したままにすることを検証。
   it('never claims an unproven end, and the hold survives it', async () => {
     const registry = new ManagedBackgroundShellRegistry();
     const stored = doubles();
@@ -211,9 +238,13 @@ describe('ManagedShellRuntime', () => {
     const view = await runtime.control(SESSION, operation('shell-terminate'));
     expect(view).toEqual({ operationId: 'abc.def-ghi', state: 'unknown' });
     // An unproven terminate refuses to settle: the hold is still there.
+    // 証明できない terminate は確定を拒む。保持はまだ残っている。
     expect(registry.hasHolds(SESSION)).toBe(true);
   });
 
+  // 【補足】stopSession(セッション, 猶予ミリ秒) は指定セッションのシェルだけを停止（drain）し、
+  // 他セッションには影響しないこと、停止したシェルの受領記録（SIGTERM で終了）が残ることを検証。
+  // 別セッション側は terminate が証拠を返さないため、自分の stopSession でも保持が残る。
   it('stopSession drains one Session and leaves another alone', async () => {
     const registry = new ManagedBackgroundShellRegistry(10);
     const stored = doubles();
@@ -278,10 +309,13 @@ describe('ManagedShellRuntime', () => {
     ).toEqual({ exitCode: null, exitSignal: 'SIGTERM' });
 
     // And the surviving entry answers only its own drain.
+    // そして残ったエントリーは、自分自身の drain にだけ応答する。
     await registry.stopSession('other-session', 100);
     expect(registry.hasHolds('other-session')).toBe(true);
   });
 
+  // 【補足】自然終了（register の戻り値 Promise が受領記録で解決）した後も、受領記録が保持されるため
+  // shell-status / shell-terminate のどちらにも exited と証拠を返すことを検証（別セッションには unknown）。
   it('answers exited from the retained receipt after a natural end', async () => {
     const registry = new ManagedBackgroundShellRegistry();
     const process = fakeProcess({ exitCode: 3, exitSignal: null });
@@ -299,6 +333,7 @@ describe('ManagedShellRuntime', () => {
     const receipt = await completion;
     expect(receipt.evidence).toEqual({ exitCode: 3, exitSignal: null });
     // The hold dropped with the end; the receipt stays answerable anyway.
+    // 保持は終了とともに外れたが、受領記録はそれでも照会に答えられる。
     expect(registry.hasHolds(SESSION)).toBe(false);
 
     const runtime = new ManagedShellRuntime(registry);
@@ -319,6 +354,11 @@ describe('ManagedShellRuntime', () => {
     ).toEqual({ operationId: 'abc.def-ghi', state: 'unknown' });
   });
 
+  // 【補足】ルートプロセス（デーモンの親）が終了しても、同じユニット内に生きたメンバー（子孫プロセス）が
+  // 残っていれば確定しないことを検証:
+  //   1. settleOnEmpty() は membership Promise が解決される（drain() 呼び出し）まで待つ
+  //   2. 'exit' 発火後 50ms 待っても保持は残り、受領記録は未作成
+  //   3. drain() 後に初めて完了し、保持が外れ、受領記録が作られる
   it('supervises a natural end until its unit proves empty, never settling exited over live members', async () => {
     const registry = new ManagedBackgroundShellRegistry(10);
     const daemonChild = fakeChild();
@@ -335,6 +375,8 @@ describe('ManagedShellRuntime', () => {
     });
     // The H7b/H5 shape: the root exits while the unit still holds members —
     // the settle waits for the drain, never claims exited over live members.
+    // H7b/H5 の形: ユニットにまだメンバーが残っているのにルートが終了する。
+    // 確定処理は drain を待ち、生きたメンバーがいるのに exited と主張することはない。
     const daemon = {
       unitName: 'qwen-bg-daemon',
       child: daemonChild,
@@ -366,6 +408,7 @@ describe('ManagedShellRuntime', () => {
     daemonChild.emit('exit', 0, null);
     await new Promise((resolve) => setTimeout(resolve, 50));
     // The root's exit alone answered nothing: the hold and the record wait.
+    // ルートの終了だけでは何も確定しない。保持も記録も待機したまま。
     expect(registry.hasHolds(SESSION)).toBe(true);
     expect(
       (await registry.describeFinished('qwen-bg-daemon'))?.receipt,
@@ -379,6 +422,8 @@ describe('ManagedShellRuntime', () => {
     ).toEqual({ exitCode: 0, exitSignal: null });
   });
 
+  // 【補足】終了はしたが保存できる証拠が無かった（evidence が null）場合、受領記録の証拠は null で、
+  // shell-status は unknown のまま。ただしプロセス自体は終わったので保持は外れる。
   it('stays unknown when the end carried no evidence it could keep', async () => {
     const registry = new ManagedBackgroundShellRegistry();
     const child = fakeChild();

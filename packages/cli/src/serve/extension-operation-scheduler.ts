@@ -17,8 +17,8 @@
 // - run(): タスクの Promise が確定した時点で実行枠（スロット）を返す通常版。
 // - runUntilReleased(): タスクに release 関数を渡し、タスクが release() を呼んだ時点で
 //   （タスク完了前でも）枠を返せる版。タスク完了時にも必ず release される。
-//   workspace-extensions-controller.ts では、セッション再読み込み中にタイムアウトしたら
-//   早めに枠を解放する用途で使われている。
+//   workspace-extensions-controller.ts では、拡張の再読み込み（refreshExtensionsForAllSessions）が
+//   タイムアウトしたときや、確定（commit）が済んだ時点で、タスク完了を待たずに枠を解放する用途で使われている。
 // - options.signal: 待機中に abort されたらキューから除去し、その理由で reject する。
 // - options.onStart: 実際に実行枠を得て開始する直前に同期的に呼ばれるフック。
 export interface FifoTaskQueue {

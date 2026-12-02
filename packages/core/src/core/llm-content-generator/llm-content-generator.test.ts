@@ -26,10 +26,24 @@ import {
   userText,
 } from '../../test-utils/model-fixtures.js';
 
+// 【補足】このファイルの役割: llm-content-generator.ts の LlmContentGenerator（Google GenAI SDK を使う
+// Gemini / Vertex AI 用 ContentGenerator。index.ts の createLlmContentGenerator() で生成される）のユニットテスト。
+// SDK（@google/genai）自体をモックし、SDK に渡されるリクエスト（config・contents・httpOptions）を検査する。主な観点:
+//   - 推論 effort → Gemini の thinkingConfig.thinkingLevel への変換と切り詰め（clamp）
+//   - カスタムヘッダー・動的ヘッダー（${session_id}）・Routify ゲートウェイ向け session_id ヘッダー
+//   - サンプリングパラメータと出力トークン上限の優先順位
+//   - 送信前の Part 整形（displayName / partMetadata の除去、ツール結果の音声・動画の別ターンへの移動、
+//     未対応メディアのテキスト化、他プロバイダーの推論再生データの除去）
+//   - テレメトリ報告とストリームガード（無通信・最大寿命タイムアウト、中断シグナル）
+// 実 HTTP 経路の互換性は llm-content-generator.compat.test.ts 側で検証している。
+
+// 【補足】vi.mock のファクトリーから参照するモック関数は vi.hoisted で先に作る（vi.mock は import より前に巻き上げられるため）。
 const mockReportLlmRequest = vi.hoisted(() => vi.fn());
 const mockReportLlmResponse = vi.hoisted(() => vi.fn());
 const mockReportLlmChunk = vi.hoisted(() => vi.fn());
 
+// 【補足】GoogleGenAI のコンストラクターをモックし、models.generateContent / generateContentStream / embedContent を
+// 呼び出し記録用の vi.fn() にする。インスタンスは `vi.mocked(GoogleGenAI).mock.results` から取り出せる。
 vi.mock('@google/genai', () => {
   const mockGenerateContent = vi.fn();
   const mockGenerateContentStream = vi.fn();
@@ -45,12 +59,16 @@ vi.mock('@google/genai', () => {
     })),
   };
 });
+// 【補足】テレメトリ（LLM リクエスト/応答/チャンクの報告）をモックし、何が報告されたかを検査できるようにする。
 vi.mock('../../telemetry/gen-ai-request.js', () => ({
   reportLlmRequest: mockReportLlmRequest,
   reportLlmResponse: mockReportLlmResponse,
   reportLlmChunk: mockReportLlmChunk,
 }));
 
+// 【補足】ROUTIFY は session_id ヘッダー付与の対象となる社内ゲートウェイ（core/outbound-session-id.ts 参照）、
+// GOOGLE_API は Google 公式エンドポイント。DEFAULT_SENT_CONFIG は特に指定が無いときに送られる既定の
+// サンプリング・thinking 設定。
 const ROUTIFY = 'https://routify-pub.alibaba-inc.com/protocol/vertex';
 const GOOGLE_API = 'https://generativelanguage.googleapis.com';
 const DEFAULT_SENT_CONFIG = {
@@ -62,6 +80,8 @@ const DEFAULT_SENT_CONFIG = {
   },
 };
 
+// 【補足】リクエスト生成などの小さなヘルパー。`...(config && { config })` は config があるときだけ
+// プロパティを追加するスプレッド構文のイディオム。
 const flashReq = (config?: GenerateContentConfig) => ({
   model: 'gemini-1.5-flash',
   contents: [],
@@ -77,6 +97,7 @@ const withCg = (cg: object) =>
   new LlmContentGenerator({ apiKey: 'test' }, cg as ContentGeneratorConfig);
 
 // Builds a generator on a fresh SDK instance and returns that instance's models.
+// 新しい SDK インスタンス上にジェネレーターを作り、そのインスタンスの models を返す。
 function build(sdk: object, cg?: ContentGeneratorConfig, cli?: Config) {
   const gen = new LlmContentGenerator(
     { apiKey: 'test-api-key', ...sdk },
@@ -91,6 +112,7 @@ function build(sdk: object, cg?: ContentGeneratorConfig, cli?: Config) {
 
 // Sends one flash request through a fresh generator whose SDK resolves to {}
 // and returns the httpOptions the SDK received.
+// SDK が {} を返すよう設定した新しいジェネレーターで flash リクエストを 1 回送り、SDK が受け取った httpOptions を返す。
 async function sentHttpOptions(
   sdk: object,
   cg: ContentGeneratorConfig | undefined,
@@ -104,6 +126,8 @@ async function sentHttpOptions(
 }
 
 describe('LlmContentGenerator', () => {
+  // 【補足】各テストの前にモックをクリアし、既定のジェネレーターと、それが内部で生成した SDK インスタンス
+  // （mock.results[0].value）を用意する。mockGoogleGenAI が any なのは SDK モックの型付けを省略するため。
   let generator: LlmContentGenerator;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let mockGoogleGenAI: any;
@@ -123,6 +147,8 @@ describe('LlmContentGenerator', () => {
     );
   // The SDK method got the request plus default sampling/thinking config, and
   // that exact payload was reported as the telemetry request.
+  // SDK メソッドがリクエストと既定のサンプリング/thinking 設定を受け取り、まったく同じペイロードが
+  // テレメトリのリクエストとして報告されたことを確認する。
   function expectDefaultsSent(method: Mock, request: object) {
     expect(method).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -133,6 +159,8 @@ describe('LlmContentGenerator', () => {
     expect(mockReportLlmRequest).toHaveBeenCalledWith(method.mock.calls[0][0]);
   }
 
+  // 【補足】ユーザー設定で宣言された推論能力（capabilities.reasoning の既定 medium）が使われ、
+  // リクエスト側で thinking を明示的にオフ（includeThoughts:false, thinkingBudget:0）にした場合はそれを尊重する。
   it.each([false, true])(
     'uses the declared Gemini default while respecting request opt-out=%s',
     async (off) => {
@@ -169,6 +197,9 @@ describe('LlmContentGenerator', () => {
     },
   );
 
+  // 【補足】Gemini 4 系の組み込み能力（core/gemini-reasoning.ts）による effort → thinkingLevel の対応表。
+  // xhigh 対応の neon / hydrogen では xhigh はそのまま、保存済みの旧値 max は XHIGH に切り詰め。
+  // xhigh 非対応の argon では xhigh / max とも HIGH に切り詰める。
   it.each([
     [
       'uses the built-in Gemini 4 Neon default',
@@ -233,6 +264,8 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】明示宣言の優先: 独自別名でも宣言に xhigh があれば XHIGH を送り、逆に neon でも宣言が high までなら
+  // xhigh 指定は HIGH に切り詰められる（組み込み能力より宣言が優先される）。
   it('honors explicit capabilities.reasoning xhigh on a custom alias and narrower overrides on Neon', async () => {
     const xhighAliasConfig = {
       getResolvedModelConfig: vi.fn().mockReturnValue({
@@ -291,6 +324,7 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】設定で reasoning: false の場合は includeThoughts:false を送り、リクエスト側のオプトアウト設定も上書きしない。
   it('does not override thinking off on a built-in Gemini 4 route', async () => {
     const config = {
       getResolvedModelConfig: vi.fn().mockReturnValue({}),
@@ -321,6 +355,8 @@ describe('LlmContentGenerator', () => {
     expectSentConfig({ thinkingConfig: requestOptOut() });
   });
 
+  // 【補足】ユーザー設定の customHeaders を SDK コンストラクターの httpOptions.headers にマージし、同名キーは
+  // customHeaders 側が勝つこと。
   it('should merge customHeaders into existing httpOptions.headers', async () => {
     vi.mocked(GoogleGenAI).mockClear();
     const headers = { 'X-Base': 'base', 'X-Override': 'base' };
@@ -342,6 +378,7 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】非ストリーミング生成: 既定設定付きで SDK を呼び、テレメトリへリクエストと応答を報告し、SDK の応答をそのまま返す。
   it('should call generateContent on the underlying model', async () => {
     const request = flashReq();
     const expectedResponse = { responseId: 'test-id' };
@@ -359,6 +396,8 @@ describe('LlmContentGenerator', () => {
     expect(response).toBe(expectedResponse);
   });
 
+  // 【補足】Routify 宛てでは、リクエストごとに現在のセッション ID を session_id ヘッダーとして付ける
+  // （ユーザーの customHeaders に同名ヘッダーがあっても上書き）。セッション ID が変われば次のリクエストに反映される。
   it('adds the current session ID to Routify Gemini requests', async () => {
     const getSessionId = vi.fn().mockReturnValue('session-1');
     const { gen, models } = build(
@@ -385,6 +424,8 @@ describe('LlmContentGenerator', () => {
     expect(headers(1)).toEqual({ session_id: 'session-2' });
   });
 
+  // 【補足】ヘッダー値の動的展開（${session_id} などのプレースホルダー）が設定で無効なのに使われている場合、
+  // 構築時に該当ヘッダー名を含む警告を出すこと。
   it('warns when Gemini dynamic headers are disabled', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
@@ -406,6 +447,7 @@ describe('LlmContentGenerator', () => {
     }
   });
 
+  // 【補足】動的展開が有効なら baseUrl 未指定でも ${session_id} が実際のセッション ID に展開されて送られる。
   it('expands Gemini dynamic headers without a base URL', async () => {
     const httpOptions = await sentHttpOptions(
       {},
@@ -421,6 +463,10 @@ describe('LlmContentGenerator', () => {
     expect(httpOptions.headers).toEqual({ 'X-Gemini-Session': 'session-1' });
   });
 
+  // 【補足】以下 4 テストは「session_id を付けるか」の判定に使う宛先の決め方:
+  //   - SDK コンストラクターの baseUrl が Routify なら付ける。
+  //   - ContentGeneratorConfig の baseUrl は判定に使わない（SDK の実際の宛先ではないため）。
+  //   - リクエスト単位の httpOptions.baseUrl があればそれが最優先（公式なら付けない、Routify なら既存ヘッダーと併せて付ける）。
   it('uses the constructor base URL for Gemini session ID injection', async () => {
     const httpOptions = await sentHttpOptions(
       { httpOptions: { baseUrl: ROUTIFY } },
@@ -484,6 +530,7 @@ describe('LlmContentGenerator', () => {
     expect(httpOptions).toBeUndefined();
   });
 
+  // 【補足】複数 Part から成る起動時リマインダーの内容・順序を変えずにそのまま送ること。
   it('passes ordered multi-part startup reminder content through unchanged', async () => {
     const request = userReq(
       { text: '<system-reminder>\ndeferred tools' },
@@ -500,6 +547,7 @@ describe('LlmContentGenerator', () => {
     );
   });
 
+  // 【補足】ストリーミング生成: 既定設定で SDK を呼び、受信したチャンクごとにテレメトリへ報告する。
   it('should call generateContentStream on the underlying model', async () => {
     const request = flashReq();
     const mockStream = streamOf({ responseId: '1' });
@@ -519,6 +567,8 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】request-dispatch.ts の observeRequestDispatch で登録したコールバックが、SDK 呼び出しより前に
+  // ちょうど 1 回呼ばれること（mock.invocationCallOrder で呼び出し順序を比較）。
   it('reports the request dispatch before the SDK call', async () => {
     mockGoogleGenAI.models.generateContentStream.mockResolvedValue(
       streamOf({ responseId: '1' }),
@@ -535,6 +585,7 @@ describe('LlmContentGenerator', () => {
     );
   });
 
+  // 【補足】ラッパーが SDK のストリームを先読みせず、利用側の return()（早期終了）をそのまま SDK 側の return に伝えること。
   it('forwards stream return without pre-consuming the SDK stream', async () => {
     const next = vi.fn();
     const close = vi.fn().mockResolvedValue({ done: true, value: undefined });
@@ -552,6 +603,7 @@ describe('LlmContentGenerator', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】SDK ストリームのエラーは同じエラーオブジェクトのまま伝播し、チャンクとしては報告しない。
   it('propagates SDK stream errors without reporting a chunk', async () => {
     const failure = new Error('stream failed');
     const next = vi.fn().mockRejectedValue(failure);
@@ -568,6 +620,7 @@ describe('LlmContentGenerator', () => {
     expect(mockReportLlmChunk).not.toHaveBeenCalled();
   });
 
+  // 【補足】埋め込み（embedding）生成はリクエストをそのまま SDK に渡す。Routify 宛てなら session_id も付ける。
   it('should call embedContent on the underlying model', async () => {
     const request = { model: 'embedding-model', contents: [] };
     const expectedResponse = { embeddings: [] };
@@ -594,6 +647,8 @@ describe('LlmContentGenerator', () => {
     ).toEqual({ session_id: 'session-1' });
   });
 
+  // 【補足】ユーザー設定の samplingParams（OpenAI 風の名前 top_p など）が、リクエスト側の値より優先され、
+  // Gemini の名前（topP など）に変換されて送られる。
   it('should prioritize contentGeneratorConfig samplingParams over request config', async () => {
     await withCg({
       model: 'gemini-1.5-flash',
@@ -606,6 +661,8 @@ describe('LlmContentGenerator', () => {
     expectSentConfig({ temperature: 0.1, topP: 0.2, seed: 42 });
   });
 
+  // 【補足】出力トークン上限は「設定値（max_tokens）」と「リクエスト値（maxOutputTokens）」の小さい方を採用し、
+  // 片方しか無ければその値を使う。[設定値, リクエスト値, 期待値] の表。
   it.each([
     [1000000, 4096, 4096],
     [2048, 4096, 2048],
@@ -633,6 +690,8 @@ describe('LlmContentGenerator', () => {
     ['should map reasoning effort to thinkingConfig', 'high', 'HIGH'],
     // 'max' is a DeepSeek-specific extension. Gemini caps at HIGH, so the
     // converter must clamp instead of falling through to UNSPECIFIED.
+    // 'max' は DeepSeek 固有の拡張。Gemini は HIGH が上限なので、変換処理は UNSPECIFIED に落ちるのではなく
+    // 切り詰め（clamp）なければならない。
     [
       "maps reasoning effort 'max' to HIGH (Gemini has no higher tier)",
       'max',
@@ -655,6 +714,7 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】Config（cliConfig）を渡さない場合でも、モデル名から Gemini 4 の組み込み能力を判定して変換すること。
   it.each([
     ['gemini-4-neon', 'xhigh', 'XHIGH'],
     ['gemini-4-neon-xhigh', 'max', 'XHIGH'],
@@ -676,6 +736,7 @@ describe('LlmContentGenerator', () => {
     },
   );
 
+  // 【補足】displayName は qwen-code 内部用のフィールドで、Gemini API のスキーマには無い（送ると拒否されうる）ため送信前に除去する。
   it('should strip displayName from inlineData and fileData before sending to API', async () => {
     await generator.generateContent(
       userReq(
@@ -705,6 +766,7 @@ describe('LlmContentGenerator', () => {
     );
 
     // displayName is stripped from both inlineData parts and from fileData.
+    // displayName は両方の inlineData Part と fileData から除去される。
     const parts = sent().contents[0].parts;
     expect(parts[0].inlineData).toEqual({
       mimeType: 'image/png',
@@ -728,6 +790,9 @@ describe('LlmContentGenerator', () => {
     // path, but the Vertex request builder rejects `partMetadata`
     // unconditionally; the reattach boundary (issue #11627) must not crash
     // the Vertex route, so the marker is dropped before the SDK builds it.
+    // `vertexai: true` は Gemini Developer API と同じ `stripPartFields` の経路を通るが、Vertex のリクエスト構築処理は
+    // `partMetadata` を無条件に拒否する。再添付の境界マーカー（issue #11627）で Vertex 経路がクラッシュしてはならないので、
+    // SDK がリクエストを組み立てる前にマーカーを落とす。
     const vertexGenerator = new LlmContentGenerator({
       apiKey: 'test-api-key',
       vertexai: true,
@@ -755,6 +820,8 @@ describe('LlmContentGenerator', () => {
 
   // Sends one user turn holding a Read functionResponse with these nested
   // parts; returns the functionResponse object the SDK received.
+  // これらの入れ子 Part を持つ Read ツールの functionResponse を含む user ターンを 1 つ送り、SDK が受け取った
+  // functionResponse オブジェクトを返す。
   async function sentFunctionResponse(
     parts: Part[],
     response: Record<string, unknown> = { output: 'content' },
@@ -787,6 +854,7 @@ describe('LlmContentGenerator', () => {
     ]);
 
     // displayName is stripped from nested inlineData
+    // 入れ子の inlineData からも displayName が除去される
     expect(functionResponse.parts).toEqual([
       {
         inlineData: {
@@ -814,6 +882,10 @@ describe('LlmContentGenerator', () => {
     // Gemini 2.5 and earlier reject binary audio/video inside
     // functionResponse.parts (400 INVALID_ARGUMENT), so image stays nested
     // while audio/video are promoted into a follow-up user turn.
+    // Gemini 2.5 以前は functionResponse.parts 内のバイナリの音声/動画を拒否する（400 INVALID_ARGUMENT）。
+    // そのため画像は入れ子のまま残し、音声/動画は後続の user ターンへ移す（昇格させる）。
+    // 【補足】response.output には「後続のユーザーメッセージに添付」と追記され、MIME タイプは正規化
+    // （audio/x-wav → audio/wav）される。
     expect(functionResponse.parts).toEqual([
       { inlineData: { mimeType: 'image/png', data: 'imagedata' } },
     ]);
@@ -832,6 +904,7 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】Part を組み立てる小さなヘルパー（inlineData / fileData / functionResponse）。
   const inline = (
     mimeType: string,
     data: string,
@@ -865,6 +938,9 @@ describe('LlmContentGenerator', () => {
     },
   });
 
+  // 【補足】supportsGeminiFunctionResponseAudioVideo() はモデル名から Gemini 3 以降を判定する（パス付きの名前も可）。
+  // Gemini 3+ では音声・動画（fileData を含む）を functionResponse.parts に残し、MIME タイプの正規化と
+  // displayName の除去だけを行う。
   it('retains tool-returned audio and video natively in functionResponse.parts on Gemini 3+ models', async () => {
     for (const [m, ok] of [
       ['gemini-3-flash', true],
@@ -903,6 +979,9 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】入力モダリティ設定（modalities）は「true として列挙されたものだけ対応」という扱い（presence-as-true）。
+  // image だけ対応のモデルでは、音声・PDF などは「Unsupported media type for Gemini: ...」というテキストに置き換え、
+  // ツール結果内の未対応メディアは response.output に説明を書く。user ターンとツール結果の両方に適用される。
   it('enforces presence-as-true InputModalities on both user turns and functionResponse parts', async () => {
     const { gen, models } = build(
       {},
@@ -951,6 +1030,8 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】入れ子 Part がすべて移動対象（動画）なら functionResponse.parts 自体を削除する。また送信用に
+  // コピーして加工するので、呼び出し元の履歴オブジェクトは変更されないこと（イミュータブルな扱い）を確認する。
   it('drops functionResponse.parts when all nested parts are promoted video and preserves caller input', async () => {
     const originalResponse = { output: '' };
     const originalParts: Part[] = [
@@ -994,11 +1075,14 @@ describe('LlmContentGenerator', () => {
     });
     // Caller history must remain untouched for subsequent switches back to a
     // provider that supports video.
+    // 後で動画に対応したプロバイダーへ切り替えたときのために、呼び出し元の履歴は手つかずのままでなければならない。
     expect(originalResponse).toEqual({ output: '' });
     expect(originalParts).toHaveLength(1);
     expect(originalParts[0].inlineData?.mimeType).toBe('video/webm');
   });
 
+  // 【補足】functionResponse.parts 内のテキスト（圧縮時の省略注記など。上流の処理が入れたもの）は response.output へ移し、
+  // fileData の動画は後続ターンへ移動、PDF は残す。既存の response.error などのキーは保持される。
   it('moves upstream text entries and promotes fileData video out of functionResponse.parts on Gemini 2.5 and earlier', async () => {
     const functionResponse = await sentFunctionResponse(
       [
@@ -1045,6 +1129,7 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】response.output が文字列でない（オブジェクト）場合は壊さず、抽出したテキストを response.notes に入れる。
   it('preserves non-string response.output by recording extracted notes under response.notes', async () => {
     const functionResponse = await sentFunctionResponse(
       [{ text: '[Image omitted during compaction]' }],
@@ -1058,6 +1143,8 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】エッジケースの総合確認: 前後空白・大文字混じりの MIME タイプ、parts に紛れた生の文字列（旧形式）、
+  // 未知のキー（extraKey）の除去、既存の response.notes が文字列でない場合は別キー `_notes` に書くこと。
   it('handles case-insensitive audio/video MIME types, raw string entries, unknown nested fields, and non-string response.notes', async () => {
     const functionResponse = await sentFunctionResponse(
       [
@@ -1118,6 +1205,10 @@ describe('LlmContentGenerator', () => {
     });
   });
 
+  // 【補足】ツール結果（functionResponse）と同じ user ターンに再添付の境界マーカー以降の Part（画像の再添付など）が
+  // 同居している場合、それらを別の user ターンに分割し、境界マーカーの partMetadata は除去する。
+  // また署名（thoughtSignature）の無い空テキスト Part は落とし、署名付きの空テキストは残す
+  // （Gemini は思考の署名を後続ターンで返送する必要があるため）。
   it('splits reattach-boundary bundles off user functionResponse turns and drops unsigned empty text', async () => {
     const fr = {
       functionResponse: {
@@ -1171,6 +1262,7 @@ describe('LlmContentGenerator', () => {
     ]);
   });
 
+  // 【補足】ただし空テキストしか無い場合は、空の parts 配列（API エラーになる）を作らないよう残す。
   it('retains a lone unsigned empty text part instead of emitting an empty parts array', async () => {
     await generator.generateContent(
       {
@@ -1183,6 +1275,8 @@ describe('LlmContentGenerator', () => {
     expect(sent().contents).toEqual([{ role: 'user', parts: [{ text: '' }] }]);
   });
 
+  // 【補足】Gemini 2.5 で、ツール結果から移動するメディアと、分割された再添付バンドルが両方ある場合は、
+  // 移動したメディアを再添付バンドルの前に置いて 1 つの後続 user ターンにまとめる。
   it('prepends Gemini 2.5 promoted tool media ahead of split reattach-boundary bundles on user turns', async () => {
     await generator.generateContent(
       {
@@ -1242,6 +1336,12 @@ describe('LlmContentGenerator', () => {
   // the Responses API, so after a provider switch it must not travel on the
   // Gemini wire as a Gemini-native signature, while the visible reasoning
   // summary and `thought: true` marker are kept.
+  //
+  // 日本語
+  // OpenAI Responses 用ジェネレーターは、中身の分からない推論再生（reasoning replay）用のペイロードを共有フィールド
+  // `Part.thoughtSignature` にしまっておく。これは Responses API にとってだけ意味を持つので、プロバイダー切り替え後に
+  // Gemini ネイティブの署名として Gemini への送信に乗ってはならない。一方、目に見える推論の要約と
+  // `thought: true` マーカーは残す。
   describe('cross-provider reasoning replay metadata', () => {
     const responsesReplaySignature = JSON.stringify({
       id: 'rs_68c6c0c9ff5c8191a29b2e78c1a40c83',
@@ -1250,6 +1350,8 @@ describe('LlmContentGenerator', () => {
 
     // A Gemini-native thoughtSignature is an opaque token: it never starts
     // with '{' and never parses as the Responses replay payload shape.
+    // Gemini ネイティブの thoughtSignature は不透明なトークンで、'{' で始まることも、
+    // Responses の再生ペイロードの形として解析できることもない。
     const geminiNativeSignature =
       'Ck0BShsIxKq3wOa2tgUQ5LK0BhjOqrfA5ra2BRABGAIiQB9Z7xKq3wOa2tgU';
 
@@ -1269,6 +1371,7 @@ describe('LlmContentGenerator', () => {
 
     // Sends a reasoning part carrying `signature`; checks the sent part has
     // `expected` as its signature and kept its visible fields.
+    // `signature` を持つ推論 Part を送り、送信された Part の署名が `expected` であり、可視フィールドが保たれていることを確認する。
     async function sendThought(signature: string, expected?: unknown) {
       await generator.generateContent(
         buildRequest(thoughtPart(signature)),
@@ -1294,12 +1397,15 @@ describe('LlmContentGenerator', () => {
     it('does not mutate the caller-owned history part', async () => {
       // Hold the part by identity rather than re-deriving it from the request,
       // so this asserts the caller's own object was not touched.
+      // リクエストから導出し直すのではなく同一参照で Part を保持しておくことで、呼び出し元自身のオブジェクトが
+      // 変更されていないことを検証する。
       const historyPart = thoughtPart(responsesReplaySignature);
 
       await generator.generateContent(buildRequest(historyPart), 'prompt-id');
 
       // The strip is wire-only: persisted history keeps the payload so a
       // later switch back to the Responses API can still replay it.
+      // 除去は送信時だけ: 永続化された履歴はペイロードを保持するので、後で Responses API に戻したときも再生できる。
       expect(historyPart.thoughtSignature).toBe(responsesReplaySignature);
     });
 
@@ -1307,15 +1413,23 @@ describe('LlmContentGenerator', () => {
       // The SDK types thoughtSignature as string, but the value crosses untyped
       // boundaries (persisted-history restore does no Part shape validation),
       // so a non-string is treated as a native opaque token, not a throw.
+      // SDK は thoughtSignature を string 型としているが、値は型の無い境界を越えてくる（永続化された履歴の復元では
+      // Part の形を検証しない）ので、文字列でない値は例外にせずネイティブの不透明トークンとして扱う。
       const nonStringSignature = 1 as unknown as string;
 
       // The garbage is forwarded unchanged (base behavior): the recognizer
       // only drops the Responses replay payload shape, never crashes.
+      // 不正な値はそのまま転送される（基本動作）: 判定処理は Responses の再生ペイロードの形だけを落とし、決してクラッシュしない。
       await sendThought(nonStringSignature, nonStringSignature);
     });
   });
 
+  // 【補足】stream-guards.ts（ストリームの無通信タイムアウト・最大寿命の監視）との結合テスト。
+  // ストリームが止まったとき・途中でエラーになったとき・利用側が早期終了したときに、SDK へ渡した
+  // リクエスト単位の AbortSignal が中断され、ソケットなどの資源が解放されることを確認する。
   describe('stream-guards integration', () => {
+    // 【補足】最初のチャンク（任意）の後、永遠に解決しない Promise を返して停止するストリームを SDK モックに仕込む。
+    // SDK に渡された abortSignal を捕捉して、後で中断されたか確認できるようにする。
     function setupHangingStream(
       cg: Record<string, unknown>,
       firstChunk?: { responseId: string },
@@ -1341,6 +1455,9 @@ describe('LlmContentGenerator', () => {
       return { gen, close, getSignal: () => signal };
     }
 
+    // 【補足】無通信タイムアウトは設定（streamIdleTimeoutMs）または環境変数 QWEN_STREAM_IDLE_TIMEOUT_MS で、
+    // 最大寿命は streamMaxLifetimeMs で設定できる（0 は無効）。偽タイマーで時間を進め、それぞれ対応するエラー
+    // （code=ETIMEDOUT）で失敗し、リクエストの AbortSignal が中断されることを確認する。
     it.each([
       [
         'streamIdleTimeoutMs',
@@ -1387,6 +1504,8 @@ describe('LlmContentGenerator', () => {
       },
     );
 
+    // 【補足】両ガードが無効でも、ストリーム途中のエラーでリクエストの AbortSignal を中断し、呼び出し元の
+    // AbortSignal に登録した abort リスナーを取り除く（リスナーのリーク防止）こと。
     it('aborts request signal and cleans up caller abort listener on mid-stream error even when both guards are disabled', async () => {
       const caller = new AbortController();
       const { gen, models } = build(
@@ -1429,6 +1548,7 @@ describe('LlmContentGenerator', () => {
       expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     });
 
+    // 【補足】利用側が return() で早期終了した場合も、リクエストの AbortSignal を中断し SDK ストリームを閉じる。
     it('aborts the per-request signal on early consumer return', async () => {
       const { gen, close, getSignal } = setupHangingStream(
         {},

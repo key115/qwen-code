@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: rerun.ts の runRerun()（`qwen autofix-pr rerun <pr> <run-id>`）の単体テスト。
+// 修正エージェントが「インフラ起因」と判断した GitHub Actions 実行の失敗ジョブを `gh run rerun --failed` で
+// やり直す処理で、「同じ先端（head SHA）ではチェックごとに再実行は 1 回だけ」という予算管理が中心。
+// 検証する主な観点:
+// - 再実行枠の記録キー（rerunChecks: `run:<app>:<workflow>:<event>:<名前>@<head>@<job id>`）と handledChecks
+// - ワークフローごとに別枠、別リポジトリ／外部ステータスは対象外、リポジトリ名変更への追従
+// - 実行中（IN_PROGRESS）の実行は延期（deferredRuns / heldChecks で枠を確保）、後発の実行が結果を出した場合の扱い
+// - GitHub 呼び出し前に枠を消費（応答喪失で二重再実行しない）、拒否されたら枠を返却
+// - PR がマージ済み・先端移動・タスク交代・監視終了・該当なしの拒否
+// gh 実行（ghWithInput）と PR 取得（fetchPrData）はモックし、状態ファイルは一時 git リポジトリ内に実際に書く。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
@@ -11,6 +21,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PrData } from './snapshot.js';
 
+// 【補足】vi.hoisted() で vi.mock() より先にモック関数を用意する（vi.mock は巻き上げられて import より先に評価されるため）。
+// gh.js は元の実装を importOriginal で残しつつ ghWithInput だけ差し替え、認証・ホスト設定は何もしない関数にする。
+// snapshot.js も fetchPrData だけ差し替え、checkEvents などの実ロジックはそのまま使う（部分モック）。
+// runRerun の import をモック定義の後に置いているのは読みやすさのためで、vi.mock 自体はどこに書いても先に適用される。
 const mocks = vi.hoisted(() => ({
   ghWithInput: vi.fn((_input: string, ..._args: string[]) => ''),
   fetchPrData: vi.fn(),
@@ -43,6 +57,10 @@ const refused = (code: RefusalCode, message: RegExp) =>
 
 const HEAD = 'a'.repeat(40);
 
+// 【補足】failedRun(): 失敗した CheckRun（GitHub Actions のジョブ）1 件を作る。
+// databaseId はジョブ ID、runId は URL に入るワークフロー実行 ID、workflow はワークフロー ID、
+// status はチェックスイート（＝実行全体）の状態で、'IN_PROGRESS' にすると実行がまだ終わっていない状態を表す。
+// app.databaseId 15368 は GitHub Actions アプリの ID。
 function failedRun(
   databaseId: number,
   name: string,
@@ -68,6 +86,9 @@ function failedRun(
   };
 }
 
+// 【補足】contexts: 各テストが差し替える「PR 先端のチェック一覧」。prData() はその時点の contexts を埋め込んだ
+// PR データを返すので、テスト途中で contexts を代入し直すと次の runRerun が新しい CI 状況を見る。
+// `as never` はテスト用に型チェックを黙らせるキャスト（Record の配列を GraphQL 型に合わせるため）。
 let contexts: Array<Record<string, unknown>>;
 
 function prData(headRefOid = HEAD): PrData {
@@ -106,6 +127,8 @@ describe('runRerun', () => {
 
   const state = () => readState(paths.statePath)!;
 
+  // 【補足】既定の前提: 実行 50 で「Test ubuntu」「Test macos」、実行 60 で「Lint」が失敗している PR #7。
+  // 一時 git リポジトリに状態ファイルを書き、cwd とセッション ID（session-a）を合わせる。
   beforeEach(() => {
     repo = realpathSync(mkdtempSync(join(tmpdir(), 'autofix-rerun-')));
     execFileSync('git', ['init', '-q', '-b', 'main', repo]);
@@ -156,6 +179,8 @@ describe('runRerun', () => {
     rmSync(repo, { recursive: true, force: true });
   });
 
+  // 【補足】基本ケース: `gh run rerun 50 --failed -R o/r` を 1 回呼び、その実行で失敗した 2 チェックを
+  // rerunChecks（再実行枠の消費記録）と handledChecks（対応済み）に記録することを確認する。
   it("re-runs a run's failed jobs once and records every failed check of it", () => {
     expect(runRerun(7, 50)).toEqual({
       rerun: true,
@@ -180,6 +205,8 @@ describe('runRerun', () => {
     });
   });
 
+  // 【補足】同じ先端で同じ実行を 2 回目に頼むと再実行せず（rerun: false）、理由を返すこと、
+  // 一方で別実行の別チェック（Lint）はまだ枠があることを確認する。
   it('treats the next failure of a re-run check on the same head as real', () => {
     runRerun(7, 50);
     expect(runRerun(7, 50)).toMatchObject({
@@ -192,6 +219,7 @@ describe('runRerun', () => {
     expect(runRerun(7, 60)).toMatchObject({ rerun: true, checks: ['Lint'] });
   });
 
+  // 【補足】ジョブ名が同じ「Test」でもワークフロー ID（100 と 200）が違えば別のチェックとして扱い、各 1 回再実行できる。
   it('gives each workflow its own re-run, even for jobs of the same name', () => {
     contexts = [failedRun(5, 'Test', 50, 100), failedRun(6, 'Test', 60, 200)];
     expect(runRerun(7, 50)).toMatchObject({ rerun: true, checks: ['Test'] });
@@ -199,6 +227,7 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】リポジトリがリネームされても、PR の URL とジョブ URL が同じ（新しい）名前を指していれば再実行できることを確認する。
   it("re-runs a run of the repository's current name, under whatever name the watch was prepared", () => {
     // The repository was renamed: the watch knows it as o/r, GitHub as
     // o/r2, and the job's URL carries the new name.
@@ -217,6 +246,8 @@ describe('runRerun', () => {
     expect(runRerun(7, 90)).toMatchObject({ rerun: true });
   });
 
+  // 【補足】安全性: URL が Actions 実行に見えるだけの外部コミットステータスや、別リポジトリの Actions の実行は
+  // 再実行対象にせず、gh を一切呼ばずにエラーにすることを確認する。
   it('re-runs only GitHub Actions runs of this repository', () => {
     contexts = [
       // A commit status whose link happens to look like an Actions run.
@@ -244,6 +275,9 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).not.toHaveBeenCalled();
   });
 
+  // 【補足】GitHub は終了した実行しか再実行できないため、実行中なら deferred: true を返して延期し、
+  // deferredRuns と heldChecks（`<実行ID>:<チェックキー>` 形式の確保枠）に記録する。
+  // 実行が終わった後の再呼び出しで実際に再実行し、確保枠を rerunChecks（消費済み）へ移すことを確認する。
   it('defers a run still in progress, and re-runs it once it has ended', () => {
     contexts = [failedRun(5, 'Lint', 50, 1, 'IN_PROGRESS')];
     expect(runRerun(7, 50)).toMatchObject({
@@ -270,6 +304,9 @@ describe('runRerun', () => {
     });
   });
 
+  // 【補足】`--failed` 再実行はその実行の失敗ジョブすべてをやり直すため、PR 上では後発の実行（51）に置き換えられた
+  // Test も枠を消費したと記録する（キーは最新の実行のジョブ ID 8）。最新試行が成功した Build は数えない。
+  // その結果、後から実行 51 の再実行を頼んでも「再実行済み」として断ることを確認する。
   it('counts every failed job the re-run re-runs, one a later run took the place of included', () => {
     // Run 50 failed Lint and Test; a later run (51) of Test took its place
     // on the PR. An earlier attempt of Build failed, and its latest passed.
@@ -303,6 +340,7 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】`gh run rerun --failed` はキャンセルされたジョブも再実行するので、CANCELLED のジョブも枠消費として記録する。
   it('counts a job the run cancelled, which `--failed` re-runs too', () => {
     contexts = [
       failedRun(5, 'Test 1', 50),
@@ -318,6 +356,8 @@ describe('runRerun', () => {
     ]);
   });
 
+  // 【補足】延期中（枠確保中）のチェックについて、後発の実行（51）が先に失敗結果を出していれば、
+  // それを再実行の結果とみなし、実行 50 の再実行は行わないことを確認する。
   it('lets a later run of a held check answer for the deferred one', () => {
     contexts = [
       failedRun(5, 'Lint', 50, 1, 'IN_PROGRESS'),
@@ -339,6 +379,8 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).not.toHaveBeenCalled();
   });
 
+  // 【補足】延期中に誰かが Test だけ手動で再実行して成功した場合、Test の確保枠は消費済みとして扱い、
+  // 実際に再実行されるのはまだ失敗している Lint だけになることを確認する。
   it('spends a hold of a check that no longer fails in the run', () => {
     contexts = [
       failedRun(5, 'Lint', 50, 1, 'IN_PROGRESS'),
@@ -364,6 +406,9 @@ describe('runRerun', () => {
     );
   });
 
+  // 【補足】「他の実行の再実行で消費した枠」と「延期で確保している枠」を区別できることを確認する複合ケース。
+  // 実行 49 の再実行がキャンセル済み J を巻き込んで J の枠を消費 → 実行 50 は延期で A だけ確保 →
+  // 実行 50 で J も失敗しても、J は確保中ではなく消費済みなので再実行しない。
   it('tells a re-run another run spent from one a deferral holds', () => {
     // Run 49 failed K and had J cancelled; run 50 failed A, J still going.
     // 実行49では K が失敗して J がキャンセルされ、実行50では A が失敗し J はまだ実行中。
@@ -403,6 +448,8 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】延期した実行 50 の代わりに後発の実行 51 が同じチェックで失敗した場合、実行 51 の再実行を頼んでも
+  // 「すでに再実行済み」と扱う（後発の実行が再実行の役目を果たした）ことを確認する。
   it('counts a later run of a deferred check as its re-run', () => {
     contexts = [failedRun(5, 'Lint', 50, 1, 'IN_PROGRESS')];
     expect(runRerun(7, 50)).toMatchObject({ deferred: true });
@@ -417,6 +464,8 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).not.toHaveBeenCalled();
   });
 
+  // 【補足】GitHub への要求前に枠消費を状態へ書くことで、HTTP 502 などで応答が失われても（実は再実行されたかもしれない）
+  // 2 回目の再実行をしないことを確認する。handledChecks は付けないので、再実行されていなければ人が対応できる。
   it('counts a re-run before asking GitHub, so a lost answer is not re-run twice', () => {
     mocks.ghWithInput.mockImplementationOnce(() => {
       throw new Error('HTTP 502');
@@ -430,6 +479,9 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】GitHub が明確に拒否（403 等）した場合は再実行されていないと確定するので、
+  // コード rerun_failed の拒否（AutofixPrRefusal）を投げ、記録した枠を返却して失敗を隠さないことを確認する。
+  // refused() は例外オブジェクトの code と message を部分一致で検証するヘルパー。
   it('gives the re-run back when GitHub refuses it, and never hides the failure', () => {
     mocks.ghWithInput.mockImplementationOnce(() => {
       // gh's own wording for a 403 from the re-run endpoint.
@@ -451,6 +503,8 @@ describe('runRerun', () => {
     expect(runRerun(7, 50)).toMatchObject({ rerun: true });
   });
 
+  // 【補足】延期で確保していた枠も、GitHub が再実行を拒否したら返却し（heldChecks / rerunChecks とも空）、
+  // 同じ先端で後から失敗した実行 52 は改めて再実行できることを確認する。
   it('gives back the re-run a deferral held when GitHub refuses it', () => {
     contexts = [failedRun(5, 'Lint', 50, 1, 'IN_PROGRESS')];
     expect(runRerun(7, 50)).toMatchObject({ deferred: true });
@@ -467,6 +521,7 @@ describe('runRerun', () => {
     expect(runRerun(7, 52)).toMatchObject({ rerun: true });
   });
 
+  // 【補足】以降は前提条件の拒否。マージ／クローズ済み PR ではコード pr_closed で拒否し gh を呼ばない。
   it('re-runs nothing on a PR that was merged or closed', () => {
     mocks.fetchPrData.mockImplementation(() => ({
       pr: { ...prData(), state: 'MERGED' },
@@ -478,6 +533,8 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).not.toHaveBeenCalled();
   });
 
+  // 【補足】PR の先端が監視の知っている SHA から動いていたら、古い先端の失敗を再実行せず action: 'resync' を返す
+  // （スキルはまず sync で作業ツリーを追従させる）。
   it('asks for a resync when the PR head moved, and re-runs nothing', () => {
     mocks.fetchPrData.mockImplementation(() => ({
       pr: prData('b'.repeat(40)),
@@ -487,6 +544,8 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).not.toHaveBeenCalled();
   });
 
+  // 【補足】状態ファイルに記録されたタスク ID（bbbb…）と呼び出し側のタスク ID（aaaa…）が違う＝
+  // 再スケジュールで置き換えられた古いタスクのラウンドなので、task_replaced で拒否する。
   it('re-runs nothing for a round its task no longer drives', () => {
     writeState(paths.statePath, {
       ...state(),
@@ -498,6 +557,7 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).not.toHaveBeenCalled();
   });
 
+  // 【補足】cleanup で終了（ended あり）した監視では watch_stopped で拒否する。
   it('re-runs nothing for a watch cleanup ended', () => {
     writeState(paths.statePath, {
       ...state(),
@@ -509,6 +569,7 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).not.toHaveBeenCalled();
   });
 
+  // 【補足】先端に失敗チェックがない実行 ID や、正の整数でない実行 ID は入力エラーとして拒否する。
   it('refuses a run with no failed check on the head', () => {
     expect(() => runRerun(7, 99)).toThrow(
       /run 99 is no failed GitHub Actions run/,

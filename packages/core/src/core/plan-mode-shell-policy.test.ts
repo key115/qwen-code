@@ -20,11 +20,24 @@ import {
   validatePlanModeShellContext,
 } from './plan-mode-shell-policy.js';
 
+// 【補足】このファイルの役割: ./plan-mode-shell-policy.ts のユニットテスト。plan モード中のシェル系ツール
+// （run_shell_command / monitor）について、次の 4 段階を検証する:
+// 1. evaluatePlanModeShellPolicy: コマンドを read-only / write / unknown に分類し、判定時点の状態
+//    （承認モードのリビジョン・引数・作業ディレクトリ）をスナップショットとして決定に含める
+// 2. validatePlanModeShellContext: 承認待ち・実行直前に状態が変わっていれば STALE_MESSAGE を返して無効化
+//    （確認と実行の間に条件が変わる TOCTOU を防ぐ）。権限ルールの再評価が deny/例外なら安全側で無効化
+// 3. decoratePlanModeShellConfirmation: 確認ダイアログに警告を追加し「常に許可」等の永続承認を隠す
+// 4. validatePlanModeShellApproval: 「今回 1 回だけ許可（ProceedOnce）」かつ内容無変更の承認のみ受理する
+// 呼び出し元は ./coreToolScheduler.ts と packages/cli/src/acp-integration/session/Session.ts。
+
+// 【補足】実装側の非公開定数と同じ文言を期待値として持つ（モデル/ユーザーに見える文言の固定化）。
 const UNKNOWN_WARNING =
   'Plan mode could not determine whether this shell command is read-only. Approval applies only to this exact invocation once; it may modify system state, and Plan mode will remain active.';
 const STALE_MESSAGE =
   'Plan-mode shell approval is no longer valid because the mode, permission policy, or exact invocation changed. Submit a new tool call.';
 
+// 【補足】`satisfies PermissionCheckContext` は「型に適合するかをチェックするが、推論される型は
+// リテラルのまま保つ」TypeScript 4.9 の演算子（`as` のような強制キャストではない）。
 function createContext(toolName: string, command: string) {
   return {
     toolName,
@@ -33,6 +46,8 @@ function createContext(toolName: string, command: string) {
   } satisfies PermissionCheckContext;
 }
 
+// 【補足】Config のスタブ。既定は承認モード PLAN・リビジョン 7・作業ディレクトリ '/workspace'・
+// PermissionManager 無し。targetDir を関数で渡すことで、テスト途中で作業ディレクトリを変えられる。
 function createConfig(
   options: {
     mode?: ApprovalMode;
@@ -53,6 +68,8 @@ function createConfig(
   } as unknown as Config;
 }
 
+// 【補足】evaluatePlanModeShellPolicy の呼び出しヘルパー。requestArgs（モデルが送った生の引数）と
+// invocationParams（ツール側で正規化された引数）を個別に上書きできる。
 async function evaluate(
   command: string,
   options: {
@@ -76,7 +93,7 @@ async function evaluate(
   });
 }
 
-/** Re-validates `decision` for `command`, with fresh signal and args unless given. */
+/** Re-validates `decision` for `command`, with fresh signal and args unless given. （`command` について `decision` を再検証する。指定が無ければ新しいシグナルと引数を使う） */
 function validateContext(
   config: Config,
   decision: PlanModeShellDecision,
@@ -96,6 +113,8 @@ function validateContext(
   });
 }
 
+// 【補足】PermissionManager.evaluate だけを差し替えた Config を作る（権限ルールの再評価結果を制御するため）。
+// `PermissionManager['evaluate']` はインデックスアクセス型で、メソッドの型を取り出している。
 const permissionConfig = (evaluatePermission: PermissionManager['evaluate']) =>
   createConfig({ permissionManager: { evaluate: evaluatePermission } });
 
@@ -111,6 +130,8 @@ function execConfirmation(): ToolCallConfirmationDetails {
 }
 
 describe('plan-mode shell policy', () => {
+  // 【補足】代表的な 3 分類: git status は読み取り専用、touch は書き込み、任意コードを実行できる
+  // python -c は内容を解析できないので unknown。`as const` でタプルの要素をリテラル型に固定している。
   it.each([
     ['git status', 'read-only'],
     ['touch changed.txt', 'write'],
@@ -122,6 +143,8 @@ describe('plan-mode shell policy', () => {
     });
   });
 
+  // 【補足】monitor ツールでは `/bin/bash -c '...'` ラッパーを剥がした中身（safetyCommand）を分類する。
+  // ラッパー自体（bash）で判定すると、中身に関わらず unknown になってしまうため。
   it('classifies monitor safetyCommand rather than the wrapper', async () => {
     await expect(
       evaluate("/bin/bash -c 'git status &' ignored", {
@@ -146,6 +169,7 @@ describe('plan-mode shell policy', () => {
     ).resolves.toEqual({ classification: 'not-applicable' });
   });
 
+  // 【補足】分類処理と中断シグナルを競争（race）させ、既に中断済みなら 'aborted' で reject されること。
   it('races classification with abort', async () => {
     const controller = new AbortController();
     controller.abort();
@@ -154,6 +178,9 @@ describe('plan-mode shell policy', () => {
     ).rejects.toThrow('aborted');
   });
 
+  // 【補足】(1) モードが一度 DEFAULT に変わって PLAN に戻った場合、見た目のモードは同じでもリビジョン番号が
+  // 進むので無効になる。(2) モデルの生引数（requestArgs）または正規化後の引数（invocationParams）の
+  // どちらかが判定時と異なれば無効になる。
   it('invalidates mode revisions and exact request or invocation changes', async () => {
     let mode = ApprovalMode.PLAN;
     let revision = 3;
@@ -193,6 +220,9 @@ describe('plan-mode shell policy', () => {
     ).resolves.toBe(STALE_MESSAGE);
   });
 
+  // 【補足】directory 引数を省略したコマンドは、その時点のプロジェクトディレクトリ（ambient cwd）で
+  // 判定されるため、後でディレクトリが変われば無効化する。一方 directory を明示した場合は、
+  // プロジェクトディレクトリが変わっても判定結果は変わらないので有効のまま。
   it('binds ambient working directory without invalidating explicit directories', async () => {
     let targetDir = '/workspace/one';
     const config = createConfig({ targetDir: () => targetDir });
@@ -229,6 +259,8 @@ describe('plan-mode shell policy', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】承認待ちの間に権限ルールが変わって deny になった場合や、再評価が例外を投げた場合は、
+  // 安全側（フェイルクローズ）で承認を無効にする。
   it('fails closed when current permission rules deny or throw', async () => {
     const denyConfig = permissionConfig(vi.fn().mockResolvedValue('deny'));
     const denyDecision = await evaluate('git status', { config: denyConfig });
@@ -259,6 +291,8 @@ describe('plan-mode shell policy', () => {
     },
   );
 
+  // 【補足】再評価では、判定時に固定（frozen）した cwd とツール引数を PermissionManager に渡すこと。
+  // ディレクトリやパラメーターに依存する deny ルール（virtual deny）を正しく照合するために必要。
   it('rechecks the frozen cwd and tool params needed by virtual denies', async () => {
     const evaluatePermission = vi.fn().mockResolvedValue('deny');
     const config = permissionConfig(evaluatePermission);
@@ -281,6 +315,8 @@ describe('plan-mode shell policy', () => {
     );
   });
 
+  // 【補足】権限評価が同期的に中断を起こしつつ reject した場合でも、未処理の Promise 拒否
+  // （unhandled rejection）を残さず、'aborted' として呼び出し元に返し、評価は 1 回だけ行われること。
   it('owns a permission rejection when evaluation synchronously aborts', async () => {
     const controller = new AbortController();
     const evaluatePermission = vi.fn(() => {
@@ -298,6 +334,9 @@ describe('plan-mode shell policy', () => {
     expect(evaluatePermission).toHaveBeenCalledOnce();
   });
 
+  // 【補足】unknown 判定のとき、確認ダイアログに UNKNOWN_WARNING を追加し「常に許可」を隠す。
+  // 2 回適用しても警告が重複しない（冪等: idempotent）こと。edit 型の確認では、さらに「修正」ボタンや
+  // IDE の差分表示も無効にし、実行される正確なシェルコマンドを警告として示すことを検証する。
   it('decorates unknown exec and edit confirmations idempotently', async () => {
     const decision = await evaluate("python -c 'print(1)'");
     const once = decoratePlanModeShellConfirmation(
@@ -331,6 +370,7 @@ describe('plan-mode shell policy', () => {
     });
   });
 
+  // 【補足】read-only でも確認が出る場合（権限ルールの ask など）、plan モード中の承認は永続化させない。
   it('hides persistent approval for read-only shell prompts', async () => {
     const decision = await evaluate('git status');
     expect(
@@ -338,6 +378,7 @@ describe('plan-mode shell policy', () => {
     ).toMatchObject({ hideAlwaysAllow: true });
   });
 
+  // 【補足】unknown のコマンドを info 型など想定外の確認 UI で承認させることはできないので例外にする。
   it('rejects unsupported unknown confirmation surfaces', async () => {
     const decision = await evaluate("python -c 'print(1)'");
     expect(() =>
@@ -350,6 +391,11 @@ describe('plan-mode shell policy', () => {
     ).toThrow('no approval surface is available');
   });
 
+  // 【補足】受理されるのは ProceedOnce かつ updatedInput がコマンドと同一の場合のみで、その際 payload
+  // （permissionRules など）は破棄される（ルールとして保存されない）。以下はすべて Cancel + STALE_MESSAGE:
+  // - プロジェクトへの「常に許可」
+  // - ユーザーがコマンドを別の内容（touch changed.txt）に書き換えた承認
+  // - 編集内容（newContent）を差し替えた承認
   it('accepts only exact one-off approval and clears its payload', async () => {
     const config = createConfig();
     const decision = await evaluate("python -c 'print(1)'", { config });
@@ -394,6 +440,8 @@ describe('plan-mode shell policy', () => {
     }
   });
 
+  // 【補足】シグナルが既に中断済みでも、ホストからの Cancel とそのメッセージはそのまま保たれること
+  // （STALE_MESSAGE に置き換えたり例外にしたりしない）。
   it('preserves cancellation after the approval signal is aborted', async () => {
     const config = createConfig();
     const decision = await evaluate("python -c 'print(1)'", { config });

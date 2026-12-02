@@ -25,7 +25,7 @@
  */
 
 // 【補足】このファイルの役割: 旧来のローカルデーモン（`qwen serve`）と Managed Agent
-// （packages/managed-agent-server の Java 実装【推測】）の機能差を、データとして
+// （packages/managed-agent-server の Java 実装）の機能差を、データとして
 // 一元管理する。`Record<ServeFeature, ParityRow>` 型にしているので、
 // SERVE_CAPABILITY_REGISTRY に新しいタグが追加されると、ここに行を足さない限り
 // 型エラーになる（追加漏れをコンパイル時に検出する仕組み）。

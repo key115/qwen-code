@@ -36,6 +36,17 @@ import type {
   ManagedToolExecutor,
 } from './managed-runtime-tool-executor.js';
 
+// 【補足】このファイルの役割: 外部ストレージ型のマネージドランタイムで、フォアグラウンドのシェル実行結果
+// （stdout/stderr）をワーカー内のローカルストアに記録し、それを Broker（管理側）が認証付き HTTP で
+// 分割して読み出す「公開（publication）」チャネルを提供する。
+// 流れ: begin（チャネル作成）→ シェル実行中に capture へ書き込み → finish（最終結果の確定）→
+// Broker が read で 32 KiB ずつ取得・ACK → stop-drained で全チャネルが読み切られたことを証明して退役。
+// 主な呼び出し元: packages/cli/src/serve/managed-runtime-attestation-worker.ts（new ManagedExternalPublication(...)、
+// register(app, executor)）。ルート一覧は managed-runtime-worker-routes.ts にも載る。
+
+// 【補足】ルートは '/internal/managed-runtime/v2/publication:begin' のようにコロン付きの名前。
+// READ_BYTES は read 1 回あたりのブロックサイズ（シーケンス番号 × 32 KiB がオフセット）。
+// どんな失敗も同じ CLOSED メッセージにまとめ、外部に詳細を出さない。
 const PREFIX = '/internal/managed-runtime/v2/publication:';
 const READ_BYTES = 32 * 1024;
 const CLOSED = 'Managed Runtime publication is closed.';
@@ -53,6 +64,11 @@ export const EXTERNAL_PUBLICATION_ROUTES = Object.freeze(
   ),
 );
 
+// 【補足】Channel は 1 回のシェル実行（executionCallId）に対応する公開チャネル。
+// - requestDigest: begin 時の要求内容のハッシュ。再 begin / prepare 時に同一要求かを照合する。
+// - capture / store / resources / lease: 出力の書き込み先、セグメントストア、イベント記録、書き込みリース。
+// - delivered / acknowledged: ストリームごとに「Broker に渡した最大シーケンス」「ACK 済み最大シーケンス」（初期値 -1）。
+// - final / finalReceipt: 実行完了時の結果エンベロープと、その記録の受領情報。
 type Stream = 'stdout' | 'stderr';
 interface Channel {
   readonly requestDigest: string;
@@ -60,6 +76,11 @@ interface Channel {
    * The grant's horizon, which the Broker renews for as long as it owns the
    * Session. A foreground Shell may outlive one horizon, so this is not fixed
    * at `begin`: the Broker pushes each renewed value on `publication:renew`.
+   *
+   * 日本語
+   * 許可（grant）の有効期限（horizon）。Broker はセッションを所有している間これを更新し続ける。
+   * フォアグラウンドのシェルは 1 つの期限より長く動くことがあるため、`begin` 時点で固定しない。
+   * Broker が `publication:renew` で更新後の値を送ってくる。
    */
   readonly horizon: { expiresAt: number };
   readonly identity: ToolResultExpectedIdentity;
@@ -73,6 +94,9 @@ interface Channel {
   finalReceipt?: ManagedSessionDurableRef;
 }
 
+// 【補足】シェル実行要求を一意に識別するハッシュ（SHA-256）。セッション/プロンプト/呼び出し ID、
+// 引数ダイジェスト、テナント、ターン、バインディング世代、キャプチャ方針、captureId を
+// 配列にして JSON 化してからハッシュする（順序固定の正規化）。
 function requestDigest(
   request: LocalShellCaptureRequest,
   captureId: string,
@@ -97,10 +121,13 @@ function requestDigest(
     .digest('hex');
 }
 
-/** The publication token rule, shared by the binding and every manifest. */
+/** The publication token rule, shared by the binding and every manifest. （公開トークン captureId の書式規則。バインディングと全マニフェストで共通） */
 const CAPTURE_ID_PATTERN = /^[a-z0-9_-]{1,128}$/;
 
-/** Foreground captures are local O1a stores; only the authenticated reader is remote. */
+// 【補足】ManagedShellCapturePublisher（managed-runtime-tool-executor.ts）の実装。ツール実行側は
+// prepare() で書き込み先（sink）を受け取り、終了時に finish() を呼ぶ。Broker 側は HTTP ルート経由で
+// begin / renew / read / stop-drained を呼ぶ。begin / read / stop-drained の本体は serialize() で直列化される。
+/** Foreground captures are local O1a stores; only the authenticated reader is remote. （フォアグラウンドのキャプチャはローカルの O1a ストアに置かれ、リモートなのは認証済みの読み出し側だけ） */
 export class ManagedExternalPublication
   implements ManagedShellCapturePublisher
 {
@@ -108,6 +135,11 @@ export class ManagedExternalPublication
    * This lane's proof is the drained stop below, not an acknowledgement: the
    * worker holds no control-plane credential, so the Broker acknowledges its
    * sequences out of band and no ACK ever reaches its journal.
+   *
+   * 日本語
+   * この経路（lane）の証明は、ACK（確認応答）ではなく下記の「読み切った上での停止（drained stop）」である。
+   * ワーカーはコントロールプレーンの資格情報を持たないので、Broker はシーケンスの ACK を帯域外で行い、
+   * ACK がワーカーのジャーナルに届くことはない。
    */
   readonly retiresOnDrainProof = true;
   private readonly channels = new Map<string, Channel>();
@@ -133,6 +165,8 @@ export class ManagedExternalPublication
     });
   }
 
+  // 【補足】Promise チェーン（tail）に処理を繋げて 1 つずつ順番に実行させる簡易ミューテックス。
+  // 失敗しても tail は catch で握りつぶして続行するので、後続の処理は止まらない（結果の Promise 自体は reject される）。
   private serialize<T>(action: () => Promise<T>): Promise<T> {
     const result = this.tail.then(action);
     this.tail = result.catch(() => undefined);
@@ -148,6 +182,13 @@ export class ManagedExternalPublication
     expiresAt: number,
     captureId: string,
   ): Promise<string> {
+    // 【補足】チャネルを作成してチャネル ID を返す（Broker からの publication:begin で呼ばれる）。
+    // - 封印済み・テナント不一致・バックグラウンド/監視実行・captureId 不正・期限切れは拒否。
+    // - 同じ executionCallId のチャネルが既にあれば（回復後の再ディスパッチ）、要求ダイジェストが一致する場合のみ
+    //   期限を延ばして既存 ID を返す（冪等）。
+    // - 新規はチャネル数上限 64。一時ディレクトリを作り、書き込みリース取得 → セグメントストア作成 →
+    //   キャプチャ作成（書き込み前に期限とリースを検査するゲート付き）→ 'begin' イベント記録、の順。
+    //   途中失敗ならストアとリースを解放する。
     return this.serialize(async () => {
       if (
         this.sealed ||
@@ -170,6 +211,13 @@ export class ManagedExternalPublication
         // The captured input is fixed for the execution's life; the horizon is
         // not, because the grant that bounds it is renewed. A recovered
         // dispatch therefore offers its own current horizon.
+        //
+        // 日本語
+        // この経路では期限切れ（lapsed horizon）は終端状態ではない。回復した再ディスパッチがチャネルの所有者であり、
+        // その新しい `expiresAt` と同一の要求ダイジェストが認可の根拠になる。書き込みゲートと後述の drain は
+        // 引き続き期限を再検査する。
+        // キャプチャ対象の入力は実行の生存期間中は固定だが、期限は固定ではない（それを縛る grant が更新されるため）。
+        // したがって回復した再ディスパッチは自身の現在の期限を提示する。
         if (prior.requestDigest !== digest) throw new Error(CLOSED);
         prior.horizon.expiresAt = Math.max(prior.horizon.expiresAt, expiresAt);
         return priorId;
@@ -179,6 +227,8 @@ export class ManagedExternalPublication
       const directory = await mkdtemp(path.join(this.directory, 'channel-'));
       // Shared with the channel so `publication:renew` moves the capture's own
       // write gate forward while a long command is still writing.
+      // チャネルと共有するオブジェクトにすることで、長時間コマンドが書き込み中でも
+      // `publication:renew` がキャプチャ自身の書き込みゲートの期限を前に進められる。
       const horizon = { expiresAt };
       const sessionKey = {
         tenantId: this.boot.tenantId,
@@ -212,6 +262,9 @@ export class ManagedExternalPublication
           // digest, prefix included: the control plane compares it against
           // `binding.reference.argsDigest` verbatim, so a stripped digest here
           // would refuse every finished capture.
+          // マニフェストの識別子は、公開バインディング自身のワイヤー上のダイジェスト（プレフィックス込み）である。
+          // コントロールプレーンはこれを `binding.reference.argsDigest` とそのまま比較するので、
+          // ここでプレフィックスを剥がすと、完了した全キャプチャが拒否されてしまう。
           invocationDigest: request.reference.argsDigest.startsWith('sha256:')
             ? request.reference.argsDigest
             : `sha256:${request.reference.argsDigest}`,
@@ -219,6 +272,8 @@ export class ManagedExternalPublication
           // The Broker's publication binding already fixed this token before
           // dispatch, and the control plane compares every finished manifest
           // against it verbatim. A worker-chosen id could never match.
+          // Broker の公開バインディングがディスパッチ前にこのトークンを確定しており、コントロールプレーンは
+          // 完了した全マニフェストをそれとそのまま比較する。ワーカーが選んだ ID では決して一致しない。
           captureId,
           revision: 1,
         };
@@ -264,6 +319,8 @@ export class ManagedExternalPublication
     });
   }
 
+  // 【補足】ツール実行側（シェル実行前）から呼ばれ、begin 済みチャネルの識別情報と書き込み先（sink）を返す。
+  // 要求ダイジェストが begin 時と一致しなければ拒否する（別の実行が同じチャネルに書くのを防ぐ）。
   async prepare(request: LocalShellCaptureRequest) {
     const id = this.executions.get(request.capture.executionCallId);
     const channel = id && this.channels.get(id);
@@ -278,6 +335,8 @@ export class ManagedExternalPublication
     return { identity: channel.identity, sink: channel.capture };
   }
 
+  // 【補足】シェル実行完了時に呼ばれ、'final' イベントを記録して最終結果を保持する。
+  // identity はオブジェクトの同一性（===）で照合している（prepare() が返した同じオブジェクトであること）。
   async finish(
     identity: ToolResultExpectedIdentity,
     result: ToolResultEnvelope,
@@ -305,6 +364,11 @@ export class ManagedExternalPublication
    * bounded by the writer lease, which the Harness renews, while a foreground
    * Shell may run far longer than one lease; without this the capture would
    * close mid-command and the drain could never complete.
+   *
+   * 日本語
+   * 1 つのチャネルの期限を、Broker の現在の grant の期限まで延長する。grant は Harness が更新する
+   * 書き込みリースに縛られているが、フォアグラウンドのシェルは 1 回のリース期間よりずっと長く動くことがある。
+   * これが無いと、コマンド実行の途中でキャプチャが閉じてしまい、drain が永遠に完了できなくなる。
    */
   async renew(channelId: string, expiresAt: number): Promise<void> {
     const channel = this.channels.get(channelId);
@@ -318,6 +382,8 @@ export class ManagedExternalPublication
     // A lapsed horizon is recoverable here for the same reason as on the
     // re-begin path: the renewing Broker is the channel's owner, and this
     // fresh `expiresAt` is its authorization.
+    // 再 begin の経路と同じ理由で、ここでも期限切れは回復可能である。更新してくる Broker がチャネルの
+    // 所有者であり、この新しい `expiresAt` がその認可の根拠となる。
     channel.horizon.expiresAt = Math.max(channel.horizon.expiresAt, expiresAt);
     await channel.resources.publish(
       'external-publication',
@@ -331,6 +397,7 @@ export class ManagedExternalPublication
     );
   }
 
+  // 【補足】最終結果のキャプチャが 'complete' のときだけ、結果マニフェスト（各ストリームのバイト長等）を読む。
   private async manifest(channel: Channel) {
     const ref = channel.final?.capture?.manifest;
     if (!ref || channel.final?.capture?.captureStatus !== 'complete')
@@ -347,6 +414,13 @@ export class ManagedExternalPublication
     sequence: number,
     acknowledgedSequence: number,
   ) {
+    // 【補足】Broker が 1 ブロック（32 KiB）ずつ出力を取り出す。シーケンス番号のルール:
+    // - acknowledgedSequence は渡し済み（delivered）以下でなければならない（未配送の ACK は不正）。
+    // - 読めるのは「ACK 済み最大 + 1」まで（ACK せずに先読みし続けることはできない）。
+    // - 実行がまだ終わっていなければ { state: 'pending' } を返す（Broker は後で再試行）。
+    // - 最終シーケンス（endSequence）は 0 バイトの EOF ブロック。
+    // 新しい ACK・新しい配送はそれぞれ 'ack' / 'read' イベントとして記録し、応答にはバイト列（base64）、
+    // SHA-256 ダイジェスト、終了コード・シグナルを含める。
     return this.serialize(async () => {
       const channel = this.channels.get(channelId);
       if (!channel) throw new Error(CLOSED);
@@ -410,6 +484,9 @@ export class ManagedExternalPublication
         // `acknowledgedSequence` must stay below the sequence being read, so an
         // EOF that coincided with a block could never be acknowledged and every
         // drain would report undrained.
+        // 空の EOF シーケンスは最後のブロックと共有せず、その次に置く。`acknowledgedSequence` は読もうとしている
+        // シーケンスより小さくなければならないので、EOF がブロックと重なっていると決して ACK できず、
+        // drain は毎回「読み切っていない（undrained）」と報告してしまう。
         eof: sequence === endSequence && bytes.length === 0,
       };
       if (sequence > channel.delivered[streamId]) {
@@ -427,12 +504,21 @@ export class ManagedExternalPublication
         // The Broker rebuilds the result manifest from these bytes, and the
         // envelope it settles carries no process facts: without them the
         // rebuilt manifest would record an unknown exit for every call.
+        // Broker はこれらのバイトから結果マニフェストを再構築するが、確定させるエンベロープにはプロセスの事実
+        // （終了コード等）が含まれない。ここで渡さないと、再構築したマニフェストは全呼び出しで「終了状態不明」になる。
         exitCode: manifest.value.exitCode,
         signal: manifest.value.signal,
       };
     });
   }
 
+  // 【補足】退役（retire）処理。まず sealed を立てて新規 begin を止め、executor.sealAdmission() で
+  // ツール実行の新規受け入れも封印する。その上で
+  // 全チャネルについて「最終結果があり、全ストリームが EOF まで ACK 済み」かを調べる。
+  // 未完了があれば { state: 'undrained', channels } を返す（Broker が読み続ける）。
+  // 全て読み切っていれば SSH 実行系を退役させ（retireSsh）、リース・世代情報・各チャネルの受領情報を含む
+  // 'stop-drained' 証明を 1 回だけ記録して返す（??= で 2 回目以降は既存の証明を再利用）。
+  // 途中で失敗したら 'unknown'。
   async stopDrained(executor: ManagedToolExecutor) {
     this.sealed = true;
     executor.sealAdmission(this.retirementId);
@@ -494,6 +580,11 @@ export class ManagedExternalPublication
     });
   }
 
+  // 【補足】4 つの公開ルートを Express に登録する。パス中の ':' は Express のパラメーター記法と
+  // 衝突するため '\\:' でエスケープしている。各リクエストはランタイム認証に加え、ヘッダーの
+  // ストレージ登録リビジョンとランタイム世代（incarnation）がこのワーカーと一致するか確認し、
+  // publisherFields でボディのキー集合が期待どおり（過不足なし）であることを確認してから各メソッドへ振り分ける。
+  // 失敗は全て 409。
   register(app: Application, executor: ManagedToolExecutor): void {
     for (const route of EXTERNAL_PUBLICATION_ROUTES) {
       app.post(
@@ -598,6 +689,8 @@ export class ManagedExternalPublication
     }
   }
 
+  // 【補足】ワーカー終了時の後始末。封印し、実行中の直列化処理の完了を待ってから、
+  // 各チャネルのストアを閉じて書き込みリースを解放する。
   async close(): Promise<void> {
     this.sealed = true;
     await this.tail;

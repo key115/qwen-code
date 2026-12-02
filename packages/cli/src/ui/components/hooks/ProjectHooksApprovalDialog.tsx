@@ -47,7 +47,7 @@ function dialogTextWidth(terminalWidth: number): number {
 }
 
 /** `text` word-wrapped at `width` columns; the row count chrome budgets with. （`text` を `width` 桁で単語単位に折り返した行の配列。周辺部（chrome）の行数見積もりに使う） */
-// 【補足】Ink の実際の折り返しと同じ結果になるよう、空白で単語に分け、表示幅（全角文字は 2 桁）で詰めていく。
+// 【補足】空白で単語に分け、表示幅（全角文字は 2 桁）で詰めていく。Ink の実際の折り返しに近い行数を見積もるため【推測】。
 // getCachedStringWidth は文字列の端末上の表示幅を返す（文字数ではない点に注意）。
 function wrapRows(text: string, width: number): string[] {
   const rows: string[] = [];

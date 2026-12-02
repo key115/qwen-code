@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 選択中の拡張機能の詳細（名前・説明・バージョン・状態・パス・取得元・
+// MCP サーバー・コマンド・スキル・エージェント・設定値）をラベル付きで一覧表示する表示専用コンポーネント。
+// - 名前と説明は getExtensionDisplayName / getExtensionDescription で現在の UI 言語に合わせて取得する。
+// - 取得元 URL は redactUrlCredentials で URL 中の認証情報を伏せてから表示する（セキュリティ対策）。
+// - 旧ステップ型 UI の一部で、現在の本番コードからの参照は見当たらない（steps/index.ts での再エクスポートのみ）。
 import { Box, Text } from 'ink';
 import { theme } from '../../../semantic-colors.js';
 import type { Extension } from '@qwen-code/qwen-code-core/extension/extensionManager.js';
@@ -38,6 +43,7 @@ export const ExtensionDetailStep = ({
   const description = getExtensionDescription(ext, locale);
 
   // Fixed width for labels to ensure alignment
+  // 揃えて表示するためのラベル列の固定幅（文字数）。
   const LABEL_WIDTH = 12;
 
   return (

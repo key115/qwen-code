@@ -898,7 +898,8 @@ interface ImplDeps {
 }
 
 // 【補足】ワークスペースルート同士が入れ子（片方がもう片方の配下）になっていないことを確認する。
-// 入れ子を許すと、どのルートの ignore ルールを適用するかが曖昧になるため起動時に拒否する。
+// 入れ子なら起動時（ファクトリ構築時）に例外で拒否する。【推測】入れ子を許すと、どのルートの ignore ルールを
+// 適用するかが曖昧になるため。
 function assertNoNestedWorkspaces(workspaces: readonly string[]): void {
   for (let i = 0; i < workspaces.length; i++) {
     const a = workspaces[i];
@@ -1550,7 +1551,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
   //      create なら対象が存在しないことを確認
   //   4. 既存メタと指定オプションを合成し、atomicWriteTextResolvedFile で tmp+rename 書き込み
   //   5. 結果のハッシュとメタを返し、監査する
-  // HTTP の POST /file（dispatch.ts）などから呼ばれる。
+  // HTTP の POST /file/write（routes/workspace-file-write.ts の writeTextAtomic 呼び出し）などから呼ばれる。
   async writeTextAtomic(
     p: ResolvedPath,
     content: string,
@@ -3593,7 +3594,7 @@ function hashBuffer(buf: Buffer): ContentHash {
 
 // 【補足】2 つの stat 結果が同じファイル（デバイス番号 dev と inode 番号 ino が一致）を指すかを確認する。
 // パス名が途中で別ファイルに差し替えられた TOCTOU 攻撃を検出する中心的なヘルパー。
-// dev/ino が 0 の場合（Windows の一部ファイルシステム等で取得できない）は比較を諦めて通す。
+// dev/ino のいずれかが 0 の場合は比較を諦めて通す（【推測】Windows の一部ファイルシステム等で取得できないケースへの配慮）。
 // 【補足】`0n` は bigint リテラル。bigint: true で lstat した値と number の値を toBigInt で揃えて比較している。
 function assertSameFile(
   pre: { dev: number | bigint; ino: number | bigint },
@@ -3727,8 +3728,8 @@ async function publishCreateNoClobber(
   await fsp.unlink(tmpPath).catch(() => undefined);
 }
 
-// 【補足】rename を指数バックオフ（exponential backoff）で再試行する。EPERM/EACCES は主に Windows で、
-// ウイルス対策ソフトやインデクサーが一時的にファイルを掴んでいるときに発生するため再試行対象とする。
+// 【補足】rename を指数バックオフ（exponential backoff）で再試行する。再試行対象は EPERM/EACCES のみ。
+// 【推測】主に Windows で、ウイルス対策ソフトやインデクサーが一時的にファイルを掴んでいるときに発生するため。
 // 例: retries=3, delayMs=50 なら 50ms → 100ms → 200ms 待って計 4 回試行。
 async function renameWithRetryLocal(
   src: string,
@@ -3825,7 +3826,7 @@ function safeUtf8Truncate(buf: Buffer, maxBytes: number): Buffer {
   // 以前の「seqLen チェック」は死んだコードだった — `subarray(0, end)` はインデックス `end` の
   // 先頭バイトを既に除外しているので、それ以上の調整はまったく必要ない。
   // 【補足】例: 「あ」（E3 81 82）の途中 maxBytes=2 で切る場合、buf[2]=0x82 は継続バイト → end=1、
-  // buf[1]=0x81 も継続 → end=0、buf[0]=0xE3 は先頭バイトで停止。結果は空バッファ。
+  // buf[1]=0x81 も継続 → end=0 でループ終了。結果は空バッファ（「あ」全体が 2 バイトに収まらないため丸ごと落ちる）。
   let end = maxBytes;
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
   return buf.subarray(0, end);
@@ -3964,7 +3965,7 @@ function errorCode(err: unknown): string | undefined {
 }
 
 // 【補足】glob のルート失敗などで、errno を監査用の FsErrorKind に対応付ける。
-// ENOENT/ELOOP は「リンク切れ・循環リンク」とみなし symlink_escape に分類している。
+// ENOENT/ELOOP は symlink_escape に分類している（【推測】リンク切れ・循環リンクとみなすため）。
 function errorKindForRealpathFailure(err: unknown): FsErrorKind {
   const code = errorCode(err);
   if (code === 'EACCES' || code === 'EPERM') return 'permission_denied';

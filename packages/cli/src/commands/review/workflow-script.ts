@@ -46,6 +46,14 @@
 
 import { REVIEW_BUILTIN_SUBAGENT_TYPE } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: `qwen review emit-workflow`（packages/cli/src/commands/review/emit-workflow.ts）
+// が呼ぶ buildReviewWorkflowScript() を提供し、レビュー用サブエージェントを一斉起動する
+// Workflow ツール用の JavaScript スクリプト文字列を生成する。
+// 生成物は「データ部（meta / AGENTS / WORKING_DIR / AGENT_TYPE の各リテラル）＋固定の FAN_OUT_BODY」。
+// 担当者の分割は packages/cli/src/commands/review/lib/workflow-batch.ts が WorkflowAgentSpec を使って行う。
+// 注意: FAN_OUT_BODY は「文字列」であり、その中の `//` コメントは生成スクリプトの一部
+// （実行時の値）なので、このファイルの日本語化の対象外として手を加えていない。
+
 /** One agent, as the generated script's `AGENTS` literal carries it. */
 // 生成スクリプトの AGENTS リテラルに格納する担当者 1 人分。
 export interface WorkflowAgentSpec {
@@ -66,6 +74,13 @@ export interface WorkflowAgentSpec {
  */
 // 各リテラルの後に続く、スクリプトの固定部分。
 // 生成ファイルのテキストから動作を推測せず、直接実行して検証できるようエクスポートする。
+// 【補足】FAN_OUT_BODY（生成スクリプトの本文）の処理概要:
+// 1. AGENTS が空なら例外（誰も起動しないレビューを「問題なし」と誤認させない）。
+// 2. parallel() で全担当者の agent() を同時に起動する。WORKING_DIR があるときだけ workingDir を渡す。
+// 3. 戻り値が null / undefined / 空白のみの担当者を missingRoles に集める。
+// 4. 1 人でも欠けたら例外（fail closed）。全員欠けた場合は原因調査を促す別メッセージ。
+// 5. 全員そろえば { rosterSize, delivered, missingRoles } を返す。
+// 本文内のバックスラッシュ付きの引用符やバッククォートは、ホスト側テンプレートリテラル内でのエスケープ表記。
 export const FAN_OUT_BODY = `
 if (!Array.isArray(AGENTS) || AGENTS.length === 0) {
   // An empty roster is not a clean review, it is a review that dispatched
@@ -202,6 +217,9 @@ export function buildReviewWorkflowScript(
   // スクリプトは値の真偽で分岐するため、計画の空文字列は agent() が拒否する固定先ではなく、ワークツリーなしとして渡す。
   const pin =
     typeof worktreePath === 'string' && worktreePath ? worktreePath : null;
+  // 【補足】値はすべて JSON.stringify() でリテラル化して埋め込む。JSON は JavaScript の
+  // 式として正しいので、プロンプト内の引用符や改行もエスケープされ、スクリプトを壊さない。
+  // meta は Workflow サンドボックスの制約により先頭の文でなければならない。
   return (
     `export const meta = {\n` +
     `  name: 'review-batch',\n` +

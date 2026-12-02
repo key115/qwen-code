@@ -31,6 +31,24 @@ import {
   type NodeReplCall,
 } from './smoke-transcript.js';
 
+// 【補足】このファイルの役割: 本物の LLM（DashScope の OpenAI 互換 API）を使い、ビルド済み `qwen` CLI
+// （dist/cli.js）に SauceDemo（公開デモ EC サイト）での購入フローを Browser Use で実行させる
+// エンドツーエンドのスモークテスト。package.json の "smoke:qwen-saucedemo" から実行される。
+// 全体の流れ:
+//   1. 必要な環境変数（API キー・ベース URL・モデル名）と、各ビルド成果物の存在を確認
+//   2. withManagedChrome() で使い捨て Chrome を起動し、隔離した QWEN_HOME に settings.json を作成
+//      （node-repl MCP サーバーを登録）
+//   3. `qwen --prompt ...` を YOLO 承認モード・各種上限付きで子プロセス実行し、JSON イベント列を取得
+//   4. トランスクリプト（smoke-transcript.ts で解析）と、実ブラウザーの完了ページの両方で合否を判定
+//   5. API キーが出力・設定・プロバイダーログに漏れていないことを確認し、結果を
+//      .qwen/e2e-tests/browser-use/<runId>/ に保存
+//
+// 【補足】PROMPT はモデルへの指示（中国語）。要旨: 事前読み込み済みの cua と Node REPL の js ツールを使い、
+// 最初の js 呼び出しでは `var browser = await cua.getBrowser();` だけを実行してドキュメントを読むこと。
+// standard_user / secret_sauce でログインし、最安値の 3 商品をカートに入れて決済を完了し、
+// 税込合計を報告すること。入力は locator.type、価格は locator.allTextContents で読み、カート移動後は
+// tab.url() で cart.html を確認、最後に完了ページを deliverable として browser.tabs.finalize すること。
+// 後段の判定ロジック（pricesFromCall など）はこの指示どおりの手順を前提にしている。
 const PROMPT = [
   '这是 Qwen Browser Use 的隔离 SauceDemo 冒烟测试。',
   '使用预加载的 cua 和 Node REPL 的 js 工具。',
@@ -44,6 +62,7 @@ const PROMPT = [
   '先观察再行动；browser.tabs.new() 已自动 grant，不要使用其他浏览器、shell 或网络工具。',
   '完成验证后，把完成页作为 deliverable 调用 browser.tabs.finalize；finalize 必须是最后一个浏览器操作。',
 ].join('');
+// 【補足】子プロセス出力の上限（16 MiB）。超えたら kill してテストを失敗させる（暴走対策）。
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 interface CommandResult {
@@ -65,6 +84,10 @@ const repositoryRoot = resolve(packageRoot, '../..');
 const qwenEntry = join(repositoryRoot, 'dist/cli.js');
 const nodeReplEntry = join(repositoryRoot, 'packages/node-repl/dist/index.js');
 // Resolve import-only exports from the MCP host, independent of the smoke cwd.
+// import 専用の exports を、スモークの作業ディレクトリに依存せず MCP ホスト（node-repl）の位置から解決する。
+// 【補足】`@qwen-code/cua-sdk/runtime` は exports に "import" 条件しか無く require では解決できないため、
+// node-repl パッケージのディレクトリで別 Node プロセスを起動し import.meta.resolve() で実パスを得る。
+// そこから実際に読み込まれる browser-use / playwright-core の位置を辿り、ビルド済みか確認する。
 const cuaResolution = spawnSync(
   process.execPath,
   [
@@ -110,6 +133,9 @@ await withManagedChrome('sauce', async (chrome) => {
     await mkdir(workspace, { recursive: true, mode: 0o700 });
     await mkdir(providerLogs, { recursive: true, mode: 0o700 });
 
+    // 【補足】隔離した QWEN_HOME に置く設定。API キー本体は書かず、envKey で環境変数名だけを
+    // 指定する（直後に settings にキーが含まれていないことを assert している）。
+    // node-repl を MCP サーバーとして登録し、trust: true で確認ダイアログを省く。
     const settings = {
       general: { chatRecording: false },
       telemetry: { enabled: false },
@@ -164,6 +190,10 @@ await withManagedChrome('sauce', async (chrome) => {
       QWEN_HOME: qwenHome,
       QWEN_BROWSER_USE_SOCKET_PATH: chrome.socketPath,
     };
+    // 【補足】CLI を非対話モードで実行。--approval-mode yolo でツール実行の承認を自動化し、
+    // 実行時間（10 分）・ツール呼び出し回数・ターン数に上限を設けて暴走を防ぐ。
+    // --core-tools tool_search で組み込みツールを遅延ツール検索だけに絞り、
+    // --openai-logging で API 通信ログを providerLogs に残す（後で秘密情報の漏えいを検査）。
     const qwen = await runCommand(
       process.execPath,
       [
@@ -224,6 +254,12 @@ await withManagedChrome('sauce', async (chrome) => {
     // the model may or may not scope the selector to the row, so match the
     // price class and tell the pages apart by the tab.url() confirmation of
     // cart.html the prompt requires before the cart read.
+    //
+    // 日本語
+    // 商品一覧ページとカートページはどちらも価格を `.inventory_item_price` で描画する。
+    // モデルがセレクターを行単位に絞るかどうかは分からないので、価格クラスで照合し、
+    // どちらのページかはプロンプトがカート読み取り前に要求している「tab.url() による
+    // cart.html の確認」で区別する。
     const inventoryPrices = pricesFromCall(
       calls,
       '.inventory_item_price',
@@ -245,6 +281,11 @@ await withManagedChrome('sauce', async (chrome) => {
         JSON.stringify(lowestThreePrices);
     const completion = await verifySauceCompletion(chrome.socketPath);
     const joinedOutput = calls.map((call) => call.output).join('\n');
+    // 【補足】合否判定の項目。すべて true で合格:
+    //   - 既存の node-repl を使った / 事前読み込みのブラウザーを使った / モジュールディレクトリ未登録
+    //   - 実ブラウザーで完了ページに到達している
+    //   - カートの 3 商品が一覧の最安 3 件と一致
+    //   - 合計 $36.69 がツール出力と最終回答の両方に現れる
     const checks = {
       existingNodeReplUsed: calls.length > 0,
       preloadedBrowserUsed: preloadedBrowserUsed(calls),
@@ -295,6 +336,9 @@ await withManagedChrome('sauce', async (chrome) => {
   }
 });
 
+// 【補足】子プロセスを起動し、標準出力・標準エラーを文字列として集める Promise ラッパー。
+// 出力上限超過またはタイムアウト時は SIGTERM（5 秒後に SIGKILL）で止めて reject する。
+// `.unref()` はそのタイマーだけではイベントループを生かし続けないようにする指定。
 async function runCommand(
   program: string,
   args: string[],
@@ -379,6 +423,12 @@ function assertNoSecret(secret: string, ...values: string[]): void {
 
 // The first successful cell must acquire the preloaded browser and receive
 // its documentation. A manual import fallback does not exercise that entry.
+//
+// 日本語
+// 最初に成功したセルは、事前読み込みされたブラウザーを取得してそのドキュメントを受け取って
+// いなければならない。手動 import によるフォールバックでは、その入口が検証されない。
+// 【補足】判定: 最初のコードが `var|let|const x = await cua.getBrowser()` だけであり、出力に
+// '# Qwen Browser Use'（SDK のドキュメント見出し）が含まれ、どの呼び出しも動的 import をしていないこと。
 function preloadedBrowserUsed(calls: NodeReplCall[]): boolean {
   const first = calls[0];
   return (
@@ -397,6 +447,13 @@ function preloadedBrowserUsed(calls: NodeReplCall[]): boolean {
 // reads after it to the cart. A read's own values come first in its output
 // (a model may echo its selection afterwards in the same cell), so the
 // leading set is the read. Without a cart confirmation there is no cart read.
+//
+// 日本語
+// プロンプトはカート価格を読む前に、独立した tab.url() 呼び出しで cart.html を確認させる。
+// そのため、この確認が一覧とカートの境界になる。確認より前の価格読み取りは一覧、後はカートに属する。
+// 読み取り結果の値は出力の先頭に来る（モデルが同じセル内で選んだ商品を後から echo することがある）
+// ので、先頭の一群を読み取り値とみなす。カートの確認が無ければカートの読み取りも無いとする。
+// 【補足】戻り値は先頭 expectedCount 件の価格（数値）、該当する呼び出しが無ければ null。
 function pricesFromCall(
   calls: NodeReplCall[],
   selector: string,
@@ -429,6 +486,9 @@ function pricesFromCall(
   return read ? read.slice(0, expectedCount) : null;
 }
 
+// 【補足】エージェントの自己申告ではなく、実ブラウザーの状態で完了を確かめる。
+// 新しい Transport/Runtime で同じ Native Host に接続し、完了ページのタブを claim して
+// URL と DOM スナップショットを取得する。
 async function verifySauceCompletion(socketPath: string): Promise<{
   url: string;
   snapshot: string;
@@ -468,6 +528,9 @@ async function verifySauceCompletion(socketPath: string): Promise<{
   }
 }
 
+// 【補足】直前の qwen セッションがまだタブのデバッガーを握っている間は claim が
+// TAB_DEBUGGER_CONFLICT で失敗するため、最大 5 秒間 50ms 間隔で再試行する。
+// それ以外のエラーや期限切れはそのまま投げ直す。
 async function claimAfterPreviousSessionExits(
   runtime: PlaywrightRuntime,
   tab: unknown,

@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CSI ファイルワーカーが、コントロールプレーン（ランタイムブローカー）に
+// 保存されている「正本（native）」の状態を読み戻す（readback）ための要求生成・応答検証を行う。
+// ワーカーは受け取った HTTP 要求本文を信用せず、bind / prepare（履歴準備）/ execute（ツール実行）の
+// 前に必ずこの読み戻しで「ブローカー側に記録済みの意図・認可・入力リソース」を取得し、それと照合する。
+// 主な関数:
+// - readCurrentCsiNative(): ブローカーの CSI_NATIVE_READBACK_PATH に POST して応答を検証付きで返す。
+// - readCsiNativeRequest() / readCsiNativeResponse() / readCsiNativeGrant(): 厳格なスキーマ検証。
+// 呼び出し元: managed-csi-file-worker.ts の context / history / execute ルート。
+// 検証はすべて「キー集合が完全一致（closed）」「値の範囲・形式が厳密」で、外れれば例外（フェイルクローズド）。
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -29,6 +38,9 @@ import {
 } from './managed-csi-file-envelope.js';
 import { matchesCsiFilesProfile } from './managed-csi-file-profile.js';
 
+// 【補足】ブローカー側の読み戻しエンドポイント、要求（16KiB）・応答（8MiB）の上限、UUID 形式（バージョン 1〜8、
+// RFC 4122 バリアント）の正規表現。CONFIG は managed-csi-file-worker.ts の CONFIG と同じ値
+// （ツール集合とポリシーのバージョン文字列の SHA-256）。COMMON は要求・応答に共通するキー。
 export const CSI_NATIVE_READBACK_PATH =
   '/internal/runtime-broker/csi/v1/native:read';
 export const CSI_NATIVE_REQUEST_LIMIT = 16 * 1024;
@@ -47,6 +59,11 @@ const COMMON = [
   'installedContext',
 ];
 
+// 【補足】読み戻し要求。action ごとに subject の型が決まる:
+// - 'bind': null
+// - 'prepare': 履歴準備の意図を指す永続参照（kind = 'managed-file_history' の DurableRef）
+// - 'execute': 実行呼び出し ID（文字列）
+// ユニオン型 `A | B | null` は Java のオーバーロードではなく「値がいずれかの型」を表す。
 export interface CsiNativeReadbackRequest {
   readonly protocolVersion: 1;
   readonly requestId: string;
@@ -57,6 +74,8 @@ export interface CsiNativeReadbackRequest {
   readonly subject: ManagedSessionDurableRef | string | null;
 }
 
+// 【補足】読み戻し応答。共通フィールドは要求と完全一致が必須。head はブローカー側ログの先頭位置
+// （revision/sequence とダイジェスト）、evidence は action ごとの証拠（ready / intent / authorization）。
 export interface CsiNativeReadbackResponse {
   readonly protocolVersion: 1;
   readonly requestId: string;
@@ -68,6 +87,10 @@ export interface CsiNativeReadbackResponse {
   readonly evidence: Record<string, unknown>;
 }
 
+// 【補足】要求オブジェクトを検証し、深いコピーを返す。共通フィールドの検証に加え、action ごとに
+// subject の形式を確認し、JSON 化したサイズが 16KiB 以内であることを確認する。
+// managed-csi-file-worker.ts の context ルートでは、ダミーの requestId で呼んで「この
+// installedContext なら後で正しい要求を組み立てられるか」の事前検証にも使われている。
 export function readCsiNativeRequest(value: unknown): CsiNativeReadbackRequest {
   const body = closed(value, [...COMMON, 'subject']);
   common(body);
@@ -88,6 +111,18 @@ export function readCsiNativeRequest(value: unknown): CsiNativeReadbackRequest {
   return structuredClone(body) as unknown as CsiNativeReadbackRequest;
 }
 
+// 【補足】ブローカー応答を、送った要求と照らし合わせて検証する。
+// 1. 要求自体を再検証し、応答の共通フィールド（identity/context 等）が要求と完全一致か確認
+// 2. head の revision/sequence が正、digest が 64 桁 16 進であるか確認
+// 3. action ごとの evidence を検証:
+//    - bind: { kind: 'ready' } のみ
+//    - prepare: kind 'intent'、intentRef が要求の subject と一致、members（1〜4096 件の実行参照）が
+//      ordinal 昇順・callId/functionCallId 重複なし・全員同じ promptId/batchId。各メンバーの入力と
+//      ツール定義の参照を「必要リソース」に集め、resources がそれとちょうど一致するかを確認
+//    - execute: kind 'authorization'。grant（認可）が実行参照・preparedRef・identity 等と一致し、
+//      認可の revision/sequence が head を超えないこと。入力リソースを復元して payloadJson の
+//      SHA-256 が argsDigest と一致するかを確認。preparedRef が null（履歴準備なし）で許されるのは read_file だけ
+// 4. 全体サイズが 8MiB 以内であることを確認して深いコピーを返す
 export function readCsiNativeResponse(
   value: unknown,
   request: CsiNativeReadbackRequest,
@@ -223,6 +258,9 @@ export function readCsiNativeResponse(
   return structuredClone(body) as unknown as CsiNativeReadbackResponse;
 }
 
+// 【補足】実行の認可（grant）文書を検証する。バインド ID・世代番号（10 進文字列）・認可の
+// revision/sequence（正の整数）を確認し、意図（intent）の revision/sequence が認可より厳密に前であること
+// （= 意図が記録された後に認可された）、checkpointRef と preparedRef の参照種別を確認する。
 export function readCsiNativeGrant(value: unknown): Record<string, unknown> {
   const grant = closed(value, [
     'protocolVersion',
@@ -270,12 +308,21 @@ export function readCsiNativeGrant(value: unknown): Record<string, unknown> {
   return grant;
 }
 
+// 【補足】要求・応答・grant に共通する検証: protocolVersion=1、requestId が UUID、identity/context の検証。
 function common(value: Record<string, unknown>): void {
   ensure(value['protocolVersion'] === 1);
   uuid(value['requestId']);
   commonContext(value);
 }
 
+// 【補足】identity / context / installedContext の三つ組を検証する。
+// - identity: CSI ファイル用プロファイル（matchesCsiFilesProfile）であり、sessionId が UUID
+// - context: protocolVersion 3・isolationClass 'session'。中身を boot v2 文書に見立てて
+//   parseManagedContextBoot() に通し、各フィールドの形式を既存の検証ロジックで確認する
+//   （token はダミー値。`protocolVersion: _version, ...fields` は分割代入で 1 項目だけ除外する書き方）
+// - installedContext: operationId が sessionId から決定的に導出した UUID と一致し、binding の
+//   tenant/workspace/storage が context と一致、cwdRelative '.'、contextRevision '1'、
+//   contextConfigRef が CONFIG、contextDigest が binding のダイジェストと一致すること
 function commonContext(value: Record<string, unknown>): void {
   const identity = closed(value['identity'], [
     'profile',
@@ -327,6 +374,9 @@ function commonContext(value: Record<string, unknown>): void {
       installed['managedContext'] === 'managed-context/1' &&
       installed['sessionId'] === identity['sessionId'],
   );
+  // 【補足】sessionId の MD5 からバージョン 3 形式の UUID を作る（hash[6] の上位 4 ビットを 3 に、
+  // hash[8] の上位 2 ビットを RFC 4122 バリアント 10 に設定）。名前空間 UUID は使わず sessionId だけを
+  // ハッシュしている点が標準の UUIDv3 と異なる。operationId がこの値でなければ拒否する。
   const owner = identity['sessionId'] as string;
   const hash = createHash('md5').update(owner).digest();
   hash[6] = (hash[6] & 0x0f) | 0x30;
@@ -363,6 +413,9 @@ function commonContext(value: Record<string, unknown>): void {
   );
 }
 
+// 【補足】ツール実行参照（executionReference）を検証する。セッションが owner と一致し、
+// dispatchMode が 'deferred'、各 ID が UUID / 安定 ID、argsDigest が "sha256:<hex>"、
+// 入力参照とツール定義参照が別リソースであることを確認する。
 function execution(value: unknown, owner: unknown): Record<string, unknown> {
   const result = closed(value, [
     'sessionId',
@@ -392,6 +445,9 @@ function execution(value: unknown, owner: unknown): Record<string, unknown> {
   return result;
 }
 
+// 【補足】応答に同梱されたリソース本体（Base64）を検証し、resourceId → バイト列の Map を返す。
+// 各エントリについて: 参照が「必要リソース」に含まれ内容も一致、Base64 が正規形（再エンコードで同じ文字列）、
+// 64KiB 以内、byteLength と SHA-256 ダイジェストが参照と一致、重複なし。最後に過不足がないことを確認する。
 function resources(
   value: unknown,
   required: Map<string, ManagedSessionDurableRef>,
@@ -422,6 +478,8 @@ function resources(
   return result;
 }
 
+// 【補足】永続参照（DurableRef: resourceId/kind/schemaVersion/byteLength/digest 等）を検証し、種別 kind と
+// サイズ上限（チェックポイントはイベント上限、それ以外は 64KiB）を確認する。
 function ref(value: unknown, kind: string): ManagedSessionDurableRef {
   const result = assertManagedSessionDurableRef(
     value as ManagedSessionJsonValue,
@@ -439,6 +497,7 @@ function ref(value: unknown, kind: string): ManagedSessionDurableRef {
   return result;
 }
 
+// 【補足】必要リソースの Map に参照を追加する。同じ resourceId が既にあれば内容が完全一致する場合のみ許す。
 function add(
   required: Map<string, ManagedSessionDurableRef>,
   reference: ManagedSessionDurableRef,
@@ -448,6 +507,10 @@ function add(
   required.set(reference.resourceId, reference);
 }
 
+// 【補足】以下は小さな検証ヘルパー群。counter: 0 以上の安全な整数、id: 安定 ID、digest: SHA-256 の 16 進
+// （prefix=true なら "sha256:" 付き）、uuid / list / object: 形式チェック、closed: オブジェクトのキー集合が
+// keys と完全一致（余分なキーも不足も拒否）。ensure は条件が偽なら例外を投げる。
+// `asserts condition` は TypeScript の「アサーション関数」で、呼び出し後はコンパイラが condition を真とみなす。
 function counter(value: unknown): number {
   ensure(Number.isSafeInteger(value) && (value as number) >= 0);
   return value as number;
@@ -487,6 +550,14 @@ function invalid(): Error {
   return new Error('Invalid private CSI native readback.');
 }
 
+// 【補足】ブローカーから現在の正本状態を読み戻す。手順:
+//   1. boot v5/v6 以外は拒否。要求を組み立てて readCsiNativeRequest で検証（requestId は毎回新規 UUID）
+//   2. boot.authority.origin + CSI_NATIVE_READBACK_PATH に Bearer トークン付きで POST
+//      （リダイレクト禁止、15 秒タイムアウト = AbortSignal.timeout）
+//   3. 200・非圧縮・no-store・application/json であることを確認
+//   4. 本文をストリームで読み、8MiB を超えた時点で中断（巨大応答によるメモリ枯渇の防止）
+//   5. JSON を厳格に解析し、readCsiNativeResponse で要求と照合して返す
+// 呼び出し元: managed-csi-file-worker.ts の history（bind / prepare）と execute ルート。
 export async function readCurrentCsiNative(
   boot: ManagedCsiFileBoot,
   installedContext: Record<string, unknown>,

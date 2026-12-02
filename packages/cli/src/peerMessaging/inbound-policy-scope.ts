@@ -30,7 +30,8 @@ import { SettingScope, type LoadedSettings } from '../config/settings.js';
  *
  * 【補足】このファイルの役割: 他セッションからの受信ポリシーの出所スコープを判定する。
  * 呼び出し元: packages/cli/src/ui/startInteractiveUI.tsx（getPolicyScope）と
- * packages/cli/src/ui/AppContainer.tsx。戻り値 undefined は「どのスコープにも設定が無い」。
+ * packages/cli/src/ui/AppContainer.tsx。戻り値 undefined は、マージ後の値が未設定か、
+ * 出所スコープを特定できない（System/user/systemDefaults に値が無く、workspace も一致しない）場合。
  */
 export function inboundPolicyScope(
   settings: LoadedSettings,
@@ -45,7 +46,7 @@ export function inboundPolicyScope(
   // 2. マージ値と完全一致（isDeepStrictEqual = オブジェクトの深い比較、Java の equals 的）
   //    するスコープを user → systemDefaults → workspace の順に探す。
   //    workspace は信頼済み（isTrusted）かつ workspace 設定が有効な場合のみ候補になる。
-  // 3. 一致しなければ、値を持つスコープへフォールバックする。
+  // 3. 一致しなければ、値を持つスコープ（user → systemDefaults の順。workspace は対象外）へフォールバックする。
   if (valueIn(SettingScope.System) !== undefined) return 'system';
   const user = valueIn(SettingScope.User);
   const systemDefaults = valueIn(SettingScope.SystemDefaults);

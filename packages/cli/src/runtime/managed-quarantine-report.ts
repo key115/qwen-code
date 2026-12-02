@@ -21,6 +21,7 @@
  * TypeScript は構造的型付け（structural typing）なので、クラスを import しなくても
  * 同じプロパティを持つかどうかで判定できる（Java の instanceof とは異なる）。
  * 呼び出し元: packages/cli/src/acp-integration/acpAgent.ts（failures.filter(isUnprovenSweepReport)）。
+ * 実装側: packages/cli/src/serve/managed-runtime-ledger.ts の LedgerSweepUnprovenError が `implements` する。
  */
 export interface UnprovenSweepReport {
   readonly workFile: string;

@@ -12,6 +12,13 @@ import {
 } from './types.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/commit [追加指示]` の定義（対話モード専用）。
+// コマンド自体は git を一切実行せず、下の COMMIT_PROMPT（＋ユーザーの追加指示）を
+// `submit_prompt` としてモデルに送るだけ。差分の確認・ステージ・メッセージ作成・コミットは
+// モデルがシェルツール等を使って行う。ui/hooks/slashCommandProcessor.ts の `case 'submit_prompt'` が
+// このプロンプトを通常のユーザー入力と同様に会話へ送信する。
+// services/BuiltinCommandLoader.ts で登録される。
+
 /**
  * The instruction set handed to the model when the user runs `/commit`.
  *
@@ -19,6 +26,23 @@ import { t } from '../../i18n/index.js';
  * is deliberately shell-logic-free: it injects this prompt into the
  * conversation and the model does the work — reading the diff, choosing what
  * to stage, drafting the message, and running the commit through its tools.
+ *
+ * 日本語
+ * ユーザーが `/commit` を実行したときにモデルへ渡す指示一式。
+ *
+ * #4000 の再設計（および #3935 のレビュー指摘）に従い、コマンド自体には意図的にシェル処理の
+ * ロジックを持たせていない。このプロンプトを会話に注入し、差分の読み取り、ステージする対象の選択、
+ * メッセージの下書き、ツール経由でのコミット実行といった作業はモデルが行う。
+ *
+ * 【補足】プロンプトの構成（英語のまま LLM に送られる文字列なので変更しないこと）:
+ *   1. 文脈収集（git status / git diff HEAD / git log でスタイル把握）
+ *   2. 選択的なステージ（`git add -A` 禁止、秘密情報ファイルは開かずに除外）
+ *   3. メッセージ作成（既存のコミットスタイルに合わせる、複数行は `-m` を繰り返す）
+ *   4. コミット（インデックス全体を確認してから実行、空コミット禁止）
+ *   安全規則（--amend / --no-verify 禁止、detached HEAD やマージ途中なら停止）と、
+ *   Co-authored-by トレーラーが自動付与される条件（Attribution）を説明している。
+ *   Attribution の条件は、シェルツール側でコミットコマンドを書き換える仕組み
+ *   （設定 general.gitCoAuthor.commit）の実装に対応している。
  */
 export const COMMIT_PROMPT = `You are executing the /commit slash command: create a single git commit in the current repository on behalf of the user. Do the work yourself using your available tools.
 
@@ -72,6 +96,7 @@ export const commitCommand: SlashCommand = {
     _context: CommandContext,
     args: string,
   ): Promise<SubmitPromptActionReturn> => {
+    // 【補足】追加指示があれば、プロンプト末尾に「ユーザーからの追加指示」として付ける。
     const userInstructions = args.trim();
     const prompt = userInstructions
       ? `${COMMIT_PROMPT}\n\nAdditional instructions from the user:\n${userInstructions}`

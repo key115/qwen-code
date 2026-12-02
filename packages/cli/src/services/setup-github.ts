@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/setup-github` コマンドの本体。GitHub リポジトリに
+// Qwen Code の GitHub Actions ワークフロー（qwen-code-action リポジトリの最新リリースの examples）を
+// ダウンロードして .github/workflows/ に書き込み、.gitignore に必要なエントリを追加する。
+// 処理の流れ: 1. GitHub リポジトリか確認 → 2. Git ルート取得（デーモンならワークスペースルートと一致確認）
+//   → 3. 最新リリースタグ取得 → 4. 全ワークフローを並列ダウンロード（サイズ上限・タイムアウト付き）
+//   → 5. .gitignore 更新 → 6. ワークフロー書き込み → 結果（SetupGithubResult）を返す。
+// 呼び出し元: packages/cli/src/ui/commands/setupGithubCommand.ts（TUI のスラッシュコマンド）、
+// packages/cli/src/serve/routes/workspace-setup-github.ts（デーモンの HTTP ルート。fileOps を差し替える）。
+// 失敗は SetupGithubError（code と HTTP ステータス相当の status を持つ）で表し、HTTP 応答に変換しやすくしている。
+
 import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
 
@@ -19,6 +29,8 @@ import { writeStderrLine } from '../utils/stdioHelpers.js';
 
 const debugLogger = createDebugLogger('SETUP_GITHUB');
 
+// 【補足】qwen-code-action リポジトリの examples/workflows/ 配下からダウンロードするファイルの相対パス。
+// 書き込み時はディレクトリ部分を落とし、ファイル名だけを .github/workflows/ に置く。
 export const GITHUB_WORKFLOW_PATHS = [
   'qwen-dispatch/qwen-dispatch.yml',
   'qwen-assistant/qwen-invoke.yml',
@@ -27,6 +39,8 @@ export const GITHUB_WORKFLOW_PATHS = [
   'pr-review/qwen-review.yml',
 ];
 
+// 【補足】.gitignore に追加するエントリ。gha-creds-*.json は Actions 実行時に生成されうる認証情報ファイル【推測】で、
+// 誤ってコミットしないようにする。MAX_WORKFLOW_DOWNLOAD_BYTES（5 MiB）は 1 ファイルあたりのダウンロード上限。
 const GITIGNORE_ENTRIES = ['.qwen/', 'gha-creds-*.json'];
 export const MAX_WORKFLOW_DOWNLOAD_BYTES = 5 * 1024 * 1024;
 
@@ -41,6 +55,9 @@ export interface GithubSetupWriteMetadata {
   sizeBytes: number;
 }
 
+// 【補足】ファイル操作の抽象（Strategy パターン）。既定は下の nodeFileOps（node:fs を直接使用）だが、
+// デーモン（serve）ではワークスペースのファイルシステム抽象を使う実装に差し替え、信頼境界や
+// 世代（generation）管理を守る。assertCanWrite?() はオプションのメソッドで、書き込み可否を事前に検査する。
 export interface SetupGithubFileOps {
   assertCanWrite?(): void;
   ensureWorkflowDirectory(gitRepoRoot: string): Promise<void>;
@@ -70,6 +87,8 @@ export interface GithubSetupGitignoreResult {
   error?: string;
 }
 
+// 【補足】処理結果。partial: true は「途中まで書き込んだが失敗した」ことを示す。
+// secretsUrl は API キー等をシークレット登録する GitHub 設定画面の URL（取得できた場合のみ）。
 export interface SetupGithubResult {
   kind: 'github_setup';
   workspaceCwd: string;
@@ -92,6 +111,8 @@ export interface SetupGithubOptions {
   fileOps?: SetupGithubFileOps;
 }
 
+// 【補足】機械可読なエラーコード（code）と HTTP ステータス（status: 400/500/502）を持つ例外。
+// 途中まで処理が進んでいた場合は partialResult にその時点の結果を持たせ、呼び出し側が何が書かれたかを報告できる。
 export class SetupGithubError extends Error {
   readonly code: string;
   readonly status: number;
@@ -113,6 +134,10 @@ export class SetupGithubError extends Error {
   }
 }
 
+// 【補足】デーモンのワークスペースが閉じられた（世代が終了した）ことを示すエラーかを判定する。
+// このエラーは SetupGithubError に包まずにそのまま再スローし、上位（serve 側）に専用の扱いをさせる。
+// 定義元: packages/cli/src/serve/workspace-registry.ts（code = 'workspace_generation_closed'）。
+// `'code' in error` は in 演算子による型ガードで、以降 error.code へのアクセスが型的に許される。
 function isWorkspaceGenerationClosed(error: unknown): boolean {
   return Boolean(
     error &&
@@ -122,6 +147,8 @@ function isWorkspaceGenerationClosed(error: unknown): boolean {
   );
 }
 
+// 【補足】既定のファイル操作実装（ローカルの CLI 実行用）。readTextFile はファイルが無ければ undefined を返し、
+// それ以外のエラーは再スローする。
 const nodeFileOps: SetupGithubFileOps = {
   assertCanWrite(): void {},
 
@@ -182,6 +209,9 @@ export async function setupGithub(
     );
   }
 
+  // 【補足】デーモンから呼ばれた場合（workspaceRoot 指定あり）は、Git ルートとワークスペースルートが
+  // 実パス（シンボリックリンク解決後）で一致することを要求する。サブディレクトリをワークスペースにした場合に
+  // ワークスペース外（親の Git ルート）へ書き込むのを防ぐため。
   if (options.workspaceRoot) {
     const [gitRootReal, workspaceReal] = await Promise.all([
       realpathOrResolve(gitRepoRoot),
@@ -227,6 +257,7 @@ export async function setupGithub(
     fetchImpl: options.fetchImpl ?? fetch,
   });
 
+  // 【補足】ここまでで全ダウンロードが成功している（1 つでも失敗すれば例外）ので、書き込み前に部分書き込みは起きない。
   const result: SetupGithubResult = {
     kind: 'github_setup',
     workspaceCwd: options.workspaceRoot ?? gitRepoRoot,
@@ -239,6 +270,7 @@ export async function setupGithub(
     warnings: [],
   };
 
+  // 【補足】.gitignore の更新失敗は致命的ではないので警告に留め、ワークフローの書き込みは続行する。
   result.gitignore = await updateGitignore(gitRepoRoot, fileOps);
   if (result.gitignore.status === 'failed') {
     result.warnings.push('Failed to update .gitignore.');
@@ -265,6 +297,7 @@ export async function setupGithub(
           sizeBytes: write.sizeBytes,
         });
       } catch (error) {
+        // 【補足】1 ファイルでも書き込みに失敗したら、そこで中断して partial な結果付きの例外を投げる。
         if (isWorkspaceGenerationClosed(error)) throw error;
         result.partial = true;
         result.workflows.push({
@@ -295,6 +328,11 @@ export async function setupGithub(
   return result;
 }
 
+// 【補足】.gitignore に GITIGNORE_ENTRIES を追加する。
+//   - ファイルが無い → 新規作成（'created'）
+//   - 全エントリがすでにある → 何もしない（'unchanged'）。行の `#` 以降のコメントや前後空白は無視して比較する。
+//   - 足りないものがある → 末尾に追記（'updated'）
+//   - 例外 → 'failed'（ワークスペース閉鎖エラーだけは再スロー）
 export async function updateGitignore(
   gitRepoRoot: string,
   fileOps: SetupGithubFileOps = nodeFileOps,
@@ -349,10 +387,16 @@ async function downloadWorkflows(options: {
   abortSignal?: AbortSignal;
   fetchImpl: typeof fetch;
 }): Promise<Array<{ sourcePath: string; content: string }>> {
+  // 【補足】internalAbort は「1 つのダウンロードが失敗したら残りの並列ダウンロードもまとめて止める」ための
+  // 内部用 AbortController。AbortSignal.any() で、30 秒タイムアウト・内部中断・呼び出し元からの中断の
+  // いずれかが起きたら fetch を中断する合成シグナルを作っている。
   const internalAbort = new AbortController();
   try {
     // Lazy-load undici so it stays out of the eager startup closure
     // (issue #7264).
+    // undici は遅延読み込みし、起動時に即座に読み込まれるモジュール群に含めないようにする（issue #7264）。
+    // 【補足】undici の ProxyAgent を fetch の dispatcher に渡すと、プロキシ経由で通信できる。
+    // dispatcher は標準の RequestInit 型に無いプロパティなので `as RequestInit` で型を合わせている。
     const dispatcher = options.proxy
       ? new (await loadUndici()).ProxyAgent(options.proxy)
       : undefined;
@@ -392,6 +436,11 @@ async function downloadWorkflows(options: {
   }
 }
 
+// 【補足】レスポンス本文をサイズ上限付きで読む。
+//   1. Content-Length ヘッダーがあれば、読み始める前に上限超過を検出して拒否する。
+//   2. ヘッダーが無い/偽りの場合に備え、ストリームを少しずつ読みながら累計バイト数を数え、超えたら cancel して例外。
+//   3. 集めたチャンク（Uint8Array）を 1 つのバッファに連結し、UTF-8 としてデコードする。
+// 巨大なレスポンスでメモリを使い果たすのを防ぐための防御。
 async function readResponseTextWithLimit(
   response: Response,
   sourcePath: string,
@@ -441,6 +490,7 @@ async function readResponseTextWithLimit(
   return new TextDecoder().decode(body);
 }
 
+// 【補足】リモート URL から owner/repo を求め、Actions シークレット設定画面の URL を作る。失敗したら undefined。
 async function resolveSecretsUrl(cwd: string): Promise<string | undefined> {
   try {
     const repoInfo = await getGitHubRepoInfoAsync({ cwd });
@@ -450,6 +500,7 @@ async function resolveSecretsUrl(cwd: string): Promise<string | undefined> {
   }
 }
 
+// 【補足】シンボリックリンクを解決した実パスを返す。パスが存在しない等で失敗したら path.resolve() の絶対パスで代用する。
 async function realpathOrResolve(input: string): Promise<string> {
   try {
     return await fsp.realpath(input);

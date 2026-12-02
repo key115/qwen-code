@@ -8,6 +8,10 @@ import { describe, it, expect } from 'vitest';
 import type { Argv, CommandModule } from 'yargs';
 import { reviewCommand } from './review.js';
 
+// 【補足】このファイルの役割: `qwen review`（packages/cli/src/commands/review.ts の reviewCommand）の
+// サブコマンド登録一覧を固定（pin）するテスト。これらは /review スキルが内部で呼ぶヘルパー群
+// （差分取得、PR 情報取得、指摘の集約・投稿など）で、一覧が変わるとスキル側の手順が壊れる。
+
 // Guards the `qwen review` subcommand surface. The `deterministic` subcommand
 // was the internal backend for the /review skill's old Step 3; when that step
 // was removed it became orphaned and was deleted. This test ensures it stays
@@ -18,6 +22,8 @@ import { reviewCommand } from './review.js';
 // deterministic は /review スキルの旧手順3の内部処理で、手順を廃止した際に用途がなくなったため削除した。
 // 将来の編集で気づかず再登録したり、残すべき内部ヘルパーを外したり、describe や必須指定の案内を実態と食い違わせたりしないようにする。
 describe('reviewCommand', () => {
+  // 【補足】yargs の代わりに command/demandCommand/version だけを持つスタブを builder に渡し、
+  // 登録されたサブコマンド名（command 文字列の先頭語）と demandCommand のメッセージを収集する。
   function inspectBuilder(): { names: string[]; demandMessage: string } {
     const names: string[] = [];
     let demandMessage = '';
@@ -40,6 +46,7 @@ describe('reviewCommand', () => {
     return inspectBuilder().names;
   }
 
+  // 【補足】toEqual なので順序も含めて完全一致を要求する。追加・削除時はここも意図的に更新する必要がある。
   it('registers exactly the expected internal helper subcommands', () => {
     expect(registeredSubcommands()).toEqual([
       'run',

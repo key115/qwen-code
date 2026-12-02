@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./responses-converter.ts のテスト。OpenAI Responses API と、内部で使う
+// Gemini 形式（@google/genai の Content / Part / GenerateContentResponse）の相互変換を検証する。
+// - convertResponsesEventToGemini: SSE ストリームのイベント（output_text.delta / function_call_arguments.delta /
+//   output_item.done / response.completed など）を Gemini 形式のチャンクへ変換。ResponsesStreamState が
+//   ストリーム 1 本分の途中状態（ツール引数のバッファ、推論テキストなど）を保持する。
+// - convertGeminiContentsToResponsesInput: 会話履歴を Responses API の input 配列へ変換（推論の再送、
+//   画像・音声・動画、ツール結果、systemInstruction の扱いを含む）。
+// - cleanOrphanedFunctionCalls: 対になる呼び出し/結果が無いツール項目（と付随する推論項目）を除去。
+// - convertGeminiToolsToResponsesTools / normalizeResponsesParameters: ツール定義とその JSON Schema の変換。
+// 本番での呼び出し元: responses-pipeline.ts（リクエスト構築とストリーム応答の変換）。
 import { describe, it, expect } from 'vitest';
 import type {
   Content,
@@ -48,9 +58,11 @@ import {
   userText,
 } from '../../test-utils/model-fixtures.js';
 
+// 【補足】以下はテスト用の小さなヘルパー群。Resp はユニオン型（A | B）で「変換結果または null」を表す。
+// null は「このイベントでは呼び出し側へ出力するチャンクが無い」ことを意味する。
 type Resp = GenerateContentResponse | null;
 
-/** Converts one `{ event, data }` frame for gpt-5 against `state`. */
+/** Converts one `{ event, data }` frame for gpt-5 against `state`. （`{ event, data }` の 1 フレームを、モデル gpt-5・状態 `state` で変換する） */
 function conv(
   event: ResponsesSSEEvent['event'],
   data: Record<string, unknown>,
@@ -61,7 +73,7 @@ function conv(
 
 const partsOf = (resp: Resp) => resp?.candidates?.[0]?.content?.parts;
 
-/** output_item.added / output_item.done carrying `item` at `index`. */
+/** output_item.added / output_item.done carrying `item` at `index`. （`index` の位置に `item` を運ぶ output_item.added / output_item.done イベントを変換する） */
 const outputItem = (
   state: ResponsesStreamState,
   phase: 'added' | 'done',
@@ -83,7 +95,7 @@ const argDelta = (state: ResponsesStreamState, delta: string, index = 0) =>
     state,
   );
 
-/** A function_call output item (fc_<n>/call_<n>); `arguments` only when given. */
+/** A function_call output item (fc_<n>/call_<n>); `arguments` only when given. （function_call の出力項目。`arguments` は指定時のみ付ける） */
 const fcItem = (name: string, args?: string, n = 1) => ({
   type: 'function_call',
   id: `fc_${n}`,
@@ -92,7 +104,7 @@ const fcItem = (name: string, args?: string, n = 1) => ({
   ...(args !== undefined ? { arguments: args } : {}),
 });
 
-/** A reasoning output item; `encrypted_content` only when given (null included). */
+/** A reasoning output item; `encrypted_content` only when given (null included). （推論の出力項目。`encrypted_content` は指定時のみ、null を含めて付ける） */
 const reasoning = (id: string, text: string, enc?: string | null) => ({
   type: 'reasoning',
   id,
@@ -100,7 +112,7 @@ const reasoning = (id: string, text: string, enc?: string | null) => ({
   ...(enc !== undefined ? { encrypted_content: enc } : {}),
 });
 
-/** Streams added → one arguments.delta per entry → done (with `doneArgs`). */
+/** Streams added → one arguments.delta per entry → done (with `doneArgs`). （added → 要素ごとに arguments.delta → done（`doneArgs` 付き）の順にストリームする） */
 function streamFnCall(name: string, deltas: string[], doneArgs?: string) {
   const state = new ResponsesStreamState();
   outputItem(state, 'added', fcItem(name));
@@ -114,6 +126,7 @@ const fnArgs = (resp: Resp) =>
 const sigOf = (resp: Resp) =>
   (partsOf(resp)?.[0] as { thoughtSignature?: string }).thoughtSignature;
 
+// 【補足】fn が投げた例外を戻り値として受け取るヘルパー（例外のプロパティ status / code を検証するため）。
 function thrownBy(fn: () => unknown): unknown {
   try {
     fn();
@@ -126,6 +139,10 @@ function thrownBy(fn: () => unknown): unknown {
 const A_TS_ARGS = '{"path":"a.ts"}';
 const READ_A_TS = [fnCall('read_file', { path: 'a.ts' }, 'call_1')];
 
+// 【補足】自由形式（freeform）の exec ツールのテスト群。Responses API の「custom ツール」は JSON 引数ではなく
+// 生のテキスト（ここでは JavaScript ソース）を入力として受け取る。有効化フラグ（第 2 引数 true）がある場合だけ
+// exec を custom ツールとして公開し、内部では { source } という JSON 引数の functionCall に相互変換する。
+// source にはエスケープや正規表現を含む文字列を使い、往復で 1 文字も変わらないことを確かめる。
 describe('freeform exec', () => {
   const source = String.raw`const r = await tools.node_repl({code: "console.log('一\\n二'.split('\\n')); console.log(/issues\\/[0-9]/.test('issues/7'));"});
 text(r);`;
@@ -197,6 +214,7 @@ text(r);`;
     },
   };
 
+  // 【補足】有効時は exec だけが custom（format: text）になり、他のツールは通常の function のまま。
   it('exposes only exec as a custom tool when enabled', () => {
     const defaults = convertGeminiToolsToResponsesTools(request)!;
     const enabled = convertGeminiToolsToResponsesTools(request, true)!;
@@ -210,6 +228,9 @@ text(r);`;
     expect(enabled[1]).toEqual(defaults[1]);
   });
 
+  // 【補足】input の delta（途中経過）や input.done の段階では何も出力せず、output_item.done で完成した
+  // input だけを使って functionCall を出す。途中のソースを実行してしまう事故を防ぐため。
+  // `satisfies` は「型に適合するか検査しつつ、推論された具体的な型は保つ」TypeScript の演算子。
   it('uses the completed input unchanged and never executes partial input', () => {
     const state = new ResponsesStreamState();
     for (const event of [
@@ -255,6 +276,9 @@ text(r);`;
     expect(result?.functionCalls?.[0]?.args).toEqual({ source });
   });
 
+  // 【補足】未知の名前の custom 呼び出しも捨てずに functionCall として出し、ツールスケジューラー側の検証で
+  // エラー結果を返させる。そのエラー結果付きの履歴を再送するときは通常の function_call として送られ、
+  // 孤立項目の除去でも消えないことを確認する。
   it('preserves unknown custom calls for scheduler validation and replay', () => {
     const result = conv('response.output_item.done', {
       output_index: 0,
@@ -288,6 +312,9 @@ text(r);`;
     expect(cleanOrphanedFunctionCalls(input)).toEqual(input);
   });
 
+  // 【補足】有効時の履歴再送では exec は custom_tool_call（生ソース）＋ custom_tool_call_output に、
+  // 他のツールは通常の function_call のまま。無効時は exec も function_call（JSON 引数）になる。
+  // config.tools が無くても、有効フラグだけで同じ変換になることも確認する。
   it('replays raw source and matching output while preserving ordinary calls', () => {
     const defaults = convertGeminiContentsToResponsesInput(request).input;
     const enabled = convertGeminiContentsToResponsesInput(request, true).input;
@@ -322,6 +349,8 @@ text(r);`;
     ).toEqual(enabled);
   });
 
+  // 【補足】対の無い custom 呼び出し・結果、および種類が食い違う（custom 呼び出しに function 結果）ペアは
+  // すべて除去される。API は対応の取れない項目を 400 で拒否するため。
   it('drops orphaned and mismatched custom call/output pairs', () => {
     const items: ResponsesApiInputItem[] = [
       {
@@ -347,6 +376,8 @@ text(r);`;
   });
 });
 
+// 【補足】SSE イベント → Gemini 形式チャンクの変換テスト群。テキスト・拒否（refusal）・推論・ツール呼び出し引数の
+// バッファリングと各種フォールバック、推論の署名（thoughtSignature）、使用量（usage）と終了理由、エラーイベントの扱い。
 describe('convertResponsesEventToGemini', () => {
   it('emits a plain text chunk for response.output_text.delta', () => {
     const resp = conv('response.output_text.delta', { delta: 'hello' });
@@ -359,6 +390,12 @@ describe('convertResponsesEventToGemini', () => {
     // InvalidStreamError('...empty response text.') and retries the prompt 4
     // times before a misleading error. Each delta must surface as a text part
     // (like output_text.delta); the terminal refusal.done returns null.
+    //
+    // 日本語
+    // 拒否（refusal）は response.refusal.delta フレームとしてストリームされる。これを処理しないと全フレームが
+    // null を返し、最終チャンクが空になって geminiChat が InvalidStreamError('...empty response text.') を投げ、
+    // 誤解を招くエラーになるまでプロンプトを 4 回再試行してしまう。各 delta は（output_text.delta と同様に）
+    // テキスト part として表に出す必要があり、終端の refusal.done は null を返す。
     const state = new ResponsesStreamState();
     const refusal = (delta: string) =>
       conv('response.refusal.delta', { output_index: 0, delta }, state);
@@ -374,6 +411,7 @@ describe('convertResponsesEventToGemini', () => {
     expect(done).toBeNull();
   });
 
+  // 【補足】推論の要約（reasoning summary）は thought: true の part として出力される（UI では思考表示になる）。
   it('emits a thought:true chunk for reasoning_summary_text.delta', () => {
     const resp = conv('response.reasoning_summary_text.delta', {
       delta: 'thinking...',
@@ -401,6 +439,8 @@ describe('convertResponsesEventToGemini', () => {
     // Streaming `response.reasoning_text.delta` captures the server item id as
     // a plaintext replay signature even when `output_item.done` omits `content`,
     // without duplicating the already-streamed thought text.
+    // `response.reasoning_text.delta` をストリームすると、`output_item.done` が `content` を省いた場合でも、
+    // サーバーの項目 ID を平文再送用の署名として記録する。既にストリーム済みの思考テキストは重複させない。
     expect(partsOf(outputItem(state, 'done', item))).toEqual([
       {
         thought: true,
@@ -409,6 +449,7 @@ describe('convertResponsesEventToGemini', () => {
     ]);
   });
 
+  // 【補足】OpenAI の要約だけの推論（暗号化内容なし）は再送できないので、done 時に署名チャンクを出さない。
   it('returns null on output_item.done for summary-only OpenAI reasoning without encrypted_content', () => {
     const state = new ResponsesStreamState();
     expect(
@@ -429,6 +470,7 @@ describe('convertResponsesEventToGemini', () => {
     ).toBeNull();
   });
 
+  // 【補足】生の推論テキスト中の Markdown（**太字**）を、見出し（subject）として切り出さずにそのまま説明文として表示する。
   it.each(['**Checking the input**', 'Use **grep** first.'])(
     'preserves raw reasoning markdown in the displayed thought: %s',
     (delta) => {
@@ -446,6 +488,8 @@ describe('convertResponsesEventToGemini', () => {
     // The buffering events (output_item.added and each arguments.delta) must
     // return null: emitting a functionCall part early would land a spurious
     // (empty/partial) tool call in history that replays as a duplicate call.
+    // バッファリング中のイベント（output_item.added と各 arguments.delta）は null を返さなければならない。
+    // functionCall の part を早く出すと、偽の（空や途中の）ツール呼び出しが履歴に入り、再送時に重複呼び出しになる。
     expect(outputItem(state, 'added', fcItem('read_file'))).toBeNull();
     expect(argDelta(state, '{"path":')).toBeNull();
     expect(argDelta(state, '"a.ts"}')).toBeNull();
@@ -453,6 +497,7 @@ describe('convertResponsesEventToGemini', () => {
     expect(partsOf(resp)).toEqual(READ_A_TS);
   });
 
+  // 【補足】引数が修復不能な JSON なら空の引数 {} にフォールバックする（ツール側の検証でエラーにさせる）。
   it('falls back to empty args when function_call arguments are invalid JSON', () => {
     expect(fnArgs(streamFnCall('x', ['not json']))).toEqual({});
   });
@@ -460,6 +505,8 @@ describe('convertResponsesEventToGemini', () => {
   it("falls back to the done item's own call_id/name/arguments when output_item.added was missed", () => {
     // No preceding output_item.added / arguments.delta: the local buffer is
     // empty, so this must not silently drop the tool call.
+    // 先行する output_item.added / arguments.delta が無いのでローカルバッファは空。
+    // それでもツール呼び出しを黙って捨ててはならない（done 項目自身の値を使う）。
     const state = new ResponsesStreamState();
     const resp = outputItem(state, 'done', fcItem('read_file', A_TS_ARGS));
     expect(partsOf(resp)).toEqual(READ_A_TS);
@@ -470,6 +517,10 @@ describe('convertResponsesEventToGemini', () => {
     // replaces. A proxy sending output_item.added then output_item.done (no
     // arguments.delta between) must still fall through to the done item's
     // complete `arguments` rather than losing them to `JSON.parse('')`.
+    // initFunctionCall は buf.args を '' で初期化するが、`??`（null/undefined のときだけ右辺）による
+    // フォールバックでは '' は置き換わらない。output_item.added の直後に（間に arguments.delta 無しで）
+    // output_item.done を送るプロキシでも、`JSON.parse('')` で失うのではなく done 項目の完全な
+    // `arguments` を使わなければならない。
     const state = new ResponsesStreamState();
     state.initFunctionCall(0, 'fc_1', 'call_1', 'read_file');
     const resp = outputItem(state, 'done', fcItem('read_file', A_TS_ARGS));
@@ -481,6 +532,9 @@ describe('convertResponsesEventToGemini', () => {
     // arguments delta (non-empty, so `||` keeps it), then output_item.done
     // with the complete valid arguments. Without the fallback the corrupt
     // buffer short-circuits and the tool dispatches with empty args.
+    // 仕様に準拠しないプロキシが、output_item.added、壊れた/途中までの arguments delta（空でないので `||` では
+    // そのまま残る）、そして完全で正しい引数を持つ output_item.done を送ってくる。フォールバックが無いと
+    // 壊れたバッファが優先され、ツールが空の引数で実行されてしまう。
     const resp = streamFnCall('read_file', ['{"path":'], A_TS_ARGS);
     expect(partsOf(resp)).toEqual(READ_A_TS);
   });
@@ -489,6 +543,8 @@ describe('convertResponsesEventToGemini', () => {
     // The arguments string itself is malformed but repairable (trailing
     // comma): bare JSON.parse throws; safeJsonParse/jsonrepair recovers it
     // the same way every sibling wire does.
+    // 引数文字列自体が壊れているが修復可能（末尾カンマ）。素の JSON.parse は例外を投げるが、
+    // 他の兄弟の送信経路と同じく safeJsonParse / jsonrepair で復元できる。
     const resp = streamFnCall('read_file', ['{"path": "a.ts",}']);
     expect(partsOf(resp)).toEqual(READ_A_TS);
   });
@@ -497,6 +553,8 @@ describe('convertResponsesEventToGemini', () => {
     // A polluted buffer can parse to a valid non-object JSON value (array /
     // null / primitive). Downstream consumers spread args as a Record, so
     // anything non-object must collapse to {}.
+    // 汚れたバッファは、オブジェクト以外の正しい JSON 値（配列 / null / プリミティブ）に解析されうる。
+    // 下流の利用側は args を Record として展開するので、オブジェクト以外はすべて {} に丸める必要がある。
     expect(fnArgs(streamFnCall('x', ['["a","b"]']))).toEqual({});
   });
 
@@ -505,6 +563,9 @@ describe('convertResponsesEventToGemini', () => {
     // the catch branch, so the done item's `arguments` were previously
     // discarded and the tool dispatched with {}. The non-object guard must
     // fall back to fc.arguments the same way the catch branch does.
+    // 「問題なく」オブジェクト以外（配列）に解析されるバッファは catch 分岐に入らないため、以前は done 項目の
+    // `arguments` が捨てられ、ツールが {} で実行されていた。オブジェクト以外のガードでも、catch 分岐と同様に
+    // fc.arguments へフォールバックしなければならない。
     const resp = streamFnCall('read_file', ['["a","b"]'], A_TS_ARGS);
     expect(partsOf(resp)).toEqual(READ_A_TS);
   });
@@ -513,6 +574,8 @@ describe('convertResponsesEventToGemini', () => {
     // Parallel tool calls interleave added / arguments.delta / done across
     // output_index 0 and 1. Per-output_index buffer keying must keep each
     // call's args separate; a wrong-key lookup would swap their arguments.
+    // 並列ツール呼び出しでは、added / arguments.delta / done が output_index 0 と 1 の間で交互に届く。
+    // output_index ごとにバッファを分けることで各呼び出しの引数を区別する。キーを間違えると引数が入れ替わる。
     const state = new ResponsesStreamState();
     outputItem(state, 'added', fcItem('read_file', undefined, 0));
     outputItem(state, 'added', fcItem('write_file'), 1);
@@ -534,6 +597,9 @@ describe('convertResponsesEventToGemini', () => {
     ]);
   });
 
+  // 【補足】推論項目の完了時に、次ターンで再送するための署名（thoughtSignature）を作るかどうか。
+  // 暗号化された推論内容（encrypted_content）があれば { id, encrypted_content } を JSON 文字列化した署名を
+  // テキスト無しの思考 part として出し、無ければ（再送できないので）何も出さない。
   describe('reasoning item completion (thoughtSignature round-trip)', () => {
     it('emits a signature-only thought chunk when encrypted_content is present', () => {
       const item = reasoning('rs_123', 'because X', 'enc_blob_abc');
@@ -558,6 +624,8 @@ describe('convertResponsesEventToGemini', () => {
     });
   });
 
+  // 【補足】response.completed イベントと使用量（usage）を作るヘルパー、およびキャッシュ利用トークン数が
+  // プロバイダーから「報告されたか」の由来情報（provenance）を取り出すヘルパー。
   const completed = (response: Record<string, unknown>) =>
     conv('response.completed', { response });
   const usage = (extra: Record<string, unknown> = {}) => ({
@@ -588,6 +656,8 @@ describe('convertResponsesEventToGemini', () => {
     });
     // A successful completed turn must map to STOP; a wrong reason here would
     // trigger MAX_TOKENS truncation recovery downstream on every turn.
+    // 正常に完了したターンは STOP に対応付けなければならない。ここで理由を誤ると、下流で毎ターン
+    // MAX_TOKENS（出力上限での切り詰め）からの回復処理が走ってしまう。
     expect(resp?.candidates?.[0]?.finishReason).toBe('STOP');
   });
 
@@ -602,6 +672,8 @@ describe('convertResponsesEventToGemini', () => {
   it('records cache provenance as NOT reported when cached_tokens is absent (absent vs zero)', () => {
     // cachedContentTokenCount is always materialized to 0, so provenance is the
     // only signal that distinguishes "provider reported 0" from "not reported".
+    // cachedContentTokenCount は常に 0 として値が埋められるので、「プロバイダーが 0 と報告した」と
+    // 「報告しなかった」を区別できる唯一の手がかりが provenance（由来情報）である。
     const resp = completed({ id: 'resp_1', usage: usage() });
     expect(resp?.usageMetadata?.cachedContentTokenCount).toBe(0);
     expect(cacheReported(resp)).toBe(false);
@@ -612,6 +684,9 @@ describe('convertResponsesEventToGemini', () => {
     // not "not measured": the implementation uses `typeof ... === 'number'`,
     // and a truthiness rewrite would misreport every cache-miss turn.
     // cachedContentTokenCount is 0 either way; provenance is the only signal.
+    // cached_tokens: 0（通常のキャッシュミス）は「未計測」ではなく「計測値ゼロ」として記録しなければならない。
+    // 実装は `typeof ... === 'number'` を使っており、真偽値判定（truthiness）に書き換えると、キャッシュミスの
+    // ターンをすべて誤報告してしまう。cachedContentTokenCount はどちらでも 0 なので、provenance が唯一の手がかり。
     const resp = completed({
       id: 'resp_1',
       usage: usage({ input_tokens_details: { cached_tokens: 0 } }),
@@ -620,6 +695,7 @@ describe('convertResponsesEventToGemini', () => {
     expect(cacheReported(resp)).toBe(true);
   });
 
+  // 【補足】ストリーム中の失敗イベント（response.failed / error）は例外として投げ、上位のリトライ処理に委ねる。
   it('throws on response.failed', () => {
     expect(() =>
       conv('response.failed', {
@@ -637,6 +713,9 @@ describe('convertResponsesEventToGemini', () => {
   it('stamps .status/.code on a response.failed with a known error code so retry/fallback gates classify it', () => {
     // A mid-stream failure arrives after 200 OK; without .status it classifies
     // as `unknown` and misses every retry / rate-limit / fallback gate.
+    // ストリーム途中の失敗は HTTP 200 OK の後に届く。.status が無いと `unknown` に分類され、
+    // リトライ・レート制限・フォールバックのどの判定にも引っかからない。
+    // 【補足】そのため既知のエラーコード（rate_limit_exceeded → 429 など）から HTTP 相当の status を付与する。
     const thrown = thrownBy(() =>
       conv('response.failed', {
         response: {
@@ -658,6 +737,8 @@ describe('convertResponsesEventToGemini', () => {
     expect((thrown as { code?: string }).code).toBe('server_error');
   });
 
+  // 【補足】error イベントの 2 つの形（error オブジェクトの入れ子 / トップレベル）から、表示とテレメトリ用に
+  // メッセージ・code・type・status を保持して例外化する。未知のコードでは status は付けない。
   it.each([
     {
       data: {
@@ -709,6 +790,8 @@ describe('convertResponsesEventToGemini', () => {
     expect((thrown as { status?: number }).status).toBe(testCase.status);
   });
 
+  // 【補足】response.incomplete（途中で打ち切られた応答）の終了理由の対応付け:
+  // max_output_tokens → MAX_TOKENS、content_filter → SAFETY、理由不明 → MAX_TOKENS。
   describe('response.incomplete', () => {
     it('extracts usage and maps incomplete_details.reason to MAX_TOKENS', () => {
       const resp = conv('response.incomplete', {
@@ -741,6 +824,9 @@ describe('convertResponsesEventToGemini', () => {
   });
 });
 
+// 【補足】以下は Responses API の input 項目（message / function_call / function_call_output / 入力テキスト /
+// 入力画像）を簡潔に作るためのテスト用ファクトリ。mediaFollowUp はツール結果のメディアを後続の user メッセージへ
+// 「昇格」させたときに生成される形（説明テキスト + メディア）を表す。
 const msgItem = (
   role: ResponsesApiMessageItem['role'],
   content: ResponsesApiMessageItem['content'],
@@ -774,10 +860,13 @@ const inImage = (image_url: string): ResponsesApiContentPart => ({
 const mediaFollowUp = (part: ResponsesApiContentPart) =>
   msgItem('user', [inText('(attached media from previous tool call)'), part]);
 
+// 【補足】会話履歴（Gemini 形式）→ Responses API の input 配列への変換テスト群。
+// テキスト・推論（暗号化 / 平文）の再送、ツール呼び出しと結果、画像 MIME の許可リスト、
+// Omni モデル向けの音声・動画・ファイル参照（方言ごとの差異）、systemInstruction の扱いを検証する。
 describe('convertGeminiContentsToResponsesInput', () => {
   const inputOf = (...contents: Content[]) =>
     convertGeminiContentsToResponsesInput({ model: 'gpt-5', contents }).input;
-  /** A user turn carrying a call_1 functionResponse; `parts` only when given. */
+  /** A user turn carrying a call_1 functionResponse; `parts` only when given. （call_1 の functionResponse を運ぶ user ターン。`parts` は指定時のみ付ける） */
   const toolResponse = (
     response: Record<string, unknown>,
     parts?: FunctionResponsePart[],
@@ -799,6 +888,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
     ]);
   });
 
+  // 【補足】ストリーム時に作った署名（{ id, encrypted_content } の JSON）を解読できれば、本物の reasoning 項目
+  // として再送する。これによりサーバー側でモデルの思考の連続性が保たれる。
   it('reconstructs a real reasoning item when thoughtSignature decodes cleanly', () => {
     const input = inputOf(
       content('model', {
@@ -833,6 +924,9 @@ describe('convertGeminiContentsToResponsesInput', () => {
     // edited history) with neither encrypted_content nor plaintext:true must
     // fall back rather than sending a synthetic reasoning item that OpenAI
     // `/v1/responses` (`store: false`) would reject with HTTP 400.
+    // JSON として解析できるが他由来の署名（別プロバイダー由来・移行・手で編集した履歴）で、encrypted_content も
+    // plaintext:true も無いものは、フォールバックしなければならない。合成した reasoning 項目を送ると、
+    // OpenAI の `/v1/responses`（`store: false`）が HTTP 400 で拒否するため。
     [
       'falls back to a plain assistant message when thoughtSignature is valid JSON without encrypted_content or plaintext marker',
       JSON.stringify({ id: 'rs_1' }),
@@ -848,6 +942,7 @@ describe('convertGeminiContentsToResponsesInput', () => {
     expect(input).toEqual([msgItem('assistant', 'because X')]);
   });
 
+  // 【補足】平文（plaintext）の推論項目。DashScope 方言は暗号化せず reasoning_text をそのまま再送できる。
   const plainReasoningItem = (id: string, text: string) => ({
     type: 'reasoning' as const,
     id,
@@ -856,6 +951,9 @@ describe('convertGeminiContentsToResponsesInput', () => {
     content: [{ type: 'reasoning_text' as const, text }],
   });
 
+  // 【補足】平文推論の往復: ストリームで受け取った推論（delta）は一度だけ表示し、done 時は { id, plaintext: true }
+  // の署名だけを出す。再送時、DashScope 方言なら reasoning 項目として、OpenAI 方言なら（平文推論の再送を受け付けない
+  // ため）通常の assistant メッセージとして送る。
   it('round-trips plaintext reasoning items without duplicating streamed deltas', () => {
     const state = new ResponsesStreamState();
     expect(
@@ -875,6 +973,7 @@ describe('convertGeminiContentsToResponsesInput', () => {
       ),
     ).toEqual([{ text: 'Inspect audio.', thought: true }]);
     // Dual-channel guard drops duplicate summary deltas for the same item.
+    // 2 系統（reasoning_text と reasoning_summary_text）の重複ガードが、同じ項目の要約 delta の重複を捨てる。
     expect(
       conv(
         'response.reasoning_summary_text.delta',
@@ -918,6 +1017,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
     ).toEqual([msgItem('assistant', 'Inspect audio.')]);
   });
 
+  // 【補足】item_id の無い（キー無し）推論 delta は 'default' チャンネルで追跡され、最初の項目の完了時に一度だけ
+  // 消費される。後からストリーム無しで届いた別項目（rs_second）の本文は抑制されず、done 時にテキスト付きで出る。
   it('consumes unkeyed reasoning deltas once without suppressing a later keyed reasoning item', () => {
     const state = new ResponsesStreamState();
     expect(
@@ -960,6 +1061,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
     // Item A starts with an unkeyed delta (populating 'default'), then sends a
     // keyed delta (populating 'id:rs_mixed'). Completing item A must clear
     // 'default' so a later plaintext-only item B is not suppressed.
+    // 項目 A はキー無しの delta（'default' に記録）で始まり、続いてキー付きの delta（'id:rs_mixed' に記録）を送る。
+    // 項目 A の完了時に 'default' も消去しなければならない。さもないと後の平文だけの項目 B が抑制されてしまう。
     expect(
       partsOf(
         conv('response.reasoning_text.delta', { delta: 'part 1 ' }, state),
@@ -1005,10 +1108,13 @@ describe('convertGeminiContentsToResponsesInput', () => {
     expect(isOpenAIReasoningThoughtPart(partsOf(itemBDone)![0]!)).toBe(true);
   });
 
+  // 【補足】署名もテキストも無い思考 part は送る意味が無いので丸ごと捨てる。
+  // `as never` は型検査を通すための強制キャスト（テスト用に不完全な Part を渡すため）。
   it('drops the thought part entirely when both thoughtSignature and text are missing', () => {
     expect(inputOf(content('model', { thought: true } as never))).toEqual([]);
   });
 
+  // 【補足】1 ターン内に推論項目が複数あっても、それぞれ別の署名チャンクになる（混ざらない）。
   it('emits a distinct thoughtSignature chunk per reasoning item within one turn', () => {
     const state = new ResponsesStreamState();
     const first = outputItem(
@@ -1043,6 +1149,10 @@ describe('convertGeminiContentsToResponsesInput', () => {
     ]);
   });
 
+  // 【補足】画像 MIME タイプの許可リストのテスト群。Responses API が受け付ける画像は JPEG / PNG / WebP / GIF のみ。
+  // それ以外（HEIC、BMP、大文字表記、パラメーター付き、MIME 無しなど）は画像データを送らず、テキストの通知に置き換える。
+  // hostileMime は改行や [SYSTEM: ...] を含む悪意ある MIME 文字列で、そのまま通知文に埋め込むと
+  // プロンプトインジェクション（偽のシステム指示の注入）になりうるため、記号・改行を除去して無害化することを確認する。
   describe('Responses image MIME allowlist', () => {
     const imageData = 'YWJj';
     const ordinaryUserText = 'Describe this attachment';
@@ -1089,7 +1199,7 @@ describe('convertGeminiContentsToResponsesInput', () => {
       msgItem('user', [inText(ordinaryUserText), part]),
     ];
 
-    /** read_file call `callId` whose result carries `part` in its parts. */
+    /** read_file call `callId` whose result carries `part` in its parts. （結果の parts に `part` を持つ、ID `callId` の read_file 呼び出しの履歴を変換する） */
     function toolResultInput(callId: string, path: string, part: unknown) {
       return inputOf(
         content('model', fnCall('read_file', { path }, callId)),
@@ -1112,6 +1222,7 @@ describe('convertGeminiContentsToResponsesInput', () => {
       mediaFollowUp(part),
     ];
 
+    // 【補足】非対応 MIME の場合に、画像データ（input_image や data: URI）が一切送信内容に残らないことを確認する。
     function expectNoImageData(input: unknown): void {
       const serialized = JSON.stringify(input);
       expect(serialized).not.toContain('input_image');
@@ -1140,6 +1251,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
       },
     );
 
+    // 【補足】対応画像はツール結果（function_call_output.output）の中にインラインで入れる。
+    // 非対応の場合は後続の user メッセージ（mediaFollowUp）に通知テキストを入れる。
     it.each(supportedImageMimes)(
       'serializes tool-result %s inlineData inline inside function_call_output.output',
       (_name, mimeType) => {
@@ -1214,6 +1327,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
   it('merges a text part and an image part in the same turn into one message with a multi-part content array', () => {
     // Regression guard: pushing one 'message' item per part would make the
     // Responses API treat the question and the image as two separate turns.
+    // 回帰防止: part ごとに 'message' 項目を 1 つずつ追加すると、Responses API は質問と画像を
+    // 別々の 2 ターンとして扱ってしまう。
     const input = inputOf(
       content('user', { text: 'What is in this image?' }, png()),
     );
@@ -1222,6 +1337,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
     ]);
   });
 
+  // 【補足】同じ model ターン内のテキストとツール呼び出しは、テキストを先に独立した message として出してから
+  // function_call を出す（元の順序を保つ）。
   it('flushes accumulated text as its own message before a function_call so relative order is preserved', () => {
     const input = inputOf(
       content(
@@ -1236,6 +1353,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
     ]);
   });
 
+  // 【補足】非対応メディア（PDF など）を黙って捨てると、モデルは添付があったこと自体を知らずに回答してしまう。
+  // そのため「非対応のメディア」というテキストの目印に置き換える。
   it('replaces non-image inlineData with a text placeholder instead of silently dropping it', () => {
     const input = inputOf(
       content(
@@ -1266,6 +1385,7 @@ describe('convertGeminiContentsToResponsesInput', () => {
     ]);
   });
 
+  // 【補足】ツール結果が { output: '...' } の形なら、中の文字列をそのまま出力にする（JSON の二重エンコードを避ける）。
   it('unwraps a { output } tool response envelope to the bare string instead of double-encoding it', () => {
     expect(inputOf(toolResponse({ output: '{"key":"value"}' }))).toEqual([
       outItem('call_1', '{"key":"value"}'),
@@ -1282,6 +1402,11 @@ describe('convertGeminiContentsToResponsesInput', () => {
     ]);
   });
 
+  // 【補足】Omni（マルチモーダル）モデル向けのテスト群。方言（dialect）と、モデルが受け付ける入力モダリティ
+  // （modalities: image / audio / video。キーが存在すれば true とみなす）に応じて、音声・動画・ファイル参照を
+  // 変換するか、テキストの通知に置き換えるかを検証する。また、ツール結果内の音声・動画（および custom ツール結果の
+  // 画像）は function_call_output に入れられないため、後続の user メッセージへ「昇格（promotion）」させ、
+  // 結果テキストに「次の user メッセージに添付あり」という目印を付ける。
   describe('Omni audio, video, fileData, modalities, and tool promotion', () => {
     const ALL_MOD = { image: true, audio: true, video: true };
     const inline = (mimeType: string, data: string): Part => ({
@@ -1307,6 +1432,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
       convertGeminiContentsToResponsesInput({ model, contents }, false, options)
         .input;
 
+    // 【補足】DashScope 方言では、インラインの画像・音声・動画は data URI 形式、ファイル参照（oss:// や https://）は
+    // URL のまま送る。audio/x-wav は wav に正規化され、imageDetail 指定は input_image の detail に反映される。
     it('converts user inlineData and fileData media under DASHSCOPE_RESPONSES_DIALECT', () => {
       const ds = { modalities: ALL_MOD, dialect: DASHSCOPE_RESPONSES_DIALECT };
       expect(
@@ -1443,6 +1570,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
       ]);
     });
 
+    // 【補足】モデルが対応しないモダリティは、モデルに次の行動（スキルや他ツールの利用、ユーザーへの説明）を促す
+    // 具体的な通知文に置き換える。これは「MIME タイプ自体が非対応」の通知とは別の文言になる。
     it('enforces presence-as-true InputModalities with actionable modality placeholders distinct from unsupported MIME notices', () => {
       const disabledMsg = (modality: string, label: string) =>
         `[Unsupported ${modality} file: "${label}". This model does not support ${modality} input. The read_file tool cannot process this type of file either. To handle this file, try using skills if applicable, or any tools installed at system wide, or let the user know you cannot process this type of file.]`;
@@ -1525,6 +1654,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
       ]);
     });
 
+    // 【補足】OpenAI 方言は厳格（インライン音声は wav/mp3 系のみ・生 base64、ファイル音声と動画は非対応）。
+    // 続いて、能力フラグを個別に上書きした独自方言でも、各フラグが独立して効くことを確認する。
     it('applies strict OPENAI_RESPONSES_DIALECT and independent custom dialect capability overrides', () => {
       expect(
         convertWith(
@@ -1590,6 +1721,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
       // When supportsFileAudio is true, fileData audio formats are also validated
       // against the dialect's allowed audio formats and data: URIs honor
       // dialect.inlineAudioEncoding.
+      // supportsFileAudio が true のときは、fileData の音声形式も方言が許可する音声形式で検証され、
+      // data: URI は dialect.inlineAudioEncoding に従う（ここでは raw_base64 なので接頭辞を外す）。
       expect(
         convertWith(
           [
@@ -1619,6 +1752,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
       ]);
     });
 
+    // 【補足】oss://（Alibaba Cloud OSS）URI は方言が対応する場合のみ許可、空や空白だけのインラインデータは拒否、
+    // パラメーター付きの音声/動画 MIME（`; codecs=...`）は正規化して判定する。
     it('gates oss:// URIs on dialect support, rejects empty inlineData, and normalizes parameterized audio/video MIMEs', () => {
       expect(
         convertWith(
@@ -1653,6 +1788,7 @@ describe('convertGeminiContentsToResponsesInput', () => {
       ).toEqual([msgItem('user', [inVideo('data:video/mp4;base64,VIDDATA')])]);
     });
 
+    // 【補足】DashScope でも audio/webm は非対応。既に data: URI 形式のデータに data: 接頭辞を二重に付けない。
     it('rejects audio/webm on DashScope dialect and preserves pre-encoded data: URIs without double-prefixing', () => {
       expect(
         convertWith(
@@ -1719,6 +1855,8 @@ describe('convertGeminiContentsToResponsesInput', () => {
       ]);
     });
 
+    // 【補足】要約（summary_text）しかストリームされていなかった場合は、done 時に平文推論の全文を
+    // テキスト付きで出力する（要約だけで全文が失われないように）。
     it('preserves plaintext reasoning content on output_item.done when only summary_text deltas were streamed', () => {
       const state = new ResponsesStreamState();
       expect(
@@ -1760,6 +1898,13 @@ describe('convertGeminiContentsToResponsesInput', () => {
     // text, or the slimmed result loses any trace an image was returned.
     // FunctionResponsePart is typed inlineData/fileData only, so cast to
     // mirror what the slimmer actually produces at runtime.
+    //
+    // 日本語
+    // compactionInputSlimming（履歴圧縮時の入力の軽量化）は、functionResponse.parts から取り除いたメディアを
+    // テキストの目印 part に置き換える。これらは文字列の出力に追記（output += text）しなければならず、捨てたり
+    // ツールのテキストを上書きしたりしてはならない。さもないと軽量化後の結果から、画像が返されたという痕跡が消える。
+    // FunctionResponsePart の型は inlineData / fileData しか持たないので、軽量化処理が実行時に実際に作るものを
+    // 再現するためにキャストしている。
     const slimmed = { text: '[image: image/png]' } as FunctionResponsePart;
     expect(inputOf(toolResponse({ output: 'see image' }, [slimmed]))).toEqual([
       outItem('call_1', 'see image\n[image: image/png]'),
@@ -1772,6 +1917,7 @@ describe('convertGeminiContentsToResponsesInput', () => {
     ]);
   });
 
+  // 【補足】systemInstruction（システムプロンプト）は input ではなく Responses API の instructions フィールドに入る。
   const instructionsFor = (systemInstruction: string | { parts: Part[] }) =>
     convertGeminiContentsToResponsesInput({
       model: 'gpt-5',
@@ -1790,10 +1936,17 @@ describe('convertGeminiContentsToResponsesInput', () => {
     // every side query do). Dropping the string branch would silently yield
     // instructions:undefined: the main session and every side query would
     // run with no system prompt at all.
+    // 本番ではほとんどの場合、文字列が渡される（assembleSystemPrompt もすべてのサイドクエリもそう）。
+    // 文字列の分岐を落とすと黙って instructions:undefined となり、メインセッションもすべてのサイドクエリも
+    // システムプロンプト無しで動いてしまう。
     expect(instructionsFor('be helpful')).toBe('be helpful');
   });
 });
 
+// 【補足】cleanOrphanedFunctionCalls のテスト群。履歴の切り詰め・圧縮などで対の片方を失ったツール項目
+// （呼び出しだけ / 結果だけ）は、Responses API が 400 で拒否するため送信前に取り除く。
+// 推論項目（reasoning）は直後のツール呼び出しグループの「頭」として扱われ、グループ全体が消えるときだけ一緒に消す。
+// グループ内に生き残る呼び出しがあれば推論は残す（その呼び出しが推論を必要とするため）。
 describe('cleanOrphanedFunctionCalls', () => {
   const pairB = () => [callItem('b', 'g', {}), outItem('b', 'ok')];
 
@@ -1830,6 +1983,8 @@ describe('cleanOrphanedFunctionCalls', () => {
     // Same unit rule as the function_call twin: the group scan must not stop
     // at the custom_tool_call boundary, or the head leaks onto the wire with
     // no following item (#13233).
+    // function_call 版と同じ単位のルール: グループの走査を custom_tool_call の境界で止めてはならない。
+    // 止めると、後続の項目の無い頭の推論項目だけが送信されてしまう（#13233）。
     const items = cleanOrphanedFunctionCalls([
       { type: 'reasoning', id: 'rs_1', encrypted_content: 'enc', summary: [] },
       {
@@ -1868,6 +2023,8 @@ describe('cleanOrphanedFunctionCalls', () => {
   it('keeps the reasoning when a sibling call in its group survives', () => {
     // One reasoning item heads a parallel call group; dropping the orphaned
     // member must not take the reasoning the surviving member needs.
+    // 1 つの推論項目が並列呼び出しグループの頭にある。孤立したメンバーを落としても、生き残ったメンバーが
+    // 必要とする推論まで一緒に消してはならない。
     const items = cleanOrphanedFunctionCalls([
       { type: 'reasoning', id: 'rs_1', encrypted_content: 'enc', summary: [] },
       { type: 'function_call', call_id: 'a', name: 'f', arguments: '{}' },
@@ -1894,6 +2051,8 @@ describe('cleanOrphanedFunctionCalls', () => {
     // Two adjacent signed episodes head one call group; the scan at the
     // first episode breaks on the second reasoning item, so only dropping
     // the run as a whole keeps a bare reasoning item off the wire.
+    // 隣接する 2 つの署名付き推論が 1 つの呼び出しグループの頭にある。1 つ目からの走査は 2 つ目の推論項目で
+    // 止まるので、連続する推論をまとめて落とすことでしか、単独の推論項目が送信されるのを防げない。
     const items = cleanOrphanedFunctionCalls([
       { type: 'reasoning', id: 'rs_1', encrypted_content: 'enc', summary: [] },
       { type: 'reasoning', id: 'rs_2', encrypted_content: 'enc', summary: [] },
@@ -1916,6 +2075,8 @@ describe('cleanOrphanedFunctionCalls', () => {
     ]);
   });
 
+  // 【補足】複数のグループがある場合、孤立した呼び出しに結び付いた推論（rs_old）だけを落とし、
+  // 生き残るグループの推論（rs_new）と通常メッセージは残す。
   it('drops only the reasoning tied to the orphaned call', () => {
     const items = cleanOrphanedFunctionCalls([
       { type: 'message', role: 'user', content: 'hi' },
@@ -1949,8 +2110,9 @@ describe('cleanOrphanedFunctionCalls', () => {
   });
 });
 
+// 【補足】ツール定義（Gemini の FunctionDeclaration）→ Responses API の tools 配列への変換テスト群。
 describe('convertGeminiToolsToResponsesTools', () => {
-  /** One Tool entry per declaration list. */
+  /** One Tool entry per declaration list. （宣言リスト 1 つにつき Tool エントリを 1 つ作る） */
   const toolsFrom = (...lists: FunctionDeclaration[][]) =>
     convertGeminiToolsToResponsesTools({
       model: 'gpt-5',
@@ -1960,6 +2122,8 @@ describe('convertGeminiToolsToResponsesTools', () => {
       },
     });
 
+  // 【補足】null 許容の任意パラメーター（type: ['integer', 'null']）をそのまま保ち、required を書き換えない
+  // （元のスキーマオブジェクトも変更しない）ことを確認する。
   it('preserves nullable optional parameters without disabling strict mode', () => {
     const parameters = {
       type: 'object',
@@ -2000,6 +2164,9 @@ describe('convertGeminiToolsToResponsesTools', () => {
     // processes the first Tool entry (e.g. tools.slice(0, 1)) would silently
     // drop write_file. A single Tool entry holding both declarations would
     // not exercise that path.
+    // 宣言を 1 つずつ持つ別々の Tool エントリが 2 つ。最初の Tool エントリだけを処理するようなリファクタリング
+    // （例: tools.slice(0, 1)）をすると write_file が黙って消える。両方の宣言を 1 つの Tool エントリに入れると
+    // その経路を検証できない。
     const tools = toolsFrom(
       [
         {
@@ -2021,6 +2188,9 @@ describe('convertGeminiToolsToResponsesTools', () => {
     // @google/genai allows both fields at once. The sibling Chat/Anthropic
     // wires prefer parametersJsonSchema; this wire must not invert that or the
     // same declaration produces a different, potentially lossier schema here.
+    // @google/genai は両方のフィールドを同時に持つことを許す。兄弟の Chat / Anthropic 送信経路は
+    // parametersJsonSchema を優先するので、この経路も優先順位を逆にしてはならない。さもないと同じ宣言から
+    // ここでは異なる（情報が欠けうる）スキーマが生成されてしまう。
     const tools = toolsFrom([
       {
         name: 'read_file',
@@ -2029,6 +2199,7 @@ describe('convertGeminiToolsToResponsesTools', () => {
           properties: { path: { type: 'string' } },
         },
         // A distinct (Gemini Type-enum) schema that must NOT win.
+        // 優先されてはならない、別の（Gemini の Type 列挙型を使う）スキーマ。
         parameters: {
           type: 'OBJECT',
           properties: { other: { type: 'STRING' } },
@@ -2051,6 +2222,8 @@ describe('convertGeminiToolsToResponsesTools', () => {
     // Exercises the `result.length > 0 ? result : undefined` ternary: an empty
     // array would otherwise serialize `tools: []` alongside the unconditional
     // tool_choice.
+    // `result.length > 0 ? result : undefined` の三項演算子を検証する。空配列のままだと、無条件に付く
+    // tool_choice と一緒に `tools: []` が直列化されてしまう。
     expect(toolsFrom([])).toBeUndefined();
   });
 
@@ -2059,6 +2232,9 @@ describe('convertGeminiToolsToResponsesTools', () => {
     // normalizeResponsesParameters is a no-op for them -- this is the only
     // case that actually exercises the normalization this function wires
     // in, guarding against a regression that silently drops the call.
+    // ここの他のケースはすべて既に `properties` を持つため、normalizeResponsesParameters は何もしない。
+    // この関数に組み込まれた正規化を実際に通るのはこのケースだけで、その呼び出しが黙って外される回帰を防ぐ。
+    // 【補足】Azure や litellm などは properties の無い object スキーマを拒否するため、空の properties を補う。
     const tools = toolsFrom([
       {
         name: 'list_files',
@@ -2076,6 +2252,10 @@ describe('convertGeminiToolsToResponsesTools', () => {
     ]);
   });
 });
+// 【補足】normalizeResponsesParameters のテスト群。ツール引数の JSON Schema を Responses API 互換の形に正規化する:
+// properties の無い object には空の properties を補い、入れ子の object（properties / items / anyOf / oneOf / allOf 配下）
+// には additionalProperties: true（任意のキーを許す「開いた」オブジェクト）を明示する。明示的に閉じた
+// （additionalProperties: false）や型付きのものはそのまま。入力スキーマは決して書き換えない。
 describe('normalizeResponsesParameters', () => {
   it('adds an empty properties object to a bare object schema', () => {
     expect(normalizeResponsesParameters({ type: 'object' })).toEqual({
@@ -2133,6 +2313,12 @@ describe('normalizeResponsesParameters', () => {
     // corrupt them. A nested fixture is required so the recursion branch is
     // covered — a root-clone-only mutant that patches children in place would
     // pass a bare `{ type: 'object' }` fixture.
+    //
+    // 日本語
+    // ツール宣言はリクエスト間で共有される（BaseTool.schema は毎回同じオブジェクト参照を返し、Chat / Anthropic の
+    // 送信経路やクライアント側の validateToolParams がそれを読む）。その場で書き換えると恒久的に壊してしまう。
+    // 再帰の分岐をカバーするため入れ子のテストデータが必要である。ルートだけ複製して子をその場で書き換える
+    // ような誤った実装（mutant）は、素の `{ type: 'object' }` のデータでは通ってしまうから。
     const schema = {
       type: 'object',
       properties: { nested: { type: 'object' } },
@@ -2177,6 +2363,8 @@ describe('normalizeResponsesParameters', () => {
     });
   });
 
+  // 【補足】tool_call ブリッジツール（tools/tool-call.ts の ToolCallTool）の arguments は任意の引数を中継するため、
+  // 正規化後も開いた object（additionalProperties: true）のままでなければならない（#12889）。
   it("keeps tool_call's arguments open on the Responses wire (#12889)", () => {
     const bridge = new ToolCallTool().schema;
     const normalized = normalizeResponsesParameters(
@@ -2191,6 +2379,10 @@ describe('normalizeResponsesParameters', () => {
   });
 });
 
+// 【補足】assistant メッセージの phase（'commentary'＝途中経過の発言 / 'final_answer'＝最終回答）の往復テスト。
+// phase が output_item.added / done / response.completed / response.incomplete のどこで届いても、Gemini 形式の
+// part に保持され、JSON 直列化（セッション保存を想定）を経た後の再送で同じ phase が付くことを確認する。
+// また同じ part を user ロールとして変換した場合は phase が付かないことも確認する。
 describe('assistant phase replay', () => {
   it.each(['added', 'done', 'completed', 'incomplete'] as const)(
     'preserves phase received in %s through serialization',

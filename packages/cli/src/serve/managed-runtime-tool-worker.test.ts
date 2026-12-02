@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Runtime ワーカー（managed-runtime-attestation-worker.ts の
+// startManagedRuntimeAttestationWorker()）を実際に起動し、ツール実行プロトコル v2 の HTTP ルート
+// （/internal/managed-runtime/v2/execute・status・cancel・acknowledge）を fetch で叩く結合テスト。
+// 検証の中心は次の 3 点:
+//   1. contracts/managed-runtime-tool-v2.fixtures.json の共有ネガティブケース（認証・ヘッダー・ボディ不正）
+//      を実ハンドラーで再生し、契約どおりのステータスを返すこと
+//   2. read_file / run_shell_command がバインドされたワークスペース内でのみ実行されること
+//   3. 呼び出し ID（reference）単位のジャーナル（実行記録）により、再試行・並行実行が
+//      「一度だけ実行」され、同じ結果が返ること（冪等性: idempotency）
+// 実ツールは managed-runtime-tool-executor.ts の ManagedToolExecutor が実行する。
+
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,6 +28,9 @@ import {
   type ManagedRuntimeWorkerBoot,
 } from './managed-runtime-attestation-worker.js';
 
+// 【補足】ホスト側（Java の managed-agent-server 等）とワーカー側で共有する契約フィクスチャを読み込む。
+// `import.meta.url` は ESM で現在のモジュールの URL を表す（CommonJS の __dirname 相当を得るため
+// fileURLToPath + path.dirname を使う）。`as {...}` は型アサーション（Java のキャストに近いが実行時検査なし）。
 const toolFixtures = JSON.parse(
   fs.readFileSync(
     path.join(
@@ -31,6 +45,9 @@ const toolFixtures = JSON.parse(
   suites: ToolSuite[];
 };
 
+// 【補足】ワーカー起動時に渡す boot ペイロード（v1 形式）。テナント・ワークスペース・リース（lease）・
+// エポック（epoch）などワーカーの身元情報と、リクエスト認証用のトークンを含む。
+// workspaceCwd は各テストで一時ディレクトリに差し替える（start() 参照）。
 const BOOT: ManagedRuntimeWorkerBoot = {
   type: 'boot',
   version: 1,
@@ -48,6 +65,8 @@ const BOOT: ManagedRuntimeWorkerBoot = {
   workspaceId: 'workspace-a',
 };
 
+// 【補足】正常リクエスト用の HTTP ヘッダー。Bearer トークンとリース ID/エポックが BOOT と一致する
+// ことでワーカーはリクエストを受け付ける。
 const HEADERS = {
   authorization: 'Bearer fixture-token',
   'cache-control': 'no-store',
@@ -59,6 +78,12 @@ const HEADERS = {
 /**
  * A shell command that writes the session and project directory its shell
  * sees to `file`, in any shell the Shell tool picks.
+ *
+ * 日本語
+ * シェルから見えるセッション ID とプロジェクトディレクトリを `file` に書き出すシェルコマンドを返す。
+ * Shell ツールがどのシェルを選んでも動くように作られている。
+ * 【補足】シェル固有の構文（echo $VAR など）に依存しないよう、Node.js 自身（process.execPath）で
+ * 環境変数を出力している。
  */
 function writeShellEnvironment(file: string): string {
   const script =
@@ -66,6 +91,9 @@ function writeShellEnvironment(file: string): string {
   return `"${process.execPath}" -e "${script}" > ${file}`;
 }
 
+// 【補足】フィクスチャ JSON 内の 1 スイート（1 ルート分）の型。canonicalRequest（正しいリクエスト）を
+// 基準に、各 case の request で「ヘッダーを欠落/置換」「ボディ項目を置換」「パディングで肥大化」
+// 「パスやメソッドを変更」などの改変を加え、expected のステータスやエラーコードを期待する。
 interface ToolSuite {
   readonly route: string;
   readonly canonicalRequest: {
@@ -113,6 +141,8 @@ describe('Managed Runtime tool worker', () => {
     fs.rmSync(workspace, { recursive: true, force: true });
   });
 
+  // 【補足】一時ワークスペースを cwd にしてワーカーを起動し、待ち受け URL（origin）を返すヘルパー。
+  // 起動したハンドルは afterEach で close() される。
   async function start(): Promise<string> {
     worker = await startManagedRuntimeAttestationWorker({
       ...BOOT,
@@ -121,6 +151,8 @@ describe('Managed Runtime tool worker', () => {
     return worker.ready.url;
   }
 
+  // 【補足】execute ルートのリクエストボディを作るヘルパー。reference（sessionId/promptId/callId/
+  // argsDigest）が呼び出しの同一性（identity）を表し、ワーカーはこれをキーに実行結果をジャーナルする。
   function executeBody(input: Record<string, unknown>) {
     return {
       protocolVersion: 2,
@@ -135,6 +167,8 @@ describe('Managed Runtime tool worker', () => {
     };
   }
 
+  // 【補足】共有フィクスチャのうち異常系（status !== 200）のケースを、実際のルートハンドラーに対して
+  // 1 ケース 1 テストとして動的生成する。ホスト側と同じ契約データを使うことで、両者の認識ずれを防ぐ。
   describe('replays the shared negative fixtures against the real handlers', () => {
     for (const suite of suites) {
       for (const fixture of suite.cases) {
@@ -184,6 +218,10 @@ describe('Managed Runtime tool worker', () => {
           expect(response.headers.get('cache-control')).toBe('no-store');
           // A request without the token never learns the worker's
           // incarnation.
+          // トークンを持たないリクエストには、ワーカーのインカネーション（起動世代の識別子）を
+          // 決して知らせない。
+          // 【補足】401 応答に x-qwen-managed-runtime-incarnation ヘッダーが付かないことで、
+          // 未認証の相手にワーカーの内部状態を漏らさないことを確認している。
           if (fixture.expected.status === 401) {
             expect(
               response.headers.get('x-qwen-managed-runtime-incarnation'),
@@ -194,6 +232,8 @@ describe('Managed Runtime tool worker', () => {
     }
   });
 
+  // 【補足】正常系の基本: execute で read_file が成功し settled（確定）状態の結果を返すこと、
+  // 続く status 問い合わせでも同じ確定結果と 0 より大きい lastSequence（イベント通番）が返ることを検証。
   it('executes read_file in the bound workspace and reports status', async () => {
     const origin = await start();
 
@@ -247,6 +287,8 @@ describe('Managed Runtime tool worker', () => {
     expect(view.lastSequence).toBeGreaterThan(0);
   });
 
+  // 【補足】異なるセッション（session-a → b → a）から別々の callId で呼んでも、毎回ファイル内容が
+  // 返ること（セッション切り替えでツール状態が壊れないこと）を検証。
   it('returns file contents for separate calls across sessions', async () => {
     const origin = await start();
     for (const [index, sessionId] of [
@@ -285,6 +327,10 @@ describe('Managed Runtime tool worker', () => {
   it('takes the workspace at startup, as it always has', async () => {
     // The workspace is missing at startup, so it never covers a directory
     // created later, whatever the first call finds.
+    // 起動時にワークスペースが存在しないため、最初の呼び出しが何を見つけようとも、
+    // 後から作られたディレクトリをワークスペースとして扱うことはない。
+    // 【補足】ワークスペース境界は起動時に一度だけ確定する、という既存挙動の回帰テスト。
+    // 後から作成された late/sub での shell 実行は error になり、ファイルも作られないことを確認する。
     const late = path.join(workspace, 'late');
     worker = await startManagedRuntimeAttestationWorker({
       ...BOOT,
@@ -314,6 +360,8 @@ describe('Managed Runtime tool worker', () => {
     expect(fs.existsSync(path.join(late, 'sub', 'probe.txt'))).toBe(false);
   });
 
+  // 【補足】セキュリティ境界の検証: ワークスペース外のディレクトリを directory に指定した shell
+  // コマンドは承認されず error で確定し、外部にファイルが作られないこと。
   it('keeps unapproved managed shells inside their workspace', async () => {
     const outside = fs.mkdtempSync(
       path.join(os.tmpdir(), 'qwen-managed-outside-'),
@@ -350,6 +398,8 @@ describe('Managed Runtime tool worker', () => {
     }
   });
 
+  // 【補足】shell の環境変数 QWEN_CODE_SESSION_ID がランタイムインスタンス ID、QWEN_CODE_PROJECT_DIR が
+  // Storage(workspace).getProjectDir() になること（従来の CLI と同じ値）を検証する回帰テスト。
   it("gives shells the Runtime's session and project directory, as before", async () => {
     const origin = await start();
 
@@ -373,6 +423,8 @@ describe('Managed Runtime tool worker', () => {
     );
   });
 
+  // 【補足】一度も execute されていない reference に対する status/cancel は、エラーではなく
+  // 200 + state: 'unknown' を返すこと（ホストが「未実行」と判断できる）を検証。
   it('answers unknown for a reference the Runtime never saw', async () => {
     const origin = await start();
     const reference = {
@@ -398,6 +450,8 @@ describe('Managed Runtime tool worker', () => {
     }
   });
 
+  // 【補足】境界値テスト: execute ボディはちょうど 256 KiB まで受理、1 バイト超過で 413
+  // （managed_runtime_attestation_too_large）になること。
   it('accepts a 256 KiB execute body and rejects one byte more', async () => {
     const origin = await start();
     const body = JSON.stringify(
@@ -423,6 +477,10 @@ describe('Managed Runtime tool worker', () => {
     });
   });
 
+  // 【補足】サイズ制限内でも 1 万段のネストを持つ入力は、同一性比較（再帰的な正規化）で
+  // スタックを溢れさせる恐れがあるため 400 で拒否されること、拒否は何度でも同じで、
+  // ジャーナルに記録されない（status/cancel が unknown）ことを検証。`it.each` はパラメータ化テスト
+  // （JUnit の @ParameterizedTest に相当）で、%s にツール名が入る。
   it.each(['read_file', 'run_shell_command'])(
     'rejects %s input too deeply nested for identity comparison',
     async (toolName) => {
@@ -461,6 +519,10 @@ describe('Managed Runtime tool worker', () => {
     },
   );
 
+  // 【補足】JSON エンコード時にエスケープで膨らむ（" が \" になる）大きな SVG を読ませ、結果が 1 MiB
+  // 上限を超える場合、巨大な応答の代わりに固定の error 結果をジャーナルに記録することを検証。
+  // execute/status/cancel/再 execute のどれでも同じ確定結果が返る（`??=` は左辺が null/undefined の
+  // ときだけ代入する Null 合体代入演算子）。
   it('journals a bounded error when JSON encoding exceeds the result limit', async () => {
     const origin = await start();
     const filePath = path.join(workspace, 'large.svg');
@@ -497,6 +559,9 @@ describe('Managed Runtime tool worker', () => {
     }
   });
 
+  // 【補足】冪等性の中核テスト: 同一 reference の execute を Promise.all で同時に 2 本送り、さらに
+  // 確定後にもう 1 本送っても、コマンド（calls.txt への追記）は 1 回しか実行されず、3 応答とも
+  // 同じ確定結果になることを検証。ネットワーク再送でツールが二重実行されるのを防ぐ仕組み。
   it('executes concurrent and settled retries only once', async () => {
     const origin = await start();
     const body = {
@@ -544,6 +609,9 @@ describe('Managed Runtime tool worker', () => {
     ).toBe('invocation');
   });
 
+  // 【補足】ツールがパラメータを正規化（前後空白の除去、null の除去など）した後でも、同じボディの
+  // 再送は衝突（409）にならず確定結果を再生することを検証。【推測】正規化がジャーナル上の入力を
+  // 書き換えてしまうと再送が「別入力」と誤判定されるため、その回帰を防ぐテスト。
   it('replays identical input after the tool normalizes its parameters', async () => {
     const origin = await start();
     const body = JSON.stringify(
@@ -577,6 +645,8 @@ describe('Managed Runtime tool worker', () => {
     expect(await replay.json()).toEqual(settled);
   });
 
+  // 【補足】同じ callId なのに argsDigest（引数のダイジェスト）が異なる呼び出しは、別の呼び出しを
+  // 同じ ID で上書きしようとしているとみなし 409（managed_runtime_identity_conflict）で拒否することを検証。
   it('rejects a second call with the same callId but a different digest', async () => {
     const origin = await start();
     const body = executeBody({ file_path: path.join(workspace, 'README.md') });
@@ -605,6 +675,8 @@ describe('Managed Runtime tool worker', () => {
     });
   });
 
+  // 【補足】許可リスト（managed-runtime-tool-executor.ts の ADMITTED_TOOL_NAMES 等）に無いツール名は
+  // 409 で拒否されることを検証。
   it('rejects a tool the Runtime does not admit', async () => {
     const origin = await start();
     const response = await fetch(
@@ -621,6 +693,9 @@ describe('Managed Runtime tool worker', () => {
     expect(response.status).toBe(409);
   });
 
+  // 【補足】is_background が true（または大文字小文字違いの文字列 'true'。ShellTool の正規化で真偽値
+  // になる）の shell 実行は v2 では受け付けず、409 で拒否すること、コマンドは実行されず、ジャーナルにも
+  // 記録されない（status/cancel が unknown）ことを検証。拒否は実行前の受付段階で行われる。
   it.each([true, 'true', 'TRUE', 'TrUe'])(
     'rejects background shell execution with is_background=%j without recording an invocation',
     async (isBackground) => {
@@ -670,6 +745,7 @@ describe('Managed Runtime tool worker', () => {
     },
   );
 
+  // 【補足】is_background が偽または未指定の場合は通常のフォアグラウンド実行として成功することを検証。
   it.each([false, undefined, 'false', 'FALSE', 'FaLsE'])(
     'executes foreground shell commands with is_background=%s',
     async (isBackground) => {
@@ -696,6 +772,8 @@ describe('Managed Runtime tool worker', () => {
     },
   );
 
+  // 【補足】is_background に不正な型の値を渡した場合は、409 で拒否するのではなくパラメータ検証エラー
+  // として error で確定（settled）させ、コマンドは起動しないこと、再送でも同じ確定結果が返ることを検証。
   it.each([1, 'yes', null, {}, [true]])(
     'settles invalid is_background=%j without starting a command',
     async (isBackground) => {
@@ -738,6 +816,9 @@ describe('Managed Runtime tool worker', () => {
     },
   );
 
+  // 【補足】vi.spyOn で ShellTool.prototype.validateToolParams が例外を投げるようにモックし、
+  // 検証処理自体が例外で落ちても、その例外メッセージを error 結果としてジャーナルし（status でも同じ結果）、
+  // コマンドは実行しないことを検証。mockRestore() で他テストへの影響を戻す。
   it('journals parameter validation exceptions without executing a command', async () => {
     const origin = await start();
     const validation = vi
@@ -784,6 +865,12 @@ describe('Managed Runtime tool worker', () => {
     }
   });
 
+  // 【補足】実行中キャンセルの検証:
+  //   1. sleep 30 を execute（await せず Promise のまま保持）
+  //   2. vi.waitFor で status が executing になるまでポーリング
+  //   3. cancel を送ると cancel_requested が返る
+  //   4. 元の execute 応答は settled + executionStatus 'cancelled' で完了する
+  // 第 3 引数 15_000 はこのテスト個別のタイムアウト（ミリ秒）。
   it('cancels an in-flight shell execution', async () => {
     const origin = await start();
     const reference = {
@@ -841,6 +928,11 @@ describe('Managed Runtime tool worker', () => {
     expect(settled.result.executionStatus).toBe('cancelled');
   }, 15_000);
 
+  // 【補足】acknowledge（ホストが結果を受け取ったことの確認）の検証:
+  //   - 確定済み呼び出しへの acknowledge は 'acknowledged' を返し、2 回目も同じ（冪等）
+  //   - 以後 status は acknowledged で結果本体（result）を返さない（メモリ上の結果を破棄する）
+  //   - 同じ reference の再 execute は 409 で拒否（二重実行防止）
+  //   - 見たことのない callId への acknowledge は 'unknown'
   it('forgets a settled call on acknowledge and refuses its repeat', async () => {
     const origin = await start();
     const reference = executeBody({}).reference;
@@ -935,6 +1027,8 @@ describe('Managed Runtime tool worker', () => {
     });
   });
 
+  // 【補足】実行中（executing）の呼び出しへの acknowledge は 409 で拒否され、cancel して確定した後なら
+  // 200 + acknowledged になることを検証（未確定の結果を破棄させない）。
   it('refuses to acknowledge a call still in flight', async () => {
     const origin = await start();
     const reference = {

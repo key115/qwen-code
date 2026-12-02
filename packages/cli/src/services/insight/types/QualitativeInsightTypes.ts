@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: insight レポートの「定性分析」セクションの型定義。
+// DataProcessor.ts が集計済みデータを LLM に渡し、セクションごとに JSON を生成させた結果を
+// QualitativeInsights（ファイル末尾）にまとめる。各 interface は LLM へ渡す JSON スキーマと
+// 1 対 1 に対応しており、snake_case のキーは LLM 出力のキー名そのまま。
+// 最終的に InsightData.qualitative として HTML に埋め込まれ、packages/web-templates 側で描画される。
+// `Array<{ ... }>` は匿名オブジェクト型の配列（Java ならネストした record のリストに相当）。
+
 export interface InsightImpressiveWorkflows {
   intro: string;
   impressive_workflows: Array<{
@@ -70,6 +77,8 @@ export interface InsightAtAGlance {
   ambitious_workflows: string;
 }
 
+// 【補足】全セクションがオプショナル。各セクションは個別に LLM 生成されるため、一部が失敗しても
+// 残りのセクションだけでレポートを出せるようにしている【推測】。
 export interface QualitativeInsights {
   impressiveWorkflows?: InsightImpressiveWorkflows;
   projectAreas?: InsightProjectAreas;

@@ -349,6 +349,7 @@ export const SkillReviewDialog = ({
   const openInEditor = () => {
     if (!stagedPath) return;
     setActionError(null);
+    // 【補足】`void` は返り値の Promise を意図的に待たないことを示す（未処理 Promise の lint 警告回避）。
     void launchEditor(stagedPath)
       .then(() => {
         // Re-read after a blocking (terminal) editor exits so the keep/discard
@@ -358,7 +359,6 @@ export const SkillReviewDialog = ({
         // ブロッキング型（端末内）エディターが終了した後に読み直し、残す/捨てるの判断が
         // 保存後の内容を反映するようにする。非ブロッキングの GUI エディター（macOS 既定の
         // `open -t` は即座に戻る）は、代わりにプレビュー effect 内のファイル監視でカバーする。
-        // 【補足】`void` は Promise を意図的に待たないことを示す（未処理 Promise の lint 警告回避）。
         setReloadCounter((c) => c + 1);
       })
       .catch((err: unknown) => {
@@ -485,6 +485,16 @@ export const SkillReviewDialog = ({
       ? { status: 'loading' }
       : preview;
 
+  // 【補足】以下の JSX 内にある英語コメント（{/* ... */}）の訳（上から順に）:
+  // 1. 名前と説明もモデル生成物なので、プレビュー本文と同様に無害化する。そうしないと、
+  //    フロントマターに含まれたエスケープシーケンスがヘッダー経由で端末に届いてしまう。
+  // 2. wrap は必ず明示すること: MaxSizedBox のレイアウト計算は、props を持つが
+  //    wrap="wrap" の無い Text を折り返さないものとして扱う一方、Ink は描画時に
+  //    折り返す — すると長い行が高さ上限の想定より多くの行を占めてしまう。
+  // 3. バイト上限による切り詰めは、上の「行非表示」マーカーとは別種の省略であり、
+  //    非表示行が 1 行も無くても起こりうる。
+  // 4. エラーメッセージには仮置きパスが含まれうるが、そのファイル名はモデル生成の
+  //    スキル名に由来する — 他と同様に無害化する。
   return (
     <Box
       flexDirection="column"
@@ -499,9 +509,7 @@ export const SkillReviewDialog = ({
       <Box marginTop={1} flexDirection="column">
         {/* Name and description are model-generated too — sanitize them just
             like the preview body, or an escape sequence in the frontmatter
-            would reach the terminal through the header.
-            （名前と説明もモデル生成物なので、プレビュー本文と同様に無害化する。そうしないと、
-            フロントマターに含まれたエスケープシーケンスがヘッダー経由で端末に届いてしまう。） */}
+            would reach the terminal through the header. */}
         <Text color={theme.text.primary}>
           {sanitizeFilenameForDisplay(current.name)}
         </Text>
@@ -530,10 +538,7 @@ export const SkillReviewDialog = ({
                   {/* wrap MUST be explicit: MaxSizedBox's layout treats a Text
                       with props but no wrap="wrap" as non-wrapping, while Ink
                       wraps it at render — long lines would then render more
-                      rows than the height cap accounts for.
-                      （wrap は必ず明示すること: MaxSizedBox のレイアウト計算は、props を持つが
-                      wrap="wrap" の無い Text を折り返さないものとして扱う一方、Ink は描画時に
-                      折り返す — すると長い行が高さ上限の想定より多くの行を占めてしまう。） */}
+                      rows than the height cap accounts for. */}
                   <Text wrap="wrap" color={theme.text.secondary}>
                     {line === '' ? ' ' : line}
                   </Text>
@@ -541,9 +546,7 @@ export const SkillReviewDialog = ({
               ))}
             </MaxSizedBox>
             {/* Byte-cap truncation is a distinct omission from the line-hidden
-                marker above, and can happen with no lines hidden at all.
-                （バイト上限による切り詰めは、上の「行非表示」マーカーとは別種の省略であり、
-                非表示行が 1 行も無くても起こりうる。） */}
+                marker above, and can happen with no lines hidden at all. */}
             {visiblePreview.truncated ? (
               <Text color={theme.text.secondary}>
                 {t('… preview truncated (file too large) …')}
@@ -556,9 +559,7 @@ export const SkillReviewDialog = ({
       {actionError ? (
         <Box marginTop={1}>
           {/* Error messages can embed the staged path, whose basename derives
-              from the model-generated skill name — sanitize like the rest.
-              （エラーメッセージには仮置きパスが含まれうるが、そのファイル名はモデル生成の
-              スキル名に由来する — 他と同様に無害化する。） */}
+              from the model-generated skill name — sanitize like the rest. */}
           <Text color={theme.status.error}>
             {sanitizeMultilineForDisplay(actionError)}
           </Text>

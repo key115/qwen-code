@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell（ブラウザ版 UI）のブランド表示（製品名とロゴ SVG）を
+// settings.json の ui.brand.name / ui.brand.logoPath から解決する。ロゴは SVG ファイルを読み込み、
+// XML として検証したうえで data URI に変換してクライアントへ送る。
+// 呼び出し元: packages/cli/src/serve/routes/brand.ts（ブランド情報を返す HTTP ルート）。
+// セキュリティ上の要点: ワークスペース設定と環境変数置換を信用しない、シンボリックリンク・
+// ハードリンク・FIFO・読み込み中の差し替えを拒否する、サイズ上限を設ける。
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
@@ -16,12 +22,13 @@ import { resolvePath } from '../utils/resolvePath.js';
 
 const debugLogger = createDebugLogger('WEB_SHELL_BRAND');
 
+// 【補足】ロゴ SVG の最大サイズ（32 KiB）。全ブラウザに data URI としてインライン送信されるため小さく制限する。
 const MAX_BRAND_LOGO_BYTES = 32 * 1024;
 
-/** Matches `MAX_TITLE_LENGTH` in `ui/utils/customBanner.ts`. */
+/** Matches `MAX_TITLE_LENGTH` in `ui/utils/customBanner.ts`. （`ui/utils/customBanner.ts` の `MAX_TITLE_LENGTH` と揃えている。） */
 const MAX_BRAND_NAME_LENGTH = 80;
 
-/** What goes on the wire. Absent fields mean "use the client's built-in brand". */
+/** What goes on the wire. Absent fields mean "use the client's built-in brand". （クライアントへ送る内容。フィールドが無い場合は「クライアント組み込みのブランドを使う」という意味。） */
 export interface WebShellBrand {
   name?: string;
   logoDataUri?: string;
@@ -35,6 +42,12 @@ export interface ResolvedWebShellBrand {
    * stderr as its own line so a deployment that configured a brand and
    * silently got the built-in one can find out why, and so a log rule keyed
    * on one key's prefix is not displaced by another key's reason.
+   *
+   * 日本語
+   * 拒否された、または注意喚起が必要なブランド入力について、運用者（operator）向けの説明を原因ごとに
+   * 1 件ずつ持つ。クライアントには決して送らない。ルート（serve/routes/brand.ts）が各要素を 1 行ずつ
+   * stderr に書き出す。これにより、ブランドを設定したのに黙って組み込みブランドになったデプロイ環境でも
+   * 理由を調べられ、また特定キーの接頭辞で絞り込むログルールが別キーの理由で押し出されることもない。
    */
   warnings?: string[];
 }
@@ -63,6 +76,28 @@ export interface ResolvedWebShellBrand {
  * The terminal banner's `ui.customBannerTitle` and `ui.customAsciiArt` are the
  * TUI equivalents; this resolver follows their sanitization and path-resolution
  * conventions so one deployment's branding reads the same on both surfaces.
+ *
+ * 日本語
+ * Web Shell 用に `ui.brand` を解決する。
+ *
+ * system-defaults・user・system の各レイヤーだけを、`mergeSettings` と同じ優先順位で読む。
+ * ワークスペース・レイヤーは意図的に除外する: ワークスペースの `.qwen/settings.json` は通常、
+ * シェルを開く本人が書いたのではないリポジトリから来るため、製品名を変えたり、デーモンに読ませて
+ * 接続中のすべてのブラウザへインライン送信させるファイルを指定したりできてはならない。
+ * `general.voice.keytermsFile` も同じ理由でワークスペースを除外している。
+ *
+ * 同じ理由で、ブランドの各値は各レイヤーの置換前スナップショット（`originalSettings`）から読み、
+ * 置換で実際に値が変わる場合は警告付きで拒否する: `loadSettings` はプロセス全体の環境変数から
+ * プレースホルダーを置換するが、その環境変数は起動時に `loadEnvironment` がワークスペース優先で
+ * 設定する — したがって置換後のブランド値は、書いたレイヤーがワークスペースでなくても、
+ * ワークスペース由来になりうる。自分自身に解決されるプレースホルダー（変数が未設定）はそのまま残すので、
+ * 変数名のタイプミスは黙ってフォールバックせず、リテラル文字列として表に出る。
+ *
+ * ターミナルのバナーの `ui.customBannerTitle` と `ui.customAsciiArt` が TUI 側の同等機能であり、
+ * このリゾルバーはそれらのサニタイズとパス解決の規約に従う。これにより 1 つのデプロイ環境の
+ * ブランディングが両方の画面で同じように見える。
+ *
+ * 【補足】戻り値は { brand, warnings? }。警告が無いときは warnings プロパティ自体を省く。
  */
 export function resolveWebShellBrand(
   settings: LoadedSettings,
@@ -89,17 +124,25 @@ export function resolveWebShellBrand(
   return warnings.length > 0 ? { brand, warnings } : { brand };
 }
 
+// 【補足】どのレイヤーの値か（宣言したファイルのディレクトリ）を伴ったブランド値。
 interface ScopedBrandValue {
   value: string;
   /**
    * Directory of the settings file that declared the value, so a relative logo
    * path resolves against the file that wrote it — the convention
    * `ui.customAsciiArt` already uses. Empty when the layer has no file path.
+   *
+   * 日本語
+   * 値を宣言した設定ファイルのディレクトリ。相対ロゴパスを、それを書いたファイル基準で解決するため
+   * （`ui.customAsciiArt` が既に使っている規約）。レイヤーにファイルパスが無い場合は空文字。
    */
   dir: string;
 }
 
-/** Last defined value wins, matching `mergeSettings` scalar precedence. */
+/** Last defined value wins, matching `mergeSettings` scalar precedence. （最後に定義された値が勝つ。`mergeSettings` のスカラー値の優先順位と同じ。） */
+// 【補足】レイヤーを systemDefaults → user → system の順（後ろほど優先）に走査し、ループ内で
+// resolved / warnings を上書きしていく。空文字は「組み込みブランドを使う」の明示指定としてリセットし、
+// 環境変数置換が効いた値は警告を残して未設定扱いにする。
 function readBrandLeaf(
   settings: LoadedSettings,
   key: 'name' | 'logoPath',
@@ -116,6 +159,12 @@ function readBrandLeaf(
     // workspace's own `.qwen/.env` or `env` block populates first at boot —
     // so the substituted text is workspace-influenced even though the layer
     // that wrote it is not.
+    //
+    // 日本語
+    // `file.settings` ではなく置換前のスナップショットを読む: loadSettings はプロセス全体の環境変数から
+    // プレースホルダーを置換し、その環境変数は起動時にワークスペース自身の `.qwen/.env` や `env` ブロックが
+    // 先に設定する — そのため置換後の文字列は、書いたレイヤーがワークスペースでなくても
+    // ワークスペースの影響を受けている。
     const value = file.originalSettings.ui?.brand?.[key];
     if (typeof value !== 'string') continue;
     const trimmed = value.trim();
@@ -124,6 +173,12 @@ function readBrandLeaf(
     // defined value win. Skipping it instead would leave a managed
     // SystemDefaults brand impossible to opt out of from user settings, which
     // is what the schema description promises empty means.
+    //
+    // 日本語
+    // 定義済みだが空の文字列は「組み込みブランドを使う」という明示指定であり、`mergeSettings` が
+    // どんな定義済みの値も勝たせるのとまったく同様に、下位レイヤーの値に勝つ。代わりにスキップすると、
+    // 管理者が SystemDefaults で設定したブランドを user 設定から外せなくなってしまい、
+    // スキーマの説明が約束する「空 = 組み込み」の意味に反する。
     if (trimmed.length === 0) {
       resolved = undefined;
       warnings = [];
@@ -136,6 +191,13 @@ function readBrandLeaf(
     // kept; a placeholder that resolved is refused, because its value came
     // from an environment a workspace populates first. The layer still wins
     // over lower layers: the key is unset with a warning, not skipped.
+    //
+    // 日本語
+    // 置換で値が実際に変わったときだけ拒否する — 比較対象は、loadSettings が正式な置換エンジン
+    // （プロセスの環境変数 + ホームの .env によるフォールバック）で生成した、そのレイヤー自身の
+    // 置換後フィールド。`$5` や `Cost$Less` のようなリテラルは自分自身に解決されるので残す。解決された
+    // プレースホルダーは、その値がワークスペースが先に設定する環境から来るため拒否する。それでも
+    // そのレイヤーは下位レイヤーに勝つ: キーはスキップではなく、警告付きで未設定になる。
     const substituted = file.settings.ui?.brand?.[key];
     if (typeof substituted === 'string' && substituted !== value) {
       resolved = undefined;
@@ -160,6 +222,14 @@ function readBrandLeaf(
  * The name lands in `document.title` and in React text nodes. React escapes
  * text, so this is not an injection guard — it keeps a value copied out of a
  * TUI config from corrupting the tab title or wrapping the sidebar brand row.
+ *
+ * 日本語
+ * `ui/utils/customBanner.ts` の `sanitizeSingleLine` と同じ処理: ターミナルのエスケープシーケンスを
+ * 除去し、空白類を 1 つの空白にまとめ、長さを制限する。
+ *
+ * 名前は `document.title` と React のテキストノードに入る。React はテキストをエスケープするので、
+ * これはインジェクション対策ではない — TUI 用設定からコピーされた値がタブのタイトルを壊したり、
+ * サイドバーのブランド行を折り返させたりしないようにするためのもの。
  */
 function sanitizeBrandName(raw: string): string | undefined {
   let name = stripTerminalControlSequences(raw).replace(/\s+/g, ' ').trim();
@@ -173,6 +243,15 @@ function sanitizeBrandName(raw: string): string | undefined {
   return name;
 }
 
+// 【補足】ロゴファイルを読み込んで data URI に変換する。処理の流れ:
+// 1. `~` 展開（resolvePath）と、相対パスなら宣言元ディレクトリ基準での解決。
+// 2. lstat（bigint: true で 64 bit の inode 等を正確に扱う）で、存在・非シンボリックリンク・
+//    通常ファイル・ハードリンク 1 本・サイズ上限を確認。
+// 3. realpath → readRegularFileNoFollow で安全に読み込み。
+// 4. parseSvgRoot で正しい SVG 文書か検証。
+// 5. 表示できない可能性（スケーリング情報欠如・名前空間の不整合）は警告として返すが、拒否はしない。
+// 6. encodeURIComponent で `data:image/svg+xml,...` 形式の URI にする。
+// 失敗はすべて例外ではなく warnings で返す（ロゴが失敗しても名前は使えるようにするため）。
 function readBrandLogo(
   configuredPath: string,
   declaringDir: string,
@@ -193,6 +272,11 @@ function readBrandLogo(
   // Refuse non-regular files before opening: on POSIX, opening a FIFO read-only
   // blocks until a writer connects, which would hang the request. `lstatSync`
   // rather than `statSync` so a symlinked path soft-fails here too.
+  //
+  // 日本語
+  // open する前に通常ファイル以外を拒否する: POSIX では FIFO を読み取り専用で開くと書き手が接続するまで
+  // ブロックし、リクエストがハングしてしまう。`statSync` ではなく `lstatSync` を使うので、
+  // シンボリックリンクのパスもここで穏当に（例外ではなく警告で）失敗する。
   let stat: fs.BigIntStats | undefined;
   try {
     stat = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
@@ -203,6 +287,10 @@ function readBrandLogo(
     // A placeholder that never resolved leaves its token in the path — the
     // "does not exist" message would otherwise send the operator debugging a
     // directory that literally contains `${...}` without saying so.
+    //
+    // 日本語
+    // 解決されなかったプレースホルダーはパスにトークンが残る — そう伝えないと「存在しない」という
+    // メッセージによって、運用者は文字通り `${...}` を含むディレクトリを、それと気付かずに調べ回る羽目になる。
     const hint = /\$(?:\w+|\{[^}]*\})/.test(configuredPath)
       ? ' (the path still contains an environment placeholder — is the variable set?)'
       : '';
@@ -265,6 +353,12 @@ function readBrandLogo(
   // the fixed sidebar box and may paint a blank mark — and since the image
   // loads successfully, no client-side error event fires to reveal it. The
   // daemon's stderr is the only channel that can tell the operator.
+  //
+  // 日本語
+  // 拒否ではなく警告にする: ファイル自体は使えるが、viewBox（または明示的な width と height）が無いと
+  // ブラウザは図柄を固定サイズのサイドバー枠に合わせて拡大縮小できず、空白のマークを描くことがある —
+  // しかも画像の読み込み自体は成功するので、クライアント側でそれを知らせるエラーイベントも発生しない。
+  // 運用者に伝えられる経路はデーモンの stderr だけである。
   const scalingIssue = scalingIssueOf(root.attrs);
   if (scalingIssue !== undefined) {
     warnings.push(`ui.brand.logoPath ${scalingIssue}: ${filePath}`);
@@ -272,6 +366,11 @@ function readBrandLogo(
   // A prefix-bound root with unprefixed children loads successfully but
   // paints nothing — unless the document ALSO binds the default namespace,
   // which puts the unprefixed children back into the SVG namespace.
+  //
+  // 日本語
+  // 接頭辞付き（prefix-bound）のルート要素の中に接頭辞なしの子要素があると、読み込みは成功するが
+  // 何も描画されない — ただし文書がデフォルト名前空間も SVG に束縛していれば、接頭辞なしの子要素も
+  // SVG 名前空間に戻るので問題ない。
   if (
     root.prefix !== undefined &&
     root.attrs['xmlns'] !== SVG_NAMESPACE &&
@@ -293,6 +392,15 @@ function readBrandLogo(
  * that stat and this open. The reason is returned rather than thrown because
  * it reaches an operator on stderr: "changed while it was being read" sends
  * them hunting a race that does not exist when the real cause was `EACCES`.
+ *
+ * 日本語
+ * 呼び出し側が既に `lstat` したファイルを読む。その stat とこの open の間でファイルが差し替えられて
+ * いた場合は追従せずに拒否する。理由は throw せずに返す。なぜなら stderr 経由で運用者に届くため:
+ * 本当の原因が `EACCES`（権限不足）なのに「読み込み中に変更された」と出ると、存在しない競合状態を
+ * 探させてしまう。
+ *
+ * 【補足】戻り値は判別可能なユニオン型（discriminated union に近い形）: content があれば成功、
+ * reason があれば失敗。`reason?: undefined` を書くことで両方を同時に持てないことを型で表している。
  */
 function readRegularFileNoFollow(
   filePath: string,
@@ -312,6 +420,8 @@ function readRegularFileNoFollow(
     fd = fs.openSync(filePath, flags);
     // Re-verify identity on the FD: if anything changed between the lstat above
     // and this open, refuse rather than read whatever the FD now points at.
+    // ファイル記述子（FD）上で同一性を再確認する: 上の lstat とこの open の間に何かが変わっていれば、
+    // FD が今指しているものを読むのではなく拒否する。
     const stat = fs.fstatSync(fd, { bigint: true });
     if (
       stat.dev !== expectedStat.dev ||
@@ -340,10 +450,13 @@ function readRegularFileNoFollow(
       // A close that throws (a stale NFS handle, say) must not escape: the read
       // result already decided the outcome, and an exception here would take
       // the successfully resolved brand *name* down with it.
+      // close が例外を投げても（例えば NFS の古いハンドル）外に漏らしてはならない: 結果は読み込みの時点で
+      // 決まっており、ここで例外が出ると、正常に解決できたブランドの「名前」まで巻き添えで失われる。
       try {
         fs.closeSync(fd);
       } catch {
         // Nothing left to decide.
+        // もう決めるべきことは何も残っていない。
       }
     }
   }
@@ -376,6 +489,29 @@ const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
  * passes `xmlns: true` for XML documents): without it, an undeclared prefix
  * such as `xlink:href` on a child parses clean here while the browser
  * fatals on it.
+ *
+ * 日本語
+ * 本物のストリーミング XML パーサーで文書を解析し、ルート要素が SVG 名前空間を宣言した束縛を持つ
+ * `svg` 要素（接頭辞は任意）であることを要求する。戻り値はその属性、接頭辞、そして本体にその接頭辞
+ * 以外の要素があるかどうか。
+ *
+ * 名前空間の要求は描画可能性のためであって、過剰な警戒ではない: SVG 名前空間にないルート要素は画像
+ * として描画されないため、このチェックが無いとデーモンは空白のマークを描く data URI を送り、stderr にも
+ * 何も書かない。これは正しさのチェックであって、セキュリティ境界ではない。クライアントはカスタムロゴを
+ * `src` が data URI の `img` として描画し、マークアップとして注入することはない。また画像として
+ * 読み込まれた SVG はスクリプトを実行できない。ここにサニタイザーを追加せずに、クライアントを
+ * インライン描画に切り替えてはならない。
+ *
+ * saxes は jsdom が使っているパーサーなので、「ブラウザの XML パーサーはこれを受け付けるか」という問いに、
+ * 再実装したケース集合ではなく同種のエンジンで答えられる: 重複属性、ルート要素の後のゴミ、未宣言の実体参照、
+ * 範囲外の文字参照、不正なコメントなどは、すべて整形式（well-formedness）エラーとして報告される。
+ * 属性値は実体参照がデコードされた状態で、ちょうど 1 回だけ — ブラウザが適用するのと同じ 1 回の
+ * デコード — 渡される。ブラウザでは常に名前空間処理が有効なので、ここでも有効にしている（jsdom は XML 文書に
+ * `xmlns: true` を渡す）: これが無いと、子要素の未宣言の接頭辞（`xlink:href` など）がここでは問題なく
+ * 解析されるのに、ブラウザでは致命的エラーになる。
+ *
+ * 【補足】SAX 方式（イベント駆動）のパーサーで、'opentag' / 'error' のコールバックを登録してから
+ * write().close() で一気に流し込む（Java の SAX パーサーと同じ考え方）。コールバックはすべて同期的に呼ばれる。
  */
 function parseSvgRoot(content: string):
   | {
@@ -402,6 +538,8 @@ function parseSvgRoot(content: string):
       rootPrefix = prefix;
       // xmlns mode types attribute values as objects holding the decoded
       // string; flatten them back to the Record<string, string> callers read.
+      // xmlns モードでは属性値がデコード済み文字列を持つオブジェクトとして型付けされる。
+      // 呼び出し側が読む Record<string, string> の形に平坦化し直す。
       rootAttrs = Object.fromEntries(
         Object.entries(tag.attributes).map(([key, attr]) => [key, attr.value]),
       );
@@ -410,6 +548,9 @@ function parseSvgRoot(content: string):
     // A prefix-bound root with an element outside its prefix paints nothing
     // for that element — it lands in no (or another) namespace. The default
     // `xmlns` rescue is judged by the caller, which has the root's attrs.
+    // 接頭辞付きのルート要素の中に、その接頭辞以外の要素があると、その要素は何も描画されない —
+    // 名前空間なし（または別の名前空間）に属するため。デフォルト `xmlns` による救済の判定は、
+    // ルートの属性を持っている呼び出し側が行う。
     if (rootPrefix !== undefined && prefix !== rootPrefix) {
       hasUnprefixedElements = true;
     }
@@ -418,6 +559,8 @@ function parseSvgRoot(content: string):
     // close() is load-bearing, not a courtesy: without it the parser never
     // sees EOF, so `<svg ...>` with no closing tag parses clean here while a
     // browser's XML parser rejects it as unclosed.
+    // close() は儀礼ではなく必須: これが無いとパーサーは EOF（終端）を認識せず、閉じタグの無い
+    // `<svg ...>` がここでは問題なく解析されるのに、ブラウザの XML パーサーは未閉鎖として拒否する。
     parser.write(content).close();
   } catch {
     failed = true;
@@ -427,6 +570,8 @@ function parseSvgRoot(content: string):
   }
   // A prefix binding on an unprefixed root does not count — `xmlns:svg`
   // alone leaves `<svg>` in no namespace.
+  // 接頭辞なしのルートに対する接頭辞の束縛は数に入らない — `xmlns:svg` だけでは `<svg>` は
+  // 名前空間なしのままになる。
   const binding = rootPrefix === undefined ? 'xmlns' : `xmlns:${rootPrefix}`;
   if (rootAttrs[binding] !== SVG_NAMESPACE) return undefined;
   return { prefix: rootPrefix, attrs: rootAttrs, hasUnprefixedElements };
@@ -440,6 +585,13 @@ function parseSvgRoot(content: string):
  * with a zero-area viewport disables rendering outright. A malformed viewBox
  * is ignored by browsers, so it falls through to the width/height check
  * rather than deciding on its own.
+ *
+ * 日本語
+ * スケーリングに関する注意喚起の理由を返す。ルート要素が、ブラウザが固定サイズのサイドバー用ロゴ枠に
+ * 拡大縮小できる寸法情報を持っていれば undefined。属性名の存在だけでは不十分 — `viewBox=""` や
+ * `width="0"` は何も描かず、`width="100%"` は図柄を 26px では決して満たさないビューポートに縛りつけ、
+ * 面積ゼロのビューポートを持つ viewBox は描画を完全に無効にする。不正な viewBox はブラウザに無視される
+ * ので、それ単独で判定せず、width/height のチェックに回す。
  */
 function scalingIssueOf(attrs: Record<string, string>): string | undefined {
   const viewBox = attrs['viewBox'];
@@ -453,6 +605,7 @@ function scalingIssueOf(attrs: Record<string, string>): string | undefined {
       return 'has a viewBox with a zero-area viewport, so the browser paints nothing at any size';
     }
     // Malformed: browsers ignore the attribute — decide on width/height.
+    // 不正な形式: ブラウザはこの属性を無視する — width/height で判定する。
   }
   const width = attrs['width'];
   const height = attrs['height'];

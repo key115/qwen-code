@@ -980,7 +980,7 @@ export function registerHostedSessionOpenRoutes({
     }
     const takeoverFlags = passiveRecovery || driveRecovery;
     // 【補足】常駐セッションへのキャンセル引き継ぎロード。対象プロンプトが決着済み、または実行中そのものなら
-    // そのまま attachment を返す（キャンセル自体は後続の cancel ルートが行う）。未決着で他の作業が無ければ
+    // そのまま attachment を返す（【推測】キャンセル自体は後続の cancel ルートが行う）。未決着で他の作業が無ければ
     // hooksBusy を立てて保持し、以降の処理へ進む。
     if (resident && typeof cancellationPromptId === 'string') {
       const key = resident.managed.authority.sessionHeader.sessionKey;
@@ -3794,7 +3794,7 @@ export function registerHostedSessionOpenRoutes({
       )
         session.blocked = true;
       // 【補足】キャンセル済みのフックターンを決着させ、再開対象があればリカバリーターンとして開始する
-      // （startHostedRecoveredTurn は ./turn.ts。ターンはバックグラウンドで進み、ここでは完了を待たない）。
+      // （startHostedRecoveredTurn は ./turn.ts。ターンの開始準備（ready）までは待つが、ターン自体はバックグラウンドで進み、その完了は待たない）。
       if (!session.lifecycle) await settleCancelledHookTurn(session);
       if (resume)
         await startHostedRecoveredTurn(

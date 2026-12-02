@@ -9,6 +9,11 @@ import yargs from 'yargs';
 import { loadSettings, SettingScope } from '../../config/settings.js';
 import { removeCommand } from './remove.js';
 
+// 【補足】このファイルの役割: `qwen mcp remove <name>`（packages/cli/src/commands/mcp/remove.ts の removeCommand）の
+// ユニットテスト。設定から MCP サーバー定義を削除し（setValue で mcpServers を書き戻す）、
+// あわせてそのサーバー用に保存された OAuth トークン（MCPOAuthTokenStorage.deleteCredentials）を後始末することを検証する。
+// loadSettings と MCPOAuthTokenStorage をモックし、実際の設定ファイルやトークン保存先には触れない。
+
 const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 const mockDeleteCredentials = vi.hoisted(() => vi.fn());
@@ -36,6 +41,8 @@ vi.mock('../../config/settings.js', async () => {
   };
 });
 
+// 【補足】core は本物を取り込みつつ、MCPOAuthTokenStorage だけを差し替える部分モック。
+// `new MCPOAuthTokenStorage()` の結果が deleteCredentials を持つオブジェクトになる。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -54,6 +61,7 @@ describe('mcp remove command', () => {
   let mockSetValue: vi.Mock;
   let mockSettings: Record<string, unknown>;
 
+  // 【補足】ユーザースコープに 'test-server' が 1 件だけ登録された状態を毎回用意する。
   beforeEach(() => {
     vi.resetAllMocks();
     const yargsInstance = yargs([]).command(removeCommand);
@@ -84,12 +92,14 @@ describe('mcp remove command', () => {
     );
   });
 
+  // 【補足】サーバー削除時に、保存済みの OAuth 認証情報も消す（古いトークンが残らないようにする）こと。
   it('should clean up OAuth tokens when removing a server', async () => {
     await parser.parseAsync('remove test-server');
 
     expect(mockDeleteCredentials).toHaveBeenCalledWith('test-server');
   });
 
+  // 【補足】トークン削除は付随処理なので、失敗しても本来の削除処理は完了させる（ベストエフォート）。
   it('should not fail if OAuth token cleanup fails', async () => {
     mockDeleteCredentials.mockRejectedValue(new Error('cleanup failed'));
 
@@ -104,6 +114,7 @@ describe('mcp remove command', () => {
     );
   });
 
+  // 【補足】存在しないサーバー名なら設定も書き換えず、トークン削除も行わず、案内だけを出す。
   it('should not clean up OAuth tokens if server not found', async () => {
     await parser.parseAsync('remove non-existent-server');
 

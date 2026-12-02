@@ -68,14 +68,15 @@ const TodoItemRow: React.FC<TodoItemRowProps> = ({ todo }) => {
       ? Colors.AccentGreen
       : Colors.Foreground;
 
+  // 【補足】JSX 内の既存コメントの訳: Status Icon = 状態アイコン、Content = タスクの内容。
   return (
     <Box flexDirection="row" minHeight={1}>
-      {/* Status Icon （状態アイコン） */}
+      {/* Status Icon */}
       <Box width={3}>
         <Text color={itemColor}>{statusIcon}</Text>
       </Box>
 
-      {/* Content （タスクの内容） */}
+      {/* Content */}
       <Box flexGrow={1}>
         <Text color={itemColor} strikethrough={isCompleted} wrap="wrap">
           {todo.content}

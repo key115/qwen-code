@@ -20,6 +20,7 @@ import { createDebugLogger } from '@qwen-code/qwen-code-core/debugLogger';
 // 【補足】このファイルの役割: `--input-file` で指定された JSONL ファイルを監視し、外部プロセスから
 // 書き込まれたコマンド（ユーザーメッセージ送信 / ツール実行の承認応答）を対話 TUI に流し込む。
 // 生成: packages/cli/src/ui/startInteractiveUI.tsx（new RemoteInputWatcher(inputFile)）。
+// OpenTUI 版の UI では packages/cli/src/ui/opentui/opentui-runtime.ts でも生成される。
 // React へは RemoteInputContext.tsx 経由で渡り、AppContainer が setSubmitFn / notifyIdle などを呼ぶ。
 // 1 行 = 1 JSON（JSON Lines）形式。追記型のファイルを前提に、読み済みオフセットを覚えて差分だけ読む。
 

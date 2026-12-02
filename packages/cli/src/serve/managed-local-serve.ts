@@ -27,11 +27,28 @@ import {
 } from './managed-local-models.js';
 import { createHostedHarnessContract } from './hosted-harness-contract.js';
 
+// 【補足】このファイルの役割: `qwen serve --managed`（マネージドローカルモード）の起動処理全体。
+// 1 台のマシン上で 3 つの要素を立ち上げて連携させる:
+//   (1) Hosted Harness — 同じ CLI を `serve --profile hosted-harness` で子プロセス起動したもの（エージェント実行側）。
+//   (2) Java 製のマネージドエージェントサーバー（コントロールプレーン、Spring Boot）— `java -jar server.jar`。
+//   (3) フロントドア — このプロセス内の runQwenServe()（WebShell UI と、Java へのリクエスト中継）。
+// 呼び出し元: packages/cli/src/commands/serve.ts（runManagedLocalServe() を動的 import して呼ぶ）。
+// 関連: managed-local-runtime.ts（Java/JAR の解決）、managed-local-state.ts（ポート・鍵の永続状態）、
+// managed-local-web.ts（署名付きヘッダーと中継ルート）、managed-local-models.ts（モデル一覧）。
+
+// 【補足】port は公開用（フロントドア）のポート、dataDirectory はデータ保存先（省略時は既定の場所）。
 export interface ManagedLocalServeOptions {
   port: number;
   dataDirectory?: string;
 }
 
+// 【補足】Java サーバー（Spring Boot）に渡す環境変数を組み立てる。
+// 1. 親プロセスの環境変数から SPRING_* / QWEN_MANAGED_AGENT_* / QWEN_HOSTED_* / QWEN_SERVER_TOKEN を除外する
+//    （ユーザー環境の値が紛れ込んで設定を上書きしたり秘密が漏れたりしないように）。
+// 2. SPRING_APPLICATION_JSON でモデル一覧・ツールプロファイル等の Spring 設定を JSON で渡す。
+// 3. QWEN_MANAGED_AGENT_* で、ポート・署名鍵・Harness の URL/トークン・Broker トークン・データディレクトリ・
+//    ワーカーの起動方法（Node 実行ファイルと CLI エントリー）などを渡す。値は managed-local-state.ts の永続状態から取る。
+// ワークスペース ID は legacy ディレクトリのパスの SHA-256 先頭 16 桁（同じデータディレクトリなら毎回同じ値）。
 export function managedLocalJavaEnvironment(
   state: ManagedLocalState,
   directory: string,
@@ -104,6 +121,9 @@ export function managedLocalJavaEnvironment(
   };
 }
 
+// 【補足】子プロセスを停止する。まず SIGTERM を送り、35 秒以内に終了しなければ SIGKILL。
+// processGroup が true なら負の PID（-pid）を指定してプロセスグループ全体を kill する（Harness 用）。
+// delay の { ref: false } は、このタイマーだけが残ってもイベントループの終了を妨げないための指定。
 async function stopChild(
   child: ChildProcess,
   processGroup: boolean,
@@ -121,6 +141,9 @@ async function stopChild(
   if (!stopped) {
     // The Harness owns its ACP children. Java workers retain SQL ownership
     // across a control-plane exit and must not be killed as a process group.
+    // Harness は自身の ACP 子プロセスを所有している（だからグループごと止めてよい）。一方 Java が起動した
+    // ワーカーはコントロールプレーンが終了しても SQL 上の所有権を保持し続けるので、プロセスグループとして
+    // kill してはならない。
     try {
       if (processGroup) process.kill(-child.pid, 'SIGKILL');
       else child.kill('SIGKILL');
@@ -131,6 +154,19 @@ async function stopChild(
   }
 }
 
+// 【補足】起動手順:
+// 1. ポート番号検証 → Java/JAR を解決（必要ならダウンロード）→ WebShell 資産の確認 → 状態ディレクトリを開いてロック。
+// 2. shutdown(): 一度だけ実行される終了処理（??= で Promise を共有）。フロントドアを閉じ、子プロセスを起動の逆順に
+//    停止し、シグナルハンドラーを外し、状態ロックを解放してから finished を resolve する。途中の失敗は終了コード 1。
+//    SIGINT/SIGTERM/SIGHUP で shutdown(0) が呼ばれる。
+// 3. start(): 子プロセスを detached で起動し、出力は logs/<name>.log へ。異常終了時は failure に記録し、
+//    起動完了後（ready）なら全体を shutdown(1) する。
+// 4. waitFor(): 最大 120 秒、200ms 間隔でヘルスチェックをポーリングする。
+// 5. Harness と Java サーバーを起動し、Harness は capabilities の能力ダイジェストとライフサイクルプロファイルが
+//    期待どおりか、Java は readiness エンドポイントで準備完了を待つ。
+// 6. 既定のローカルワークスペースを署名付きリクエストで作成（idempotencyKey 付きなので 2 回目以降は既存を返す想定）。
+// 7. runQwenServe() でフロントドア（WebShell + Java への中継）を 127.0.0.1 で起動し、URL とトークンを表示して返す。
+// 失敗時は shutdown(1) してから例外を再送出する。
 export async function runManagedLocalServe(
   options: ManagedLocalServeOptions,
 ): Promise<{
@@ -215,6 +251,8 @@ export async function runManagedLocalServe(
         stdio: ['ignore', fd, fd],
         // Terminal SIGINT belongs to the launcher. Durable workers must not
         // receive it through Java's inherited foreground process group.
+        // 端末からの SIGINT（Ctrl+C）はランチャー（このプロセス）のもの。永続的なワーカーが、Java から継承した
+        // フォアグラウンドのプロセスグループ経由でそれを受け取ってはならない（そのため新しいグループで起動する）。
         detached: true,
       });
     } finally {
@@ -240,6 +278,7 @@ export async function runManagedLocalServe(
         if (await probe()) return;
       } catch {
         /* process is still starting */
+        // （プロセスはまだ起動中。接続失敗などは無視して再試行する）
       }
       await delay(200);
     }
@@ -249,6 +288,8 @@ export async function runManagedLocalServe(
   };
 
   try {
+    // 【補足】モデル一覧を読み込む。既定モデルが決まらない場合は、UI のプリセット先頭に
+    // 「Server default model」（modelId なし = サーバー側の既定）を追加する（下の modelPresets）。
     const { models, defaultModelId } = loadManagedLocalModels();
     if ([state.javaPort, state.harnessPort].includes(options.port)) {
       throw new Error(
@@ -344,6 +385,8 @@ export async function runManagedLocalServe(
         label: 'Server default model',
       });
     }
+    // 【補足】既定ワークスペースの作成要求。Java サーバーは署名認証モード（AUTH_MODE=signed）なので、
+    // managed-local-web.ts の signedManagedHeaders() で HMAC 署名付きヘッダーを付ける。
     const route = '/api/agent/web-shell/v1/workspaces/create';
     const body = Buffer.from(
       JSON.stringify({
@@ -376,6 +419,9 @@ export async function runManagedLocalServe(
     await bootstrap.body?.cancel();
     if (failure) throw failure;
     if (closing) throw new Error('Managed startup interrupted.');
+    // 【補足】フロントドア起動。シグナルは上で自前のハンドラーを入れているので installSignalHandlers: false。
+    // managedLocalWeb を渡すと server.ts が managed-local-web.ts の中継ルートをマウントする。
+    // フロントドアのリスナーが予期せず閉じたら、全体を終了コード 1 で停止する。
     frontDoor = await runQwenServe(
       {
         port: options.port,

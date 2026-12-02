@@ -39,8 +39,19 @@ import {
 import { isInternalCodeModeToolResult } from '@qwen-code/qwen-code-core/transcriptRecords';
 import { dayKey, hourOfDay, parseDayKey, todayKey } from '../dates.js';
 
+// 【補足】このファイルの役割: /insight レポートのデータ集計と LLM 分析の中核。
+// 主な処理の流れ（generateInsights() が入口。StaticInsightGenerator.generateStaticInsight() から呼ばれる）:
+// 1) baseDir 配下のセッション記録（JSONL のチャット履歴）を読み込む
+// 2) 定量指標（ヒートマップ、連続日数 streak、アクティブ時間帯、ツール使用数、追加/削除行数など）を集計
+// 3) 各セッションを LLM（runSideQuery）で分析して SessionFacets を得る（facets ディレクトリにキャッシュ）
+// 4) facets を集約し、セクションごとの定性分析（QualitativeInsights）を LLM に JSON で生成させる
+// LLM の出力は信用できない入力として扱い、normalize* 系関数で型・列挙値・空値を正規化している。
+// 並列実行数は p-limit（CONCURRENCY_LIMIT）で制限し、API のレート制限や負荷を抑えている。
+
 const logger = createDebugLogger('DataProcessor');
 
+// 【補足】`as const` を付けると配列が readonly のリテラル型タプルになり、
+// `(typeof SESSION_OUTCOMES)[number]` のように値の集合をユニオン型として再利用できる（Java の enum.values() に近い用途）。
 const CONCURRENCY_LIMIT = 4;
 const SESSION_OUTCOMES = [
   'fully_achieved',
@@ -76,6 +87,11 @@ const PRIMARY_SUCCESS_VALUES = [
 const PRIMARY_SUCCESS_FALLBACK = 'none';
 
 // Keep in sync with packages/web-templates/src/insight/src/App.tsx.
+// packages/web-templates/src/insight/src/App.tsx と同期させること。
+// 【補足】値が「意味のある中身」を持つかを再帰的に判定する。空文字・0・false・空配列・
+// 中身がすべて空のオブジェクトは「無意味」とみなす。LLM が空のスケルトン JSON を返した場合に
+// そのセクション/facet を捨てるために使う。`unknown` は Java の Object に近いが、
+// 使う前に typeof 等で型を絞り込む（型ガード）必要がある安全な型。
 function hasMeaningfulInsightValue(value: unknown): boolean {
   if (typeof value === 'string') {
     return value.trim().length > 0;
@@ -100,6 +116,10 @@ function hasMeaningfulInsightValue(value: unknown): boolean {
   return false;
 }
 
+// 【補足】以下 normalize* 系は LLM 出力の正規化ヘルパー。
+// normalizeInsightText: 文字列なら trim、それ以外は空文字にする。
+// normalizeInsightCountRecord: `{ key: 正の有限数 }` 以外のエントリを捨てた辞書を返す。
+// normalizeInsightEnum: 大文字小文字を無視して許可リストに一致させ、不一致なら fallback を返す。
 function normalizeInsightText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
@@ -143,6 +163,10 @@ function normalizeInsightEnum<T extends string>(
   return fallback;
 }
 
+// 【補足】LLM（またはキャッシュファイル）から得た生の facet を SessionFacets に正規化する。
+// 各フィールドを個別に正規化した後、fallback 値（'unclear_from_transcript' や 'none'）は
+// 「中身なし」とみなして判定し、意味のある内容が 1 つも無ければ null を返す（集計から除外）。
+// Qwen_helpfulness / session_type は不一致でも既定値が常に入り中身の有無を表さないため、判定対象から外している。
 function normalizeSessionFacet(
   facet: unknown,
   sessionId: string,
@@ -204,10 +228,15 @@ function normalizeSessionFacet(
   return hasMeaningfulInsightValue(meaningfulContent) ? normalizedFacet : null;
 }
 
+// 【補足】`constructor(private config: Config) {}` は TypeScript の「パラメータプロパティ」。
+// 引数宣言だけで同名の private フィールドの宣言と代入を同時に行う（Java の this.config = config を省略した形）。
 export class DataProcessor {
   constructor(private config: Config) {}
 
   // Format chat records for LLM analysis
+  // LLM 分析用にチャット記録をテキストへ整形する
+  // 【補足】出力例: "Session: <id>\nDate: ...\n[User]: ...\n[Assistant]: ...\n[Tool: read_file]\n"。
+  // ツール呼び出しは名前だけ残し、引数や結果は含めない（プロンプトのトークン量を抑えるため【推測】）。
   private formatRecordsForAnalysis(records: ChatRecord[]): string {
     let output = '';
     const sessionStart =
@@ -252,6 +281,7 @@ export class DataProcessor {
   }
 
   // Only analyze conversational sessions for facets (skip system-only logs).
+  // facets 分析は会話のあるセッションだけを対象にする（システム記録のみのログは除外）。
   private hasUserAndAssistantRecords(records: ChatRecord[]): boolean {
     let hasUser = false;
     let hasAssistant = false;
@@ -272,6 +302,9 @@ export class DataProcessor {
   }
 
   // Analyze a single session using LLM
+  // 1 つのセッションを LLM で分析する
+  // 【補足】JSON スキーマ（INSIGHT_SCHEMA）を指定して runSideQuery で構造化出力を得て、
+  // normalizeSessionFacet で正規化する。失敗時は null（呼び出し側でそのセッションを除外）。
   private async analyzeSession(
     records: ChatRecord[],
   ): Promise<SessionFacets | null> {
@@ -361,6 +394,9 @@ export class DataProcessor {
       ],
     };
 
+    // 【補足】プロンプト = 分析用テンプレート（packages/core/src/core/prompts.ts の getInsightPrompt）
+    // + 整形済みセッション本文。runSideQuery（packages/core/src/utils/sideQuery.ts）はメイン会話の
+    // 履歴に影響しない「脇道の」単発 LLM 呼び出しで、schema を渡すと JSON に解析した結果を返す。
     const sessionText = this.formatRecordsForAnalysis(records);
     const prompt = `${getInsightPrompt('analysis')}\n\nSESSION:\n${sessionText}`;
 
@@ -368,13 +404,14 @@ export class DataProcessor {
       const result = await runSideQuery<Record<string, unknown>>(this.config, {
         purpose: 'insight-session-analysis',
         // Quality is the entire point — keep main model + reasoning on.
+        // 品質こそが目的なので、メインモデルと推論（thinking）を有効のままにする。
         model: this.config.getModel(),
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
         schema: INSIGHT_SCHEMA,
         config: {
           thinkingConfig: { includeThoughts: true },
         },
-        abortSignal: AbortSignal.timeout(600000), // 10 minute timeout per session
+        abortSignal: AbortSignal.timeout(600000), // 10 minute timeout per session （セッションごとに 10 分のタイムアウト。経過すると自動で中断シグナルが発火する）
       });
 
       if (!result || Object.keys(result).length === 0) {
@@ -402,6 +439,9 @@ export class DataProcessor {
   }
 
   // Calculate streaks from activity dates
+  // 活動日の一覧から連続日数（streak）を計算する
+  // 【補足】手順: 1) 日付キーを Date に変換して昇順ソート 2) 隣接日の差が 1 日なら連続を伸ばし、
+  // 2 日以上空けばリセット（同日なら維持） 3) 最後の活動日が今日/昨日でなければ currentStreak を 0 にする。
   private calculateStreaks(dates: string[]): StreakData {
     if (dates.length === 0) {
       return { currentStreak: 0, longestStreak: 0, dates: [] };
@@ -411,6 +451,11 @@ export class DataProcessor {
     // `new Date(key)` parse produced UTC midnight, which the local
     // normalization then shifted to the previous day in negative-offset
     // timezones, making the today/yesterday comparison off by one.
+    //
+    // 日本語
+    // 日付キーはローカルの午前 0 時として解釈する（parseDayKey 参照）。以前の `new Date(key)` は
+    // UTC の午前 0 時を生成し、それをローカル正規化すると負のオフセットのタイムゾーンでは前日に
+    // ずれてしまい、今日/昨日の比較が 1 日ずれていた。
     const dateObjects = dates.map((dateStr) => parseDayKey(dateStr));
     dateObjects.sort((a, b) => a.getTime() - b.getTime());
 
@@ -424,19 +469,25 @@ export class DataProcessor {
       // Round, not floor: local midnights straddling a DST change are
       // 23 or 25 hours apart, and floor would misread the 23-hour day
       // as "same day".
+      // floor（切り捨て）ではなく round（四捨五入）を使う: 夏時間（DST）の切り替えをまたぐ
+      // ローカル午前 0 時同士は 23 時間または 25 時間離れており、floor だと 23 時間の日を
+      // 「同じ日」と誤判定してしまうため。
       const diffDays = Math.round(
         (nextDate.getTime() - currentDate.getTime()) / (1000 * 60 * 60 * 24),
       );
 
       if (diffDays === 1) {
         // Consecutive day
+        // 連続した日
         currentStreak++;
         maxStreak = Math.max(maxStreak, currentStreak);
       } else if (diffDays > 1) {
         // Gap in streak
+        // 連続が途切れた
         currentStreak = 1;
       }
       // If diffDays === 0, same day, so streak continues
+      // diffDays === 0 なら同じ日なので、連続はそのまま継続
 
       currentDate = nextDate;
     }
@@ -445,6 +496,11 @@ export class DataProcessor {
     // (#6835): a run that ended earlier is history, not a current
     // streak — without this reset, a user inactive for months still
     // saw a non-zero current streak.
+    //
+    // 日本語
+    // `currentStreak` は「今日または昨日で終わる連続」を意味する（#6835）。それより前に終わった
+    // 連続は過去の記録であり現在の連続ではない。このリセットが無いと、何か月も使っていない
+    // ユーザーにも 0 でない現在の連続日数が表示されていた。
     const today = parseDayKey(todayKey());
     const yesterday = new Date(today);
     yesterday.setDate(yesterday.getDate() - 1);
@@ -464,6 +520,10 @@ export class DataProcessor {
   }
 
   // Process chat files from all projects in the base directory and generate insights
+  // 基準ディレクトリ配下の全プロジェクトのチャットファイルを処理し、insight を生成する
+  // 【補足】公開メソッドでありパイプライン全体の入口。進捗率は 0 → 10（定量集計）→ 20〜80
+  // （セッションごとの facets 分析）→ 80（定性分析）→ 100 の順に onProgress へ通知される。
+  // facetsOutputDir を渡すと facets がファイルにキャッシュされる（generateFacets 参照）。
   async generateInsights(
     baseDir: string,
     facetsOutputDir?: string,
@@ -486,6 +546,7 @@ export class DataProcessor {
     const qualitative = await this.generateQualitativeInsights(metrics, facets);
 
     // Aggregate satisfaction, friction, success and outcome data from facets
+    // facets から満足度・摩擦（friction）・成功要因・成果のデータを集約する
     const {
       satisfactionAgg,
       frictionAgg,
@@ -496,6 +557,7 @@ export class DataProcessor {
 
     if (onProgress) onProgress('Assembling report...', 100);
 
+    // 【補足】`...metrics` はスプレッド構文。metrics の全プロパティを新しいオブジェクトへ浅くコピーする。
     return {
       ...metrics,
       qualitative,
@@ -508,6 +570,10 @@ export class DataProcessor {
   }
 
   // Aggregate satisfaction and friction data from facets
+  // facets から満足度と摩擦のデータを集約する
+  // 【補足】実際には満足度・摩擦・主な成功要因・成果・目標カテゴリの 5 種類を集計する。
+  // カウント辞書型（*_counts, goal_categories）は値を合算し、列挙型（primary_success, outcome）は
+  // セッション数として 1 ずつ数える。primary_success の 'none' は集計から除外する。
   private aggregateFacetsData(facets: SessionFacets[]): {
     satisfactionAgg: Record<string, number>;
     frictionAgg: Record<string, number>;
@@ -523,6 +589,7 @@ export class DataProcessor {
 
     facets.forEach((facet) => {
       // Aggregate satisfaction
+      // 満足度を集計
       getInsightCountEntries(facet.user_satisfaction_counts).forEach(
         ([sat, count]) => {
           satisfactionAgg[sat] = (satisfactionAgg[sat] || 0) + count;
@@ -530,11 +597,13 @@ export class DataProcessor {
       );
 
       // Aggregate friction
+      // 摩擦（つまずき）を集計
       getInsightCountEntries(facet.friction_counts).forEach(([fric, count]) => {
         frictionAgg[fric] = (frictionAgg[fric] || 0) + count;
       });
 
       // Aggregate primary success
+      // 主な成功要因を集計
       const primarySuccess = normalizeInsightEnum(
         facet.primary_success,
         PRIMARY_SUCCESS_VALUES,
@@ -546,6 +615,7 @@ export class DataProcessor {
       }
 
       // Aggregate outcomes
+      // 成果（目標の達成度）を集計
       const outcome = normalizeInsightEnum(
         facet.outcome,
         SESSION_OUTCOMES,
@@ -554,6 +624,7 @@ export class DataProcessor {
       outcomesAgg[outcome] = (outcomesAgg[outcome] || 0) + 1;
 
       // Aggregate goals
+      // 目標カテゴリを集計
       getInsightCountEntries(facet.goal_categories).forEach(([goal, count]) => {
         goalsAgg[goal] = (goalsAgg[goal] || 0) + count;
       });
@@ -568,6 +639,9 @@ export class DataProcessor {
     };
   }
 
+  // 【補足】定性分析（QualitativeInsights）の生成。facets が 0 件なら LLM を呼ばずに undefined を返す。
+  // 共通データ（定量指標＋facets 要約）を各セクション用プロンプトに連結し、セクションごとに
+  // スキーマ付きで runSideQuery を呼ぶ。`Omit<T, K>` は型 T からプロパティ K を除いた型を作るユーティリティ型。
   private async generateQualitativeInsights(
     metrics: Omit<InsightData, 'facets' | 'qualitative'>,
     facets: SessionFacets[],
@@ -580,6 +654,9 @@ export class DataProcessor {
 
     const commonData = this.prepareCommonPromptData(metrics, facets);
 
+    // 【補足】ジェネリックなアロー関数。T は呼び出し側が指定する期待結果型（例: InsightAtAGlance）。
+    // `result as T` は実行時検証を伴わない型アサーション（Java のキャストと違い例外は出ない）。
+    // 失敗は undefined として握りつぶし、そのセクションだけ欠落させる。
     const generate = async <T>(
       promptTemplate: string,
       schema: Record<string, unknown>,
@@ -609,8 +686,14 @@ export class DataProcessor {
     // Schemas for each insight type
     // We define simplified schemas here to guide the LLM.
     // The types are already defined in QualitativeInsightTypes.ts
+    //
+    // 日本語
+    // 各 insight 種別のスキーマ。
+    // LLM を誘導するため、ここでは簡略化したスキーマを定義する。
+    // 型そのものは QualitativeInsightTypes.ts に定義済み。
 
     // 1. Impressive Workflows
+    // 1. 印象的なワークフロー
     const schemaImpressiveWorkflows = {
       type: 'object',
       properties: {
@@ -631,6 +714,7 @@ export class DataProcessor {
     };
 
     // 2. Project Areas
+    // 2. プロジェクト領域
     const schemaProjectAreas = {
       type: 'object',
       properties: {
@@ -651,6 +735,7 @@ export class DataProcessor {
     };
 
     // 3. Future Opportunities
+    // 3. 今後の可能性
     const schemaFutureOpportunities = {
       type: 'object',
       properties: {
@@ -678,6 +763,7 @@ export class DataProcessor {
     };
 
     // 4. Friction Points
+    // 4. つまずきポイント
     const schemaFrictionPoints = {
       type: 'object',
       properties: {
@@ -699,6 +785,7 @@ export class DataProcessor {
     };
 
     // 5. Memorable Moment
+    // 5. 印象に残った瞬間
     const schemaMemorableMoment = {
       type: 'object',
       properties: {
@@ -709,6 +796,7 @@ export class DataProcessor {
     };
 
     // 6. Improvements
+    // 6. 改善のための提案
     const schemaImprovements = {
       type: 'object',
       properties: {
@@ -755,6 +843,7 @@ export class DataProcessor {
     };
 
     // 7. Interaction Style
+    // 7. 対話スタイル
     const schemaInteractionStyle = {
       type: 'object',
       properties: {
@@ -765,6 +854,7 @@ export class DataProcessor {
     };
 
     // 8. At A Glance
+    // 8. ひと目でわかる要約
     const schemaAtAGlance = {
       type: 'object',
       properties: {
@@ -781,6 +871,10 @@ export class DataProcessor {
       ],
     };
 
+    // 【補足】pLimit で同時実行数を CONCURRENCY_LIMIT（4）に制限しつつ、8 セクションを Promise.all で
+    // 並行生成する。limit(() => ...) は「枠が空いたら実行する」ラッパーで、Java の固定サイズ
+    // スレッドプール（Executors.newFixedThreadPool(4)）に投げる感覚に近い（ただしシングルスレッドの非同期 I/O）。
+    // generate() は例外を握りつぶすので、Promise.all が reject するのは想定外の場合のみ。
     const limit = pLimit(CONCURRENCY_LIMIT);
 
     try {
@@ -879,11 +973,15 @@ export class DataProcessor {
     }
   }
 
+  // 【補足】全セクションのプロンプト末尾に付ける共通データを組み立てる。
+  // DATA（JSON の集計値）/ SESSION SUMMARIES / FRICTION DETAILS / USER INSTRUCTIONS の 4 部構成。
+  // 集計ロジックは aggregateFacetsData() とほぼ重複しているが、こちらは上位 8 目標に絞る等 LLM 向けに整形する。
   private prepareCommonPromptData(
     metrics: Omit<InsightData, 'facets' | 'qualitative'>,
     facets: SessionFacets[],
   ): string {
     // 1. DATA section
+    // 1. DATA セクション
     const goalsAgg: Record<string, number> = {};
     const outcomesAgg: Record<string, number> = {};
     const satisfactionAgg: Record<string, number> = {};
@@ -892,11 +990,13 @@ export class DataProcessor {
 
     facets.forEach((facet) => {
       // Aggregate goals
+      // 目標カテゴリを集計
       getInsightCountEntries(facet.goal_categories).forEach(([goal, count]) => {
         goalsAgg[goal] = (goalsAgg[goal] || 0) + count;
       });
 
       // Aggregate outcomes
+      // 成果（目標の達成度）を集計
       const outcome = normalizeInsightEnum(
         facet.outcome,
         SESSION_OUTCOMES,
@@ -905,6 +1005,7 @@ export class DataProcessor {
       outcomesAgg[outcome] = (outcomesAgg[outcome] || 0) + 1;
 
       // Aggregate satisfaction
+      // 満足度を集計
       getInsightCountEntries(facet.user_satisfaction_counts).forEach(
         ([sat, count]) => {
           satisfactionAgg[sat] = (satisfactionAgg[sat] || 0) + count;
@@ -912,11 +1013,13 @@ export class DataProcessor {
       );
 
       // Aggregate friction
+      // 摩擦（つまずき）を集計
       getInsightCountEntries(facet.friction_counts).forEach(([fric, count]) => {
         frictionAgg[fric] = (frictionAgg[fric] || 0) + count;
       });
 
       // Aggregate success (primary_success)
+      // 成功要因（primary_success）を集計
       const primarySuccess = normalizeInsightEnum(
         facet.primary_success,
         PRIMARY_SUCCESS_VALUES,
@@ -940,7 +1043,7 @@ export class DataProcessor {
       },
       messages: metrics.totalMessages || 0,
       hours: metrics.totalHours || 0,
-      commits: 0, // Not tracked yet
+      commits: 0, // Not tracked yet （まだ計測していない）
       top_tools: metrics.topTools || [],
       top_goals: topGoals,
       outcomes: outcomesAgg,
@@ -950,6 +1053,7 @@ export class DataProcessor {
     };
 
     // 2. SESSION SUMMARIES section
+    // 2. セッション要約セクション（各 facet の brief_summary を箇条書きに）
     const sessionSummaries = facets
       .map((f) => normalizeInsightText(f.brief_summary))
       .filter((summary) => summary.length > 0)
@@ -957,6 +1061,7 @@ export class DataProcessor {
       .join('\n');
 
     // 3. FRICTION DETAILS section
+    // 3. つまずき詳細セクション（各 facet の friction_detail を箇条書きに）
     const frictionDetails = facets
       .map((f) => normalizeInsightText(f.friction_detail))
       .filter((detail) => detail.length > 0)
@@ -976,6 +1081,8 @@ USER INSTRUCTIONS TO Qwen:
 None captured`;
   }
 
+  // 【補足】`<baseDir>/<プロジェクト>/chats/*.jsonl` を列挙し、パスと更新時刻（mtime）を返す。
+  // baseDir が無い場合（一度も使っていない等）は空配列。個々のプロジェクトの chats が無くても続行する。
   private async scanChatFiles(
     baseDir: string,
   ): Promise<Array<{ path: string; mtime: number }>> {
@@ -983,23 +1090,29 @@ None captured`;
 
     try {
       // Get all project directories in the base directory
+      // 基準ディレクトリ内の全プロジェクトディレクトリを取得
       const projectDirs = await fs.readdir(baseDir);
 
       // Process each project directory
+      // 各プロジェクトディレクトリを処理
       for (const projectDir of projectDirs) {
         const projectPath = path.join(baseDir, projectDir);
         const stats = await fs.stat(projectPath);
 
         // Only process if it's a directory
+        // ディレクトリの場合のみ処理する
         if (stats.isDirectory()) {
           const chatsDir = path.join(projectPath, 'chats');
 
           try {
             // Get all chat files in the chats directory
+            // chats ディレクトリ内のチャットファイルをすべて取得
             const files = await fs.readdir(chatsDir);
             // The prompt terminal ledger sidecar (<id>.ledger.jsonl) is not
             // a transcript — only real session JSONL files carry chat
             // records.
+            // プロンプト端末の台帳サイドカー（<id>.ledger.jsonl）はトランスクリプトではない。
+            // チャット記録を持つのは本物のセッション JSONL ファイルだけなので除外する。
             const chatFiles = files.filter(
               (file) =>
                 file.endsWith('.jsonl') && !file.endsWith('.ledger.jsonl'),
@@ -1009,6 +1122,7 @@ None captured`;
               const filePath = path.join(chatsDir, file);
 
               // Get file stats for sorting by recency
+              // 新しい順に並べるためにファイル情報（更新時刻）を取得
               try {
                 const fileStats = await fs.stat(filePath);
                 allChatFiles.push({ path: filePath, mtime: fileStats.mtimeMs });
@@ -1017,12 +1131,14 @@ None captured`;
               }
             }
           } catch (error) {
+            // 【補足】ENOENT（ファイル/ディレクトリが存在しない）は正常系なのでログを出さない。
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
               logger.error(
                 `Error reading chats directory for project ${projectDir}: ${error}`,
               );
             }
             // Continue to next project if chats directory doesn't exist
+            // chats ディレクトリが無ければ次のプロジェクトへ進む
             continue;
           }
         }
@@ -1030,6 +1146,7 @@ None captured`;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         // Base directory doesn't exist, return empty
+        // 基準ディレクトリが存在しないので空の結果を返す
         logger.info(`Base directory does not exist: ${baseDir}`);
       } else {
         logger.error(`Error reading base directory: ${error}`);
@@ -1043,10 +1160,16 @@ None captured`;
     files: Array<{ path: string; mtime: number }>,
     onProgress?: InsightProgressCallback,
   ): Promise<Omit<InsightData, 'facets' | 'qualitative'>> {
+    // 【補足】定量指標の集計。全チャットファイルを 1 件ずつ読み、ユーザー発言数・日別ヒートマップ・
+    // 時間帯分布・セッション時間・ツール使用回数・編集行数/ファイル数を数える。LLM は使わない。
+    // 【注意: 実装との差異】戻り値型は Omit<..., 'facets' | 'qualitative'> だが、InsightData に
+    // 'facets' というプロパティは存在しない（Omit は存在しないキーを指定してもエラーにならない）。
     // Initialize data structures
+    // 集計用のデータ構造を初期化
     const heatmap: HeatMapData = {};
     const activeHours: { [hour: number]: number } = {};
     // Real timestamp of the most recent user interaction, for latestActiveTime.
+    // latestActiveTime 用の、最も新しいユーザー操作の実際のタイムスタンプ。
     let latestActiveTimestamp: Date | null = null;
     const sessionStartTimes: { [sessionId: string]: Date } = {};
     const sessionEndTimes: { [sessionId: string]: Date } = {};
@@ -1057,6 +1180,7 @@ None captured`;
     const toolUsage: Record<string, number> = {};
 
     // Process files in batches to avoid OOM and blocking the event loop
+    // メモリ不足（OOM）やイベントループの占有を避けるため、ファイルをバッチ単位で処理する
     const BATCH_SIZE = 50;
     const totalFiles = files.length;
 
@@ -1065,20 +1189,25 @@ None captured`;
       const batch = files.slice(i, batchEnd);
 
       // Process batch sequentially to minimize memory usage
+      // メモリ使用量を最小にするため、バッチ内は 1 ファイルずつ順番に処理する
       for (const fileInfo of batch) {
         try {
           const records = await readJsonlFile<ChatRecord>(fileInfo.path);
 
           // Process each record
+          // 各レコードを処理
           for (const record of records) {
             const timestamp = new Date(record.timestamp);
             // Same local basis for the day key and the hour bucket — the
             // previous UTC day key put this record's activity on a
             // different "day" than its own active-hours bucket (#6835).
+            // 日付キーと時間帯の両方を同じローカル基準で求める。以前は日付キーが UTC 基準だったため、
+            // 同じレコードの活動が、時間帯バケットとは別の「日」に計上されていた（#6835）。
             const dateKey = dayKey(timestamp);
             const hour = hourOfDay(timestamp);
 
             // Count user messages and slash commands (actual user interactions)
+            // ユーザーメッセージとスラッシュコマンド（実際のユーザー操作）を数える
             const isUserMessage = record.type === 'user';
             const isSlashCommand =
               record.type === 'system' && record.subtype === 'slash_command';
@@ -1086,12 +1215,15 @@ None captured`;
               totalMessages++;
 
               // Update heatmap (count of user interactions per day)
+              // ヒートマップを更新（1 日あたりのユーザー操作数）
               heatmap[dateKey] = (heatmap[dateKey] || 0) + 1;
 
               // Update active hours
+              // アクティブ時間帯を更新
               activeHours[hour] = (activeHours[hour] || 0) + 1;
 
               // Track the most recent activity for latestActiveTime.
+              // latestActiveTime 用に最新の活動時刻を記録する。
               if (
                 latestActiveTimestamp === null ||
                 timestamp > latestActiveTimestamp
@@ -1101,12 +1233,17 @@ None captured`;
             }
 
             // Track session times
+            // セッションの開始・終了時刻を記録する
+            // 【補足】レコードは時系列順に並んでいる前提で、最初に見た時刻を開始、最後に見た時刻を終了とする。
             if (!sessionStartTimes[record.sessionId]) {
               sessionStartTimes[record.sessionId] = timestamp;
             }
             sessionEndTimes[record.sessionId] = timestamp;
 
             // Track tool usage
+            // ツールの使用回数を記録する
+            // 【補足】アシスタント応答の parts に含まれる functionCall（Tool Calling の呼び出し要求）を数える。
+            // `!` は非 null アサーション（null/undefined でないとコンパイラに伝えるだけで実行時チェックは無い）。
             if (record.type === 'assistant' && record.message?.parts) {
               for (const part of record.message.parts) {
                 if ('functionCall' in part) {
@@ -1120,6 +1257,9 @@ None captured`;
             // results belong to the outer exec call, which export file
             // statistics already count, so counting them again here would
             // report different totals for the same transcript.
+            // ツール結果から編集行数とファイルを記録する。内部の Code Mode の結果は外側の exec 呼び出しに
+            // 属しており、そのファイル統計はエクスポート側ですでに数えられている。ここで再度数えると
+            // 同じトランスクリプトに対して異なる合計値を報告してしまう。
             if (
               record.type === 'tool_result' &&
               !isInternalCodeModeToolResult(record) &&
@@ -1127,12 +1267,15 @@ None captured`;
             ) {
               const display = record.toolCallResult.resultDisplay;
               // Check if it matches FileDiff shape
+              // FileDiff の形をしているか確認する（ダックタイピング的な型ガード）
               if (
                 typeof display === 'object' &&
                 display !== null &&
                 'fileName' in display
               ) {
                 // Cast to any to avoid importing FileDiff type which might not be available here
+                // ここでは使えないかもしれない FileDiff 型の import を避けるため any にキャストする
+                // 【注意: 実装との差異】実際には any ではなく、必要なフィールドだけを持つ構造的な型へキャストしている。
                 const diff = display as {
                   fileName: unknown;
                   diffStat?: {
@@ -1157,10 +1300,12 @@ None captured`;
             error,
           );
           // Continue to next file
+          // 次のファイルへ進む
         }
       }
 
       // Update progress (mapped to 10-20% range of total progress)
+      // 進捗を更新する（全体進捗の 10〜20% の範囲に割り当てる）
       if (onProgress) {
         const percentComplete = batchEnd / totalFiles;
         const overallProgress = 10 + Math.round(percentComplete * 10);
@@ -1171,13 +1316,18 @@ None captured`;
       }
 
       // Yield to event loop to allow GC and UI updates
+      // GC や UI 更新の機会を与えるため、イベントループに制御を返す
+      // 【補足】setTimeout(0) を Promise で包んで await すると、現在のタスクを一旦終えて
+      // 他のタイマー/I/O コールバック（Ink の再描画など）を先に処理させられる。
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
 
     // Calculate streak data
+    // 連続日数データを計算する
     const streakData = this.calculateStreaks(Object.keys(heatmap));
 
     // Calculate longest work session and total hours
+    // 最長の作業セッションと合計時間を計算する
     let longestWorkDuration = 0;
     let longestWorkDate: string | null = null;
     let totalDurationMs = 0;
@@ -1205,6 +1355,9 @@ None captured`;
     // iterated the date-only heatmap keys, so `new Date(key)` was UTC midnight
     // and the derived time was a constant — the timezone offset — rather than
     // the real last-active time.)
+    // 最新の活動の壁時計時刻を整形する。（以前は日付だけのヒートマップのキーを走査していたため、
+    // `new Date(key)` が UTC の午前 0 時となり、得られる時刻は実際の最終活動時刻ではなく
+    // 常にタイムゾーンのオフセット分という定数になっていた。）
     const latestActiveTime: string | null = latestActiveTimestamp
       ? latestActiveTimestamp.toLocaleTimeString([], {
           hour: '2-digit',
@@ -1213,6 +1366,7 @@ None captured`;
       : null;
 
     // Calculate top tools
+    // 使用回数の多いツール上位 10 件を求める
     const topTools = Object.entries(toolUsage)
       .sort((a, b) => b[1] - a[1])
       .slice(0, 10);
@@ -1235,6 +1389,8 @@ None captured`;
     };
   }
 
+  // 【補足】直近の会話セッションごとに LLM 分析（または facets キャッシュの再利用）を行い、
+  // 有効な SessionFacets の配列を返す。進捗は全体の 20〜80% の範囲で通知する。
   private async generateFacets(
     allFiles: Array<{ path: string; mtime: number }>,
     facetsOutputDir?: string,
@@ -1244,6 +1400,10 @@ None captured`;
 
     // Sort files by recency (descending), then select up to 50 conversational
     // sessions (must contain both user and assistant records).
+    // ファイルを新しい順（降順）に並べ、会話のあるセッション（ユーザーとアシスタント両方の
+    // レコードを含むもの）を最大 50 件選ぶ。
+    // 【補足】LLM 分析はコストが高いため、対象を直近 50 セッションに制限している。
+    // `[...allFiles]` は配列のコピー（sort は破壊的なので元配列を変えないため）。
     const sortedFiles = [...allFiles].sort((a, b) => b.mtime - a.mtime);
     const eligibleSessions: Array<{
       fileInfo: { path: string; mtime: number };
@@ -1274,16 +1434,26 @@ None captured`;
     );
 
     // Create a limit function with concurrency of 4 to avoid 429 errors
+    // 429（レート制限）エラーを避けるため、同時実行数 4 の制限関数を作る
     const limit = pLimit(CONCURRENCY_LIMIT);
 
+    // 【補足】completed は複数の非同期タスクから更新されるが、JS はシングルスレッドで
+    // `completed++` の途中に割り込まれないため、Java のような同期化（synchronized）は不要。
     let completed = 0;
     const total = eligibleSessions.length;
 
     // Analyze sessions concurrently with limit
+    // 同時実行数の制限付きでセッションを並行分析する
     const analysisPromises = eligibleSessions.map(({ fileInfo, records }) =>
       limit(async () => {
         try {
           // Check if we already have this session analyzed
+          // このセッションが分析済み（キャッシュあり）か確認する
+          // 【補足】キャッシュ処理の流れ:
+          // 1) `<facetsOutputDir>/<sessionId>.json` を読む（無ければ ENOENT で catch へ → 新規分析）
+          // 2) 正規化して不正なら例外を投げて新規分析へ
+          // 3) 正規化結果が元ファイルと異なれば書き戻す（旧形式キャッシュの移行）
+          // 4) キャッシュを返す（LLM 呼び出しを省略）
           if (records.length > 0 && facetsOutputDir) {
             const sessionId = records[0].sessionId;
             if (sessionId) {
@@ -1293,6 +1463,7 @@ None captured`;
               );
               try {
                 // Check if file exists and is readable
+                // ファイルが存在し読み取れるか確認する
                 const existingData = await fs.readFile(
                   existingFacetPath,
                   'utf-8',
@@ -1335,6 +1506,7 @@ None captured`;
                 return normalizedFacet;
               } catch (readError) {
                 // File doesn't exist or is invalid, proceed to analyze
+                // ファイルが無いか不正なので、分析に進む
                 if ((readError as NodeJS.ErrnoException).code !== 'ENOENT') {
                   logger.warn(
                     `Failed to read existing facet for ${sessionId}, regenerating:`,
@@ -1385,6 +1557,8 @@ None captured`;
       }),
     );
 
+    // 【補足】`(f): f is SessionFacets => ...` は型述語（type predicate）付きのフィルタ。
+    // これにより filter 後の配列型が (SessionFacets | null)[] から SessionFacets[] に絞り込まれる。
     const sessionFacetsWithNulls = await Promise.all(analysisPromises);
     const facets = sessionFacetsWithNulls.filter(
       (f): f is SessionFacets => f !== null,

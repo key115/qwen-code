@@ -4,10 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: open-with-auth.ts の applyOpenWithAuth() のユニットテスト。
+// `qwen serve --open-with-auth` の前処理として、(1) ループバック以外・Web Shell 無効・Web Shell 未ビルドを
+// 拒否すること、(2) 既存トークン（--token オプション > 環境変数 QWEN_SERVER_TOKEN）を優先すること、
+// (3) 無ければ 256 ビットの一時トークンを生成し、それを環境変数にも stderr にも漏らさないこと、を検証する。
+// 本体の呼び出し元: packages/cli/src/serve/fast-path.ts、packages/cli/src/commands/serve.ts。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServeOptions } from './types.js';
 import { applyOpenWithAuth } from './open-with-auth.js';
 
+// 【補足】Web Shell のビルド成果物ディレクトリの解決をモックする（既定は「存在する」）。
+// vi.hoisted() により vi.mock() のファクトリより先に用意される。
 const mockResolveWebShellDir = vi.hoisted(() =>
   vi.fn<() => string | undefined>(() => '/tmp/web-shell'),
 );
@@ -16,6 +23,8 @@ vi.mock('./web-shell-resolver.js', () => ({
   resolveWebShellDir: mockResolveWebShellDir,
 }));
 
+// 【補足】ループバック・http-bridge モードの最小構成 ServeOptions を作るヘルパー。
+// `Partial<T>` は全プロパティを省略可能にした型で、テストごとに一部だけ上書きできる。
 function options(overrides: Partial<ServeOptions> = {}): ServeOptions {
   return {
     hostname: '127.0.0.1',
@@ -25,6 +34,7 @@ function options(overrides: Partial<ServeOptions> = {}): ServeOptions {
   };
 }
 
+// 【補足】テストが環境変数 QWEN_SERVER_TOKEN を書き換えるため、元の値を保存して afterEach で復元する。
 const originalServerToken = process.env['QWEN_SERVER_TOKEN'];
 
 describe('applyOpenWithAuth', () => {
@@ -43,6 +53,9 @@ describe('applyOpenWithAuth', () => {
     }
   });
 
+  // 【補足】トークン未設定時: 32 バイト（256 ビット）を base64url にした 43 文字のトークンを生成し、
+  // 環境変数には書き込まない（子プロセスへ漏れないように）。stderr には案内文だけを出し、
+  // トークン値そのものは出力しない（ログ経由の漏洩防止）ことを検証する。
   it('generates a 256-bit base64url token without mutating the environment', () => {
     const serveOptions = options();
     const stderrWrites: string[] = [];
@@ -61,6 +74,9 @@ describe('applyOpenWithAuth', () => {
     expect(stderrWrites.join('')).not.toContain(serveOptions.token);
   });
 
+  // 【補足】次の 3 テストはトークンの優先順位（resolveServeToken）: オプション指定が環境変数より優先され、
+  // 前後の空白はトリムされる。空白のみのオプションは環境変数を「覆い隠した」うえで未設定扱いとなり、
+  // 環境変数へフォールバックせず新しい一時トークンが生成される。
   it('preserves an explicit option token over the environment', () => {
     process.env['QWEN_SERVER_TOKEN'] = 'env-token';
     const serveOptions = options({ token: ' option-token ' });
@@ -89,6 +105,8 @@ describe('applyOpenWithAuth', () => {
     expect(serveOptions.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）。全インターフェースへの
+  // バインドや --no-web 指定では、ブラウザを自動で開く前提が崩れるので拒否すること。
   it.each([
     [
       options({ hostname: '0.0.0.0' }),
@@ -110,6 +128,7 @@ describe('applyOpenWithAuth', () => {
     );
   });
 
+  // 【補足】ループバックとみなす表記（大文字小文字・127.0.0.0/8・IPv6 の角括弧有無）をすべて受け付けること。
   it.each(['localhost', 'LOCALHOST', '127.0.0.1', '127.0.0.2', '::1', '[::1]'])(
     'accepts the existing loopback bind %s',
     (hostname) => {
@@ -119,6 +138,7 @@ describe('applyOpenWithAuth', () => {
     },
   );
 
+  // 【補足】トークンが設定済みでも、ループバック以外へのバインドは拒否すること（検査順序の保証）。
   it('rejects non-loopback even when a token is already configured', () => {
     expect(() =>
       applyOpenWithAuth(

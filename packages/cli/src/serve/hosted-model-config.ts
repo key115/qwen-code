@@ -10,7 +10,8 @@
 // 取得した内容が期待したダイジェストの封筒（envelope）に入っていることも確認する。
 // 主な呼び出し元: hosted-harness-session/session-open.ts（modelConfig リーダー関数の中で
 // parseHostedModelConfig() を呼ぶ、parseHostedModelConfigDigest() で定義を検証）、
-// hosted-harness-session/workspace-restore.ts。HostedModelConfigReader 型は
+// hosted-side-query.ts（parseHostedModelConfig()）、hosted-harness-session/workspace-restore.ts
+// （parseHostedModelConfigDigest()）。HostedModelConfigReader 型は
 // hosted-hook-model.ts / hosted-workflow-turn.ts / session-state.ts で使われる。
 // 【補足】検証に失敗した場合は理由を区別せずすべて HostedModelUnavailableError にする
 // （API キーなど機微な設定の内容をエラーメッセージから漏らさないため【推測】）。

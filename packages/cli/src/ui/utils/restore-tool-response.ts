@@ -21,12 +21,28 @@ import {
   markApiHistoryPrompt,
 } from '@qwen-code/qwen-code-core/utils/api-history-metadata.js';
 
+// 【補足】このファイルの役割: `/restore` コマンドでチェックポイントを復元した後、
+// 「履歴の末尾にある未応答のツール呼び出し（functionCall）」に対して、再実行したツールの結果
+// （functionResponse）を安全に紐付けて LLM 履歴へ追加するためのヘルパー群。
+// - packages/cli/src/ui/commands/restoreCommand.ts が createRestoreToolResponseBinding() で
+//   「どの呼び出しに応答を返すか」を束縛（binding）として作る。
+// - packages/cli/src/ui/hooks/use-llm-stream.ts がツール実行完了時に completeRestoreToolResponse()
+//   を呼び、束縛がまだ有効（履歴・セッションが変わっていない）な場合だけ応答を追加する。
+// 履歴が途中で差し替わった・別セッションに切り替わった等の競合状態では何もせず false を返し、
+// 呼び出し ID の対応が崩れた不正な履歴を作らないことが主目的。
+
+// 【補足】チェックポイント復元をディスク（チャット記録 JSONL）へ永続化するための情報。
+// recorder は記録サービス、truncatedCount は復元で切り捨てた記録件数、promptId は API 履歴の
+// プロンプト ID（無い場合の代替値として使う）。
 export interface RestoreToolResponseDurability {
   readonly recorder: ChatRecordingService;
   readonly truncatedCount: number;
   readonly promptId?: string;
 }
 
+// 【補足】ツールの実際の実行結果メタデータ。Parameters<F>[0]['toolCallResult'] は
+// 「restoreToolBranch の第 1 引数の toolCallResult プロパティの型」を取り出す TypeScript の
+// 型演算（Java にはない、型から型を導出する仕組み）。
 export interface RestoreToolResponseCompletion {
   toolCallResult: Parameters<
     ChatRecordingService['restoreToolBranch']
@@ -34,6 +50,14 @@ export interface RestoreToolResponseCompletion {
   options?: RecordToolResultOptions;
 }
 
+// 【補足】「復元後に返すツール応答」と「束縛した時点の履歴状態」の組。
+// - completionStarted: 二重完了を防ぐフラグ（唯一の可変フィールド群の 1 つ）。
+// - executionCallId: 実際に実行したツール呼び出しの ID（判明していれば ID で照合する）。
+// - revision / tail / length: 束縛時点の履歴の差し替え回数・末尾エントリ・長さ。
+//   これらが変わっていたら履歴が動いたとみなし、応答を追加しない。
+// - callId / name / args / fingerprint: 応答先となる元の functionCall の識別情報。
+// - executionFingerprint: 再実行したツール（フックで引数が変わり得る）の指紋。
+// readonly は Java の final フィールドに近い（コンパイル時のみの制約）。
 export interface RestoreToolResponseBinding {
   completionStarted: boolean;
   executionCallId?: string;
@@ -53,9 +77,19 @@ export interface RestoreToolResponseBinding {
   readonly promptId: string | undefined;
 }
 
+// 【補足】ツール名を正規化（別名を正式名に統一）したうえで、名前＋引数から同一性判定用の
+// 指紋（fingerprint）文字列を作る。
 const fingerprint = (name: string, args: unknown) =>
   getToolCallFingerprint(canonicalToolName(name), args);
 
+// 【補足】履歴の末尾（model ロールのエントリ）から、復元対象のツール呼び出しを 1 つだけ選ぶ。
+// 手順:
+// 1. 末尾が model 発話なら、その parts から functionCall を全て取り出す（無ければ undefined を返す）。
+// 2. ツール名（正規化後）が一致するものに絞り、originalCallId があれば ID でさらに絞る。
+// 3. ちょうど 1 件かつ ID・名前を持たなければ例外。
+// 4. その ID が履歴全体で 1 回だけ現れ、まだ functionResponse と対になっていないことを確認。
+// 戻り値は callId / name / args（structuredClone でディープコピー）/ promptId。
+// restoreCommand.ts からは間接的に（createRestoreToolResponseBinding 経由で）呼ばれる。
 export function selectRestoreCheckpointCall(
   history: readonly Content[],
   toolName: string,
@@ -76,6 +110,11 @@ export function selectRestoreCheckpointCall(
   );
   // Older checkpoints lack a call ID and can contain hook-modified execution
   // arguments, even matching a sibling. Parameter equality cannot prove identity.
+  //
+  // 日本語
+  // 古いチェックポイントには呼び出し ID が無く、フックで書き換えられた実行時引数を含むことがあり、
+  // 兄弟の呼び出しと一致してしまう場合すらある。引数が等しいことは同一性の証明にならない。
+  // 【補足】そのため ID が無い場合は名前一致だけで絞り、候補が 2 件以上なら下で例外にする。
   const matches = originalCallId
     ? named.filter((call) => call.id === originalCallId)
     : named;
@@ -103,6 +142,9 @@ export function selectRestoreCheckpointCall(
   };
 }
 
+// 【補足】現在の LLM クライアント・チャット履歴の状態をスナップショットして束縛を作る。
+// 対象の呼び出しが無ければ undefined（応答の差し込みは不要）。promptId は履歴から得られなければ
+// durability 側の値で代替する。restoreCommand.ts から呼ばれる。
 export function createRestoreToolResponseBinding(
   config: Config,
   toolName: string,
@@ -138,6 +180,11 @@ export function createRestoreToolResponseBinding(
   };
 }
 
+// 【補足】束縛がまだ有効か（作成時から何も変わっていないか）を判定する。
+// 末尾エントリ内の対象 functionCall の指紋が一致し、さらに記録サービス・セッション ID・
+// クライアント・チャット・履歴差し替え回数・末尾エントリ（参照同一性 ===）・履歴長が全て同じで、
+// かつ同じ ID の functionResponse がまだ無い場合のみ true。
+// 1 つでも変化していれば、ユーザーが別操作（再送信・セッション切替など）をしたとみなす。
 export function isRestoreToolResponseBindingCurrent(
   binding: RestoreToolResponseBinding,
 ): boolean {
@@ -164,6 +211,17 @@ export function isRestoreToolResponseBindingCurrent(
   );
 }
 
+// 【補足】再実行したツールの応答を、復元した functionCall への応答として履歴へ追加する。
+// 手順:
+// 1. 既に完了処理中／呼び出し元の isCurrent() が false／ツール名不一致／実行 ID（または指紋）
+//    不一致／束縛が古い、のいずれかなら false。
+// 2. responseParts 中の functionResponse がちょうど 1 件で、ID・名前が実行と一致することを確認。
+// 3. completionStarted を立てて二重実行を防ぐ。
+// 4. durability があれば recorder.restoreToolBranch() でディスクへ永続化（await の間に状態が
+//    変わり得るので、完了後に再度有効性を確認）。
+// 5. functionResponse の id/name を元の呼び出しのものに付け替えた user ロールの Content を作り、
+//    promptId を付与して client.addHistory() で履歴に追加し true を返す。
+// use-llm-stream.ts のツール完了処理から呼ばれる。
 export async function completeRestoreToolResponse(
   binding: RestoreToolResponseBinding,
   execution: Pick<ToolCallRequestInfo, 'callId' | 'name' | 'args'>,
@@ -239,6 +297,9 @@ export async function completeRestoreToolResponse(
   };
   markApiHistoryPrompt(content, binding.promptId);
   // addHistory appends synchronously, before its Promise is returned.
+  // addHistory は Promise を返す前に同期的に履歴へ追加する。
+  // 【補足】つまり await の完了を待つ前の時点で履歴には反映済みで、他の処理との競合で
+  // 追加順が入れ替わる心配がない。
   await client.addHistory(content);
   return true;
 }

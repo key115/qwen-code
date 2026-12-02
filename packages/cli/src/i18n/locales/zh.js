@@ -9,6 +9,17 @@
 // 日本語
 // Qwen Code CLI の簡体字中国語訳
 
+// 【補足】このファイルの役割: 簡体字中国語（言語コード 'zh'）の翻訳辞書。
+// キーは英語の表示文字列そのもの、値は中国語訳。`{{name}}` 形式の部分は
+// 実行時に引数で置き換える。
+// - packages/cli/src/i18n/index.ts の loadTranslationsAsync() が読み込む。
+//   ユーザーの ~/.qwen/locales/zh.js があればそれを優先し、なければ同梱版を
+//   import する。t() は辞書にキーがなければキー（英語の文字列）をそのまま返す。
+// - packages/cli/src/i18n/languages.ts で 'zh' は strictParity 対象のため、
+//   scripts/check-i18n.ts（npm run check-i18n）が en.js とキーの一致を検査する。
+// - Java の ResourceBundle（.properties）に近いが、ESM の default export で
+//   JavaScript のオブジェクトとして定義している。
+
 export default {
   user: '用户',
   assistant: '助手',
@@ -249,13 +260,13 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // ツールの表示名（チャットのバッジ）
-  // キーには `toolDisplayName.<English display name>` を使用する。対応する定義はコアの
-  // `ToolDisplayNames` に対応する。名前空間を分けて、同じ綴りの一般 UI ラベル
-  // （単独の「Shell」など）と衝突しないようにする。キーがなければ、
-  // `localizeToolDisplayName` が英語の表示名を返す。ツールの固有名や略語
-  // （Agent、Grep、Glob、LSP）には英語表記を使う。製品名も、
-  // 翻訳済みラベルの中で原文の表記を維持する（例 `Notebook`）。
+  // ツールの表示名（チャット表示のバッジのラベル）
+  // キーは `toolDisplayName.<英語の表示名>` の形式で、英語の表示名はコアの
+  // `ToolDisplayNames`（packages/core/src/tools/tool-names.ts）から取る。
+  // この名前空間により、同じ綴りの一般 UI 文字列（単独の「Shell」など）と
+  // 衝突しない。キーがなければ `localizeToolDisplayName` が英語の表示名に
+  // フォールバックする。ツールの固有名や略語（Agent、Grep、Glob、LSP）は
+  // 英語のままにし、ほかを訳したラベル中の製品名（例 `Notebook`）も英語のまま残す。
   'toolDisplayName.Exec': '执行代码',
   'toolDisplayName.Edit': '编辑',
   'toolDisplayName.WriteFile': '写入文件',
@@ -455,6 +466,7 @@ export default {
   'Wait for background agents to finish or stop them in /tasks before changing directories.':
     '请等待后台智能体完成，或在 /tasks 中停止它们后再切换目录。',
   // SkillsManagerDialog (`/skills` 弹出的面板)
+  // SkillsManagerDialog（`/skills` で開くパネル）
   'Manage Skills': '管理技能',
   'Skills configuration saved.': '技能配置已保存。',
   'Skills configuration saved, but refresh failed: {{error}}. Restart to ensure the new state is applied.':
@@ -492,6 +504,9 @@ export default {
   // Project、User、Extension はこのファイルの別の場所で定義している。
   // `Bundled` は追加した区分で、現在は SkillsManagerDialog だけが
   // スキルの出所のラベルとして使う。
+  // 【注意: 実装との差異】現在は packages/cli/src/ui/utils/skill-level-label.ts の
+  // levelLabel() が 'bundled' のときに返し、SkillsManagerDialog 以外に
+  // SkillsList.tsx や opentui/item-projection.ts からも使われる。
   Bundled: '内置',
   'Available Qwen Code CLI tools:': '可用的 Qwen Code CLI 工具：',
   'No tools available': '没有可用工具',
@@ -1296,7 +1311,7 @@ export default {
   // Hooks - Disabled Step
   //
   // 日本語
-  // 無効なフックを扱う手順
+  // フックがすべて無効のときに表示する手順（画面）
   'Hook Configuration - Disabled': 'Hook 配置 - 已禁用',
   'All hooks are currently disabled. You have {{count}} that are not running.':
     '所有 Hook 当前已禁用。您有 {{count}} 未运行。',
@@ -1713,7 +1728,7 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // セッション要約のコマンド
+  // プロジェクト要約（Summary）のコマンド
   'Generate a project summary and save it to .qwen/PROJECT_SUMMARY.md':
     '生成项目摘要并保存到 .qwen/PROJECT_SUMMARY.md',
   'No chat client available to generate summary.':
@@ -1835,7 +1850,8 @@ export default {
   // Needs translation
   //
   // 日本語
-  // 要翻訳
+  // 翻訳が必要
+  // 【補足】この見出しの直後には訳すキーがなく、見出しだけが残っている。
 
   // ============================================================================
   // Commands - Clear
@@ -2080,7 +2096,7 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // モデルの設定ダイアログ
+  // モデル選択ダイアログ
   'Select Model': '选择模型',
   ' (this project)': '（当前项目）',
   ' (global)': '（全局）',
@@ -2415,7 +2431,7 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // 読み込み中の表示
+  // 処理待ちの間に表示するフレーズ（Loading Phrases）
   'Waiting for user confirmation...': '等待用户确认...',
 
   // ============================================================================
@@ -2941,7 +2957,8 @@ export default {
   // === Same-as-English optimization ===
   //
   // 日本語
-  // === 英語と同じ文言の重複を省く ===
+  // === 英語と同じ値（Same-as-English）だった項目の最適化 ===
+  // 【推測】以前は値が英語と同じだったキーに、中国語訳を与え直したまとまり。
   ' (not in model registry)': '（不在模型注册表中）',
   'start server': '启动服务器',
   '中国 (China)': '中国',
@@ -3018,6 +3035,7 @@ export default {
   // ============================================================================
   // reload-plugins 命令
   // ============================================================================
+  // reload-plugins コマンド
   '{{count}} extension': '{{count}} 个扩展',
   '{{count}} extensions': '{{count}} 个扩展',
   '{{count}} command': '{{count}} 个命令',

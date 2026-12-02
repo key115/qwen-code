@@ -17,6 +17,13 @@
 // 結果は標準出力の一つの JSON オブジェクトで、呼び出し元が gh の呼び出しを記述する必要はない。
 // 位置引数の番号を省略したらリポジトリのみ、番号があればその PR の先端 SHA と正規の Web URL も返す。
 
+// 【補足】このファイルの役割: `qwen review meta [pr_number] [--repo owner/repo] [--host h]` の実装。
+// packages/cli/src/commands/review.ts でサブコマンドとして登録され、/review スキルの Step 1（番号だけの PR の解決）と
+// Step 7（packages/core/src/skills/bundled/review/references/posting.md: 投稿先の ownerRepo / headSha 取得、422 時の先端移動検査）から呼ばれる。
+// 実際の API 呼び出しは lib/platform/registry.ts の getPlatformReader() が返すリーダー
+// （GitHub なら gh CLI、Aone なら a1 CLI）に委譲し、このファイルはホストの決定・検証と終了コードの分類を担う。
+// 終了コード: 0=成功（JSON を標準出力）/ 1=環境・実行時の失敗 / 2=呼び出し方の誤り（TypeError）。
+
 import type { CommandModule } from 'yargs';
 import {
   HOSTNAME_RE,
@@ -30,12 +37,15 @@ import {
   writeStderrLineSafe,
 } from '../../utils/stdioHelpers.js';
 
+// 【補足】runMeta() の入力。すべて省略可能で、省略時は cwd のクローンからリポジトリを検出する。
 interface MetaArgs {
   prNumber?: number;
   repo?: string;
   host?: string;
 }
 
+// 【補足】標準出力に 1 行の JSON として出す結果。platform は 'github' / 'aone' など。
+// number / headSha / webUrl は PR 番号を渡したときだけ埋まる（JSON.stringify は undefined のキーを省く）。
 export interface MetaResult {
   platform: string;
   host: string;
@@ -45,6 +55,13 @@ export interface MetaResult {
   webUrl?: string;
 }
 
+// 【補足】処理の流れ:
+//   1. --repo の形式検証（誤りは TypeError → exit 2）
+//   2. --host のヒントからプラットフォームを判定し、リーダーを取得
+//   3a. --repo 指定時: ホストをフラグ/環境変数から決め、検証してから認証確認
+//   3b. --repo 省略時: 認証確認 → cwd クローンからリポジトリ検出 → ルーティング先ホストを決めて setGhHost()
+//   4. PR 番号があれば getPrMeta() で先端 SHA と URL を追加
+// 認証やネットワークの失敗はリーダー側が Error を投げ、handler で exit 1 に分類される。
 export function runMeta(args: MetaArgs): MetaResult {
   // Usage errors (a malformed --repo) must surface before the auth gate:
   // `gh auth login` can never fix the invocation, and exit 2 is the
@@ -141,6 +158,8 @@ export function runMeta(args: MetaArgs): MetaResult {
     // 一方、GitHub 以外では環境変数は優先しない。
     // Aone の読み取り処理に gh は関係なく、通常の GHE 用 GH_HOST で Aone の origin から検出したホストを上書きすると、後の HOSTNAME_RE の検査で有効な Aone の呼び出しを拒否しかねない。
     // これはリポジトリを明示する分岐で既定ホストを設けない理由と同じで、検出結果を上書きするのは明示した --host フラグだけ。
+    // 【補足】routed の決定: GitHub なら「--host → GH_HOST → 検出ホスト」、それ以外なら「--host → 検出ホスト」。
+    // `(args.host ?? '').trim() || undefined` は、未指定・空・空白のみを undefined に揃える慣用句。
     const routed =
       (platform.kind === 'github'
         ? resolveGhHost(args.host)
@@ -186,6 +205,8 @@ export const metaCommand: CommandModule = {
         describe:
           "The host the target lives on. The canonical Aone hosts (code.alibaba-inc.com / gitlab.alibaba-inc.com) select the a1 backend — a non-canonical *.alibaba-inc.com host is a GitHub Enterprise instance and stays on gh; omitted: detected from the clone's origin, else GitHub (GH_HOST, then github.com).",
       }),
+  // 【補足】handler: PR 番号の検証（正の整数以外は exit 2）→ setGhHost() で --host を検証・設定 → runMeta()。
+  // 例外の型で終了コードを分ける: TypeError（引数の誤り）は 2、それ以外（認証・API・環境）は 1。
   handler: (argv) => {
     const prNumber = argv['pr_number'] as number | undefined;
     if (

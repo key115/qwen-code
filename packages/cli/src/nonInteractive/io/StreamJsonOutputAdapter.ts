@@ -131,7 +131,8 @@ export class StreamJsonOutputAdapter
     preserveText: boolean,
     discardedToolCalls: ToolCallRequestInfo[],
   ): void {
-    // 【補足】restartAttempt は LLM 呼び出しのリトライ（再試行）時に親クラス経由で呼ばれる。
+    // 【補足】restartAttempt は LLM ストリームで Retry / ModelFallback イベントが来たとき、
+    // packages/cli/src/nonInteractiveCli.ts の discardAbandonedAttempt() から呼ばれる。
     // テキストを保持してよく、破棄するツール呼び出しも無ければ何もしなくてよい。
     if (preserveText && discardedToolCalls.length === 0) {
       return;

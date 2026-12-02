@@ -1581,8 +1581,8 @@ export async function backfillWorkspaceSessionPrs(
     // 読み取りからこの書き込みまでの間に追加されたバインディングが捨てられることはなく、
     // 枠はそれを考慮して再計算される。以前のように上限付きの upsert を順に行うと、追い出しが
     // リスト全体に連鎖してしまった。
-    // 【補足】droppable = この計画が「入れ替えてよい」番号の集合（既存のもの、今回解決したもの、
-    // ライブバインド時の古いレビュー）。
+    // 【補足】droppable = この計画が「入れ替えてよい」番号の集合（計画内の番号のうち、既存の
+    // サイドカーにあるもの・今回 URL を解決できたもの、およびライブバインド時の古いレビュー）。
     const droppable = new Set(
       numbers.filter(
         (number) => existingNumbers.has(number) || urls.has(number),
@@ -1654,7 +1654,8 @@ export async function backfillWorkspaceSessionPrs(
       }
       // 【補足】replaceSessionPrs(path, updater): サイドカーを読み込み、updater に最新の
       // 内容（fresh）を渡して新しい配列を受け取り、書き戻す（read-modify-write）。
-      // updater が null を返すと書き込みを行わない。戻り値 persisted は書き込んだかどうか。
+      // updater が null を返すと書き込みを行わない。戻り値 persisted は書き込んだリスト
+      // （何も書き込まなければ null）。packages/core/src/services/session-pr-service.ts で定義。
       const persisted = await replaceSessionPrs(commitPrPath, (fresh) => {
         assertGenerationOpen();
         // Under the archive lane no archive/delete rename can interleave

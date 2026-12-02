@@ -19,8 +19,8 @@
  * メッセージング機能一式を読み込むコストを払わずに済む。
  *
  * 【補足】このファイルの役割: 子プロセス向け環境変数名の定義と、親から継承した値の消去。
- * clearInheritedPeerMessagingEnv() は packages/cli/src/llm.tsx の起動処理と
- * peer-messaging.ts（inbox を閉じるとき・起動失敗時）から呼ばれる。
+ * clearInheritedPeerMessagingEnv() は packages/cli/src/cli.ts と packages/cli/src/llm.tsx の起動処理、
+ * および peer-messaging.ts（PeerMessaging.start のバインド前と、inbox を閉じるとき）から呼ばれる。
  */
 
 /**

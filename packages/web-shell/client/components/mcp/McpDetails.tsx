@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: MCP（Model Context Protocol）サーバー管理画面で使う、表示専用の小さな部品群。
+// - McpDetailField: ラベルと値を縦に並べる 1 項目表示。
+// - McpToolDetail: MCP ツールの説明・アノテーション・入力スキーマ（JSON Schema）を表示。
+// - McpResourceDetail: MCP リソース（URI・名前・MIME タイプ・サイズ等）を表示。
+// - McpServerCard: サーバー一覧に並ぶクリック可能なカード。
+// 呼び出し元: ./McpManagerPage.tsx、../managed/ManagedMcpManagerPage.tsx、
+// ../managed/ManagedDiagnosticsPanel.tsx。
 import type { ReactNode } from 'react';
 import { AlertCircleIcon, ServerIcon } from 'lucide-react';
 import { useI18n } from '../../i18n';
@@ -25,6 +32,8 @@ export function McpDetailField({
   );
 }
 
+// 【補足】1 つの MCP ツールの詳細表示。tool はサーバーから取得したツール定義（一部フィールドのみ参照）。
+// isValid === false のツールは、スキーマ不正などで LLM に提供できないツールとして警告を出す。
 export function McpToolDetail({
   tool,
 }: {
@@ -37,6 +46,9 @@ export function McpToolDetail({
   };
 }) {
   const { t } = useI18n();
+  // 【補足】MCP のツールアノテーション（destructiveHint=破壊的操作、readOnlyHint=読み取り専用、
+  // openWorldHint=外部世界と通信、idempotentHint=冪等）のうち true のものだけを、
+  // 翻訳済みラベルのカンマ区切り文字列にする。1 つも無ければ空文字列になり、項目自体を表示しない。
   const annotations = [
     ['destructiveHint', 'mcp.annotation.destructive'],
     ['readOnlyHint', 'mcp.annotation.readOnly'],
@@ -46,6 +58,9 @@ export function McpToolDetail({
     .filter(([hint]) => tool.annotations?.[hint])
     .map(([, label]) => t(label))
     .join(', ');
+  // 【補足】スキーマの格納形式がサーバー/経路によって異なるため、
+  // parametersJsonSchema → parameters → schema そのもの、の順で最初に存在するものを表示する。
+  // `as` は型アサーション（Java のキャストに近いが実行時チェックは無い）。
   const schema = tool.schema as
     | { parametersJsonSchema?: unknown; parameters?: unknown }
     | undefined;
@@ -86,6 +101,7 @@ export function McpToolDetail({
   );
 }
 
+// 【補足】1 つの MCP リソースの詳細表示。値が存在する項目だけを表示する。
 export function McpResourceDetail({
   resource,
 }: {
@@ -99,6 +115,7 @@ export function McpResourceDetail({
   };
 }) {
   const { t } = useI18n();
+  // 【補足】表示名は title → name の順。URI と同じなら重複表示を避けて名前欄を出さない。
   const friendlyName = resource.title || resource.name || '';
   return (
     <div className="flex flex-col gap-5">
@@ -131,6 +148,9 @@ export function McpResourceDetail({
   );
 }
 
+// 【補足】サーバー一覧のカード。div ベースだが role="button" と tabIndex でボタンとして振る舞わせ、
+// クリックに加えて Enter / Space キーでも onOpen（詳細画面を開く）を呼ぶ（キーボード操作のアクセシビリティ対応）。
+// status にはステータスバッジ等の任意の React 要素（ReactNode）を渡す。
 export function McpServerCard({
   name,
   description,

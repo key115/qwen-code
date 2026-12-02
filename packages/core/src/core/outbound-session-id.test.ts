@@ -14,6 +14,13 @@ import {
   wrapFetchWithSessionId,
 } from './outbound-session-id.js';
 
+// 【補足】このファイルの役割: ./outbound-session-id.ts のユニットテスト。
+// LLM プロバイダー向け fetch ラッパーが、許可リストにある Routify ゲートウェイ（HTTPS のみ）宛ての
+// リクエストにだけ `session_id` ヘッダーを付与し、それ以外のホストへはセッション ID を漏らさないこと、
+// Request オブジェクト/init のヘッダーを正しくマージすること、retryContext の singleAttempt 時に
+// リダイレクトを拒否することを検証する。実際のネットワーク通信は行わず、baseFetch を vi.fn() で差し替える。
+
+// 【補足】getSessionId() だけを持つ Config の最小モック（`as unknown as Config` で型を強制）。
 function config(sessionId = 'session-1'): Config {
   return {
     getSessionId: vi.fn().mockReturnValue(sessionId),
@@ -21,9 +28,13 @@ function config(sessionId = 'session-1'): Config {
 }
 
 describe('outbound session ID', () => {
+  // 【補足】最後のテストで vi.stubGlobal('fetch', ...) によりグローバル fetch を差し替えるため、
+  // 各テスト後に必ず元へ戻して他テストへの汚染を防ぐ。
   afterEach(() => {
     vi.unstubAllGlobals();
   });
+
+  // 【補足】文書化された 3 つの Routify ホストすべてで session_id ヘッダーが生成されることを確認する。
 
   it.each([
     'routify.alibaba-inc.com',
@@ -35,6 +46,9 @@ describe('outbound session ID', () => {
     ).toEqual({ [SESSION_ID_HEADER]: 'session-1' });
   });
 
+  // 【補足】(1) 既存の Authorization ヘッダーを保持すること、(2) ユーザーが付けた session_id
+  // （'custom-value'）より自前の相関 ID が優先されること、(3) セッション ID はラップ時ではなく
+  // リクエストごとに読まれる（途中で session-2 に変わると次のリクエストに反映される）ことを検証する。
   it('uses the current session ID for Routify requests', async () => {
     const cliConfig = config();
     const baseFetch = vi.fn(
@@ -64,6 +78,8 @@ describe('outbound session ID', () => {
     expect(secondHeaders.get(SESSION_ID_HEADER)).toBe('session-2');
   });
 
+  // 【補足】サブドメイン・許可リスト外の類似ホスト・他社 API・HTTP（非 TLS）・不正な URL の
+  // いずれにもヘッダーを注入せず、init がそのまま渡されることを確認する（セッション ID 漏洩防止）。
   it.each([
     'https://sub.routify-pub.alibaba-inc.com/protocol/openai/v1',
     'https://routify-preview.alibaba-inc.com/protocol/openai/v1',
@@ -96,6 +112,8 @@ describe('outbound session ID', () => {
     ).toEqual({});
   });
 
+  // 【補足】fetch の第 1 引数に Request オブジェクトが渡された場合、そのヘッダーを失わずに
+  // init.headers へ写し、session_id を追加することを確認する。
   it('preserves headers carried by a Request object', async () => {
     const baseFetch = vi.fn(
       async (_input: string | URL | Request, _init?: RequestInit) =>
@@ -114,6 +132,8 @@ describe('outbound session ID', () => {
     expect(headers.get(SESSION_ID_HEADER)).toBe('session-1');
   });
 
+  // 【補足】Request と init の両方に同名ヘッダー（X-Shared）がある場合は init 側が勝つ
+  // （fetch 標準と同じ優先順位）ことを確認する。
   it('merges Request and init headers before adding the session ID', async () => {
     const baseFetch = vi.fn(
       async (_input: string | URL | Request, _init?: RequestInit) =>
@@ -153,6 +173,10 @@ describe('outbound session ID', () => {
     expect(headers.get(SESSION_ID_HEADER)).toBe('session-1');
   });
 
+  // 【補足】retryContext（AsyncLocalStorage）の run() 内で singleAttempt: true のときだけ
+  // redirect: 'error' に上書きされ、コンテキスト外の 2 回目の呼び出しでは元の 'follow' が保たれることを検証する。
+  // 単発試行（リトライしない呼び出し）でリダイレクト先へ POST を再送してしまうのを防ぐ意図【推測】。
+  // Routify 以外のホストでも適用されることを it.each で確認している。
   it.each([
     'https://api.openai.com/v1/chat/completions',
     'https://routify-pub.alibaba-inc.com/protocol/openai/v1/chat/completions',
@@ -187,6 +211,8 @@ describe('outbound session ID', () => {
     );
   });
 
+  // 【補足】runtimeFetch が undefined なら globalThis.fetch をベースにラップすることを、
+  // vi.stubGlobal でグローバル fetch をスタブに差し替えて確認する。
   it('falls back to globalThis.fetch when no runtime fetch exists', async () => {
     const fetchStub = vi.fn(
       async (_input: string | URL | Request, _init?: RequestInit) =>

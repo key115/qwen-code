@@ -96,7 +96,8 @@ export type DaemonSessionArtifactRetention = Exclude<
 >;
 
 // 【補足】定数群の意味:
-// - SOURCE_RESERVATIONS: 上限超過時の追い出し（eviction）で、作成元ごとに最低限確保する件数【推測】
+// - SOURCE_RESERVATIONS: 上限超過時の追い出し（eviction）で、作成元ごとに優先的に残す件数の目安
+//   （selectEvictionCandidate() で、この件数を超えている作成元の成果物から先に追い出す）
 // - WORKSPACE_STATUS_REFRESH_TTL_MS / BATCH_SIZE: ワークスペースファイルの状態確認（stat/hash）を
 //   5 秒以内なら再実行しない／20 件ずつ並列で行う
 // - SNAPSHOT_AFTER_DURABLE_EVENTS: 永続イベントが 50 件たまったらスナップショットを取る
@@ -1366,16 +1367,19 @@ export class SessionArtifactStore {
     return value;
   }
 
+  // 【補足】tombstone（削除済み記録）を解除する。同じ ID が再作成されたときに呼ばれる。
   private clearTombstone(id: string): void {
     this.tombstonedIds.delete(id);
     this.tombstonedClientIds.delete(id);
   }
 
+  // 【補足】tombstone とマーカー成果物の両方を消し、「復活禁止」の目印を完全に外す。
   private clearResurrectionMarkers(id: string): void {
     this.clearTombstone(id);
     this.markerArtifacts.delete(id);
   }
 
+  // 【補足】旧形式で記録された「期限切れが想定されるローカル公開物」なら true（復元対象から外す）。
   private dropLegacyLocalPublished(
     artifact: PersistedSessionArtifact,
   ): boolean {
@@ -1398,6 +1402,8 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】スナップショット内のマーカー成果物（tombstone / sticky の ID に対応する最後の状態）を
+  // 正規化し直して返す。不正なものは警告に追加して undefined を返す。
   private async normalizeRestoredMarkerArtifact(
     artifact: PersistedSessionArtifact,
     warnings: string[],
@@ -1458,6 +1464,9 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】ストアの全状態のディープコピーを作る（成果物オブジェクトも複製）。
+  // upsert/remove/restore の失敗時に restoreState() で巻き戻すためのスナップショット。
+  // Java でいう Memento パターンに近い。
   private cloneState(): {
     artifacts: Map<string, StoredArtifact>;
     receivedSeq: number;
@@ -1495,6 +1504,8 @@ export class SessionArtifactStore {
     };
   }
 
+  // 【補足】cloneState() で保存した状態にストアを戻す。Map/Set は参照を差し替えず中身を入れ替える
+  // （readonly フィールドなので再代入できないため）。
   private restoreState(state: {
     artifacts: Map<string, StoredArtifact>;
     receivedSeq: number;
@@ -1543,6 +1554,12 @@ export class SessionArtifactStore {
     this.lastRestoreWarningDetails = [...state.lastRestoreWarningDetails];
   }
 
+  // 【補足】変更のうち永続化が必要なもの（isDurablePersistenceChange）をイベントとして記録する。
+  // 1. 永続化手段が無い: strict なら例外、そうでなければ ephemeral に降格して警告を返す。
+  // 2. 通し番号を 1 進めたイベントを recordEvent() で送り、成功したら persistedAt を設定し、
+  //    tombstone/sticky マーカーを反映し、必要ならスナップショットを取る。
+  // 3. 失敗: strict なら例外、そうでなければログを出して降格（downgradeDurableChanges）し警告を返す。
+  // 戻り値は警告文字列の配列（空なら成功）。
   private async persistChanges(
     changes: SessionArtifactChange[],
     strict = false,
@@ -1625,6 +1642,9 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】永続イベントが一定数（50 件）たまったらスナップショットを記録する。
+  // 失敗が続いた場合は 2^失敗回数 倍（最大 4 倍＝200 件）まで間隔を延ばす（指数バックオフ）。
+  // スナップショットがあれば、復元時に全イベントを再生しなくて済む。
   private async maybeRecordSnapshot(recordedAt: string): Promise<void> {
     if (!this.persistence) return;
     this.durableEventsSinceSnapshot++;
@@ -1659,6 +1679,8 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】スナップショットの記録内容を作る。restorable な成果物（挿入順）、tombstone ID、
+  // ライブまたはマーカーが残っている sticky ID、それらのマーカー成果物を含める。
   private buildSnapshotPayload(
     recordedAt: string,
     sequence: number,
@@ -1686,6 +1708,8 @@ export class SessionArtifactStore {
     };
   }
 
+  // 【補足】tombstone / sticky の各 ID について、ライブの成果物があればその状態を、無ければ保持済みの
+  // マーカー成果物を集める（スナップショットを持たない公開ファイル URL は除外）。重複 ID は 1 回だけ。
   private buildMarkerArtifacts(
     recordedAt: string,
     stickyEphemeralIds: string[],
@@ -1709,6 +1733,10 @@ export class SessionArtifactStore {
     return artifacts;
   }
 
+  // 【補足】永続化できなかった変更を「ライブのみ」に降格する。
+  // - 削除: ライブでは削除を維持し、explicit なら tombstone を記憶、スナップショット実体の削除は保留
+  // - 追加/更新: retention を ephemeral にし persistenceWarning を付ける
+  // 戻り値はクライアントに返す警告文字列。
   private downgradeDurableChanges(changes: SessionArtifactChange[]): string[] {
     let downgraded = false;
     let removalNotPersisted = false;
@@ -1746,6 +1774,9 @@ export class SessionArtifactStore {
     return warnings;
   }
 
+  // 【補足】永続化結果に応じて復活防止マーカーを更新する。
+  // explicit 削除→tombstone を記憶、eviction→sticky/マーカーを忘れる、unpin_to_ephemeral→sticky を記憶、
+  // 永続化された追加/更新→tombstone・sticky を解除。
   private applyDurableMarkers(changes: readonly SessionArtifactChange[]): void {
     for (const change of changes) {
       if (change.action === 'removed') {
@@ -1767,6 +1798,8 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】ID を sticky ephemeral として記憶する。Set は挿入順を保つので、delete→add で「最新」に移し、
+  // 上限（500）を超えたら最も古いものから捨てる（簡易的な LRU）。
   private rememberStickyEphemeral(change: SessionArtifactChange): void {
     const artifactId = change.artifactId;
     this.stickyEphemeralIds.delete(artifactId);
@@ -1785,6 +1818,8 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】ID を tombstone として記憶する（削除時の所有クライアント ID とマーカー成果物も保持）。
+  // 上限（500）を超えたら最も古いものから復活防止を解除し、ログに出す。
   private rememberTombstone(change: SessionArtifactChange): void {
     this.tombstonedIds.delete(change.artifactId);
     this.tombstonedIds.add(change.artifactId);
@@ -1816,6 +1851,11 @@ export class SessionArtifactStore {
     this.lastRestoreWarningDetails = detailsForRestoreWarnings(warnings);
   }
 
+  // 【補足】操作を直列化するための簡易キュー（ミューテックス相当）。
+  // 前の操作の完了（成功・失敗どちらでも）を待ってから operation を実行する。
+  // operationQueue には「結果を捨てて必ず成功する」Promise を入れておくので、
+  // 1 つの操作が失敗しても後続の操作が止まらない。呼び出し元には元の結果（失敗含む）が返る。
+  // Java の synchronized と違いスレッドはブロックせず、Promise チェーンで順序を保証する。
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.operationQueue.then(operation, operation);
     this.operationQueue = result.then(
@@ -1825,6 +1865,8 @@ export class SessionArtifactStore {
     return result;
   }
 
+  // 【補足】クライアントが作成し所有者（clientId）が付いた成果物を、別のクライアントが変更しようと
+  // したら SessionArtifactAuthorizationError を投げる。ツール/フック由来や所有者なしは誰でも変更可。
   private denyCrossClientMutation(
     action: 'remove' | 'pin' | 'unpin' | 'upsert',
     artifactId: string,
@@ -1849,6 +1891,14 @@ export class SessionArtifactStore {
     );
   }
 
+  // 【補足】workspacePath がディレクトリなら、記録可能なファイル群へ展開した入力配列を返す
+  // （ファイルや存在しないパスはそのまま 1 件）。処理の流れ:
+  // 1. lstat で種別を確認。シンボリックリンクなら実体を辿り、ディレクトリでなければそのまま返す。
+  // 2. 実パスがワークスペース外、またはスキップ対象ディレクトリ（`.` で始まる隠しディレクトリ等。
+  //    判定は core の utils/workspace-artifact-directory.ts の pathHasSkippedDirectoryComponent()）なら拒否。
+  // 3. collectRecordableWorkspaceFiles()（core）で最大件数・深さ制限付きでファイルを集める。
+  // 4. 各ファイルを、ファイル名をタイトル、親のタイトル/説明を説明文とし、
+  //    metadata.expandedFromDirectory=true を付けた子入力に変換する。上限に達した等は警告にまとめる。
   private async expandWorkspaceDirectoryInput(
     input: SessionArtifactInput,
   ): Promise<{ inputs: SessionArtifactInput[]; warning?: string }> {
@@ -1903,6 +1953,9 @@ export class SessionArtifactStore {
       walkDir = realPath;
       // Keep the caller-facing symlink path so expansion and direct records
       // share one identity; realPath is only used to read the directory.
+      // 日本語
+      // 呼び出し側から見えるシンボリックリンクのパスを保持し、展開した場合と直接記録した場合で
+      // 同じ識別子になるようにする。realPath はディレクトリの読み取りにだけ使う。
       walkRelative = normalizedPath;
     } else if (!stat.isDirectory()) {
       return { inputs: [input] };
@@ -1910,6 +1963,10 @@ export class SessionArtifactStore {
       // Intermediate symlink components are followed by path lookup, so the
       // final lstat may look like a plain directory while the real target
       // sits under a skipped tree. Canonicalize before the skip gate.
+      // 日本語
+      // 途中のパス要素にあるシンボリックリンクはパス解決で辿られるので、最後の lstat では普通の
+      // ディレクトリに見えても、実体はスキップ対象のツリーの下にあることがある。
+      // そのため、スキップ判定の前に正規化（realpath）しておく。
       try {
         walkDir = await fs.realpath(absolutePath);
       } catch (error) {
@@ -2043,6 +2100,16 @@ export class SessionArtifactStore {
     };
   }
 
+  // 【補足】入力 1 件を検証・正規化して NormalizedArtifact を作る。新規入力・復元・永続一覧読み出しの
+  // すべてがここを通る。主な処理:
+  // 1. title / description / source を検証。
+  // 2. workspacePath をワークスペース相対パスへ正規化し、storage を推定、URL を検証（秘密情報を拒否）、
+  //    ロケーターが storage と整合しているかを確認。
+  // 3. ワークスペースファイルなら状態（available/missing/changed、サイズ、ハッシュ）を取得
+  //    （metadata-only なら記録済みの状態を使いファイルに触れない）。ワークスペース外に出ていれば拒否。
+  // 4. metadata を検証し、内容ハッシュ等を付加。kind を推定、識別キーから決定的な ID を生成。
+  // 5. スナップショットを持たない公開ファイル URL は強制的に ephemeral にする。
+  // options.metadataBudget: 'user'（入力時の厳しい予算）か 'persisted'（永続化済みデータ用）。
   private async normalizeInput(
     input: RestoreSessionArtifactInput,
     receivedSeq: number,
@@ -2215,6 +2282,9 @@ export class SessionArtifactStore {
     };
   }
 
+  // 【補足】削除済み（tombstone）の ID に対する upsert を無視すべきかを判定する。
+  // クライアント由来の場合、削除したのと同じクライアントが retention を明示して作り直すときだけ許可する
+  // （古いクライアントが削除前の一覧を再送して、削除済みの成果物を復活させるのを防ぐ）。
   private shouldSuppressTombstonedUpsert(
     artifact: NormalizedArtifact,
   ): boolean {
@@ -2224,6 +2294,9 @@ export class SessionArtifactStore {
     const tombstonedClientId = this.tombstonedClientIds.get(artifact.id);
     // Tool/hook outputs are session-scoped and may be recreated by a later run
     // with the same identity after an explicit deletion.
+    // 日本語
+    // ツール/フックの出力はセッション単位のものなので、明示的に削除された後でも、
+    // 後の実行で同じ識別子のまま再作成されてよい。
     if (artifact.source !== 'client') {
       return false;
     }
@@ -2234,6 +2307,7 @@ export class SessionArtifactStore {
     );
   }
 
+  // 【補足】TTL 切れ等で再確認が必要なワークスペース成果物の状態を、20 件ずつ並列で更新する。
   private async refreshWorkspaceStatuses(): Promise<void> {
     const now = Date.now();
     const staleWorkspaceArtifacts = Array.from(this.artifacts.values())
@@ -2251,6 +2325,8 @@ export class SessionArtifactStore {
     );
   }
 
+  // 【補足】ユーザーが ephemeral に降格した ID（sticky）に、retention を明示しない入力が来たら、
+  // ephemeral を維持する（ツールの再記録で勝手に restorable に戻らないようにする）。
   private applyStickyEphemeralOverride(
     artifact: NormalizedArtifact,
   ): NormalizedArtifact {
@@ -2269,6 +2345,7 @@ export class SessionArtifactStore {
     };
   }
 
+  // 【補足】新規入力時のファイル状態取得。失敗は検証エラー（SessionArtifactValidationError）に変換する。
   private async getInitialWorkspaceStatus(
     workspacePath: string,
     expected?: WorkspaceStatusExpected,
@@ -2296,6 +2373,11 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】既存成果物のファイル状態を再確認し、その場で（ミュータブルに）更新する。
+  // - 内容が記録時と違えば changed、消えていれば missing、ワークスペース外へのリンクなら missing＋パス非表示
+  // - available ならハッシュ等のメタデータを更新、状態やサイズが変わったら updatedAt を進める
+  // - 確認に失敗した場合、onError='missing' なら missing とし（missingFromStatError で区別）、
+  //   'preserve' なら前の状態を保つ（追い出し候補選定中の一時的な失敗で状態を壊さないため）
   private async refreshWorkspaceStatus(
     artifact: StoredArtifact,
     options: { onError: 'missing' | 'preserve'; now?: number },
@@ -2382,6 +2464,8 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】write_file 等で自動記録されたがファイルが消えた（エラーではなく本当に存在しない）成果物を
+  // ストアから取り除く。永続化済みなら tombstone の永続化を必須とし、失敗したら取り除きを取り消す。
   private async forgetVanishedAutoRecordedArtifacts(
     candidates?: readonly StoredArtifact[],
   ): Promise<void> {
@@ -2427,6 +2511,8 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】ワークスペースの実パス（シンボリックリンク解決後）を Promise としてキャッシュする。
+  // 失敗した Promise はキャッシュから外し（自分がまだキャッシュされている場合のみ）、次回再試行できるようにする。
   private getRealWorkspaceCwd(): Promise<string> {
     if (!this.realWorkspaceCwdPromise) {
       const promise = fs.realpath(this.workspaceCwd).catch((error: unknown) => {
@@ -2440,6 +2526,7 @@ export class SessionArtifactStore {
     return this.realWorkspaceCwdPromise;
   }
 
+  // 【補足】上と同じだが、失敗を検証エラーに変換する（入力処理の経路用）。
   private async getRealWorkspaceCwdForValidation(): Promise<string> {
     try {
       return await this.getRealWorkspaceCwd();
@@ -2452,6 +2539,9 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】不要になった成果物の HTML プレビュー等のスナップショット実体から、このセッションの参照を外す
+  // （最後の参照なら core の deleteArtifactSnapshot が実体を削除する）。
+  // 保留中の削除対象や、まだ他の成果物が同じスナップショットを使っている場合はスキップする。
   private async reclaimSnapshotFiles(
     artifacts: ReadonlyArray<DaemonSessionArtifact | undefined>,
   ): Promise<void> {
@@ -2474,10 +2564,17 @@ export class SessionArtifactStore {
         );
       } catch {
         // Reclamation must never break the store's removal paths.
+        // 日本語
+        // 回収処理の失敗が、ストアの削除処理を壊すことがあってはならない（だから例外を握りつぶす）。
       }
     }
   }
 
+  // 【補足】成果物数が上限（maxArtifacts）を超えたら追い出す。処理の流れ:
+  // 1. 今回作成したもの以外を候補とし、古い状態のワークスペース成果物を再確認する。
+  // 2. selectEvictionCandidate() の優先順で、上限以下になるまで候補を削除（removed/eviction）。
+  // 3. それでも溢れていれば、今回作成したものを新しい順に捨てる（strict なら例外）。
+  // 戻り値: removed＝追い出した変更、droppedCreated＝捨てた新規件数、droppedArtifacts＝その成果物。
   private async evictOverflow(
     createdIds: Set<string>,
     changes: SessionArtifactChange[],
@@ -2556,6 +2653,8 @@ export class SessionArtifactStore {
   }
 }
 
+// 【補足】同じバッチ内で同一 ID の入力が複数あれば mergeBatchArtifact() で 1 つにまとめ、
+// 受信順に並べて返す。
 function coalesceByIdentity(
   artifacts: NormalizedArtifact[],
 ): NormalizedArtifact[] {
@@ -2573,6 +2672,8 @@ function coalesceByIdentity(
   );
 }
 
+// 【補足】同一バッチ内の 2 つの入力を統合する。後の入力が信頼された published なら公開物へ昇格させ、
+// そうでなければ表示項目（タイトル等）の更新可否を shouldRefreshWorkspaceDisplay() で決める。
 function mergeBatchArtifact(
   existing: NormalizedArtifact,
   next: NormalizedArtifact,
@@ -2646,6 +2747,12 @@ function mergeBatchArtifact(
   return merged;
 }
 
+// 【補足】既存の成果物に新しい入力を統合し、公開上の差分があれば changed=true と更新日時を返す。
+// - publishedUpgrade: ワークスペース等の成果物が信頼された発行元により published へ昇格
+// - publishedRefresh: 同じ managedId の published 成果物の再公開
+// - それ以外のワークスペース再記録では、record_artifact や同じ作成元のときだけ表示項目を更新し、
+//   write_file / フックの自動記録で利用者が付けた名前を上書きしない
+// source / retentionSource / createdAt は既存のものを保つ。
 function mergeArtifact(
   existing: StoredArtifact,
   incoming: NormalizedArtifact,
@@ -2734,6 +2841,9 @@ function mergeArtifact(
     // Workspace re-records keep the same locator identity. Explicit
     // record_artifact (or the same producer) may refresh the display
     // name; write_file/hook auto-records must not clobber it.
+    // 日本語
+    // ワークスペースの再記録では、ロケーターの識別子は同じまま。明示的な record_artifact
+    // （または同じ作成元）は表示名を更新してよいが、write_file やフックの自動記録はそれを上書きしてはならない。
     next.title = incoming.title;
     next.description = descriptionOnWorkspaceRefresh(
       existing.description,
@@ -2763,6 +2873,8 @@ function mergeArtifact(
   return { artifact: changed ? next : existing, changed };
 }
 
+// 【補足】入力が明示的に ephemeral を指定し、既存が永続化済み（または永続化対象）なら、
+// 永続側から外す（unpin_to_ephemeral の削除を記録する）必要がある。
 function shouldRecordEphemeralUnpin(
   existing: StoredArtifact,
   incoming: NormalizedArtifact,
@@ -2776,6 +2888,8 @@ function shouldRecordEphemeralUnpin(
   );
 }
 
+// 【補足】内部用マーカー metadata.expandedFromDirectory を取り除く。
+// `const { a: _dropped, ...rest } = obj` は分割代入で特定キーを除いた残りを得るイディオム。
 function stripExpandedFromDirectoryMarker(
   metadata: Record<string, string | number | boolean | null> | undefined,
 ): Record<string, string | number | boolean | null> | undefined {
@@ -2786,6 +2900,8 @@ function stripExpandedFromDirectoryMarker(
   return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
+// 【補足】表示更新時の説明文。入力の説明がタイトルから自動生成されたもの（derivedFromTitle）なら、
+// 既存の説明を優先する。
 function descriptionOnWorkspaceRefresh(
   existingDescription: string | undefined,
   incoming: Pick<NormalizedArtifact, 'description' | 'metadata'>,
@@ -2796,6 +2912,7 @@ function descriptionOnWorkspaceRefresh(
   return incoming.description ?? existingDescription;
 }
 
+// 【補足】内部用マーカー metadata.derivedFromTitle を取り除く（保存前に必ず外す）。
 function stripDerivedFromTitleMarker(
   metadata: Record<string, string | number | boolean | null> | undefined,
 ): Record<string, string | number | boolean | null> | undefined {
@@ -2806,6 +2923,9 @@ function stripDerivedFromTitleMarker(
   return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
+// 【補足】ワークスペース成果物の再記録で、タイトル等の表示項目を更新してよいか。
+// ディレクトリ展開由来→不可、record_artifact（フック以外）→可、ツール名なし（クライアント等）→可、
+// それ以外は既存と同じツール・作成元・フックイベントのときだけ可。
 function shouldRefreshWorkspaceDisplay(
   incoming: Pick<
     NormalizedArtifact,
@@ -2829,6 +2949,7 @@ function shouldRefreshWorkspaceDisplay(
   );
 }
 
+// 【補足】公開用表現の全フィールドを比較する（変更有無の判定用）。外部からも使われる。
 export function publicArtifactsEqual(
   a: DaemonSessionArtifact,
   b: DaemonSessionArtifact,
@@ -2861,6 +2982,7 @@ export function publicArtifactsEqual(
   );
 }
 
+// 【補足】metadata の浅い比較（キー数と各値が === で等しいか）。
 function metadataEqual(
   a: Record<string, string | number | boolean | null> | undefined,
   b: Record<string, string | number | boolean | null> | undefined,
@@ -2873,6 +2995,7 @@ function metadataEqual(
   return aKeys.every((key) => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
+// 【補足】サイズのマージ。新しい値があればそれ、ファイルが消えていれば undefined、それ以外は既存値。
 function mergeSizeBytes(
   existing: DaemonSessionArtifact,
   incoming: DaemonSessionArtifact,
@@ -2886,6 +3009,7 @@ function mergeSizeBytes(
   return existing.sizeBytes;
 }
 
+// 【補足】2 つの保持方針のうち強い方（restorable > ephemeral）を返す。
 function strongestRetention(
   a: DaemonSessionArtifactRetention,
   b: DaemonSessionArtifactRetention,
@@ -2897,6 +3021,8 @@ function strongestRetention(
   return rank[b] > rank[a] ? b : a;
 }
 
+// 【補足】保持方針のマージ。明示的な ephemeral 指定は常に優先、既存が明示的 ephemeral なら
+// 明示指定のない入力では変えない。それ以外は強い方を採用する。
 function mergeRetention(
   existing: Pick<StoredArtifact, 'retention' | 'retentionExplicit'>,
   incoming: Pick<NormalizedArtifact, 'retention' | 'retentionExplicit'>,
@@ -2919,6 +3045,10 @@ function mergeMetadata(
   incoming: NormalizedArtifact,
 ): Record<string, string | number | boolean | null> | undefined {
   // A file write from another producer only re-baselines the content.
+  // 日本語
+  // 別の作成元によるファイル書き込みは、内容の基準値（ハッシュ等）を取り直すだけにとどめる。
+  // 【補足】フック由来の metadata は取り込まない。同じ作成元なら既存に無いキーを追加し、
+  // 内容指紋（fingerprint）キーは常に新しい値で上書きする。予算（4KiB）超過なら取り込みを諦める。
   const fingerprintsOnly = incoming.source !== existing.source;
   if (
     !incoming.metadata ||
@@ -2950,12 +3080,14 @@ function mergeMetadata(
   return merged;
 }
 
+// 【補足】永続化用に計算した metadata のサイズが 4KiB 以内か。
 function isMetadataWithinLimit(
   metadata: Record<string, string | number | boolean | null>,
 ): boolean {
   return metadataBudgetBytes(metadata, 'persisted') <= 4096;
 }
 
+// 【補足】作成元（tool/client/hook）ごとの成果物数を数える。追い出し候補の選定に使う。
 function countByRetentionSource(
   artifacts: Iterable<StoredArtifact>,
 ): Record<DaemonSessionArtifactSource, number> {
@@ -2970,6 +3102,7 @@ function countByRetentionSource(
   return counts;
 }
 
+// 【補足】ツール由来かつ write_file / edit / notebook_edit の結果（＝自動記録）かどうか。
 function isWorkspaceAutoRecordInput(
   artifact: Pick<SessionArtifactInput, 'source' | 'toolName'>,
 ): boolean {
@@ -2982,6 +3115,10 @@ function isWorkspaceAutoRecordInput(
 /**
  * The latest file write owns the turn attribution even when it may not
  * refresh the display fields of an artifact another producer created.
+ *
+ * 日本語
+ * 最新のファイル書き込みは、他の作成元が作った成果物の表示項目を更新できない場合でも、
+ * ターン（どのツール呼び出しによるものか、toolCallId）の帰属は自分のものにする。
  */
 function isLatestWorkspaceWrite(
   existing: Pick<NormalizedArtifact, 'storage'>,
@@ -3000,6 +3137,7 @@ function isWorkspaceAutoRecordToolName(toolName: string | undefined): boolean {
   );
 }
 
+// 【補足】自動記録された成果物のファイルが本当に消えた（stat エラーでもワークスペース外でもない）か。
 function isVanishedAutoRecordedWorkspaceArtifact(
   artifact: StoredArtifact,
 ): boolean {
@@ -3012,6 +3150,7 @@ function isVanishedAutoRecordedWorkspaceArtifact(
   );
 }
 
+// 【補足】最後の確認から TTL（5 秒）以上経っていれば再確認する。
 function shouldRefreshWorkspaceStatus(
   artifact: StoredArtifact,
   now: number,
@@ -3022,6 +3161,7 @@ function shouldRefreshWorkspaceStatus(
   );
 }
 
+// 【補足】TTL 切れ、または自動記録ファイルの存在再確認が必要なら true。
 function needsWorkspaceStatusRefresh(
   artifact: StoredArtifact,
   now: number,
@@ -3032,6 +3172,7 @@ function needsWorkspaceStatusRefresh(
   );
 }
 
+// 【補足】自動記録ファイルは TTL に関係なく毎回存在を確認する（削除されたら一覧からすぐ消すため）。
 function shouldRecheckWriteFilePresence(artifact: StoredArtifact): boolean {
   return (
     isWorkspaceAutoRecordToolName(artifact.toolName) &&
@@ -3042,6 +3183,12 @@ function shouldRecheckWriteFilePresence(artifact: StoredArtifact): boolean {
   );
 }
 
+// 【補足】追い出し候補の優先順位（各段階で最も古いもの）:
+// 1. ファイルが消えた（missing）かつクライアントが保持を求めていないもの
+// 2. 作成元ごとの確保枠（SOURCE_RESERVATIONS）を超えている作成元の、保持要求なしのもの
+// 3. 保持要求なしのもの
+// 4. 何でも（最後の手段）
+// `??` で「前の段階で見つからなければ次へ」を表現している。
 function selectEvictionCandidate(
   candidates: StoredArtifact[],
   sourceCounts: Record<DaemonSessionArtifactSource, number>,
@@ -3066,6 +3213,7 @@ function selectEvictionCandidate(
   );
 }
 
+// 【補足】条件を満たすもののうち最も古い成果物（作成日時→挿入順）を返す。
 function oldest(
   artifacts: StoredArtifact[],
   predicate: (artifact: StoredArtifact) => boolean = () => true,
@@ -3088,6 +3236,7 @@ function compareOldest(a: StoredArtifact, b: StoredArtifact): number {
   return a.insertSeq - b.insertSeq;
 }
 
+// 【補足】追い出し・破棄した成果物について、同じバッチで先に積んだ変更（created 等）を取り消す。
 function removePriorChange(
   changes: SessionArtifactChange[],
   artifactId: string,
@@ -3098,6 +3247,10 @@ function removePriorChange(
   }
 }
 
+// 【補足】内部表現（StoredArtifact）から公開用表現へ変換する。内部専用フィールド（identityKey、
+// insertSeq、lastObserved* 等）を落とし、値の無い任意項目はキーごと省く。
+// hideWorkspacePath（ワークスペース外へのリンクと判明したもの）はパスを公開しない。
+// 【補足】clientId は分割代入で取り出しておらず、公開表現には含まれない（所有者 ID を外部に漏らさないため【推測】）。
 function toPublicArtifact(
   artifact: StoredArtifact | DaemonSessionArtifact,
 ): DaemonSessionArtifact {
@@ -3155,6 +3308,7 @@ function toPublicArtifact(
   };
 }
 
+// 【補足】削除変更に載せる公開表現。updatedAt を削除時刻にする。
 function toRemovedPublicArtifact(
   artifact: StoredArtifact,
   removedAt: string = new Date().toISOString(),
@@ -3162,6 +3316,7 @@ function toRemovedPublicArtifact(
   return { ...toPublicArtifact(artifact), updatedAt: removedAt };
 }
 
+// 【補足】永続化済み成果物を normalizeInput() に通せる入力形へ戻す（復元時に再検証するため）。
 function persistedArtifactToInput(
   artifact: PersistedSessionArtifact,
 ): RestoreSessionArtifactInput {
@@ -3185,6 +3340,7 @@ function persistedArtifactToInput(
   };
 }
 
+// 【補足】永続化済み metadata からファイルの期待状態（サイズ・mtime・ハッシュ）を取り出す。
 function workspaceExpectedFromArtifact(
   artifact: PersistedSessionArtifact,
 ): WorkspaceStatusExpected | undefined {
@@ -3198,6 +3354,8 @@ function workspaceExpectedFromArtifact(
   };
 }
 
+// 【補足】変更を永続イベントの形式へ変換する。`Payload['changes'][number]` は
+// 「changes 配列の要素型」を取り出すインデックスアクセス型。
 function toPersistedChange(
   change: SessionArtifactChange,
   recordedAt: string,
@@ -3212,6 +3370,8 @@ function toPersistedChange(
   };
 }
 
+// 【補足】公開用表現を永続化形式へ変換する。changed は available として保存する
+// （changed は「記録時との差」を表す一時的な状態で、復元時に改めて判定するため）。
 function toPersistedArtifact(
   artifact: DaemonSessionArtifact,
   recordedAt: string,
@@ -3247,6 +3407,7 @@ function toPersistedArtifact(
   };
 }
 
+// 【補足】file: スキームの URL かどうか。
 function isFileArtifactUrl(raw: unknown): boolean {
   if (typeof raw !== 'string') return false;
   try {
@@ -3256,6 +3417,7 @@ function isFileArtifactUrl(raw: unknown): boolean {
   }
 }
 
+// 【補足】file: URL で、かつ Web プレビューのスナップショット ID を持たないもの（ローカルファイル直参照）。
 function isNonSnapshotFileLocator(
   artifact: Partial<PersistedSessionArtifact>,
 ): boolean {
@@ -3273,6 +3435,17 @@ function isNonSnapshotFileLocator(
 // the journal or the load-time seed heals the sidecar from the rebuilt
 // snapshot. Best-effort metadata: the lag costs a list count, never
 // correctness.
+//
+// 日本語
+// 復元対象（restorable）の集合: 正常系でコールドオープン（ライブ状態なしでの読み込み）時に
+// ジャーナルから再構築されるもの。スナップショットのペイロードと、イベントペイロードの要約件数の
+// 両方で共有される。除外判定そのものは、読み込み時にサイドカー（補助ファイル）を初期化する処理も
+// 呼ぶ core の述語なので、2 つの件数がずれることはない。ただし設計上想定された永続化失敗の経路では、
+// 件数がジャーナルより遅れることがある: ライブのみへの降格では、以前ジャーナルに記録された成果物は
+// ジャーナル上では restorable のまま、ライブの Map では ephemeral になる。そのため後続のイベントは
+// （その成果物を含まない）ライブの restorable 集合を記録し、次のスナップショットでジャーナルが収束するか、
+// 読み込み時の初期化が再構築したスナップショットからサイドカーを修復するまでずれが残る。
+// これはベストエフォートのメタデータであり、ずれの影響は一覧の件数だけで、正しさには影響しない。
 function isRestorableArtifact(artifact: StoredArtifact): boolean {
   return (
     artifact.retention !== 'ephemeral' &&
@@ -3280,6 +3453,7 @@ function isRestorableArtifact(artifact: StoredArtifact): boolean {
   );
 }
 
+// 【補足】成果物の ID が、セッション ID と識別キーから計算した決定的 ID と一致するか。
 function artifactIdMatchesIdentity(
   sessionId: string,
   artifact: Partial<PersistedSessionArtifact>,
@@ -3291,6 +3465,7 @@ function artifactIdMatchesIdentity(
   );
 }
 
+// 【補足】一度でも永続記録（ジャーナル）に書かれたことがあるか。
 function wasDurablyJournaled(artifact: {
   durableTombstoneRequired?: boolean;
   persistedAt?: string;
@@ -3301,6 +3476,8 @@ function wasDurablyJournaled(artifact: {
   );
 }
 
+// 【補足】スナップショットを持たない公開ファイル URL は永続化しない（ephemeral に強制）。
+// ジェネリクス `<T extends {...}>` で、必要なフィールドを持つ任意の型を受け付ける（Java の境界付き型パラメータと同様）。
 function coerceNonSnapshotPublishedFile<
   T extends {
     retention: DaemonSessionArtifactRetention;
@@ -3316,6 +3493,8 @@ function coerceNonSnapshotPublishedFile<
   artifact.persistedAt = undefined;
 }
 
+// 【補足】マージ結果に上の強制を適用し、以前に永続化されていたなら tombstone を要求する
+// （永続側に残る旧記録が復元時に復活しないように）。
 function coerceMergedPublishedFile<
   T extends {
     retention: DaemonSessionArtifactRetention;
@@ -3330,6 +3509,7 @@ function coerceMergedPublishedFile<
   }
 }
 
+// 【補足】artifact ツール由来とみなしたときに Web プレビューのスナップショット ID が取れるか。
 function isWebPreviewSnapshotLocator(
   artifact: Partial<PersistedSessionArtifact>,
 ): boolean {
@@ -3342,6 +3522,8 @@ function isWebPreviewSnapshotLocator(
   );
 }
 
+// 【補足】旧形式のローカル公開 HTML（スナップショットなしの file: URL）で、ID も整合しているもの。
+// これらは参照先が既に消えている想定なので、復元時に静かに捨てる（restore の dropLegacyLocalPublished）。
 function isExpectedExpiredLocalPublishedArtifact(
   sessionId: string,
   artifact: Partial<PersistedSessionArtifact>,
@@ -3354,6 +3536,8 @@ function isExpectedExpiredLocalPublishedArtifact(
   );
 }
 
+// 【補足】スナップショットの再構築が不完全だったことを示す警告か（'skipped ...' や 'list truncated to'）。
+// 古いイベント番号のスキップは正常な現象なので除外する。不完全なら restore() は既存状態を優先する。
 function isArtifactSnapshotCompletenessWarning(warning: string): boolean {
   if (warning.startsWith('skipped stale event sequence ')) return false;
   return (
@@ -3361,6 +3545,7 @@ function isArtifactSnapshotCompletenessWarning(warning: string): boolean {
   );
 }
 
+// 【補足】tombstone の永続化が必須な削除変更か（失敗したらライブ変更も巻き戻す対象）。
 function shouldCommitBeforeDurablePersistence(
   change: SessionArtifactChange,
 ): boolean {
@@ -3369,6 +3554,8 @@ function shouldCommitBeforeDurablePersistence(
   );
 }
 
+// 【補足】永続イベントとして記録すべき変更か。tombstone 必須の削除、または ephemeral 以外の追加/更新
+// （persistence_unavailable で降格中のものも含む）が対象。スナップショットなしの公開ファイル URL は除外。
 function isDurablePersistenceChange(change: SessionArtifactChange): boolean {
   if (change.action === 'removed' && change.durableTombstoneRequired === true) {
     return true;
@@ -3381,6 +3568,7 @@ function isDurablePersistenceChange(change: SessionArtifactChange): boolean {
   );
 }
 
+// 【補足】クライアントへ返す前に内部用フィールド（durableTombstoneRequired / removedClientId）を消す。
 function stripDurableTombstoneMarkers(changes: SessionArtifactChange[]): void {
   for (const change of changes) {
     delete change.durableTombstoneRequired;
@@ -3388,6 +3576,7 @@ function stripDurableTombstoneMarkers(changes: SessionArtifactChange[]): void {
   }
 }
 
+// 【補足】復元警告の文字列から構造化された警告詳細（コード・永続性・再試行可否）を作る。
 function detailsForRestoreWarnings(
   warnings: readonly string[],
 ): SessionArtifactWarningDetail[] {
@@ -3418,6 +3607,7 @@ function detailsForRestoreWarnings(
   });
 }
 
+// 【補足】永続化警告の文字列から構造化された警告詳細を作る（対象成果物 ID 付き）。
 function detailsForPersistenceWarnings(
   warnings: readonly string[],
   changes: readonly SessionArtifactChange[],
@@ -3460,6 +3650,7 @@ function detailsForPersistenceWarnings(
   });
 }
 
+// 【補足】永続化失敗で操作全体を取り消したときの警告詳細。永続化手段が無い場合は再試行不可。
 function persistenceFailureDetail(options: {
   message: string;
   operation: SessionArtifactWarningDetail['operation'];
@@ -3481,6 +3672,7 @@ function persistenceFailureDetail(options: {
   };
 }
 
+// 【補足】成果物の複製。metadata オブジェクトだけは別インスタンスにする（それ以外の値はプリミティブ）。
 function cloneStoredArtifact(artifact: StoredArtifact): StoredArtifact {
   return {
     ...artifact,
@@ -3488,6 +3680,8 @@ function cloneStoredArtifact(artifact: StoredArtifact): StoredArtifact {
   };
 }
 
+// 【補足】storage の決定。明示指定があれば検証してそのまま使い、無ければロケーターから推定する
+// （workspacePath→workspace、managedId→managed、信頼された発行元の url→published、それ以外の url→external_url）。
 function inferStorage(
   requested: unknown,
   locators: {
@@ -3523,6 +3717,7 @@ function inferStorage(
   return 'external_url';
 }
 
+// 【補足】kind が許可された値かを検証する（unknown から型を絞り込む）。
 function normalizeKind(kind: unknown): DaemonSessionArtifactKind {
   if (
     kind === 'file' ||
@@ -3544,6 +3739,8 @@ function normalizeKind(kind: unknown): DaemonSessionArtifactKind {
   );
 }
 
+// 【補足】storage とロケーターの整合性検証。published は信頼された発行元のみ・url 必須・
+// workspacePath 不可。それ以外は workspacePath / managedId / url のちょうど 1 つが必要で、storage と対応すること。
 function validateLocator(
   storage: DaemonSessionArtifactStorage,
   locators: {
@@ -3605,6 +3802,8 @@ function validateLocator(
   }
 }
 
+// 【補足】成果物の同一性キーを作る（優先順: workspacePath → managedId → url）。
+// 同じキーなら同じ ID になり、再報告は新規作成ではなく更新として扱われる。
 function buildIdentityKey(input: {
   workspacePath?: string;
   managedId?: string;
@@ -3618,6 +3817,8 @@ function buildIdentityKey(input: {
   );
 }
 
+// 【補足】ワークスペースファイルの絶対パスから、公開時に使われる managedId を計算する
+// （SHA-1 の先頭 16 桁）。公開物と元のワークスペース成果物を対応付けるのに使う。
 function managedIdForWorkspacePath(
   workspaceCwd: string,
   workspacePath: string,
@@ -3628,6 +3829,10 @@ function managedIdForWorkspacePath(
     .slice(0, 16);
 }
 
+// 【補足】文字列フィールドの検証・trim。関数オーバーロード宣言により、required が true なら
+// 戻り値は string、false なら string | undefined と型が変わる（Java のオーバーロードと違い、
+// 実装本体は最後の 1 つだけで、上の 2 つはシグネチャ宣言のみ）。
+// 長さ超過・制御文字・（表示用フィールドでは）HTML/スクリプトらしき文字列を拒否する。
 function normalizeString(
   value: unknown,
   field: string,
@@ -3686,6 +3891,7 @@ function normalizeString(
   return trimmed;
 }
 
+// 【補足】managedId は不透明な ID でなければならない（パス区切り・..・絶対パスを拒否し、パス走査を防ぐ）。
 function normalizeManagedId(value: unknown): string | undefined {
   const managedId = normalizeString(value, 'managedId', 200, false);
   if (!managedId) return undefined;
@@ -3704,6 +3910,7 @@ function normalizeManagedId(value: unknown): string | undefined {
   return managedId;
 }
 
+// 【補足】UI に表示されるフィールド（XSS 対策の対象）か。
 function isDisplayField(field: string): boolean {
   return (
     field === 'title' ||
@@ -3714,6 +3921,8 @@ function isDisplayField(field: string): boolean {
   );
 }
 
+// 【補足】制御文字や、表示を偽装できる不可視文字（ゼロ幅文字、行/段落区切り、双方向テキスト制御
+// 文字 U+202A〜202E・U+2066〜2069、BOM）を含むか。allowLineWhitespace なら タブ・改行は許可（説明文用）。
 function hasControlCharacter(
   value: string,
   allowLineWhitespace = false,
@@ -3742,6 +3951,8 @@ function hasControlCharacter(
   return false;
 }
 
+// 【補足】HTML タグ、文字参照、javascript:/危険な data: スキーム、onXxx= 形式のイベントハンドラ属性を
+// 含むかを検出する（UI 側での XSS を入口で防ぐ多層防御）。
 function hasUnsafeDisplayPayload(value: string): boolean {
   return (
     /<\s*\/?[a-z!]|&(?:#[0-9]+|#x[0-9a-f]+|[a-z][a-z0-9]+);|javascript\s*:|data\s*:\s*(?:text\/(?:html|javascript)|application\/javascript|image\/svg\+xml)/i.test(
@@ -3750,6 +3961,8 @@ function hasUnsafeDisplayPayload(value: string): boolean {
   );
 }
 
+// 【補足】workspacePath を検証し、ワークスペース相対の POSIX 形式（/ 区切り）に正規化する。
+// 絶対パス、ワークスペース自身、../ で外に出るパスは拒否する。
 function normalizeWorkspacePath(raw: unknown, workspaceCwd: string): string {
   const trimmed = normalizeString(raw, 'workspacePath', 500, true);
   if (path.isAbsolute(trimmed)) {
@@ -3769,6 +3982,8 @@ function normalizeWorkspacePath(raw: unknown, workspaceCwd: string): string {
   return relative.split(path.sep).join('/');
 }
 
+// 【補足】URL の検証。資格情報（user:pass@）や秘密情報らしき要素を含む URL を拒否し、
+// スキームは http/https（信頼された発行元なら file: も）に限る。正規化した href を返す。
 function normalizeArtifactUrl(raw: unknown, allowFile: boolean): string {
   const trimmed = normalizeString(raw, 'url', 2048, true);
   let parsed: URL;
@@ -3804,6 +4019,8 @@ function normalizeArtifactUrl(raw: unknown, allowFile: boolean): string {
   return parsed.href;
 }
 
+// 【補足】クエリ（キー名と値）、パスの各セグメント（デコード後）、フラグメントに
+// 秘密情報らしきものが含まれるかを調べる。
 function hasSecretLikeUrlComponent(parsed: URL): boolean {
   for (const [key, value] of parsed.searchParams) {
     if (isSecretLikeUrlText(key) || isSecretLikeUrlValue(value)) {
@@ -3816,6 +4033,7 @@ function hasSecretLikeUrlComponent(parsed: URL): boolean {
       decodedSegment = decodeURIComponent(segment);
     } catch {
       // Keep scanning the raw segment if URL parsing accepted malformed escape.
+      // URL の解析が不正なエスケープを受け入れていた場合は、デコード前のセグメントのまま検査を続ける。
     }
     if (isSecretLikeUrlValue(decodedSegment)) {
       return true;
@@ -3825,6 +4043,8 @@ function hasSecretLikeUrlComponent(parsed: URL): boolean {
   return hasSecretLikeUrlFragment(fragment);
 }
 
+// 【補足】フラグメント（# 以降）を、そのまま／デコード後／クエリ文字列として解釈した各キー・値で検査する
+// （OAuth の implicit flow などで #access_token=... の形でトークンが載ることがあるため）。
 function hasSecretLikeUrlFragment(fragment: string): boolean {
   if (!fragment) return false;
   const candidates = new Set([fragment]);
@@ -3832,6 +4052,7 @@ function hasSecretLikeUrlFragment(fragment: string): boolean {
     candidates.add(decodeURIComponent(fragment));
   } catch {
     // Keep scanning the raw fragment if URL parsing accepted malformed escape.
+    // URL の解析が不正なエスケープを受け入れていた場合は、デコード前のフラグメントのまま検査を続ける。
   }
   for (const candidate of candidates) {
     if (isSecretLikeUrlText(candidate) || isSecretLikeUrlValue(candidate)) {
@@ -3846,6 +4067,8 @@ function hasSecretLikeUrlFragment(fragment: string): boolean {
   return false;
 }
 
+// 【補足】キー名が token / secret / password / api_key などを含むか。camelCase は事前に
+// ハイフン区切りへ変換（accessKey → access-Key）してから判定する。
 function isSecretLikeUrlText(value: string): boolean {
   const normalized = value.replace(/([a-z])([A-Z])/g, '$1-$2');
   return /(?:^|[-_.])(token|secret|password|passwd|pwd|cookie|authorization|credential|signature|sig|api[-_]?key|access[-_]?key)(?:$|[-_.=&#])/i.test(
@@ -3853,16 +4076,26 @@ function isSecretLikeUrlText(value: string): boolean {
   );
 }
 
+// 【補足】値そのものがトークンらしい形か（SECRET_TOKEN_VALUE_PATTERN）。
 function isSecretLikeUrlValue(value: string): boolean {
   return SECRET_TOKEN_VALUE_PATTERN.test(value.trim());
 }
 
+// 【補足】metadata の値がトークンらしいか。ハッシュ値などの誤検知を避けるため、URL 用より狭い
+// （Bearer / sk- / GitHub トークンの形式のみ、値全体が一致する場合だけ）。
 function isSecretLikeMetadataValue(value: string): boolean {
   return /^(?:bearer\s+\S{8,}|sk-[A-Za-z0-9_-]{12,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_/-]{12,})$/i.test(
     value.trim(),
   );
 }
 
+// 【補足】metadata の検証・正規化。
+// - プロトタイプ汚染につながるキー（__proto__ 等）は黙って除外
+// - 入力時（budget='user'）は、ストアやツールが付ける予約キー（内容ハッシュ等）を除外し、
+//   公開内容ハッシュは信頼された発行元だけが付けられる
+// - キーは 1〜120 文字で、安全な文字・秘密らしくない名前であること
+// - 値はプリミティブ（有限の数値）で、安全な文字列・トークンらしくない値であること
+// - 全体で 4KiB 以内
 function normalizeMetadata(
   metadata: unknown,
   options: { budget?: 'user' | 'persisted'; trustedPublisher?: boolean } = {},
@@ -3888,6 +4121,8 @@ function normalizeMetadata(
     if (options.budget !== 'persisted') {
       // Content fingerprints are stamped by the store or by the artifact tool,
       // never by whoever supplied the input.
+      // 日本語
+      // 内容の指紋（ハッシュ等）はストアか artifact ツールが付けるもので、入力の提供者が付けることはない。
       if (isReservedWorkspaceMetadataKey(key)) {
         continue;
       }
@@ -3972,6 +4207,8 @@ function normalizeMetadata(
   return normalized;
 }
 
+// 【補足】retention の検証。未指定なら永続化手段があれば restorable、無ければ ephemeral。
+// pinned はこのランタイムでは非対応なのでエラー。
 function normalizeRetention(
   value: unknown,
   options: { persistenceAvailable: boolean },
@@ -3994,6 +4231,7 @@ function normalizeRetention(
   );
 }
 
+// 【補足】sizeBytes は 0 以上の安全な整数（2^53-1 以下）であること。
 function normalizeSizeBytes(value: unknown): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     throw new SessionArtifactValidationError(
@@ -4004,6 +4242,7 @@ function normalizeSizeBytes(value: unknown): number {
   return value;
 }
 
+// 【補足】kind 未指定時の推定。published→html、URL→link、それ以外はワークスペースファイルの拡張子から判定。
 function inferKind(input: {
   storage: DaemonSessionArtifactStorage;
   workspacePath?: string;
@@ -4026,6 +4265,14 @@ function inferKind(input: {
   return input.workspacePath ? 'file' : 'other';
 }
 
+// 【補足】ワークスペースファイルの現在状態を調べる（セキュリティに配慮した手順）:
+// 1. realpath で実体を解決し、ワークスペース外なら escaped（シンボリックリンクによる脱出）。
+// 2. lstat → シンボリックリンクを辿らない open → fstat で、開いたファイルが確認したものと同一か
+//    （dev/ino）を検証する。確認と使用の間に差し替えられる TOCTOU 攻撃への対策。
+// 3. 期待値と比べ、サイズが違えば changed、サイズと mtime が同じなら available（ハッシュ省略）。
+// 4. 100MiB 超またはハッシュ無効時は、期待ハッシュがあれば changed、無ければ available。
+// 5. それ以外は SHA-256 を計算して期待ハッシュと比較する。
+// 存在しなければ missing（壊れたリンクがワークスペース外を指していれば escaped も付ける）。
 async function getWorkspaceStatus(
   workspacePath: string,
   realWorkspaceCwd: Promise<string>,
@@ -4049,10 +4296,17 @@ async function getWorkspaceStatus(
     // Identity is compared on bigint stats: NTFS file ids are 64-bit and the
     // Number spelling loses precision above 2^53, so two files created close
     // together can round to the SAME numeric ino and defeat the swap check.
+    // 日本語
+    // 同一性は bigint の stat で比較する。NTFS のファイル ID は 64 ビットで、Number で表すと
+    // 2^53 を超える部分の精度が失われる。そのため近い時刻に作られた 2 つのファイルが同じ ino 値に
+    // 丸められ、差し替え検出をすり抜けてしまう可能性がある。
     const preOpenStat = await fs.lstat(realPath, { bigint: true });
     // Where O_NOFOLLOW does not exist (Windows) the helper compensates
     // with an lstat/open/fstat identity check instead of collapsing to a
     // plain open that follows symlinks (#8227).
+    // 日本語
+    // O_NOFOLLOW が存在しない環境（Windows）では、このヘルパーはシンボリックリンクを辿る素の open に
+    // 退化する代わりに、lstat/open/fstat による同一性チェックで補う（#8227）。
     const handle = await openNoFollow(realPath);
     try {
       if (!isSameFile(preOpenStat, await handle.stat({ bigint: true }))) {
@@ -4060,6 +4314,9 @@ async function getWorkspaceStatus(
       }
       // The identity fstat cannot be reused here: bigint stats return BigInt
       // fields and truncate mtimeMs, breaking the Number comparisons below.
+      // 日本語
+      // 同一性確認用の fstat の結果はここでは再利用できない。bigint の stat は BigInt 型のフィールドを
+      // 返し mtimeMs も切り捨てるので、以下の Number での比較が壊れてしまう。
       const stat = await handle.stat();
       if (!stat.isFile()) {
         throw new Error('path is not a regular file');
@@ -4127,6 +4384,10 @@ async function getWorkspaceStatus(
       // the pre-open check saw. Fail closed like a missing artifact, but
       // do NOT flag a symlink escape we did not observe — the path passed
       // the containment check above (#8227 follow-up).
+      // 日本語
+      // inode が 0 になるボリューム: 事前チェックで見たファイルと同一であることを証明できなかった。
+      // 存在しない成果物と同じく安全側（fail closed）に倒すが、観測していないシンボリックリンク脱出の
+      // フラグは立てない。パスは上の内包チェックを通過しているため（#8227 の追加対応）。
       return { status: 'missing' };
     }
     if (!isNotFoundError(error)) {
@@ -4139,10 +4400,13 @@ async function getWorkspaceStatus(
   }
 }
 
+// 【補足】デバイス番号と inode 番号が同じなら同一ファイルとみなす。
 function isSameFile(before: BigIntStats, after: BigIntStats): boolean {
   return before.dev === after.dev && before.ino === after.ino;
 }
 
+// 【補足】開いたファイルハンドルから先頭（start: 0）からストリームで読み、SHA-256 を計算する。
+// `for await ... of` は非同期イテレータを順に処理する構文で、大きなファイルでもメモリを圧迫しない。
 async function hashFile(handle: FileHandle): Promise<string> {
   const hash = createHash('sha256');
   for await (const chunk of handle.createReadStream({ start: 0 })) {
@@ -4151,6 +4415,8 @@ async function hashFile(handle: FileHandle): Promise<string> {
   return hash.digest('hex');
 }
 
+// 【補足】ファイルが available なら、内容ハッシュ・mtime・サイズを予約 metadata キーとして付与する。
+// これが次回の changed 判定の基準値（ベースライン）になる。
 function withWorkspaceContentHashMetadata(
   metadata: Record<string, string | number | boolean | null> | undefined,
   workspaceStatus:
@@ -4171,6 +4437,9 @@ function withWorkspaceContentHashMetadata(
   }
   // The recorded size is the only baseline left when the file was too large to
   // hash, so it must be stored even without a sha256.
+  // 日本語
+  // ファイルが大きすぎてハッシュを計算できなかった場合、残る基準値は記録したサイズだけなので、
+  // sha256 が無くてもサイズは保存しなければならない。
   const next = {
     ...(metadata ?? {}),
     ...(workspaceStatus.sha256
@@ -4189,6 +4458,7 @@ function withWorkspaceContentHashMetadata(
   return next;
 }
 
+// 【補足】記録時のサイズ。metadata の基準値を優先し、無ければ sizeBytes を使う。
 function recordedWorkspaceSizeBytes(
   artifact: Pick<DaemonSessionArtifact, 'sizeBytes' | 'metadata'>,
 ): number | undefined {
@@ -4200,6 +4470,8 @@ function recordedWorkspaceSizeBytes(
   return artifact.sizeBytes;
 }
 
+// 【補足】今回の観測値（ハッシュ・サイズ・mtime）を保存し、前回の観測から変わったかを返す。
+// ハッシュが両方あればハッシュで、無ければサイズと mtime で比較する。初回観測は「変化なし」。
 function recordWorkspaceObservation(
   artifact: StoredArtifact,
   status: {
@@ -4231,6 +4503,7 @@ function recordWorkspaceObservation(
   return changed;
 }
 
+// 【補足】記録時の基準値（サイズ・ハッシュ）と現在のファイルを比べて、内容が変わったかを判定する。
 function isWorkspaceContentChanged(
   artifact: StoredArtifact,
   status: {
@@ -4259,6 +4532,7 @@ function isWorkspaceContentChanged(
   );
 }
 
+// 【補足】リンク先が存在しない（dangling）シンボリックリンクが、ワークスペース外を指しているかを調べる。
 async function danglingSymlinkEscapesWorkspace(
   absolutePath: string,
   realWorkspace: string,
@@ -4280,6 +4554,8 @@ async function danglingSymlinkEscapesWorkspace(
   }
 }
 
+// 【補足】items を batchSize 件ずつ Promise.all で並列処理する（同時実行数の制限）。
+// 一度に全件を並列にするとファイルディスクリプタ等を使い果たすおそれがあるため。
 async function runInBatches<T>(
   items: T[],
   batchSize: number,
@@ -4290,6 +4566,7 @@ async function runInBatches<T>(
   }
 }
 
+// 【補足】ファイルが無い（ENOENT）、またはパスの途中がディレクトリでない（ENOTDIR）エラーか。
 function isNotFoundError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error)) {
     return false;
@@ -4298,12 +4575,14 @@ function isNotFoundError(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
+// 【補足】配列でも null でもない通常のオブジェクトか（型ガード）。
 function isPlainMetadataObject(
   value: unknown,
 ): value is Record<string, string | number | boolean | null> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】O_NOFOLLOW でシンボリックリンクを開こうとしたときに返る ELOOP エラーか。
 function isNoFollowSymlinkError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error)) {
     return false;
@@ -4311,6 +4590,7 @@ function isNoFollowSymlinkError(error: unknown): boolean {
   return (error as { code?: unknown }).code === 'ELOOP';
 }
 
+// 【補足】path.relative の結果がワークスペース外（.. で始まる、または別ドライブ等で絶対パス）か。
 function isOutsidePath(relative: string): boolean {
   return (
     relative === '..' ||

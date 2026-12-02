@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: permission-audit.ts の権限監査リングのユニットテスト。
+// - PermissionAuditRing: 容量固定のインメモリ FIFO リングバッファ（溢れたら最古を捨てる）
+// - createPermissionAuditPublisher(): 権限要求のライフサイクル（requested / voted / forbidden /
+//   resolved / timeout）を監査エントリに変換してリングへ書き込む publisher
+// 本体の利用元: run-qwen-serve.ts がリングと publisher を作って Bridge（BridgeOptions.permissionAudit）に渡し、
+// acp-bridge 側の権限調停（mediator）が各 record*() を呼ぶ。now() を注入して記録時刻を固定している。
 import { describe, it, expect } from 'vitest';
 import {
   createPermissionAuditPublisher,
@@ -15,6 +21,8 @@ import type {
   PermissionVote,
 } from '@qwen-code/acp-bridge/permission';
 
+// 【補足】RECORD は Bridge が発行した権限要求（ツール実行の許可確認）1 件、VOTE はそれに対する
+// クライアント client_A からの投票（proceed_once＝今回だけ許可）。各テストはこれを複製・一部上書きして使う。
 const RECORD: PermissionRequestRecord = {
   requestId: 'req-1',
   sessionId: 'sess-1',
@@ -32,13 +40,16 @@ const VOTE: PermissionVote = {
   fromLoopback: false,
 };
 
+// 【補足】リングバッファ自体の容量・追い出し・スナップショット取得の検証。
 describe('PermissionAuditRing', () => {
+  // 【補足】既定容量は DEFAULT_PERMISSION_AUDIT_RING_SIZE（512）で、作成直後は空であること。
   it('has the documented default capacity', () => {
     const ring = new PermissionAuditRing();
     expect(ring.capacity).toBe(DEFAULT_PERMISSION_AUDIT_RING_SIZE);
     expect(ring.size).toBe(0);
   });
 
+  // 【補足】容量は正の整数のみ。0・負数・小数・NaN はコンストラクタで例外になること。
   it('throws on non-positive-integer capacity', () => {
     expect(() => new PermissionAuditRing(0)).toThrow(/positive integer/);
     expect(() => new PermissionAuditRing(-1)).toThrow(/positive integer/);
@@ -48,6 +59,7 @@ describe('PermissionAuditRing', () => {
     );
   });
 
+  // 【補足】容量 3 のリングに 4 件書くと最古の req-1 が追い出され、残りが古い順に並ぶこと。
   it('evicts the oldest entry on overflow (FIFO)', () => {
     const ring = new PermissionAuditRing(3);
     const publisher = createPermissionAuditPublisher({
@@ -81,6 +93,7 @@ describe('PermissionAuditRing', () => {
     expect(ids).toEqual(['req-2', 'req-3', 'req-4']);
   });
 
+  // 【補足】snapshot(limit) は「最新の limit 件」を古い順で返し、引数省略時は全件。負数・小数の limit は例外。
   it('snapshot honors limit and rejects invalid limits', () => {
     const ring = new PermissionAuditRing();
     const publisher = createPermissionAuditPublisher({ ring, now: () => 0 });
@@ -101,6 +114,7 @@ describe('PermissionAuditRing', () => {
     expect(() => ring.snapshot(1.5)).toThrow();
   });
 
+  // 【補足】snapshotForSession() は指定セッションのエントリだけを返す（該当なしは空配列）。
   it('snapshotForSession filters by sessionId', () => {
     const ring = new PermissionAuditRing();
     const publisher = createPermissionAuditPublisher({ ring, now: () => 0 });
@@ -125,7 +139,12 @@ describe('PermissionAuditRing', () => {
   });
 });
 
+// 【補足】publisher の各 record*() が、種類（kind）ごとに正しい形の監査エントリを書くことの検証。
 describe('createPermissionAuditPublisher', () => {
+  // 【補足】requested: 記録時刻（now()）、方針（policy: consensus など）、発行時点の投票者集合
+  // （votersAtIssue）と許可されたオプション ID を含むこと。Set は配列に変換されて保存される。
+  // `if (entry!.kind === ...)` は判別可能なユニオン型（discriminated union）の絞り込みで、
+  // その分岐内では requested 固有のフィールドに型安全にアクセスできる。
   it('writes the requested entry shape with timestamp and votersAtIssue', () => {
     const ring = new PermissionAuditRing();
     const publisher = createPermissionAuditPublisher({
@@ -157,6 +176,7 @@ describe('createPermissionAuditPublisher', () => {
     }
   });
 
+  // 【補足】voted: 投票内容（投票者・選択肢・ループバック経由か・受信時刻）と、その投票による結果（outcome）を含むこと。
   it('writes the voted entry with vote shape and outcome', () => {
     const ring = new PermissionAuditRing();
     const publisher = createPermissionAuditPublisher({ ring, now: () => 0 });
@@ -177,6 +197,7 @@ describe('createPermissionAuditPublisher', () => {
     });
   });
 
+  // 【補足】forbidden: 投票が拒否された理由（例: 指定された回答者と不一致 designated_mismatch）を含むこと。
   it('writes the forbidden entry with the reason', () => {
     const ring = new PermissionAuditRing();
     const publisher = createPermissionAuditPublisher({ ring, now: () => 0 });
@@ -191,6 +212,8 @@ describe('createPermissionAuditPublisher', () => {
     });
   });
 
+  // 【補足】resolved: 最終的な解決内容（選ばれたオプション）と、構造化された決定理由
+  // （どの方針で誰が決めたか）を含むこと。
   it('writes the resolved entry with structured decisionReason', () => {
     const ring = new PermissionAuditRing();
     const publisher = createPermissionAuditPublisher({ ring, now: () => 0 });
@@ -212,6 +235,7 @@ describe('createPermissionAuditPublisher', () => {
     });
   });
 
+  // 【補足】timeout: 誰も回答しないまま期限切れになった場合で、解決データは持たず時刻と ID だけを記録すること。
   it('writes the timeout entry without resolution data', () => {
     const ring = new PermissionAuditRing();
     const publisher = createPermissionAuditPublisher({

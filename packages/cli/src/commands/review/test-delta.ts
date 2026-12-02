@@ -54,6 +54,15 @@
 // trimOutput は失敗の節がある末尾と取り出した要約行を残す。
 // 読み取れないファイルは推測せず知らせる。
 
+// 【補足】このファイルの役割: `qwen review test-delta` サブコマンドの実装。
+// packages/cli/src/commands/review.ts で testDeltaCommand として yargs に登録され、
+// review スキル（packages/core/src/skills/bundled/review/SKILL.md）の手順から呼ばれる。
+// 入力は build-test（./build-test.ts）が書いた JSON レポートと、base-tree（./base-tree.ts）が
+// 用意したビルド済みベースツリー。PR 側で失敗したテストコマンドだけをベースで再実行し、
+// 失敗ファイル集合の差（netNew = PR 起因 / shared = 既存）を JSON で出力する。
+// コマンド実行そのものは build-test の run()（runCommand）に委ね、サンドボックス
+// （コンテナ / microVM）の判定は ./lib/sandboxed-exec.ts に集約されている。
+
 import type { CommandModule } from 'yargs';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -103,6 +112,26 @@ import {
  * (`npm exec … -- vitest related --run "<path>"…`), all matched — and
  * anything outside it is skipped and disclosed rather than run, which is
  * the same treatment every other thing this command cannot do gets.
+ *
+ * 日本語
+ * build-test がテストコマンドとして出力する正確な形であり、このコマンドがシェルに渡す唯一の形。
+ *
+ * レポートはこのコマンドが読み込んでから、ベース作業ツリーで `shell: true` で実行する「ファイル」である。
+ * ディスクから読み戻した文字列を再実行するのは他には `build-test --resume` だけで、両者のゲートは
+ * 出力元の隣（npm-toolchain の `testCommand`）に定義された同一の述語を import している。
+ * かつては 2 か所の再実行箇所をバイト単位で同一の 2 つのコピーが守っており、片方だけ文法を変えると
+ * 黙ってずれてしまう恐れがあった（このファイルが正当な保存済みコマンドをスキップする＝本コマンドが
+ * 避けたい「測定不足」の方向へ、もう片方は受け入れ続ける）。ワークスペースのトークンはディレクトリ名であり、
+ * ディレクトリ名は PR が自由に選べる: `packages/x";curl …|sh;"` は git でも Linux でも合法なパスで、
+ * レポートを経由してシェルにそのまま届く（コマンドインジェクション）。
+ *
+ * 出力元自身の文法に限定しても実害はない。build-test が生成するのは `npm test`、
+ * `npm test --workspace="<dir>"`、related 実行（`npm exec … -- vitest related --run "<path>"…`）で、
+ * いずれも一致する。それ以外は実行せずスキップして明示する。これはこのコマンドが実行できない
+ * 他のあらゆるものと同じ扱いである。
+ *
+ * 【補足】セキュリティ上の要点: レポート JSON は信頼できない PR 由来の文字列を含み得るため、
+ * 「許可された文法に一致するものだけをシェルへ渡す」許可リスト方式（allowlist）にしている。
  */
 const RERUNNABLE_COMMAND_RE = TEST_COMMAND_RE;
 
@@ -273,6 +302,15 @@ const TOTAL_BUDGET_MS = 540_000;
 // プログラムからの呼び出しで --timeout を省いた場合も使う CLI の既定値。
 const DEFAULT_TIMEOUT_S = 300;
 
+// 【補足】runTestDelta: test-delta の本体（同期関数）。処理の流れ:
+//   1. サンドボックス方針（policy）と信頼情報（--plan）から実行境界を決め、microVM なら
+//      セッション情報（vmSession）を用意する。
+//   2. build-test レポートを読み、ベースツリーの存在と「分離なし実行の拒否」を確認する。
+//   3. PR 側で失敗した（時間切れ以外の）テストコマンドを抽出する。
+//   4. microVM の場合は先にベース側の依存関係をインストールする。
+//   5. 各コマンドを許可文法・時間予算で絞り込み、ベースで再実行して失敗ファイル集合を比較する。
+//   6. 集計結果と人間向けの note、executionBoundary（どこで実行したか）を返す。
+// 呼び出し元は下部の testDeltaCommand.handler（CLI）と test-delta.test.ts。
 export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
   // The base-side rerun crosses the SAME containment boundary as the PR side.
   //
@@ -583,6 +621,8 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
         base.exitCode === 0 &&
         baseFailingFiles.length === 0 &&
         foundNoTests(base.output);
+      // 【補足】baseUnusable が真なら netNew / shared の両方を空にし、そのコマンドの失敗は
+      // 「帰属不明」とする（後段の unusable 集計で note に理由が出る）。
       const baseUnusable =
         base.timedOut ||
         baseRanNothing ||
@@ -670,6 +710,9 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
       `${skippedForBudget.length} failed command(s) not rerun — the whole-command budget was exhausted (${skippedForBudget.join(', ')}); their failures stay unattributed, judge them by the diff`,
     );
   }
+  // 【補足】ここからは executionBoundary（実際にどの分離方式で実行し、後始末が確認できたか）の組み立て。
+  // teardownStatus は各再実行と microVM セッション終了の結果のうち最も悪いもの
+  // （failed > partial > clean > not-applicable）を採用する。
   closeSession();
   const verdict = initialVerdict;
   const mountable = mountRootFor(baseline) !== null;
@@ -754,6 +797,9 @@ export const testDeltaCommand: CommandModule = {
         default: 300,
         describe: 'Per-command deadline in seconds, as build-test',
       }),
+  // 【補足】handler: yargs が解析した argv を TestDeltaArgs として runTestDelta に渡し、
+  // JSON レポートを --out（指定時）と標準出力へ、要約 note を標準エラーへ書く。
+  // `as unknown as` は Java のキャストに近いが、TypeScript では実行時チェックが無い点に注意。
   handler: (argv) => {
     const args = argv as unknown as TestDeltaArgs;
     const report = runTestDelta(args);

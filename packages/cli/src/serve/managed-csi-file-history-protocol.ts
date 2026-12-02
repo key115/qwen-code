@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CSI ファイルワーカーの「ファイル編集履歴（file history）」プロトコルの
+// 文書を検証・変換する純粋関数群。扱うもの:
+//   - CSI_FILE_HISTORY_PATH への履歴操作リクエスト（bind / snapshot / prepare）の検証
+//   - コントロールプレーンから読み戻した prepare の証拠（evidence）の検証
+//   - 履歴状態 + バックアップディレクトリ + 保持中バックアップ（pin）の観測値の検証
+// 呼び出し元: managed-csi-file-worker.ts の file-history ルート（readCsiFileHistoryEnvelope、
+// readCsiPreparationEvidence、readCsiFileHistoryObservation）。
+// 失敗はすべて ensure() による固定メッセージ 'Invalid private CSI file history.' の例外。
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import {
@@ -27,6 +35,8 @@ import { historyPath } from './hosted-file-history-protocol.js';
 import { parseManagedCsiFileJson } from './managed-csi-file-envelope.js';
 import { parseManagedSessionRecordJson } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-records.js';
 
+// 【補足】CsiFileHistoryOperation は action で判別するユニオン型。'prepare' のときだけ
+// preparationRef（永続化された準備レコードへの参照）を持つ。
 export const CSI_FILE_HISTORY_PATH =
   '/internal/managed-runtime/csi/v2/file-history';
 export type CsiFileHistoryOperation =
@@ -37,6 +47,8 @@ export type CsiFileHistoryOperation =
       action: 'prepare';
       preparationRef: ManagedSessionDurableRef;
     };
+// 【補足】履歴の観測値。backupDirectory はバックアップ置き場のボリュームとディレクトリの
+// デバイス番号/inode（10 進文字列）、retainedBackups は保持中のバックアップファイルの固定情報（pin）。
 export interface CsiFileHistoryObservation {
   state: HostedFileHistoryState;
   backupDirectory: {
@@ -48,6 +60,9 @@ export interface CsiFileHistoryObservation {
   retainedBackups: ManagedCsiBackupPin[];
 }
 
+// 【補足】prepare に含まれる 1 件のツール呼び出し（invocation）。requestDigest は入力 payloadJson の
+// SHA-256、inputRef / toolDefinitionRef は永続化済みリソースへの参照。
+// CsiHistoryPreparation はそれらをまとめた準備（バッチ）で、paths は書き込み系ツールが触るファイル一覧。
 export interface CsiHistoryInvocation {
   executionCallId: string;
   callId: string;
@@ -69,6 +84,15 @@ export interface CsiHistoryPreparation {
   intentRef?: ManagedSessionDurableRef;
 }
 
+// 【補足】コントロールプレーンから読み戻した prepare の証拠（managed-csi-native-readback.ts の
+// readCurrentCsiNative の戻り値）を検証し、準備内容と準備時点の履歴観測値を取り出す。手順:
+//   1. evidence.resources（base64 のリソース本体）を resourceId → Buffer の Map にする。
+//   2. intentRef が指すレコード本体を解析し、schemaVersion 2・プロファイル・セッション ID を確認。
+//   3. preparation.stage が 'intent' で、invocations と evidence.members が同数・同順で一致すること。
+//   4. 各 invocation の入力ラッパーを解析し、payloadJson の SHA-256 が requestDigest と一致、
+//      ツール名が read_file / write_file / edit のいずれかであること。
+//   5. 書き込み系（read_file 以外）の file_path を正規化して集め、preparation.paths と一致すること。
+//   6. レコード中の state 等を readCsiFileHistoryObservation で検証して返す。
 export function readCsiPreparationEvidence(
   response: CsiNativeReadbackResponse,
 ): {
@@ -217,6 +241,8 @@ export function readCsiPreparationEvidence(
   };
 }
 
+// 【補足】operation 部分の検証。prepare の場合は preparationRef が 'managed-file_history' v1 で
+// 1〜64 KiB の永続参照であることも確認する。structuredClone で深いコピーを返す。
 export function readCsiFileHistoryOperation(
   value: unknown,
 ): CsiFileHistoryOperation {
@@ -246,6 +272,10 @@ export function readCsiFileHistoryOperation(
   return structuredClone(operation) as unknown as CsiFileHistoryOperation;
 }
 
+// 【補足】file-history ルートのリクエスト本文（envelope）を検証する。boot v5/v6 のみ対応。
+// identity・context・installedContext が boot とインストール済み状態に深く一致することを確認し、
+// さらに readCsiNativeRequest にダミーの bind リクエスト（固定 requestId）を通して、
+// ネイティブ読み戻しプロトコル側の検証条件も満たすことを確かめてから operation を返す。
 export function readCsiFileHistoryEnvelope(
   value: unknown,
   boot: ManagedCsiFileBoot,
@@ -284,6 +314,13 @@ export function readCsiFileHistoryEnvelope(
   return readCsiFileHistoryOperation(body['operation']);
 }
 
+// 【補足】履歴観測値の検証。主なチェック:
+//   - state は hosted-file-history-protocol.ts の parseHostedFileHistoryState で検証。
+//   - バックアップディレクトリはボリュームと同じデバイス上にある（別ファイルシステムへの逃避を防ぐ）。
+//   - retainedBackups は名前の昇順・重複なし、名前に区切り文字や制御文字を含まない、
+//     デバイスはボリュームと同一、byteLength/mode/digest が妥当。
+//   - スナップショットの promptId は NFC 正規化済み・512 バイト以下・制御文字なし。
+//   - スナップショットが参照するバックアップ名の集合と pin の集合が過不足なく一致する。
 export function readCsiFileHistoryObservation(
   value: unknown,
   owner: string,
@@ -373,6 +410,7 @@ export function readCsiFileHistoryObservation(
   };
 }
 
+// 【補足】符号なし 64 ビット整数を表す正規の 10 進文字列か検証する（st_dev / st_ino 用）。
 function decimal(value: unknown): void {
   ensure(
     typeof value === 'string' &&
@@ -391,10 +429,16 @@ function closed(value: unknown, keys: string[]): Record<string, unknown> {
   ensure(isDeepStrictEqual(Object.keys(body).sort(), [...keys].sort()));
   return body;
 }
+// 【補足】asserts condition 付きのアサーション関数。戻った後は condition が真であると
+// TypeScript が型を絞り込む（例: ensure(typeof x === 'string') の後は x が string 型になる）。
 function ensure(condition: boolean): asserts condition {
   if (!condition) throw new Error('Invalid private CSI file history.');
 }
 
+// 【補足】履歴レコード内容の意味的ダイジェスト。record フィールドを除いた残りを、キーをソートした
+// 正規 JSON にしてから SHA-256 する（managed-csi-file-finalize-protocol.ts の
+// csiFinalizationDigest と同じ正規化方式）。
+// 【推測】現時点でリポジトリ内に呼び出し元は見当たらない（外部・将来利用向けのエクスポート）。
 export function csiHistoryContentDigest(
   content: Record<string, unknown>,
 ): string {

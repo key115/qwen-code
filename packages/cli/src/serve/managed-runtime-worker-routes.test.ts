@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Runtime ワーカーが「どの HTTP ルートを受け付けるか」を決める
+// ルート計画（managed-runtime-worker-routes.ts の resolveManagedRuntimeWorkerRoutePlan()）と、
+// Shell パブリッシャー構成の導出（managed-workspace-activation.ts の resolveManagedShellPublisherMode()）
+// をテストする。
+//   1. 純粋関数としての単体テスト: boot バージョン・ケイパビリティダイジェスト・各種フラグの組み合わせ
+//      ごとに、許可されるルート集合を固定（pin）する
+//   2. 振る舞いの適合テスト（worker gate conformance）: 実ワーカーを起動して既知の全ルートを叩き、
+//      ゲートを通過したルート集合が計画と完全一致することを確認する
+// 計画とゲート、Express の実マウントがずれると、未実装ルートが公開されたり必要なルートが塞がれたり
+// するため、その乖離を検出するのが目的。
+
 import fs from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -52,6 +63,9 @@ import {
 } from './managed-runtime-attestation-worker.js';
 import type { ManagedContextBoot } from './managed-context-envelope.js';
 
+// 【補足】PLAIN_DIGEST は既知のどのケイパビリティにも一致しないダミーのダイジェスト（最小構成用）。
+// SSH_ROUTE はテスト専用の架空ルート。Object.freeze() は実行時にオブジェクトを変更不可にする
+// （Java の Collections.unmodifiable* に近い。浅い凍結のみ）。
 const PLAIN_DIGEST =
   'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const SSH_ROUTE = Object.freeze({
@@ -70,11 +84,15 @@ const CSI_ROUTES = [
   MANAGED_CSI_ACK_ROUTE,
 ];
 
+// 【補足】ルートを "METHOD /path" 文字列に変換し、keys() は重複除去（Set）とソートを行う。
+// 順序や重複に左右されずにルート集合を toEqual で比較するための正規化。
 const routeKey = (route: { method: string; path: string }) =>
   `${route.method} ${route.path}`;
 const keys = (routes: ReadonlyArray<{ method: string; path: string }>) =>
   [...new Set(routes.map(routeKey))].sort();
 
+// 【補足】ルート計画の入力を作るヘルパー。既定値は boot v2・プレーンダイジェスト・全機能オフで、
+// `Partial<T>`（全プロパティを省略可能にした型）で渡された項目だけをスプレッド構文で上書きする。
 function planInput(
   overrides: Partial<ManagedRuntimeWorkerRouteInput> = {},
 ): ManagedRuntimeWorkerRouteInput {
@@ -90,9 +108,13 @@ function planInput(
   };
 }
 
+// 【補足】ダイジェストと各フラグの組み合わせごとに、Shell パブリッシャー構成（常駐か、アクティベーション
+// 必須か、リモート/ローカルのパブリッシャー有無、インストールルートを設置するか）を表形式で固定する。
+// `as const` を付けると配列がタプル（各要素の型が固定）として推論され、it.each の引数型が正確になる。
 describe('resolveManagedShellPublisherMode', () => {
   it.each([
     // digest, extensions, capture, remotePublishers, expected
+    // （各行の並び: ダイジェスト, 拡張機能, キャプチャ, リモートパブリッシャー, 期待値）
     [
       WORKSPACE_CAPABILITY_DIGEST,
       false,
@@ -192,9 +214,11 @@ describe('resolveManagedShellPublisherMode', () => {
   );
 });
 
+// 【補足】ルート計画の単体テスト。base はコンテキストワーカーの基本ルートで、boot v2 の全構成に含まれる。
 describe('resolveManagedRuntimeWorkerRoutePlan', () => {
   const base = keys(MANAGED_CONTEXT_WORKER_ROUTES);
 
+  // 【補足】boot v1（旧形式）ではアテステーション系の所有ルートとプロバイダールートだけを許可する。
   it('boot v1 admits exactly the owned v2 routes and the provider route', () => {
     const plan = resolveManagedRuntimeWorkerRoutePlan(
       planInput({ bootVersion: 1 }),
@@ -204,6 +228,9 @@ describe('resolveManagedRuntimeWorkerRoutePlan', () => {
     );
   });
 
+  // 【補足】boot v2 の各構成（[名前, 入力, 期待ルート集合]）を表形式で検証する。例えば
+  // ワークスペースツール系ダイジェストではツール結果ルートとパブリケーションのインストールルートが、
+  // 計測（measured）系ではツール v4 ルートが、ターミナル対応では端末ルートが追加される。
   it.each([
     ['plain minimal', planInput(), base],
     [
@@ -246,6 +273,8 @@ describe('resolveManagedRuntimeWorkerRoutePlan', () => {
     [
       // The documented tightening: the install route was never mounted for
       // resident capability, so the plan no longer admits it either.
+      // 文書化済みの締め付け: 常駐（resident）ケイパビリティではインストールルートが元々マウント
+      // されていなかったため、計画でもそれを許可しなくなった。
       'resident with extensions',
       planInput({
         capabilityDigest: RESIDENT_WORKSPACE_CAPABILITY_DIGEST,
@@ -279,6 +308,8 @@ describe('resolveManagedRuntimeWorkerRoutePlan', () => {
       }),
       // The main listener shares the publication channels with the
       // dedicated listener (#15685), so the plan gates them too.
+      // メインリスナーは専用リスナーとパブリケーションのチャネルを共有している（#15685）ため、
+      // 計画でもそれらをゲート対象に含める。
       keys([
         ...MANAGED_CONTEXT_WORKER_ROUTES,
         ...MANAGED_TOOL_RESULT_ROUTES,
@@ -331,6 +362,11 @@ describe('resolveManagedRuntimeWorkerRoutePlan', () => {
 // Behavioral conformance: boot the real worker and probe every known route.
 // The gate refuses with an empty-body 404; anything that passes the gate is
 // distinguishable (Express 404 carries HTML, handlers carry JSON).
+//
+// 日本語
+// 振る舞いの適合テスト: 実際のワーカーを起動し、既知のすべてのルートを叩いてみる。
+// ゲートは空ボディの 404 で拒否する。ゲートを通過したものはそれと区別できる
+// （Express の 404 は HTML を返し、ハンドラーは JSON を返す）。
 
 const fixtures = JSON.parse(
   fs.readFileSync(
@@ -343,6 +379,8 @@ const fixtures = JSON.parse(
   ),
 ) as { boot: ManagedContextBoot };
 
+// 【補足】UNIVERSE は探索対象となる全ルートの集合。どの構成でも許可されないはずの架空ルート
+// （definitely-unknown）も含め、ゲートが余計なものを通さないことも確認する。
 const UNIVERSE = keys([
   ...OWNED_MANAGED_RUNTIME_ROUTES,
   MANAGED_RUNTIME_PROVIDER_ROUTE,
@@ -360,6 +398,8 @@ const UNIVERSE = keys([
   { method: 'POST', path: '/internal/managed-runtime/v3/definitely-unknown' },
 ]);
 
+// 【補足】起動したワーカーと一時ディレクトリを記録し、各テスト後に afterEach でまとめて後始末する。
+// splice(0) は配列を空にしつつ中身を取り出すイディオム。
 const openWorkers = new Set<ManagedRuntimeAttestationWorkerHandle>();
 const tempRoots: string[] = [];
 
@@ -373,6 +413,8 @@ afterEach(async () => {
   );
 });
 
+// 【補足】一時マウントルートを作成し、realpath で実パスに解決して返す（macOS の /tmp → /private/tmp の
+// ようなシンボリックリンクによるパス不一致を避けるため）。
 async function tempMountRoot(): Promise<string> {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qwen-route-plan-'));
   const real = await fs.promises.realpath(root);
@@ -380,6 +422,9 @@ async function tempMountRoot(): Promise<string> {
   return real;
 }
 
+// 【補足】ワーカーを起動し、正しい認証ヘッダーで UNIVERSE の全ルートに '{}' を送信する。
+// 「空ボディの 404」以外の応答（ハンドラーのエラー JSON でもよい）が返ったルートを「ゲート通過」と
+// 数え、その集合が resolveManagedRuntimeWorkerRoutePlan() の結果と一致することを検証する。
 async function probeWorker(
   boot: ManagedContextBoot | ManagedRuntimeWorkerBoot,
   input: ManagedRuntimeWorkerRouteInput,
@@ -408,9 +453,14 @@ async function probeWorker(
   // gate = plan, and every route the inventory expects mounted passes the
   // gate (mounts ⊆ gate): a mounted-but-gated route would land in the gated
   // set and break the equality.
+  // ゲート = 計画、かつインベントリがマウントを期待するすべてのルートがゲートを通過すること
+  // （マウント ⊆ ゲート）。マウントされているのにゲートで塞がれたルートがあれば、
+  // それは拒否側の集合に入り、この等式が崩れる。
   expect(passed.sort()).toEqual(keys(plan.routes));
 }
 
+// 【補足】実ワーカーでのゲート適合テスト。boot v1（ManagedRuntimeWorkerBoot）と、boot v2
+// （managed-context-v1 フィクスチャの ManagedContextBoot）の各ダイジェストで、通過ルートが計画と一致するか。
 describe('worker gate conformance', () => {
   it('boot v1 admits exactly the plan surface', async () => {
     const mountRoot = await tempMountRoot();

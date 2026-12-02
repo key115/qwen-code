@@ -21,6 +21,17 @@
 // ここで扱うのは引数の分類のみ。
 // PR URL の所有者・リポジトリ名を git remote -v と照合したり、ファイルの存在を調べたりするなど、リポジトリ状態を使う処理は呼び出し側が担当する。
 
+// 【補足】このファイルの役割: /review スキルの引数文字列（例: "6711 --comment --effort low"）を解析し、
+// 判定結果（ParsedReviewArgs）を JSON で返す `qwen review parse-args` の実装。
+// - parseArgsCommand: packages/cli/src/commands/review.ts でサブコマンドとして登録。/review の Step 0 で
+//   `parse-args --stdin --out .qwen/tmp/qwen-review-parse-args.json` の形で呼ばれる。
+// - parseReviewArgs(): 副作用のない純粋な解析関数。run.ts（対象の分類）と lib/authorization.ts
+//   （投稿前の書き込み認可で、記録済みの元入力を再解析して対象 PR とホストを照合）からも直接呼ばれる。
+// - EFFORT_LEVELS / EFFORT_OPTION / deadlineOption: fetch-pr.ts、capture-local.ts、plan-diff.ts、
+//   save-artifact.ts、lib/effort.ts、lib/resume.ts が共有するオプション定義。
+// 解析は「フラグ抽出（1 回目の走査）→ 無効値の救済判定 → 対象の決定 → 作業量・投稿下限・方式の解決 → 遅延警告の組み立て」の順。
+// 曖昧な入力は推測せず warnings / extraTokens / unknownFlags で報告する、が全体の方針。
+
 import type { CommandModule } from 'yargs';
 import { atomicWriteFileSync } from '@qwen-code/qwen-code-core';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -39,6 +50,8 @@ import {
   writesIntoReviewTmp,
 } from './lib/paths.js';
 
+// 【補足】レビューの作業量（深さ）。文字列リテラルのユニオン型で、Java の enum に相当するがコンパイル後は単なる文字列。
+// low は検証（Step 4）なし、medium は一部の専門担当を外す、high は全担当（roster）を使う。
 export type ReviewEffort = 'low' | 'medium' | 'high';
 
 /**
@@ -77,6 +90,10 @@ export type ReviewSeverityFloor = 'critical' | 'suggestion';
 // effort が表す同じ方式内の深さとは独立し、選ぶと roster・coverage・budget などエージェント向けの仕組み全体を通らない。
 export type ReviewTopology = 'auto' | 'minimal';
 
+// 【補足】レビュー対象の判別可能なユニオン型（discriminated union）。type フィールドの値で 4 種類を区別する:
+//   pr-number = 番号だけの PR（cwd のクローンからリポジトリを解決）/ pr-url = URL 指定の PR（GitHub の /pull/ か Aone の /codereview/）
+//   file = ファイルパス / local = 対象なし（作業ツリーのローカル差分）。
+// `if (t.type === 'pr-url')` と書くと、そのブロック内では TypeScript が t を pr-url の形に絞り込む（型の絞り込み）。
 export type ReviewTarget =
   | { type: 'pr-number'; number: number }
   | {
@@ -106,6 +123,9 @@ export type ReviewTarget =
   | { type: 'file'; path: string }
   | { type: 'local' };
 
+// 【補足】parse-args の判定結果。この形のまま JSON として標準出力と --out ファイルに出され、
+// スキル（オーケストレーター）は各フィールドをそのまま使う。xxxSource は値の出どころ
+// （明示フラグ・設定・前回値・既定・強制）を示し、警告文や診断に使われる。
 export interface ParsedReviewArgs {
   target: ReviewTarget;
   /** Resolved effort after defaults and the `--comment` override. */
@@ -236,6 +256,7 @@ export interface ParsedReviewArgs {
   warnings: string[];
 }
 
+// 【補足】有効な作業量の集合。ReadonlySet は読み取り専用ビューの型で、Java の Collections.unmodifiableSet に近い（実行時の保護ではなく型上の制約）。
 export const EFFORT_LEVELS: ReadonlySet<string> = new Set([
   'low',
   'medium',
@@ -252,6 +273,8 @@ export const EFFORT_LEVELS: ReadonlySet<string> = new Set([
 // fetch-pr、capture-local、plan-diff が共有する --effort の定義。
 // 説明に medium の担当一覧から何を外すかを含むので、担当構成が変わっても同じ文字列を3か所で同期せず一つを直せる。
 // run は対象別既定値、save-artifact は low を含まない解決済み値と、それぞれ独自の形式を使う。
+// 【補足】末尾の `as const` はリテラル型を保ったまま readonly にする指定。type が string 型ではなく 'string' リテラル型になるため、
+// yargs の .option() に渡したとき正しいオプション型として推論される。
 export const EFFORT_OPTION = {
   type: 'string',
   choices: [...EFFORT_LEVELS],
@@ -275,6 +298,8 @@ export const EFFORT_OPTION = {
 // 制限時間をどこでも同じく整数の分数または none で受け付ける。
 // 省略時は lib/deadline.ts にある各段階の既定時間を記録する。
 // --resume を受け付けるのは fetch-pr だけなので、他二つのヘルプにはそのフラグを出さない。
+// 【補足】オプション定義を返すファクトリ関数。resumes=true（fetch-pr）のときだけ --resume に関する説明文を差し込む。
+// 値の検証自体はここではなく lib/deadline.ts の validateDeadlineFlag() が行う。
 export const deadlineOption = (command: {
   resumes: boolean;
 }): { type: 'string'; describe: string } => ({
@@ -335,6 +360,9 @@ export const TOPOLOGIES: ReadonlySet<string> = new Set([
 // 判定された所有者・リポジトリ・番号は呼び出し側が gh コマンドに組み込むため、取り出すだけでなく検証する。
 // スキームは大小文字を区別せず、番号はパス要素の末尾で終わる必要がある（/pull/42oops は42番ではない）。
 // 所有者とリポジトリは GitHub の名前の許可文字に限り、結果としてシェルのメタ文字も各値に入らない。
+// 【補足】キャプチャグループ: 1=スキーム / 2=ホスト（任意のポート付き）/ 3=owner / 4=repo / 5=PR 番号。
+// 末尾の `(?=$|[/?#])` は先読み（lookahead）で、番号の直後が終端・/・?・# のいずれかであることだけを確認し、その文字は消費しない。
+// 例: https://github.com/o/r/pull/42/files → 42 番として一致、…/pull/42oops → 不一致。
 const PR_URL_RE =
   /^(https?):\/\/([A-Za-z0-9.-]+(?::\d+)?)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?=$|[/?#])/i;
 
@@ -361,6 +389,7 @@ const PR_URL_RE =
 // GHE の各ホストで有効な /pull/<n> と違い、正規のドット境界を持つ alibaba-inc.com のサブドメインに限定し、似ただけの名前を invalid-url として拒否する。
 // さらに形式で一致した後 isAoneCanonicalHost で正規ホスト2種に絞る。
 // そのドメイン内でも GHE 側の /codereview/ を誤って実対象にしない。
+// 【補足】キャプチャグループ: 1=スキーム / 2=ホスト / 3=グループパス全体（2 要素以上）/ 4=グローバル MR ID。
 const AONE_CR_URL_RE =
   /^(https?):\/\/((?:[A-Za-z0-9-]+\.)+alibaba-inc\.com(?::\d+)?)\/((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+)\/codereview\/(\d+)(?=$|[/?#])/i;
 
@@ -378,6 +407,7 @@ function asEffort(value: string): ReviewEffort | null {
   return EFFORT_LEVELS.has(lower) ? (lower as ReviewEffort) : null;
 }
 
+// 【補足】asSeverityFloor / asTopology も asEffort と同じく、大小文字を無視して正規化し、無効なら null を返す。
 function asSeverityFloor(value: string): ReviewSeverityFloor | 'auto' | null {
   const lower = value.toLowerCase();
   return SEVERITY_FLOORS.has(lower)
@@ -437,6 +467,10 @@ export { tokenizeArgs } from '../../utils/shell-args.js';
  */
 // URL に見えるが有効なPR URL ではない値を invalid-url とする。
 // ユーザーが URL として入力したものをファイルと推測すると、誤記を伝えず意味のないパスを stat することになるので、file 分類へは落とさない。
+// 【補足】1 トークンの分類。戻り値は 3 系統:
+//   null = フラグ（対象ではない）/ 'invalid-url' = URL 形だが PR/CR URL として不正 / ReviewTarget = pr-number・pr-url・file。
+// 判定順: フラグ → 整数（末尾の句読点は無視）→ GitHub 形式の /pull/ URL → Aone の /codereview/ URL → その他の http(s) URL → ファイル。
+// 'local' はここでは返さない（対象トークンが 1 つも無いときに parseReviewArgs() 側で使う）。
 function classifyToken(token: string): ReviewTarget | 'invalid-url' | null {
   if (isFlag(token)) return null;
   // A PR number carrying the sentence's own trailing punctuation is still
@@ -528,6 +562,8 @@ function classifyToken(token: string): ReviewTarget | 'invalid-url' | null {
   return { type: 'file', path: token };
 }
 
+// 【補足】parseReviewArgs() の第 2 引数。settings.json の常設設定と、前回明示した作業量の記憶を渡す。
+// CLI 経路では reviewDefaultsFromSettings() / readLastReviewEffort() が、authorization.ts では comment / severityFloor だけが渡される。
 interface ReviewArgsDefaults {
   /**
    * The standing default from `review.effort`, raw (`auto` already mapped
@@ -563,6 +599,16 @@ interface ReviewArgsDefaults {
   severityFloor?: string;
 }
 
+// 【補足】引数文字列を解析する中核関数（ファイル I/O なし。警告は戻り値の warnings に入れるだけ）。
+// rememberExplicitEffort は、有効な --effort が明示されたときに呼ばれるコールバック。
+// 呼び出し側（parseReviewArgsWithMemory）はこれで「前回の作業量」をファイルに保存する。
+// 処理の段階:
+//   1. 設定値（defaults.effort / severityFloor）の検証
+//   2. 1 回目の走査: 各フラグと値を取り出し、それ以外のトークンと「フラグの無効値」を kept に残す
+//   3. 無効値の救済判定: PR らしい無効値は一意なら対象候補として残し、曖昧なら拒否
+//   4. 対象の決定: PR 形を優先し、同番号なら URL を優先して、先頭の分類可能トークンを target にする
+//   5. topology → comment / resume / fix の有効性 → effort（明示 > 前回値 > 設定 > 対象別既定、さらに強制ルール）
+//   6. 確定した値を使って遅延していた警告文を組み立て、severityFloor を決定
 export function parseReviewArgs(
   raw: string,
   defaults: ReviewArgsDefaults = {},
@@ -625,6 +671,9 @@ export function parseReviewArgs(
   // 後から来た有効な指定が優先され、--comment の上書きもあるため、すべてを処理するまでは確定しない。
   // 無効な指定をここで記録し、最後に文章を組み立てる。
   // 以前はその場で「既定値を使う」と出していたが、先の有効な --effort low が実際には有効のままだった。
+  // 【補足】EffortIssue の kind: invalid-eq = 等号形式の無効値 / missing = 値なし /
+  // discarded = 空白形式の無効値を誤記として破棄 / kept-as-target = 無効値をレビュー対象として採用。
+  // 関数内で型エイリアスを宣言しているが、スコープがこの関数に限られるだけで意味は通常の type と同じ。
   type EffortIssue =
     | { kind: 'invalid-eq'; value: string }
     | { kind: 'missing' }
@@ -670,6 +719,10 @@ export function parseReviewArgs(
   }
   const kept: Kept[] = [];
 
+  // 【補足】1 回目の走査。値を取るフラグ（--host / --effort / --severity-floor / --topology / --deadline）は
+  // 「等号形式」と「空白形式（次のトークンを値として消費、i++ で読み飛ばす）」の両方を扱う。
+  // 共通パターン: 有効値 → 採用 / 空文字列 → missing として消費 / 末尾か次がフラグ → missing（消費しない）/
+  // それ以外の無効値 → kept に invalidValueOf 付きで残し、後段で対象か誤記かを判断する。
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
 
@@ -909,6 +962,9 @@ export function parseReviewArgs(
   // フラグの外で明示されたトークンは常に優先し、その場合フラグの無効値はすべて誤記となる。
   // 救済できるPRも一意でなければならない。
   // 二つのフラグの無効値に別々のPR番号が指定された場合、最初の番号を選ぶと半分の確率で別のPRを確認するため、両方の拒否を知らせ、明示的に否定されていないローカル差分に戻る。
+  // 【補足】例: `/review --effort 6711` → 6711 は他に候補が無いので PR 6711 として救済（警告付き）。
+  //        `/review 42 --effort 6711` → フラグ外の 42 が対象になり、6711 は誤記として破棄。
+  //        `/review --severity-floor 6711 --effort 6712` → 別々の PR なので曖昧として両方拒否し、local に戻る。
   const soleCandidate = kept.length === 1;
   const isPrShaped = isPrShapedToken;
   const isPrUrlToken = (token: string): boolean => {
@@ -963,6 +1019,8 @@ export function parseReviewArgs(
   // 番号だけの指定と同番号のURLは、他のリポジトリがなければ一つのPRで、番号のみの項目をURLのキーに統合する。
   // リポジトリを指定したキーが別々なら、同番号でもPRは二つ。
   // 以前は番号だけにまとめて誤って重複としていた。
+  // 【補足】キーの形式は targetKey() による: 番号だけなら "pr:42"、URL なら "pr:42@host/owner/repo"。
+  // '@' より前（bare）が同じなら同番号。URL 付きキーは同番号の番号だけのキーを吸収する。
   const distinctPr = new Set<string>();
   for (const k of prShapedKeys) {
     const bare = k.split('@')[0];
@@ -1059,6 +1117,8 @@ export function parseReviewArgs(
     '--topology': topologyIssues,
     '--deadline': deadlineIssues,
   };
+  // 【補足】kept を走査して targetTokens（対象候補の並び）を作る。フラグの無効値は「生き残る」場合だけ候補に入り、
+  // その結果（discarded / kept-as-target）を各フラグの issue 一覧に積んで、後で警告文にする。
   let rescuedPr = false;
   for (const k of kept) {
     if (k.invalidValueOf !== undefined) {
@@ -1288,6 +1348,9 @@ export function parseReviewArgs(
     );
   }
 
+  // 【補足】作業量の優先順位: 明示 --effort > 前回明示した値（last_used）> 設定 review.effort > 対象別既定（PR は high、それ以外は medium）。
+  // その後、有効な --comment なら high、有効な --fix で low なら medium に引き上げる（強制ルール）。
+  // `ParsedReviewArgs['effortSource']` はインデックスアクセス型で、インターフェースの特定フィールドの型を取り出す書き方。
   let effort: ReviewEffort;
   let effortSource: ParsedReviewArgs['effortSource'];
   if (explicitEffort !== null) {
@@ -1516,6 +1579,7 @@ export function parseReviewArgs(
     }
   }
 
+  // 【補足】`fn?.(x)` はオプショナル呼び出し。コールバックが渡されていない（undefined）なら何もしない。
   if (explicitEffort !== null) {
     rememberExplicitEffort?.(explicitEffort);
   }
@@ -1539,6 +1603,7 @@ export function parseReviewArgs(
   };
 }
 
+// 【補足】parse-args サブコマンド自体の yargs 引数（解析対象の文字列 raw と、その受け取り方）。
 interface ParseArgsCliArgs {
   raw: string | undefined;
   stdin: boolean | undefined;
@@ -1578,6 +1643,8 @@ function reviewDefaultsFromSettings(): {
   };
 }
 
+// 【補足】前回明示した作業量をファイルから読む。ファイルが無ければ undefined。
+// 読み取り失敗や不正な内容は NOTE を標準エラーに出して undefined を返し、レビュー自体は止めない。
 function readLastReviewEffort(path: string): ReviewEffort | undefined {
   let value: string;
   try {
@@ -1601,6 +1668,10 @@ function readLastReviewEffort(path: string): ReviewEffort | undefined {
   return effort;
 }
 
+// 【補足】明示された作業量を保存する。ディレクトリは 0o700、ファイルは 0o600（所有者のみ読み書き）で作り、
+// atomicWriteFileSync（packages/core の一時ファイル + rename による原子的書き込み）を使う。
+// noFollow: true は、保存先がシンボリックリンクでもリンク先をたどらず、リンク自体を置き換える指定（atomicFileWrite.ts 参照）。
+// 失敗しても NOTE を出すだけで処理は続行する。
 function writeLastReviewEffort(
   path: string,
   explicitEffort: ReviewEffort,
@@ -1622,6 +1693,10 @@ function writeLastReviewEffort(
   }
 }
 
+// 【補足】「前回の作業量」の記憶付きで解析する。
+//   1. まず記憶なしで解析し、明示 --effort があればそれを保存してその結果を返す
+//   2. 明示が無ければ保存済みの値を読み、あれば lastUsedEffort を加えてもう一度解析する（2 回目は保存コールバックなし）
+// parseReviewArgs() を純粋関数のまま保つため、ファイル I/O をこのラッパーに分離している。
 function parseReviewArgsWithMemory(
   raw: string,
   defaults: ReviewArgsDefaults,
@@ -1643,6 +1718,12 @@ function parseReviewArgsWithMemory(
     : parseReviewArgs(raw, { ...defaults, lastUsedEffort });
 }
 
+// 【補足】yargs のコマンド定義。handler の流れ:
+//   1. raw と --stdin の同時指定、`--` 以降の余分な引数を拒否（例外 → yargs がエラー表示）
+//   2. 引数文字列を取得（--stdin なら標準入力全体、末尾の改行 1 つを除去）
+//   3. ビルド済みバンドルが古くないか確認して通知
+//   4. 前回作業量の保存先を決め、設定値と合わせて解析
+//   5. JSON を --out（指定時）と標準出力に書く
 export const parseArgsCommand: CommandModule = {
   command: 'parse-args [raw]',
   describe:

@@ -572,13 +572,14 @@ export function readAwaitedPermissions(
 
 /** Programs a Host may be handed turns for: v2 Hosts only. （Host にターンを渡してよいプログラム: v2 の Host のみ。） */
 function pickupPrograms(host: AgentHostView): SessionAgentProgram[] {
-  //
-  // 日本語
-  // v1 の Host は v2 の割り当てを実行できない。渡してしまうと、`offline` に腐るまでリースを保持してしまう。
-  // v1 のハートビートは拒否（426）されるので offline になるが、これは古い記録に作業が渡されるのを防ぐ。
   // A v1 Host cannot execute a v2 assignment; handing it one would hold the
   // lease until it rots to `offline`. Its heartbeat is refused (426), so it
   // goes offline; this keeps a stale record from being handed work anyway.
+  //
+  // 日本語
+  // v1 の Host は v2 の割り当てを実行できない。渡してしまうと、劣化して `offline` になるまでリースを保持してしまう。
+  // v1 のハートビートは拒否（426）されるのでいずれ offline になるが、このチェックはそれでも（それまでの間に）
+  // 古い記録へ作業が渡されてしまうのを防ぐ。
   if (host.protocol !== HOST_PROTOCOL_VERSION) return [];
   return hostAvailablePrograms(host);
 }

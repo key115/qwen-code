@@ -67,7 +67,8 @@ export interface HostedCleanupResult {
 }
 
 // 【補足】負債の ID を作る。':confirmed' を付けたイベント ID が上限バイト数を超える場合は
-// SHA-256 で短縮した ID を使う。旧形式（originalId）との両方で既存イベントを探せるよう両方返す。
+// SHA-256 で短縮した ID を使う。短縮前の ID（originalId）でも既存イベントを探せるよう両方返す
+// （【推測】短縮導入前に記録されたイベントとの互換のため）。
 function cleanupIdentity(promptId: string, runtimeSessionId: string) {
   const originalId = `hosted-cleanup:${promptId}:${runtimeSessionId}`;
   const cleanupId =
@@ -231,7 +232,7 @@ export async function confirmReplacedHostedTurnOwner(
 }
 
 // 【補足】記述子リソースを読み、厳格に検証する: 種別と版数、キー数がちょうど 8、
-// runtimeSessionId が promptId から導出される値と一致、bindingId が安定 ID、
+// runtimeSessionId が promptId から導出される値と一致、fileHistoryTurnId が promptId と一致、bindingId が安定 ID、
 // generation / workspaceGeneration が 1〜2^63-1 の 10 進文字列（BigInt で上限確認）。
 // `2n ** 63n` の n は BigInt リテラル（Java の BigInteger に相当、通常の number では精度不足）。
 async function readDescriptor(

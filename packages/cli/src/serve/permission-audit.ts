@@ -50,7 +50,8 @@
  * デーモンのホスト側 packages/cli/src/serve/run-qwen-serve.ts で `new PermissionAuditRing()` と
  * createPermissionAuditPublisher() により生成され、BridgeOptions.permissionAudit として渡されている
  * （run-qwen-serve.ts のコメントにも「将来の監査ルートの継ぎ目として、ブリッジのファクトリー内ではなく
- * ここで確保する」とある）。
+ * ここで確保する」とある）。また、ブリッジのファクトリー（packages/acp-bridge/src/session-control-plane.ts）は
+ * permissionAudit が省略された場合、リングではなく何もしない（no-op）パブリッシャーを使う。
  */
 
 // 【補足】このファイルの役割: 権限要求（ツール実行の許可プロンプト）に関する出来事（要求・投票・拒否・確定・
@@ -239,7 +240,7 @@ export class PermissionAuditRing {
  * （単一の deps オブジェクト）、同じく Omit で隠した内部フィールドの合成を行うが、書き込み先は SSE バスではなくリング。
  *
  * 任意の `now` により、テストで決定的な時計を注入できる。本番では `() => Date.now()` を使う。
- * 【補足】現時点で createAuditPublisher は fs/audit.ts の 247 行目付近にある（行番号はずれている）。
+ * 【補足】上記の行番号は古くなっている可能性がある。createAuditPublisher は fs/audit.ts 内で関数名で検索するとよい。
  * Set（votersAtIssue / allowedOptionIds）は Array.from で配列にコピーし、後から元の Set が変わっても
  * 記録内容が変化しないようにしている。呼び出し元: run-qwen-serve.ts。
  */

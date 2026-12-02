@@ -1541,6 +1541,10 @@ function replayInitialGoalState(
   };
 }
 
+// 【補足】再生時にクライアントへ見せるチャット記録を選ぶ。サイドタスク（side_task）の起点を示す system レコードが
+// あればそこから後ろだけを使い、親から継承（fork）した記録（`forkedFrom` 付き）を除く。起点が無ければ
+// hideInheritedHistory が true のときだけ継承記録を除く。
+// 【補足】現時点でこのファイル内に呼び出し元は無く、export して acpAgent.test.ts から直接テストされている。
 export function selectVisibleHistoryRecords(
   records: ChatRecord[],
   hideInheritedHistory: boolean,
@@ -4690,6 +4694,10 @@ class QwenAgent implements Agent {
     }
   }
 
+  // 【補足】Managed ホストのシャットダウン第 1 段階（同期）。runAcpAgent() 内の shutdownManagedAgent() から呼ばれ、
+  // 信頼されたプライベート親でなければ throw する。新規作業の受け付けを止め（managedShuttingDown）、実行中の生成と
+  // 各セッションのプロンプトを中断し、全 Config のセッション書き込み器（Managed なら先に Runtime ワーカー）の停止を
+  // 開始する。戻り値は後片付け対象の Config 一覧と、その停止を待つ Promise。第 2 段階は finishManagedShutdown()。
   beginManagedShutdown(): {
     configs: Config[];
     writerShutdown: Promise<void>;
@@ -4775,6 +4783,8 @@ class QwenAgent implements Agent {
     return { configs: configList, writerShutdown };
   }
 
+  // 【補足】Managed シャットダウンの第 2 段階。beginManagedShutdown() が返した Config 群について、受信箱を閉じてから
+  // 全セッションのエントリを removeStoredSessionEntry() で片付ける（runAcpAgent() 内の shutdownManagedAgent() から呼ばれる）。
   async finishManagedShutdown(configs: Config[]): Promise<void> {
     const failures: unknown[] = [];
     // Ahead of the session teardown below: the expiry receipts an inbox
@@ -6115,6 +6125,9 @@ class QwenAgent implements Agent {
     );
   }
 
+  // 【補足】非 Managed の終了経路（SIGTERM/SIGINT、IDE 切断）で全セッションを破棄する。runAcpAgent() 内の
+  // disposeSessionsOnce() から 1 回だけ呼ばれる。稼働中作業の報告を止め、生成処理を中断し、受信箱を閉じてから
+  // 各セッションをメモリフラッシュ無しでクローズする。
   async disposeSessions(): Promise<void> {
     this.activeWorkReporter?.dispose();
     this.activeWorkReporter = undefined;
@@ -6590,6 +6603,9 @@ class QwenAgent implements Agent {
       : response;
   }
 
+  // 【補足】ACP の `authenticate` 要求。methodId を zod で AuthType 列挙値として検証し、キャッシュ済み認証情報を消して
+  // から refreshAuthWithPersistedReasoning() で認証をやり直す。Qwen OAuth のデバイス認可では、認可 URL を
+  // `authenticate/update` 拡張通知でクライアントへ送る。
   async authenticate({ methodId }: AuthenticateRequest): Promise<void> {
     const method = z.nativeEnum(AuthType).parse(methodId);
     const currentAuthType =
@@ -7593,6 +7609,9 @@ class QwenAgent implements Agent {
     }
   }
 
+  // 【補足】ACP の `session/resume`（unstable）要求。loadSession と同様に保存済みセッションを復元するが、
+  // 履歴をクライアントへ再生しない（resumeSessionWithProfiler 内で `replayHistory: false`）。実行エンジンの検証と
+  // デーモンのトレース span（withDaemonSpan）で包んで処理する。
   async unstable_resumeSession(
     params: ResumeSessionRequest,
   ): Promise<ResumeSessionResponse> {
@@ -7996,6 +8015,8 @@ class QwenAgent implements Agent {
     };
   }
 
+  // 【補足】以下 setSessionMode / unstable_setSessionModel / setSessionConfigOption は、ACP のセッション設定変更要求を
+  // 対象の Session（承認モード・モデル等）へ委譲する薄いラッパー。未知の sessionId は invalidParams で拒否する。
   async setSessionMode(
     params: SetSessionModeRequest,
   ): Promise<SetSessionModeResponse | void> {
@@ -8477,7 +8498,8 @@ class QwenAgent implements Agent {
     }
   }
 
-  // 【補足】ACP の `session/cancel` 通知。実行中のプロンプトと、受け入れ待ちのプロンプトの両方を AbortController で中断する。
+  // 【補足】ACP の `session/cancel` 通知。実行中のプロンプトは session.cancelPendingPrompt() で、Session の受け入れ待ちの
+  // プロンプトは activePromptCalls の各 AbortController を session.cancelPromptAdmission() に渡して中断する。
   async cancel(params: CancelNotification): Promise<void> {
     const sessionId = normalizeSessionIdForLookup(params.sessionId);
     const session = this.sessions.get(sessionId);
@@ -11510,6 +11532,9 @@ class QwenAgent implements Agent {
     }
   }
 
+  // 【補足】extMethod() から呼ばれる実処理。`method`（`qwen/...` 等のメソッド名）ごとの巨大な switch で各ハンドラに
+  // 振り分け、結果をプレーンなオブジェクト（JSON-RPC の result）として返す。未知のメソッドや不正なパラメータは
+  // RequestError（JSON-RPC エラー）として投げる。
   private async extMethodInternal(
     method: string,
     params: Record<string, unknown>,
@@ -16363,8 +16388,9 @@ class QwenAgent implements Agent {
         // enum, rotating every rating. Never reuse that cast here.
         // 日本語: 列挙値は明示的に対応付ける。TUI のダイアログは選択肢の序数（GOOD:1, BAD:2, FINE:3）をそのまま
         // BAD=1/FINE=2/GOOD=3 の列挙型にキャストしており、評価がすべてずれている。ここでそのキャストを流用してはならない。
-        // 【注意: 実装との差異】【推測】このコメントは TUI 側の既存バグ（序数キャストによる評価のずれ）を指摘しており、
-        // 本ファイルではなく TUI のダイアログ側の実装に問題があることを示唆している。
+        // 【補足】指摘されている TUI 側のキャストは packages/cli/src/ui/hooks/useFeedbackDialog.ts の submitFeedback()
+        // にある `rating as UserFeedbackRating`（FEEDBACK_OPTIONS の GOOD=1 をそのまま渡すので core の BAD=1 になる）。
+        // 本ファイルの実装はこのコメントどおり明示的に対応付けており、差異は無い。
         const mappedRating =
           rating === 'up' ? UserFeedbackRating.GOOD : UserFeedbackRating.BAD;
         logUserFeedback(
@@ -18597,6 +18623,10 @@ class QwenAgent implements Agent {
     }
   }
 
+  // 【補足】セッション専用の Config を作る入口。newSession / loadSession / unstable_resumeSession などから呼ばれる。
+  // セッション ID を決め（未指定なら randomUUID() で生成）、sessionIdContext とランタイムルートの固定
+  // （runWithPinnedRuntimeBaseDir）の中で newSessionConfigInRuntimeContext() に委譲し、そこで loadCliConfig() を呼ぶ。
+  // ID 衝突などの core の例外は RequestError に変換する。
   private async newSessionConfig(
     cwd: string,
     mcpServers: McpServer[],

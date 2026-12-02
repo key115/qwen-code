@@ -108,7 +108,8 @@ export interface HostedSessionLineage {
  * 日本語
  * 宛先がまだメッセージを受け取れない: 親が子からのメッセージを受け取れるのは、その子の実行
  * （run）がアタッチされた後だけ（H4d-a 決定 4）。中継はメッセージを保持して再度問い合わせる。
- * 【補足】interaction-routes.ts 側でこの例外を「後で再試行」の応答に変換する【推測】。
+ * 【補足】hosted-harness-session/interaction-routes.ts 側でこの例外を HTTP 409
+ * 'session_message_not_ready' の応答に変換し、中継に後で再試行させる。
  */
 export class SessionMessageNotReadyError extends Error {}
 
@@ -274,7 +275,8 @@ export class HostedSessionMessageSession {
    * コントロールプレーンがコミット時に系譜を検査するので、記録された系譜から外れた Session は
    * 送信箱エントリを作れない。
    *
-   * 【補足】処理の流れ（すべて children.serialized() 内で直列実行）:
+   * 【補足】処理の流れ（0 は直列化の前、1〜4 は children.serialized() 内で直列実行）:
+   * 0. lineage が無い（子 Session でない）場合と、内容が maxContentBytes を超える場合は拒否
    * 1. 既に同じ messageId の記録があれば、内容（方向・経路・ダイジェスト）が一致すれば何もしない
    *    （ツール呼び出しの再実行に対する冪等性）。不一致なら競合エラー
    * 2. Session が終了処理中なら拒否

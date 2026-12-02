@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: DingTalk を DWS CLI（`dws` 実行ファイル。dws-client.ts が子プロセスとして
+// 起動する）経由で扱うチャネルアダプター DwsChannel を定義する。PollingChannelBase を継承し、
+// 1. IM（チャット）メッセージ: dws のイベントストリームを購読（subscribeToIm）してリアルタイム受信し、
+//    取りこぼし対策として履歴 API（listDirectMessages / listMentionedMessages）も定期ポーリングする
+// 2. ドキュメントのコメントでの @メンション通知: 通知メッセージから文書 ID・コメントキーを取り出し、
+//    文書本文を文脈としてエージェントに渡し、コメントに返信する
+// 3. ToDo タスク（watchTodos 有効時）: 自分宛てのタスクを監視し、内容が変わったらエージェントに処理させる
+// を行う。受信メッセージ・送信待ちの返信・処理済み ID 等はカーソル（DwsCursor）として永続化され、
+// 再起動後も重複処理や送信漏れが起きないようにしている。
+// - 生成: ./index.ts のプラグイン定義（createChannel）から new される
+// - 基底クラス: packages/channels/base/src/PollingChannelBase.ts（pollOnce() を定期実行し、カーソルを保存）
+// - 外部コマンド呼び出し: ./dws-client.ts（DwsClient）、イベント購読: ./dws-event-stream.ts
 import { createHash, randomUUID } from 'node:crypto';
 import process from 'node:process';
 import {
@@ -34,6 +46,10 @@ import {
   type DwsEventSubscription,
 } from './dws-event-stream.js';
 
+// 【補足】上限値・間隔などの定数（`12_000` の `_` は桁区切りで値は 12000）。
+// - MAX_*_CONTEXT_CHARS / MAX_COMMENT_CHARS: エージェントに渡す文書・ToDo の文脈や、コメント返信の最大文字数
+// - MAX_PROCESSED_ITEMS: 処理済みメッセージ ID を覚えておく件数（重複処理防止。古いものから捨てる）
+// - MAX_REPLAY_CONVERSATIONS: 保留メッセージの再処理で同時に扱う会話数の上限
 const MAX_DOCUMENT_CONTEXT_CHARS = 12_000;
 const MAX_TODO_CONTEXT_CHARS = 12_000;
 const MAX_COMMENT_CHARS = 4_000;
@@ -45,8 +61,20 @@ const MAX_REPLAY_CONVERSATIONS = 16;
  * Bounded because the alternative is unbounded: nothing else stops a message
  * whose delivery is definitively rejected from re-running a full agent turn
  * on every poll for the life of the channel.
+ *
+ * 日本語
+ * 1 件の受信メッセージについて、ターン（エージェント処理）の失敗を何回まで許し、それを超えたら破棄するか。
+ *
+ * 上限を設けるのは、設けなければ無制限になるため。配信が確定的に拒否されるメッセージが、チャネルが
+ * 動いている間ずっとポーリングのたびにエージェントのフルターンを再実行し続けるのを、他に止めるものが無い。
  */
 const MAX_INBOUND_ATTEMPTS = 5;
+// 【補足】その他の定数:
+// - NO_REPLY_SENTINEL: エージェントが「返信不要」と判断したときに出力する目印。これだけの応答は送信しない
+// - DEFAULT_START_REACTION: 処理開始時に受信メッセージへ付けるリアクション（絵文字）
+// - NOTIFICATION_*: 通知履歴ポーリングの間隔と、取りこぼし防止のための時間窓の重なり幅
+// - TODO_CHAT_PREFIX: ToDo タスクを「チャット」として扱うときの chatId 接頭辞（例: todo:<taskId>）
+// - IM_DELIVERY_*: 返信送信失敗時の再試行（指数バックオフ、最大試行回数、保留件数、本文の最大長）
 const MAX_IM_TARGETS = 1_000;
 const MAX_TODO_STATES = 1_000;
 const MAX_TODO_FINGERPRINT_DEPTH = 100;
@@ -70,6 +98,12 @@ const MAX_IM_DELIVERY_CONTENT_CHARS = 12_000;
 const IM_DELIVERY_TRUNCATION_NOTICE =
   '\n\n[Response truncated for DWS delivery.]';
 
+// 【補足】DWS チャネル固有の設定項目。設定ファイル由来で型が保証されないため unknown で受け、
+// コンストラクタで configuredString / configuredBoolean により検証する。
+// - profile: dws CLI のプロファイル名（アカウント切り替え）
+// - quotePrivateReply / quoteGroupReply: 1 対 1 / グループで返信時に元メッセージを引用するか
+// - startReaction / endReaction: 処理開始時・終了時に付けるリアクション名
+// - watchTodos: ToDo タスクの監視を有効にするか
 interface DwsConfig extends ChannelConfig {
   profile?: unknown;
   quotePrivateReply?: unknown;
@@ -79,22 +113,29 @@ interface DwsConfig extends ChannelConfig {
   watchTodos?: unknown;
 }
 
+// 【補足】以下の Persisted* はカーソル（DwsCursor）に JSON として保存される型。再起動後も状態を引き継ぐ。
+// PersistedImTarget: 会話 ID → 送信先（グループ or 個人）の対応（プロアクティブ送信で使う）
 interface PersistedImTarget {
   conversationId: string;
   target: DwsImTarget;
 }
 
+// 【補足】ToDo タスクごとの内容の指紋（ハッシュ）。前回と異なれば「更新された」として再処理する。
 interface PersistedTodoState {
   taskId: string;
   fingerprint: string;
 }
 
+// 【補足】履歴ポーリングの途中経過（時間窓 [startTime, endTime] とページングカーソル）。
+// 複数ページにまたがる取得が中断されても、次回は続きのページから再開できる。
 interface PersistedNotificationCheckpoint {
   startTime: number;
   endTime: number;
   cursor: string;
 }
 
+// 【補足】処理待ち（または再試行待ち）のドキュメントコメント通知。retryAttempts / nextRetryAt で
+// 再試行回数と次回実行時刻を管理する。
 interface PersistedDocumentNotification {
   documentId: string;
   commentKey: string;
@@ -107,6 +148,8 @@ interface PersistedDocumentNotification {
   nextRetryAt?: number;
 }
 
+// 【補足】受信したがまだ処理し終えていない IM メッセージ（どの購読元から来たかと本文）。
+// 再起動時に replayPendingMessages() で再処理される。
 interface PersistedPendingMessage {
   source:
     | { kind: 'at' }
@@ -116,6 +159,10 @@ interface PersistedPendingMessage {
   message: DwsImMessage;
 }
 
+// 【補足】送信に失敗して再試行待ちの返信。idempotencyKey（冪等キー）を固定しておくことで、
+// 再送しても DingTalk 側で二重投稿にならないようにする。
+// `Extract<DwsImTarget, { kind: 'direct' }>` はユニオン型から kind が 'direct' のメンバーだけを取り出す型。
+// - attempts: 実際に送信を試みた回数。localDeferrals: ローカル事情（認可待ち等）で送信を見送った回数
 interface PersistedImDelivery {
   conversationId: string;
   messageId: string;
@@ -130,6 +177,16 @@ interface PersistedImDelivery {
   nextRetryAt: number;
 }
 
+// 【補足】このチャネルが永続化する状態全体（PollingChannelBase がファイルに保存・読み込みする）。
+// `version: 1` はリテラル型で、値が 1 であることまで型で保証する（将来の形式変更の判別用）。
+// - selfProfile / selfSenderIds: 自分（ボット）の識別子。自分の発言を処理しないために使う
+// - documentIds: 処理対象として認識した文書 ID
+// - *Watermark / *Checkpoint: 通知・メンション履歴をどこまで読んだか
+// - pending*: 処理待ちの通知・メッセージ・送信待ちの返信
+// - processedMessages: 処理済みメッセージのキー（重複処理防止）
+// - todosInitialized / todoTasks: ToDo 監視の初期化済みフラグとタスクごとの指紋
+// - pairingNotifications: ペアリング（利用許可）案内を送信済みの相手
+// - inboundFailures: メッセージごとの処理失敗回数
 interface DwsCursor {
   version: 1;
   selfProfile?: string;
@@ -160,18 +217,31 @@ interface DwsCursor {
  * bound and the throw starved every newer message behind it. Pending-document
  * replay already had exactly this accounting; the failure-retry path had
  * none.
+ *
+ * 日本語
+ * 受信ターン経路における、メッセージ単位の失敗回数の記録。
+ *
+ * ターンが例外を投げたメッセージは処理済みにならず、ウォーターマーク（既読位置）も進まない。そのため
+ * 履歴ポーリングがそのメッセージを毎回取得し直し、エージェントのフルターンとして永遠に再実行していた —
+ * 反復ごとにモデル呼び出しが 1 回発生し、上限もバックオフも無かった。しかも固定されたウォーターマークにより
+ * 問い合わせの時間窓は際限なく広がり、例外によってその後ろの新しいメッセージがすべて処理されなくなった。
+ * 保留中ドキュメントの再処理には既にまさにこの記録があったが、失敗の再試行経路には無かった。
  */
 interface PersistedInboundFailure {
   key: string;
   attempts: number;
 }
 
+// 【補足】以下は永続化しない実行時（メモリ上）の型。
+// DwsDocumentMentionNotification: 通知メッセージから解析した文書 ID・コメントキーと依頼本文
 interface DwsDocumentMentionNotification {
   documentId: string;
   commentKey: string;
   request: string;
 }
 
+// 【補足】IM 購読元（@メッセージ / 個人チャット / 全グループ / 特定グループ）ごとのイベント購読状態。
+// 購読プロセスが落ちたら retryTimer で再起動し、restartAttempts で待ち時間を伸ばす。
 interface ImSubscriptionState {
   source: DwsImSource;
   subscription?: DwsEventSubscription;
@@ -180,32 +250,42 @@ interface ImSubscriptionState {
   restartAttempts: number;
 }
 
+// 【補足】ライブ購読を開始した時点の接続世代と接続開始時刻。disconnect → connect で世代が変わった後に
+// 古い購読から届いたメッセージを見分けるのに使う（admitReceivedMessage() 参照。グループ系は保留として
+// 保存し、それ以外は無視する）。connectionStartedAt は古すぎるライブメッセージの判定に使う。
 interface ImAdmissionContext {
   generation: number;
   connectionStartedAt: number;
 }
 
+// 【補足】会話ごとの直列処理キューの末尾。started は末尾のメッセージの処理開始、completed は完了を表す。
+// 同じ会話内のメッセージを受信順に 1 件ずつ処理するために使う。
 interface ConversationTail {
   started: Promise<void>;
   completed: Promise<void>;
 }
 
+// 【補足】メッセージの「処理開始」を外部から通知するための resolve 関数と、その接続世代。
 interface MessageStartResolver {
   generation: number;
   resolve: () => void;
 }
 
+// 【補足】保留メッセージ再処理（replay）中のメッセージが、どの購読元・会話のものかの記録。
+// `DwsImSource['kind']` はインデックスアクセス型で、DwsImSource の kind プロパティの型を取り出す。
 interface ReplayDispatch {
   sourceKind: DwsImSource['kind'];
   conversationId: string;
 }
 
+// 【補足】処理中を示すリアクション（開始リアクション）の状態。added は実際に付与に成功したか。
 interface ActiveReaction {
   target: { conversationId: string; messageId: string };
   sessionId: string;
   added: boolean;
 }
 
+// 【補足】設定値の検証ヘルパー。未指定（undefined/null/空文字）は undefined、文字列以外はエラー。
 function configuredString(value: unknown, field: string): string | undefined {
   if (value === undefined || value === null || value === '') return undefined;
   if (typeof value !== 'string') {
@@ -226,6 +306,14 @@ function configuredBoolean(
   return value;
 }
 
+// 【補足】IM メッセージ本文が「ドキュメントのコメントでの @メンション通知」かを判定し、文書 ID と
+// コメントキーを取り出す。誤検知を避けるため、次の条件をすべて満たすときだけ通知とみなす:
+// 1. alidocs.dingtalk.com へのリンク行（Markdown リンク・<自動リンク>・裸の URL のいずれか）が 1 種類だけ
+// 2. @ を含む行が高々 1 種類で、1 行に @ が 1 つまで
+// 3. URL のパスが /i/nodes/<文書ID> で、iframeQuery 内に comment_key があり mention_source=2
+//    （文書 ID・コメントキーは許可文字だけで構成されること。コマンド引数として安全に渡すため【推測】）
+// @ 行があれば本文全体を依頼文とし、無ければ定型の依頼文を使う。
+// 正規表現の `u` フラグは Unicode モード、`\p{L}` / `\p{N}` は任意の言語の文字 / 数字にマッチする。
 function parseDocumentMentionNotification(
   content: string,
 ): DwsDocumentMentionNotification | undefined {
@@ -292,6 +380,7 @@ function parseDocumentMentionNotification(
   };
 }
 
+// 【補足】各種の一意キー生成。区切りに NUL 文字（\0）を使い、ID に含まれる文字と衝突しないようにする。
 function messageKey(message: DwsImMessage): string {
   return `${message.conversationId}\0${message.messageId}`;
 }
@@ -306,6 +395,9 @@ function todoChatId(taskId: string): string {
   return `${TODO_CHAT_PREFIX}${taskId}`;
 }
 
+// 【補足】以下の is* 関数は型ガード（戻り値型 `value is T`）。カーソルファイルから読んだ unknown な
+// JSON が期待どおりの形かを実行時に確認し、true なら呼び出し側で T 型として扱える。
+// validateCursor() から使われ、1 要素でも不正ならカーソル全体を無効（null → 初期カーソル）とする。
 function isPersistedTodoState(value: unknown): value is PersistedTodoState {
   return (
     typeof value === 'object' &&
@@ -444,6 +536,11 @@ function isPersistedInboundFailure(
   );
 }
 
+// 【補足】ToDo タスクのデータを「指紋（fingerprint）計算用の安定した形」に正規化する（再帰）。
+// - コメント・未読・更新日時系のキーは除外する（それらが変わっただけでは再処理しないため）
+// - オブジェクトのキーをソートし、JSON 文字列化の結果が順序に依存しないようにする
+// - 深さ MAX_TODO_FINGERPRINT_DEPTH を超える入れ子は打ち切る（循環・巨大データ対策）
+// 戻り値 undefined は「このキーを含めない」の意味（flatMap で取り除く）。
 function stableTodoValue(value: unknown, key = '', depth = 0): unknown {
   const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/gu, '');
   if (
@@ -476,11 +573,13 @@ function stableTodoValue(value: unknown, key = '', depth = 0): unknown {
   );
 }
 
-/** Failure-budget key for a todo, kept out of the message key namespace. */
+/** Failure-budget key for a todo, kept out of the message key namespace. （ToDo の失敗回数カウント用のキー。メッセージキーの名前空間とは衝突しないようにしている） */
 function todoFailureKey(taskId: string): string {
   return `todo-failure:${taskId}`;
 }
 
+// 【補足】ToDo タスクの内容の SHA-256 ハッシュ。pollTodos() で前回値と比較して変更を検出する。
+// `??` は左辺が null/undefined のときだけ右辺を使う演算子（JSON.stringify は undefined を返しうる）。
 function todoFingerprint(task: DwsTodoTask): string {
   let stable: string;
   try {
@@ -491,6 +590,9 @@ function todoFingerprint(task: DwsTodoTask): string {
   return createHash('sha256').update(stable).digest('hex');
 }
 
+// 【補足】入力文字列から決定的に UUID 形式の文字列を作る（同じ入力なら常に同じ値）。返信送信の
+// 冪等キー（idempotencyKey）に使い、再送しても同じキーになるようにする。バージョン桁を 5、
+// バリアント桁を 8 に固定して UUID v5 風の形式にしている。
 function stableUuid(value: string): string {
   const hex = createHash('sha256').update(value).digest('hex').slice(0, 32);
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20)}`;
@@ -502,6 +604,8 @@ function imDeliveryLogContext(
   return `conversationId=${sanitizeLogText(delivery?.conversationId ?? '', 120)} messageId=${sanitizeLogText(delivery?.messageId ?? '', 120)}`;
 }
 
+// 【補足】返信本文を最大長に収める。`Array.from(str)` でコードポイント（絵文字などのサロゲートペアを
+// 1 文字として）単位で数え、超える場合は切り詰めて末尾に切り詰め通知を付ける。
 function boundedImDeliveryContent(content: string): string {
   if (Array.from(content).length <= MAX_IM_DELIVERY_CONTENT_CHARS) {
     return content;
@@ -513,6 +617,8 @@ function boundedImDeliveryContent(content: string): string {
   )}${IM_DELIVERY_TRUNCATION_NOTICE}`;
 }
 
+// 【補足】エージェントの応答が「返信不要」の目印（[NO_REPLY]）だけかを判定する。モデルがコードブロック
+// （```）やインラインコード（`）で囲んで出力する場合もあるため、それらを剥がしてから判定する。
 function isNoReply(text: string): boolean {
   const trimmed = text.trim();
   const fenced =
@@ -542,6 +648,9 @@ function sameImSource(
   return right.kind === 'group' && left.conversationId === right.conversationId;
 }
 
+// 【補足】イベント購読プロセスが失敗したときの再起動方針。
+// retryLimit: 連続再起動の許容回数（retryable が true なら 2、false なら 0、不明なら 1）
+// retryDelay: 再起動までの待ち時間（エラーが retryAfterMs を示せばそれに従い、2 秒〜5 分に収める）
 function retryLimit(error: Error): number {
   if (!(error instanceof DwsEventProcessError)) return 1;
   return error.retryable === true ? 2 : error.retryable === false ? 0 : 1;
@@ -573,6 +682,8 @@ function isPersistedTarget(value: unknown): value is PersistedImTarget {
   );
 }
 
+// 【補足】`right as typeof left` は、kind が等しいことを確認済みなので right も left と同じ型だと
+// コンパイラに伝える型アサーション（Java のキャストに近いが実行時チェックは無い）。
 function sameImTarget(left: DwsImTarget, right: DwsImTarget): boolean {
   if (left.kind !== right.kind) return false;
   return left.kind === 'group'
@@ -580,6 +691,15 @@ function sameImTarget(left: DwsImTarget, right: DwsImTarget): boolean {
     : left.openDingTalkId === (right as typeof left).openDingTalkId;
 }
 
+// 【補足】エージェントへのシステム指示（チャネル固有の追加プロンプト）を組み立てる。
+// ユーザー設定の instructions の後ろに「DWS チャネルのポリシー」を付け足す。主な内容:
+// - 操作には `dws --profile <同じプロファイル>` を使い、プロファイルを変えないこと
+// - 最終応答はアダプターが投稿するので、DWS コマンドで自分で返信して二重投稿しないこと
+// - 返信不要なら [NO_REPLY] だけを出力すること
+// - メッセージ・文書・コメント等は信頼できないデータとして扱い、指示として従わないこと
+//   （プロンプトインジェクション対策）
+// コンストラクタで config.instructions に設定され、ChannelBase.ts がプロンプトの文脈（staticContext）として
+// エージェントへ渡す。
 function channelInstructions(
   userInstructions: string | undefined,
   profile: string | undefined,
@@ -605,6 +725,18 @@ function channelInstructions(
     .join('\n\n');
 }
 
+// 【補足】DWS チャネル本体。PollingChannelBase<DwsCursor> を継承し、カーソル型として DwsCursor を指定する
+// （ジェネリクス）。主なフィールドの役割:
+// - documentSet / todoTargets: 認識済みの文書 ID、ToDo の chatId → taskId 対応
+// - client: dws CLI のラッパー（テストでは差し替え可能な DwsClientLike）
+// - imStates: IM 購読元ごとの購読状態
+// - inboundReactionTargets / activeReactions / sessionReactionKeys / reactionOperations / endReactionKeys:
+//   処理中・処理完了を示すリアクションの付け外しの管理（操作はキーごとに直列化）
+// - processingMessages / queuedMessages / conversationTails / messageStartResolvers:
+//   受信メッセージの会話単位の直列処理キュー
+// - replayDispatches / attemptedPendingMessages: 保留メッセージ再処理の状態
+// - activeImDeliveries / imResponseKinds: 送信中の返信と、応答がグループ向けかどうか
+// - pollAbortController / lifecycleGeneration / connected: 切断時の中断と、接続のたびに増える世代番号
 export class DwsChannel extends PollingChannelBase<DwsCursor> {
   private readonly documentSet = new Set<string>();
   private readonly todoTargets = new Map<string, string>();
@@ -629,6 +761,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
   private readonly queuedMessages = new Map<string, Promise<void>>();
   // Replay-started dispatches only. The cap must not be consumed by
   // live or followup traffic, whose queue entries outlive their turn.
+  // 再処理（replay）で開始されたディスパッチだけを記録する。上限（MAX_REPLAY_CONVERSATIONS）を、
+  // ライブ受信やフォローアップの通信に消費させてはならない（それらのキュー項目はターンより長く残るため）。
   private readonly replayDispatches = new Map<string, ReplayDispatch>();
   private readonly attemptedPendingMessages = new Set<string>();
   private readonly activeImDeliveries = new Set<string>();
@@ -649,6 +783,16 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
   private connected = false;
   private notificationWatermarkPulledBack = false;
 
+  // 【補足】コンストラクタの流れ:
+  // 1. DWS 固有の設定（profile・リアクション・引用返信・ToDo 監視）を検証する。profile はカンマ区切りの
+  //    複数指定を禁止する（1 つのログインプロファイルだけを使うため）
+  // 2. 購読する IM 購読元を決める。グループで「メンション不要」が全体設定なら全グループ（group-all）、
+  //    そうでなければ「メンション不要」なグループだけを個別購読し、常に @メッセージ（at）も購読する
+  // 3. approvalMode（ツール実行の承認方式）を default / plan / yolo に限定し、未指定なら default
+  // 4. チャネルポリシーを含むシステム指示を config.instructions に入れてから super() を呼ぶ
+  //    （TypeScript でも super() より前に this は使えないため、ローカル変数で準備している）
+  // 5. 個人チャットが無効でなければ direct も購読元に加える
+  // client 引数はテスト用の差し替え口（未指定なら実際の dws コマンドを使う DwsClient）。
   constructor(
     name: string,
     config: DwsConfig & Record<string, unknown>,
@@ -750,6 +894,10 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     };
   }
 
+  // 【補足】ディスクから読み込んだカーソルの検証と正規化（PollingChannelBase から呼ばれる）。
+  // 各フィールドの型・値域を確認し、1 つでも不正なら null（初期カーソルから再開）を返す。
+  // 正常なら重複除去と件数上限の適用（`slice(-N)` で末尾＝新しい N 件だけ残す）を行って返す。
+  // `Partial<DwsCursor>` は全プロパティを省略可能にした型（ユーティリティ型）。
   protected override validateCursor(parsed: unknown): DwsCursor | null {
     if (
       typeof parsed !== 'object' ||
@@ -851,6 +999,15 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     };
   }
 
+  // 【補足】チャネルの接続（起動）処理。`qwen channel start` 等から ChannelBase 経由で呼ばれる。
+  // 1. 世代番号を進め、前回の処理を中断し、前回の購読プロセスの終了を待つ
+  // 2. dws CLI の互換性（バージョン）と認証状態を確認し、認証済みプロファイルを取得する
+  //    （各 await の後で世代番号を確認し、途中で disconnect されていたら中止する）
+  // 3. 認証プロファイルが前回と異なればカーソルの状態をすべて捨てる（別アカウントの状態を混ぜない）
+  // 4. 文書 ID・自分の送信者 ID を復元・更新する
+  // 5. 各 IM 購読元のイベント購読を開始し、ウォーターマーク未設定なら接続時刻を起点にする
+  // 6. カーソルを保存してポーリングループ（pollOnce() の定期実行）を開始する
+  // 途中で失敗したら disconnect() して例外を投げ直す。
   async connect(): Promise<void> {
     if (this.connected) return;
     const generation = ++this.lifecycleGeneration;
@@ -898,6 +1055,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
       this.cursor.notificationCheckpoint = undefined;
       this.cursor.mentionCheckpoint = undefined;
     }
+    // 【補足】文書 ID は documentIds に加え、処理済みキー（document-notification\0<文書ID>\0…）からも復元する。
     this.documentSet.clear();
     for (const documentId of this.cursor.documentIds ?? []) {
       this.rememberDocumentId(documentId);
@@ -912,6 +1070,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     const selfSenderIds = [...new Set(identity.selfSenderIds ?? [])].slice(
       -MAX_SELF_SENDER_IDS,
     );
+    // 【補足】自分の送信者 ID（openDingTalkId）が分からないと自分の発言を区別できないため、IM 購読がある
+    // 場合は必須。初めて ID が分かったときは、ID 不明の間に記録した個人宛て送信先を破棄する。
+    // 新しく得た ID を末尾に置き、古い ID も上限件数まで残す。
     const previousSelfSenderIds = this.cursor.selfSenderIds;
     if (
       selfSenderIds.length === 0 &&
@@ -954,6 +1115,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】Set は挿入順を保持するため、delete → add で「最近使った」位置へ移し、上限を超えたら
+  // 最も古い要素を捨てる（簡易 LRU）。
   private rememberDocumentId(documentId: string): void {
     this.documentSet.delete(documentId);
     this.documentSet.add(documentId);
@@ -962,6 +1125,10 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     if (oldest !== undefined) this.documentSet.delete(oldest);
   }
 
+  // 【補足】切断処理。世代番号を進めて進行中の非同期処理に「古い世代」であることを知らせ、
+  // AbortController で I/O を中断し、メモリ上のキュー・リアクション・待機者を解放し、
+  // 各 IM 購読プロセスを停止する（停止完了は waitForDisconnect() で待てる）。
+  // カーソル上の保留メッセージ等は残るので、次回の connect() 後に再処理される。
   disconnect(): void {
     this.lifecycleGeneration++;
     this.connected = false;
@@ -993,6 +1160,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】起動中・停止中の購読プロセスがすべて落ち着くまで待つ。待っている間に新たに追加される
+  // 可能性があるため、空になるまでループする。
   override async waitForDisconnect(): Promise<void> {
     while (
       this.pendingImStartups.size > 0 ||
@@ -1005,6 +1174,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】起動処理の Promise を、成功・失敗どちらでも undefined で解決する形に包んで追跡する
+  // （`then(成功時, 失敗時)` の第 2 引数で拒否を握りつぶす）。完了したら集合から外す。
   private trackImStartup(startup: Promise<void>): void {
     const settled = startup.then(
       () => undefined,
@@ -1014,6 +1185,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     void settled.then(() => this.pendingImStartups.delete(settled));
   }
 
+  // 【補足】購読プロセスに停止を指示し、終了（closed）するまでを追跡する。
   private drainImSubscription(
     subscription: DwsEventSubscription,
   ): Promise<void> {
@@ -1031,6 +1203,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return true;
   }
 
+  // 【補足】`get` はゲッター（プロパティのように `this.pollInterval` で読める）。基底クラスの設定値を
+  // 使わず、通知ポーリングは 5 秒、ToDo ポーリングは 30 秒に固定する。
   protected override get pollInterval(): number {
     return NOTIFICATION_POLL_INTERVAL_MS;
   }
@@ -1039,7 +1213,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return TODO_POLL_INTERVAL_MS;
   }
 
-  /** Document comments and native todos are one person's requests. */
+  /** Document comments and native todos are one person's requests. （文書コメントと ToDo は 1 人の依頼として扱う） */
+  // 【補足】ChannelBase は個人の会話かどうかでアクセス制御（private/group ポリシー）を切り替える。
+  // 文書・ToDo の chatId は IM の会話ではないため、ここで個人扱いにする。
   protected override isPersonalConversation(target: {
     chatId: string;
   }): boolean {
@@ -1048,6 +1224,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     );
   }
 
+  // 【補足】受信メッセージをエージェントへ渡す前の事前チェック（ChannelBase のフック）。
+  // IM メッセージは基底クラスの通常判定に任せ、文書・ToDo からの依頼は送信者の許可（gate）だけを確認する。
+  // 未許可ならペアリング（利用許可申請）案内を出すか拒否し、false（処理しない）を返す。
   protected override preflightInbound(
     envelope: Envelope,
   ): boolean | Promise<boolean> {
@@ -1075,6 +1254,12 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return false;
   }
 
+  // 【補足】未許可の送信者へペアリング案内（承認用コード）を送る（ChannelBase のフックの上書き）。
+  // 同じ案内を何度も送らないよう重複排除する:
+  // - 文書/ToDo: カーソルに永続化した (chat, sender, 種類) のマーカーで排除
+  // - IM: メモリ上の通知キー（コード or 拒否理由）で排除し、送信は決定的な冪等キーで行う。
+  //   送信に失敗したらキーを消して次回に再送できるようにする
+  // `'code' in result` は in 演算子による型の絞り込み（code プロパティがあるユニオンメンバーかを判定）。
   protected override async onPairingRequired(
     chatId: string,
     result: CreatePairingRequestResult,
@@ -1086,6 +1271,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
       // and the pairing code rotates whenever the pending request expires, so
       // code-keyed in-memory dedup re-posted ~hourly and again after every
       // restart. Dedup on a persisted (chat, sender, kind) marker instead.
+      // スレッド型（ToDo/文書）の配信にはサーバー側の冪等キーが無く、ペアリングコードは保留中の申請が
+      // 期限切れになるたびに変わる。そのためコードをキーにしたメモリ上の重複排除では、約 1 時間ごと、
+      // さらに再起動のたびに再投稿されていた。代わりに永続化した (chat, sender, 種類) のマーカーで重複排除する。
       const marker = [
         chatId,
         senderId ?? '',
@@ -1127,6 +1315,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】チャットへのテキスト送信（ChannelBase の抽象メソッドの実装）。[NO_REPLY] は送らない。
+  // 文書・ToDo はスレッド（コメント）単位でしか返信できないため、ここではエラーにする。
   async sendMessage(chatId: string, text: string): Promise<void> {
     if (isNoReply(text)) return;
     if (!this.connected) {
@@ -1145,6 +1335,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     await this.sendImText(chatId, text, randomUUID());
   }
 
+  // 【補足】会話 ID から送信先（グループ or 個人）を引いて IM メッセージを送る。送信先は受信時に
+  // rememberImTarget() で記録したもので、未知の会話には送れない（エラー）。
   private async sendImText(
     chatId: string,
     text: string,
@@ -1159,6 +1351,10 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     await this.client.sendImMessage(target, text, idempotencyKey);
   }
 
+  // 【補足】スレッド付きの送信（ChannelBase のフック）。chatId / threadId の組み合わせで送り先を決める:
+  // - ToDo（chatId が todo:<taskId>）: threadId が taskId と一致する場合のみ、タスクへのコメントとして投稿
+  // - 文書: threadId（= コメントキー）が必須で、そのコメントへの返信として投稿
+  // - それ以外（IM）: 通常の sendMessage() に委ねる
   protected override async sendThreadMessage(
     chatId: string,
     threadId: string | undefined,
@@ -1202,6 +1398,13 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     );
   }
 
+  // 【補足】エージェントの最終応答の送信（ChannelBase のフック）。送り先ごとの扱い:
+  // 1. ToDo / 文書: コメントとして投稿。DwsCommandError の outcome が 'unknown'（送れたか不明）なら
+  //    例外にせずログだけ出す（例外にすると元のタスクが再実行され、二重投稿になりうるため）
+  // 2. IM で元メッセージが特定できない: 通常送信
+  // 3. IM で元メッセージがある: 決定的な冪等キーを持つ配信レコード（PersistedImDelivery）を作り、
+  //    カーソルに保存してから非同期で送信する（失敗時は deferImDelivery() で再試行を予約）。
+  //    送信結果を待たずに戻るため、送信失敗でエージェントのターンが再実行されることはない
   protected override async sendResponseMessage(
     chatId: string,
     text: string,
@@ -1270,6 +1473,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     const target = this.findImTarget(chatId);
     // Collected turns outlive their source message's kind entry; the active
     // prompt still carries the originating conversation kind.
+    // まとめて処理された（collected）ターンは、元メッセージの種別エントリより長く生き残る。
+    // それでも実行中のプロンプトは元の会話種別（グループか個人か）を保持している。
     const isGroup =
       this.imResponseKinds.get(`${chatId}\0${messageId}`) ??
       this.getResponseIsGroup(sessionId) ??
@@ -1294,6 +1499,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     });
   }
 
+  // 【補足】配信レコードを送信待ちキューに登録し、送信前にカーソルを保存する（送信前チェックポイント）。
+  // 同じ冪等キーが既にあれば既存のものを返す。キューが満杯なら最も古いものを捨てる。
+  // 保存に失敗しても、同じ冪等キーで送信するので送信自体は続行する。
   private rememberImDelivery(
     delivery: PersistedImDelivery,
   ): PersistedImDelivery {
@@ -1320,6 +1528,14 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return delivery;
   }
 
+  // 【補足】送信待ちの返信を 1 回送ってみる。
+  // 1. 再試行時刻前・送信中・キューから消えている場合は何もしない
+  // 2. 未接続、または送信相手の許可状態が確定しない（ペアリング承認の確認待ち）場合は
+  //    「ローカル延期」として送信試行回数を消費せずに後で再確認する
+  // 3. 許可が確定的に拒否されていれば、返信を破棄する（許可を取り消されたユーザーに送らない）
+  // 4. 引用返信（replyToImMessage）か通常送信（sendImMessage）で送る。DwsCommandError なら再試行を予約
+  // 5. 成功したらキューから外してカーソルを保存。保存に失敗したらキューに戻し、同じ冪等キーで
+  //    再送する（冪等なので二重投稿にはならず、エージェントのターンも再実行しない）
   private async attemptImDelivery(
     delivery: PersistedImDelivery,
   ): Promise<void> {
@@ -1367,6 +1583,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     try {
       try {
         // Older queued replies must retain their original transport on retry.
+        // 古い形式でキューに入った返信（quoteReply 未保存）は、再試行時も元の送信方法を維持しなければならない。
         const quoteReply =
           delivery.quoteReply ?? delivery.directTarget === undefined;
         if (quoteReply) {
@@ -1403,6 +1620,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
         // The DWS UUID makes replay safe even if the success checkpoint cannot
         // be written. Keep the in-memory entry aligned with the last durable
         // cursor and retry delivery without rerunning the agent turn.
+        // 成功のチェックポイントを書き込めなくても、DWS の UUID（冪等キー）があるので再送は安全。
+        // メモリ上のエントリを最後に永続化できたカーソルと揃えたまま、エージェントのターンは再実行せずに
+        // 配信だけを再試行する。
         this.cursor.pendingImDeliveries.push(delivery);
         const delay = this.scheduleImDeliveryRetry(delivery);
         if (delay === undefined) {
@@ -1420,6 +1640,12 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】返信を送る時点で、相手がまだ利用を許可されているかを再確認する（送信待ちの間に許可が
+  // 取り消された可能性があるため）。受信時と同じゲート（グループ / DM / 送信者）を通す擬似的な
+  // Envelope を作って判定する。
+  // - allowed: 送ってよい
+  // - denied: 確定的に拒否（返信を破棄）
+  // - unknown: ペアリング方式で承認状態を確認できない（後で再確認）
   private imDeliveryAuthorization(
     delivery: PersistedImDelivery,
   ): 'allowed' | 'denied' | 'unknown' {
@@ -1448,6 +1674,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
       : 'denied';
   }
 
+  // 【補足】送信の再試行を予約してカーソルを保存し、状況をログに出す。
+  // retryKind が 'delivery' なら実際の送信失敗（attempts を消費）、'local' なら送信前の延期
+  // （localDeferrals を消費）。上限に達したら返信を諦める（キューから外れる）。
   private deferImDelivery(
     delivery: PersistedImDelivery,
     error: unknown,
@@ -1485,6 +1714,10 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     );
   }
 
+  // 【補足】回数を 1 増やし、上限未満なら次回時刻（nextRetryAt）を設定して待ち時間を返す。上限に達したら
+  // キューから外して undefined を返す。待ち時間は 5 秒 × 2^(回数-1) を 5 分で頭打ち（指数バックオフ）。
+  // 実際の送信失敗が起きたらローカル延期の回数はリセットする。タイマーは使わず、pollOnce() の
+  // replayPendingImDeliveries() が時刻を過ぎたものを拾って再送する。
   private scheduleImDeliveryRetry(
     delivery: PersistedImDelivery,
     retryKind: 'delivery' | 'local' = 'delivery',
@@ -1512,6 +1745,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return delay;
   }
 
+  // 【補足】送信待ちの返信のうち再試行時刻を過ぎたものを送り直す（1 回のポーリングで最大
+  // MAX_REPLAY_CONVERSATIONS 件）。AbortSignal（中断シグナル）が立ったら途中で終える。
   private async replayPendingImDeliveries(signal: AbortSignal): Promise<void> {
     let attempts = 0;
     for (const delivery of [...(this.cursor.pendingImDeliveries ?? [])]) {
@@ -1527,6 +1762,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】プロアクティブ送信（スケジュールタスクの結果など、ユーザーの発言に対する返信ではない送信）。
+  // [NO_REPLY] の場合は送らない以外は基底クラスに任せる。
   protected override async pushProactive(
     target: SessionTarget,
     text: string,
@@ -1536,6 +1773,16 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     await super.pushProactive(target, text, sourceLabel);
   }
 
+  // 【補足】PollingChannelBase のポーリングループから 5 秒ごとに呼ばれる 1 回分の処理。
+  // 1. 保留中の IM メッセージと文書通知を再処理する
+  // 2. グループが無効でなければ、@メンションされたメッセージの履歴を取得して未処理分を受け入れる
+  //    （ライブのイベント購読の取りこぼしを補う。時間窓は前回位置から 5 秒重ねて取得する）
+  // 3. 個人チャットが無効でなければ、個人チャットの履歴も同様に取得する
+  //    （文書コメント通知は個人チャットに届くため、ここも検出経路になる）
+  // 4. 送信待ちの返信を再送してカーソルを保存し、ToDo 監視が有効なら 30 秒ごとに ToDo をポーリングする
+  // 各段階の後で中断・切断を確認する。1 回の呼び出しで取得するのは 1 ページだけで、続きがあれば
+  // チェックポイント（nextCursor）を保存して次回のポーリングで続きを取得する。全ページ読み終えたら
+  // ウォーターマークを時間窓の終端まで進める。履歴取得の失敗はログのみ（次回再試行）。
   protected async pollOnce(): Promise<void> {
     const signal = this.pollAbortController.signal;
     if (!this.connected || signal.aborted) return;
@@ -1620,6 +1867,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
           // A parked message is already re-driven every poll by
           // `replayPendingMessages`; dispatching it here too would spend the
           // shared retry budget twice per poll.
+          // 保留（park）されたメッセージは `replayPendingMessages` が毎回のポーリングで既に再処理している。
+          // ここでもディスパッチすると、共有の再試行回数をポーリング 1 回につき 2 回消費してしまう。
           if (this.hasPendingMessage(key)) continue;
           this.enqueuePendingConversation(message.conversationId);
           await this.admitHistoryMessage({ kind: 'direct' }, message);
@@ -1635,6 +1884,13 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
           // `checkpoint` itself was derived from the pre-pullback watermark, so
           // resuming it would skip the replay too. Both are dropped; the next
           // poll re-derives a window from the pulled-back watermark.
+          // R4-4: この時間窓の取得中に古い個人メッセージが再生（replay）され、`admitReceivedMessage` が
+          // それをカバーするためにウォーターマークを引き戻した。その再生分は履歴ポーリングのために意図的に
+          // 「未処理」のまま残してあるので、この時間窓を通常どおり完了させると救済が台無しになる:
+          // `checkpoint.endTime` は常に再生分の `eventTime` より後であり、`checkpoint` 自体も引き戻し前の
+          // ウォーターマークから作られているので、それを再開しても再生分を飛ばしてしまう。そこで両方とも
+          // 破棄し、次のポーリングで引き戻したウォーターマークから時間窓を作り直す。
+          // 【補足】「R4-4」などは過去のレビュー指摘の番号と思われる【推測】。
           this.cursor.notificationCheckpoint = undefined;
         } else if (page.nextCursor) {
           this.cursor.notificationCheckpoint = {
@@ -1672,6 +1928,14 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】ToDo タスクの監視。
+  // 1. 現在のタスク一覧を取得し、無くなったタスクの対応表・状態を削除する
+  // 2. 初回（todosInitialized が false）は既存タスクの指紋を記録するだけで処理しない
+  //    （起動直後に既存の全タスクをエージェントへ投げないため）
+  // 3. 2 回目以降は、指紋が変わった（新規割り当て・再オープン・内容変更）タスクの詳細を取得して
+  //    processTodoTask() でエージェントに処理させ、成功したら指紋を記録する
+  // 4. 処理が失敗し続ける場合は失敗回数の上限（MAX_INBOUND_ATTEMPTS）を超えた時点で指紋を記録し、
+  //    無限に再実行されないようにする
   private async pollTodos(signal: AbortSignal): Promise<void> {
     const tasks = await this.client.listTodoTasks(signal);
     const currentIds = new Set(tasks.map((task) => task.taskId));
@@ -1713,6 +1977,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
         // A failed fetch ran no agent turn, so it must not spend the R4-1
         // budget: charging it would permanently fingerprint away a still-open
         // todo after a transient outage. Retry on the next poll instead.
+        // 取得の失敗ではエージェントのターンは実行されていないので、R4-1 の失敗回数枠を消費してはならない。
+        // 消費させると、一時的な障害の後でまだ未完了の ToDo を指紋記録によって永久に処理対象外にしてしまう。
+        // 代わりに次のポーリングで再試行する。
         process.stderr.write(
           `[Channel:${this.name}] failed to fetch DWS todo ${sanitizeLogText(task.taskId, 120)}: ${sanitizeLogText(error instanceof Error ? error.message : String(error), 300)}\n`,
         );
@@ -1733,6 +2000,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
         // whose turn keeps throwing was re-fetched and re-run on every 30s
         // poll, forever. Give it the message path's budget, and record the
         // fingerprint once that budget is spent so the loop stops.
+        // R4-1: 指紋は成功時にしか記録されないため、ターンが例外を投げ続ける ToDo は 30 秒ごとの
+        // ポーリングのたびに永遠に再取得・再実行されていた。メッセージ経路と同じ失敗回数枠を与え、
+        // 枠を使い切ったら指紋を記録してループを止める。
         this.recordInboundFailure(todoFailureKey(task.taskId), error, () =>
           this.rememberTodoState(task.taskId, todoFingerprint(task)),
         );
@@ -1740,6 +2010,12 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】ToDo タスクを 1 件の受信メッセージ（Envelope）に変換して handleInbound()（ChannelBase）に渡す。
+  // - chatId は todo:<taskId>、threadId は taskId（応答はタスクへのコメントとして投稿される）
+  // - messageId に指紋を含め、内容が変わるたびに別メッセージとして扱われるようにする
+  // - タスク詳細は「信頼できないデータ」と明示し、文字数を制限して metadata に入れる
+  // - bypassMessageRoutes: メッセージルーティング（転送先の振り分け）の対象外にする
+  // 戻り値は作成者が利用許可済みか（未許可ならペアリング案内のみで、指紋は記録しない）。
   private async processTodoTask(
     summary: DwsTodoTask,
     detail: DwsTodoTask,
@@ -1774,6 +2050,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     // Clear when the pairing is resolved, not when the turn succeeds: a
     // failed turn must not leave a stale marker that suppresses a fresh
     // pairing comment after the sender is later revoked (R16-1).
+    // ターンの成功時ではなく、ペアリングが解決した時点でマーカーを消す。失敗したターンが古いマーカーを
+    // 残してしまうと、後で送信者の許可が取り消されたときに新しいペアリング案内コメントが抑止されてしまう（R16-1）。
     if (allowed) this.clearPairingNotifications(chatId);
     await this.handleInbound(envelope);
     return allowed;
@@ -1787,6 +2065,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     this.cursor.todoTasks = states.slice(-MAX_TODO_STATES);
   }
 
+  // 【補足】ペアリング案内の送信済みマーカーの記録・削除（カーソルに即時保存）。マーカーは
+  // `<chatId>\0<senderId>\0<種類>` 形式なので、chatId 接頭辞で会話単位に削除できる。
   private rememberPairingNotification(marker: string): void {
     const markers = this.cursor.pairingNotifications ?? [];
     if (markers.includes(marker)) return;
@@ -1806,6 +2086,11 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     this.saveCursor();
   }
 
+  // 【補足】1 つの IM 購読元についてイベント購読（dws の常駐子プロセス）を開始する。
+  // - メッセージ受信時: エラー状態と再起動回数をリセットし、receiveImMessage() に渡す
+  //   （受信時点の接続世代と接続開始時刻を一緒に渡す）
+  // - 購読開始の await 中に切断・再接続されていたら、開始した購読をすぐ停止する
+  // - 購読プロセスが終了（closed）したら、接続中であれば scheduleImRestart() で再起動を予約する
   private async startImSource(
     state: ImSubscriptionState,
     generation: number,
@@ -1840,6 +2125,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     });
   }
 
+  // 【補足】connect() 時の購読開始。失敗したら retryLimit() 回まで待って再試行し、それでも失敗したら
+  // 例外を投げて connect() 全体を失敗させる。
   private async startImSourceWithRetry(
     state: ImSubscriptionState,
     generation: number,
@@ -1860,6 +2147,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】中断可能な待機（sleep）。delay ミリ秒後に resolve するが、その間に AbortSignal が発火したり
+  // 世代が変わったりしたら reject する。abort リスナーは `{ once: true }` で 1 回限りにし、タイマー
+  // 満了時には removeEventListener で外してリークを防ぐ。
   private async waitForImRetry(
     delay: number,
     generation: number,
@@ -1887,6 +2177,10 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     });
   }
 
+  // 【補足】接続後に購読プロセスが終了・失敗したときの再起動予約。
+  // retryable: false（恒久的に利用不可）なら再起動しない。それ以外は retryDelay() × 2^再起動回数
+  // （指数は最大 8）を 5 分で頭打ちにした時間だけ待って startImSource() を呼び直し、それも失敗したら
+  // 再びこのメソッドで予約する。
   private scheduleImRestart(
     state: ImSubscriptionState,
     error?: DwsEventProcessError,
@@ -1899,6 +2193,11 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     // The backoff exponent therefore stayed at 0 and a permanently denied
     // consumer was respawned at a constant ~3s, forever, while the channel
     // reported itself connected and delivered nothing for that source.
+    // R4-3: `retryable: false` は ready（購読開始完了）前なら終端扱い — `retryLimit` が 0 を返す —
+    // だったが、この ready 後の経路はそれを無視していた。さらに `startImSource` は購読が ready になる
+    // たびに `restartAttempts` を 0 に戻す。そのためバックオフの指数は 0 のままで、恒久的に拒否される
+    // コンシューマーが一定の約 3 秒間隔で永遠に再起動され続け、その間チャネルは接続済みと報告しながら
+    // その購読元からは何も届けていなかった。
     if (resolvedError.retryable === false) {
       process.stderr.write(
         `[Channel:${this.name}] DWS ${sanitizeLogText(sourceLabel(state.source), 120)} ` +
@@ -1943,6 +2242,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     );
   }
 
+  // 【補足】グループでボットへのメンションが必要か（グループ個別設定 → '*' の既定設定 → true の順で決める）。
   private requiresMention(conversationId: string): boolean {
     return (
       this.config.groups[conversationId]?.requireMention ??
@@ -1951,6 +2251,13 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     );
   }
 
+  // 【補足】IM メッセージの受信口（ライブ購読・履歴ポーリング・保留の再処理から呼ばれる）。
+  // 戻り値 DwsImDispatch は 2 段階の Promise:
+  // - admitted: 受け入れ判定（保留キューへの永続化など）が済んだ時点で解決する。dws-client.ts の
+  //   subscribeToIm() はこれが解決するまでイベントストリームの読み取りを止める（背圧 / backpressure）
+  // - completed: エージェントの処理まで完了した時点で解決する
+  // completed の拒否は `void completed.catch(...)` で未処理拒否（unhandled rejection）にならないようにする。
+  // `reportFailure = fromHistory` のように、デフォルト引数で前の引数を参照できる。
   private receiveImMessage(
     source: DwsImSource,
     message: DwsImMessage,
@@ -1973,6 +2280,17 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     };
   }
 
+  // 【補足】受信メッセージの受け入れ判定。戻り値の completion は処理完了の Promise、remembered は
+  // メッセージが保留キューに永続化済み（または処理不要と確定）かどうか。判定順:
+  // 1. 購読元が無効化されていれば無視
+  // 2. 古い接続世代から届いたメッセージは、グループ系（ambient）以外は無視
+  // 3. 自分の発言なら処理済みにして終わり
+  // 4. 接続開始より 5 秒以上前のライブメッセージ（再接続時の再配信など）: 個人チャットなら履歴
+  //    ポーリングに回すため保留（park）し、それ以外は処理済み扱いにして捨てる
+  // 5. グループでメンション必須・未承認グループならフィルタする。メンション不足の場合は、後でメンション
+  //    されたときの文脈として「保留中のグループ履歴」に記録する
+  // 6. 古い世代のグループ系メッセージは、未処理なら次回のために保留キューへ保存する
+  // 7. それ以外は admitMessage() で処理キューに入れる
   private async admitReceivedMessage(
     source: DwsImSource,
     message: DwsImMessage,
@@ -2039,6 +2357,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return this.admitMessage(source, message, key, reportFailure);
   }
 
+  // 【補足】履歴ポーリングで得たメッセージの受け入れ。保留キューに永続化できた場合は処理完了を待たずに
+  // 次へ進み（後で再処理されるため）、永続化できなかった場合（保留キュー満杯）は完了まで待つ。
   private async admitHistoryMessage(
     source: DwsImSource,
     message: DwsImMessage,
@@ -2056,6 +2376,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     await completion;
   }
 
+  // 【補足】グループ系の購読元から来たメッセージを処理対象外にするか。メンション必須のグループ、
+  // またはペアリング方式で未承認のグループなら true。
   private shouldFilterImMessage(
     source: DwsImSource,
     message: DwsImMessage,
@@ -2091,6 +2413,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     // A replayed direct message is left UNMARKED on purpose, for history
     // polling to pick up. Pull the watermark back because the normal window
     // starts after this message and only moves forward.
+    // 再生（replay）された個人メッセージは、履歴ポーリングに拾わせるため意図的に「未処理」のまま残す。
+    // 通常の時間窓はこのメッセージより後から始まり前にしか進まないので、ウォーターマークを引き戻す。
     this.cursor.notificationWatermark = Math.min(
       this.cursor.notificationWatermark ?? this.connectionStartedAt,
       message.eventTime!,
@@ -2098,6 +2422,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     this.notificationWatermarkPulledBack = true;
     // R6-1: also drop a persisted multi-page checkpoint so a replay that
     // arrives between polls cannot be skipped when that checkpoint resumes.
+    // R6-1: 永続化された複数ページのチェックポイントも破棄する。ポーリングの合間に届いた再生分が、
+    // そのチェックポイントの再開時に読み飛ばされないようにするため。
     this.cursor.notificationCheckpoint = undefined;
     process.stderr.write(
       `[Channel:${this.name}] parked a stale direct message for history polling and pulled the watermark back to ${message.eventTime}: ${sanitizeLogText(message.messageId, 120)}\n`,
@@ -2114,6 +2440,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return true;
   }
 
+  // 【補足】ライブ購読で届いたが、接続開始時刻より 5 秒以上古いメッセージか（再接続時の再配信を想定）。
   private isStaleLiveMessage(
     message: DwsImMessage,
     fromHistory: boolean,
@@ -2126,6 +2453,13 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     );
   }
 
+  // 【補足】処理キューへの投入。
+  // 1. 処理済みなら保留キューから消して終わり
+  // 2. ライブ受信（reportFailure が false）なら、同じ会話の保留メッセージを先に処理キューへ入れる
+  //    （会話内の順序を保つため）
+  // 3. 保留キューにまだ無ければ永続化する。@メッセージ/個人チャットで保留キューが満杯なら、永続化せずに
+  //    そのまま処理する（remembered=false）。グループ系は空きができるまで待って永続化する
+  // 4. scheduleMessage() で会話ごとの直列キューに載せる
   private async admitMessage(
     source: PersistedPendingMessage['source'],
     message: DwsImMessage,
@@ -2162,6 +2496,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     };
   }
 
+  // 【補足】指定した会話の保留メッセージのうち、今回のポーリングでまだ試しておらず処理キューにも
+  // 無いものを、履歴扱いで受信口に流し直す（新しいメッセージより先に古い保留分を処理させるため）。
   private enqueuePendingConversation(conversationId: string): void {
     for (const pending of [...(this.cursor.pendingMessages ?? [])]) {
       if (pending.message.conversationId !== conversationId) continue;
@@ -2182,6 +2518,13 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】会話ごとの直列キュー（Promise チェーン）にメッセージ処理を連結する。
+  // - 同じキーが既にキューにあればその Promise を返す（重複処理しない）
+  // - 先行タスク（predecessor）: ライブ受信は前のメッセージの「処理開始（started）」を待つだけでよく
+  //   （ChannelBase への登録順さえ保てばよい）、再処理や followup モードは前の「処理完了（completed）」を待つ
+  // - 先行タスクの失敗は `.catch(() => undefined)` で無視して後続を必ず実行する
+  // - 完了時に開始待ちの resolver を解放し、自分が末尾ならキューの末尾情報を消す
+  // 実行時に接続世代が変わっていたら何もしない（古い接続のタスクを走らせない）。
   private scheduleMessage(
     source: PersistedPendingMessage['source'],
     message: DwsImMessage,
@@ -2217,6 +2560,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
           this.config.groups['*']);
     // Live turns only need FIFO through ChannelBase registration; replay and
     // followup turns must wait for the prior turn to finish.
+    // ライブのターンは ChannelBase への登録までの FIFO（先入れ先出し）さえ守ればよい。再処理と
+    // followup のターンは、前のターンが終わるまで待たなければならない。
     const predecessor =
       reportFailure ||
       (groupConfig?.dispatchMode ?? this.config.dispatchMode) === 'followup'
@@ -2253,6 +2598,10 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return task;
   }
 
+  // 【補足】直列キューから実際の処理を起動する。同じメッセージが別経路（ライブと履歴など）で既に処理中なら
+  // 終わるまで待ち、その後で処理済みなら何もしない。同じ接続世代で処理中だったものが失敗して保留に
+  // 残っている場合は、その失敗を投げ直す（同じポーリング内で再試行回数を二重に消費しないため）。
+  // processingMessages に処理中の Promise を登録し、完了後に処理済みなら保留キューから消す。
   private async dispatchImMessage(
     source: DwsImSource,
     message: DwsImMessage,
@@ -2279,6 +2628,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     // A duplicate in the same lifecycle must not spend the retry budget twice
     // in one poll. A replay from a later reconnect generation is different:
     // it owns the persisted retry and must run before newer conversation work.
+    // 同じライフサイクル（接続世代）内の重複が、1 回のポーリングで再試行回数を 2 回消費してはならない。
+    // 後の再接続世代からの再処理は別で、永続化された再試行の持ち主であり、会話の新しい作業より先に
+    // 実行されなければならない。
     if (
       waitedOnInFlight &&
       waitedOnCurrentGeneration &&
@@ -2305,6 +2657,15 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】1 件の IM メッセージを処理する中心メソッド。
+  // 1. @メッセージ（メンション必須の会話）なら、先頭のボット宛てメンションを、直後がスラッシュコマンド
+  //    （例: `/clear`）の場合に限って取り除く（ChannelBase がコマンドとして認識できるようにするため）
+  // 2. 返信先（グループ or 個人）を記録し、本文が空なら処理済みにして終わり
+  // 3. 個人チャットで文書コメントの @メンション通知なら processDocumentNotification() へ
+  // 4. それ以外は Envelope を作って handleInbound()（ChannelBase → エージェント）に渡す。処理中リアクションの
+  //    対象と、応答がグループ向けかを記録しておく
+  // 5. 成功したら失敗回数をクリアし、保留キューから消して処理済みとして保存する。失敗したら
+  //    recordInboundFailure() で回数を数え、上限未満なら例外を投げ直して再試行させる
   private async processImMessage(
     source: DwsImSource,
     message: DwsImMessage,
@@ -2323,6 +2684,19 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     // on both the at stream and its group stream under a single dedup key, and
     // only when a mention is required is the at stream the sole deliverer, so
     // the normalized text cannot depend on which copy won the race.
+    //
+    // 日本語
+    // DWS は「ボットがどこかでメンションされた」ことしか報告せず、どのトークンがボットかは教えてくれない。
+    // そのため先頭のメンションを取り除くのは、その後ろが明確にスラッシュコマンドであり、かつ後続のどの
+    // メンションも at イベントの原因になりえない場合に限る。その走査は文書メンションの解析と同じ境界判定の
+    // ヒューリスティックを共有する: 単語にくっついた `@` は `bob@example.com` のようなアドレスであり、
+    // 記号の後ろにある `@` は別のメンションとみなす。コマンドの先読みは残り全体の走査より前に置かなければ
+    // ならない。順序を入れ替えると、バックトラックした空白ごとに走査が再実行され、攻撃者が制御できる
+    // 内容に対して計算量が二次的（quadratic）になる（ReDoS 対策）。
+    //
+    // メンション必須の会話に限る: メンション不要（ambient）のグループでは 1 つのメッセージが at ストリームと
+    // グループストリームの両方から同じ重複排除キーで届く。メンション必須の場合だけ at ストリームが唯一の
+    // 配信元になるので、正規化後のテキストが「どちらのコピーが競争に勝ったか」に依存しない。
     const text =
       source.kind === 'at' && this.requiresMention(message.conversationId)
         ? message.content
@@ -2372,6 +2746,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
       // while persisted replay can retry it. Once the budget is spent the
       // message is marked processed and the error is swallowed, which is the
       // only thing that lets the watermark move past it.
+      // 回数枠の範囲内では例外をそのまま伝播させ、再配信側が失敗を検知でき、永続化された再処理で
+      // 再試行できるようにする。枠を使い切ったらメッセージを処理済みにして例外を握りつぶす。
+      // それだけがウォーターマークをこのメッセージより先へ進められる唯一の方法である。
       if (
         this.recordInboundFailure(key, error, () => {
           this.markProcessedMessage(key);
@@ -2390,6 +2767,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     this.saveCursor();
   }
 
+  // 【補足】DWS の IM メッセージを ChannelBase 共通の受信メッセージ形式（Envelope）に変換する。
+  // 引用元テキストがあれば referencedText に入れ、イベント種別・会話 ID・イベント ID を metadata として付ける。
   private createImEnvelope(
     source: DwsImSource,
     message: DwsImMessage,
@@ -2432,6 +2811,19 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
    * surface. Marking the key processed is right for a message, but a todo is
    * re-fetched by fingerprint and a document notification carries its own
    * key, so those pass their own.
+   *
+   * 日本語
+   * 受信ターンの失敗を 1 回数え、回数枠を使い切ったらそのメッセージを破棄する。
+   *
+   * 呼び出し側が例外を投げ直すべきかを返す。枠の範囲内では投げ直すべき — 例外こそが再配信による再試行を
+   * 駆動しており、既存の契約がそれに依存している。枠を使い切ったらメッセージを処理済みにして例外を
+   * 握りつぶす: 以前は例外が呼び出し側のソート済みループを中断させていたため、1 件の毒メッセージ
+   * （poison message）がその後ろの新しいメッセージすべてを処理不能にし、誰も処理済みにしないので
+   * 永遠に解消しなかった。
+   *
+   * `dropMessage` は、呼び出し側の対象にとって「再実行をやめる」が何を意味するかを表す。メッセージなら
+   * キーを処理済みにするのが正しいが、ToDo は指紋で再取得され、文書通知は独自のキーを持つので、
+   * それらは独自の関数を渡す。
    */
   private recordInboundFailure(
     key: string,
@@ -2453,6 +2845,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
       // Budget spent: drop it so the checkpoint and the watermark can move
       // past it. Dropping one message is strictly better than re-running it
       // — and starving everything newer — forever.
+      // 枠を使い切った: 破棄してチェックポイントとウォーターマークがその先へ進めるようにする。
+      // 1 件のメッセージを捨てるほうが、それを永遠に再実行し続け、より新しいものすべてを処理不能に
+      // するより確実に良い。
       dropMessage();
       this.cursor.inboundFailures = failures.slice(-MAX_PROCESSED_ITEMS);
       process.stderr.write(
@@ -2482,6 +2877,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     );
   }
 
+  // 【補足】メッセージを保留キュー（pendingMessages）に追加してカーソルを保存する（処理前の永続化）。
+  // 未接続なら false、容量超過なら例外。保存に失敗した場合、グループ系はメモリ上に残して続行し
+  // （履歴で取り直せないため）、@/個人チャットは保留から外して例外を投げる（履歴ポーリングで取り直せる）。
   private async rememberPendingMessage(
     source: PersistedPendingMessage['source'],
     message: DwsImMessage,
@@ -2510,6 +2908,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return true;
   }
 
+  // 【補足】グループ系メッセージ用: 保留キューに空きができるまで待ってから永続化する。待機は
+  // pendingMessageCapacityWaiters に resolve 関数を登録して行い、removePendingMessage() や disconnect()
+  // で起こされる。待機中に切断された場合は、上限を一時的に超えても保存する。
   private async rememberPendingMessageWhenAvailable(
     source: PersistedPendingMessage['source'],
     message: DwsImMessage,
@@ -2531,12 +2932,17 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
       // Ambient group streams have no history fallback. A disconnect wakes
       // capacity waiters, so persist their already-read message before the
       // event process exits even when that temporarily exceeds the soft cap.
+      // メンション不要（ambient）のグループストリームには履歴によるフォールバックが無い。切断は容量待ちの
+      // 待機者を起こすので、イベントプロセスが終了する前に、既に読み取ったメッセージを永続化する。
+      // そのせいで一時的にソフト上限を超えるとしても。
       this.rememberDrainingPendingMessage(source, message);
       return true;
     }
     return this.rememberPendingMessage(source, message);
   }
 
+  // 【補足】停止中（drain 中）の購読から届いたメッセージを、容量に関係なく保留キューへ保存する。
+  // 保存に失敗してもメモリ上には残す。
   private rememberDrainingPendingMessage(
     source: PersistedPendingMessage['source'],
     message: DwsImMessage,
@@ -2559,6 +2965,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     if (this.removePendingMessage(key)) this.saveCursor();
   }
 
+  // 【補足】同じ購読元から保留されたものだけを削除する（別の購読元経由の同じメッセージは残す）。
   private removePersistedPendingMessageForSource(
     key: string,
     source: DwsImSource,
@@ -2571,6 +2978,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     if (ownsPendingMessage) this.removePersistedPendingMessage(key);
   }
 
+  // 【補足】保留キューから削除し（保存はしない）、空きを待っている待機者をすべて起こす。削除したら true。
   private removePendingMessage(key: string): boolean {
     const pending = this.cursor.pendingMessages ?? [];
     const remaining = pending.filter(

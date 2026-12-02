@@ -23,7 +23,8 @@
 // `cdp_command` フレームとして拡張機能の `/acp` WebSocket に送り、`cdp_result` で返る結果を
 // id で突き合わせて（correlation）Promise を解決する。タブの `cdp_event` はエミュレーターへ渡す。
 // - 生成: ./cdp-ws.ts の attachCdpClient()（`/cdp` 接続ごとに 1 つ）。
-// - 受信フレームの投入: 拡張機能の `/acp` WS 層 → CdpTunnelRegistry.routeInbound() → handleInbound()。
+// - 受信フレームの投入: 拡張機能の `/acp` WS 層（acp-http/index.ts）→ CdpBridgeEndpoint.routeInbound
+//   （cdp-ws.ts が差し替えたもの）→ handleInbound()。
 // - 最初のページ系コマンドで遅延的に `cdp_attach` を送り、拡張機能に chrome.debugger をアタッチさせる。
 // 送受信するフレーム型（daemon ⇄ extension の独自プロトコル）もここで定義している。
 

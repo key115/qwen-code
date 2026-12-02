@@ -27,8 +27,9 @@ import {
 // ManagedHookRuntime.control()（managed-hook-runtime.ts）に渡し、結果を JSON で返す。
 // 呼び出し元: packages/cli/src/serve/managed-context-worker.ts の registerManagedHookRoutes(app, boot, hooks)。
 
-// 【補足】ワーカーが公開するルートの仕様（メタデータ）。managed-context-worker.ts でルート一覧として
-// 広告（アテステーション）にも使われる。`Object.freeze` + `as const` で実行時・型の両面で不変にしている
+// 【補足】ワーカーが公開するルートの仕様（メタデータ）。managed-context-worker.ts の
+// MANAGED_CONTEXT_WORKER_ROUTES（ワーカーが提供するルート一覧）に含まれ、SSH フォアグラウンド専用モードでの
+// 501 ルート登録にも使われる。`Object.freeze` + `as const` で実行時・型の両面で不変にしている
 // （`as const` はリテラル型に固定する TypeScript の構文で、Java の final より強く値そのものを型にする）。
 export const MANAGED_HOOK_WORKER_ROUTE = Object.freeze({
   key: 'hook',

@@ -18,8 +18,18 @@ import type { CommandContext } from './types.js';
 import type { DoctorCheckResult } from '../types.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: `/doctor` コマンドが実行する個々の診断チェックの実装。
+// 各 check* 関数は DoctorCheckResult（category/name/status: 'pass'|'warn'|'fail'/message/detail。
+// packages/cli/src/ui/types.ts で定義）を返し、runDoctorChecks() がまとめて実行する。
+// 呼び出し元は packages/cli/src/ui/commands/doctorCommand.ts の診断 action。
+// カテゴリ: System（Node/npm/OS）、Authentication、Configuration、MCP Servers、Tools、Git。
+// 各チェックは例外を投げずに結果オブジェクトへ変換する設計で、1 つの失敗で診断全体が止まらない。
+
+// 【補足】必要な Node.js のメジャーバージョン（AGENTS.md の要件 Node >=22 に対応）。
 const MIN_NODE_MAJOR = 22;
 
+// 【補足】process.version（例: "v22.3.0"）からメジャー番号を取り出して下限と比較する。
+// `!` は非 null アサーション（split の結果の [0] は必ずあると TypeScript に伝える）。
 function checkNodeVersion(): DoctorCheckResult {
   const version = process.version;
   const major = parseInt(version.replace(/^v/, '').split('.')[0]!, 10);
@@ -43,6 +53,8 @@ function checkNodeVersion(): DoctorCheckResult {
   };
 }
 
+// 【補足】npm が無くても CLI 自体は動くので fail ではなく warn にする。
+// getNpmVersion() は取得失敗時に 'unknown' を返す（packages/cli/src/ui/systemInfo.ts）。
 async function checkNpmVersion(): Promise<DoctorCheckResult> {
   const version = await getNpmVersion();
   if (version === 'unknown') {
@@ -71,6 +83,12 @@ function checkPlatform(): DoctorCheckResult {
   };
 }
 
+// 【補足】認証設定の診断。
+// 1. 認証方式（authType）が未設定なら fail。
+// 2. validateAuthMethod()（packages/cli/src/config/auth.ts）で方式ごとの必須設定（API キー等）を検証し、
+//    エラー文字列が返れば fail。
+// 3. 成功時は、プロバイダー名・ベース URL・モデル・API キー用環境変数の設定有無を detail に付ける。
+//    API キーの値そのものは表示せず、環境変数が設定されているかどうかだけを示す（秘密情報の漏えい防止）。
 function checkAuth(context: CommandContext): DoctorCheckResult {
   const config = context.services.config;
   const authType = config?.getAuthType();
@@ -96,6 +114,8 @@ function checkAuth(context: CommandContext): DoctorCheckResult {
   }
 
   // Build enriched diagnostic information
+  // 詳細な診断情報を組み立てる
+  // 【補足】`typeof ... === 'function'` の確認は、テスト用モックなどでメソッドが無い Config にも耐えるため。
   const cgConfig =
     typeof config?.getContentGeneratorConfig === 'function'
       ? config.getContentGeneratorConfig()
@@ -136,6 +156,8 @@ function checkAuth(context: CommandContext): DoctorCheckResult {
   };
 }
 
+// 【補足】LLM クライアント（packages/core/src/core/client.ts）が初期化済みかを確認する。
+// 未初期化は起動直後などにあり得るため warn 扱い。
 async function checkApiClient(
   context: CommandContext,
 ): Promise<DoctorCheckResult> {
@@ -178,6 +200,7 @@ async function checkApiClient(
   }
 }
 
+// 【補足】設定（settings.json 群）がロードされているかの確認。構文エラー等で読めない場合に fail。
 function checkSettings(context: CommandContext): DoctorCheckResult {
   const settings = context.services.settings;
   if (!settings) {
@@ -218,6 +241,8 @@ function checkModel(context: CommandContext): DoctorCheckResult {
   };
 }
 
+// 【補足】MCP（Model Context Protocol: 外部ツールサーバー）の接続状態をサーバーごとに 1 件ずつ返す。
+// getMCPServerStatus() はコア側でグローバルに保持された接続状態を参照する。
 function checkMcpServers(context: CommandContext): DoctorCheckResult[] {
   const config = context.services.config;
   const servers = config?.getMcpServers();
@@ -235,6 +260,11 @@ function checkMcpServers(context: CommandContext): DoctorCheckResult[] {
   // In non-interactive mode MCP connections are never established, so querying
   // getMCPServerStatus would always return DISCONNECTED and produce false failures.
   // Report configured servers as unchecked instead.
+  //
+  // 日本語
+  // 非対話モードでは MCP 接続が確立されないので、getMCPServerStatus を問い合わせると常に
+  // DISCONNECTED が返り、誤った失敗になる。代わりに、設定済みのサーバーを「未確認」として報告する。
+  // 【補足】条件は `!== 'interactive'` なので、非対話モードだけでなく ACP モードもこの分岐に入る。
   if (context.executionMode !== 'interactive') {
     return Object.keys(servers).map((name) => ({
       category: t('MCP Servers'),
@@ -248,6 +278,7 @@ function checkMcpServers(context: CommandContext): DoctorCheckResult[] {
 
   return Object.keys(servers).map((name) => {
     // Skip disabled servers — report as informational pass
+    // 無効化されたサーバーはチェックを省略し、情報として pass で報告する
     if (config?.isMcpServerDisabled(name)) {
       return {
         category: t('MCP Servers'),
@@ -289,6 +320,7 @@ function checkMcpServers(context: CommandContext): DoctorCheckResult[] {
   });
 }
 
+// 【補足】ツールレジストリ（モデルが呼べるツールの一覧）がロードされ、何件登録されているかを報告する。
 function checkToolRegistry(context: CommandContext): DoctorCheckResult {
   const registry = context.services.config?.getToolRegistry();
   if (!registry) {
@@ -308,6 +340,8 @@ function checkToolRegistry(context: CommandContext): DoctorCheckResult {
   };
 }
 
+// 【補足】ripgrep（高速 grep。ファイル検索ツールが使う）が使えるか。設定で同梱版を使うか
+// （getUseBuiltinRipgrep）を渡して canUseRipgrep()（packages/core）で確認する。無くても動くので warn。
 async function checkRipgrep(
   context: CommandContext,
 ): Promise<DoctorCheckResult> {
@@ -362,11 +396,17 @@ async function checkGit(_context: CommandContext): Promise<DoctorCheckResult> {
 
 /**
  * Run all doctor diagnostic checks.
+ *
+ * 日本語
+ * すべての doctor 診断チェックを実行する。
+ * 【補足】外部プロセスの起動や I/O を伴う非同期チェックは Promise.all で並行実行し、
+ * 同期チェックとあわせてカテゴリ順に並べた配列を返す（表示順はこの配列順）。
  */
 export async function runDoctorChecks(
   context: CommandContext,
 ): Promise<DoctorCheckResult[]> {
   // Run async checks in parallel
+  // 非同期のチェックを並行実行する
   const [npmResult, ripgrepResult, apiClientResult, gitResult] =
     await Promise.all([
       checkNpmVersion(),
@@ -376,22 +416,22 @@ export async function runDoctorChecks(
     ]);
 
   return [
-    // System
+    // System （システムのチェック）
     checkNodeVersion(),
     npmResult,
     checkPlatform(),
-    // Authentication
+    // Authentication （認証のチェック）
     checkAuth(context),
     apiClientResult,
-    // Configuration
+    // Configuration （設定のチェック）
     checkSettings(context),
     checkModel(context),
-    // MCP Servers
+    // MCP Servers （MCP サーバーのチェック）
     ...checkMcpServers(context),
-    // Tools
+    // Tools （ツールのチェック）
     checkToolRegistry(context),
     ripgrepResult,
-    // Git
+    // Git （Git のチェック）
     gitResult,
   ];
 }

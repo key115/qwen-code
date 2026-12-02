@@ -172,7 +172,7 @@ export async function startManagedCsiFileWorker(
   bootDocument: ManagedCsiFileBoot,
 ): Promise<ManagedCsiFileWorkerHandle> {
   const boot = parseManagedCsiFileBoot(bootDocument);
-  // 【補足】Pod の身元は Kubernetes の Downward API で環境変数に注入される想定。
+  // 【補足】Pod の身元を環境変数から読む（【推測】Kubernetes の Downward API で注入される）。
   // boot 文書の namespace と一致するか検証してから freeze（不変化）する。
   const pod = {
     uid: process.env['QWEN_POD_UID'],
@@ -968,7 +968,7 @@ export async function startManagedCsiFileWorker(
     },
     handleManagedRuntimeJsonError,
   );
-  // 【補足】drain: 旧来の退役手続き。'seal' で受付封鎖、'status' で状態照会。実行中の作業を
+  // 【補足】drain: 退役手続き（finalize とは別系統。【推測】finalize 導入前からある旧来の経路）。'seal' で受付封鎖、'status' で状態照会。実行中の作業を
   // 待ってから DRAINING/BLOCKED 状態とブロッカー一覧を返す（このワーカーでは常に BLOCKED 扱い）。
   // `??=` は左辺が null/undefined のときだけ代入する演算子。
   app.post(

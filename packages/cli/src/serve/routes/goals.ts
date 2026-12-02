@@ -78,7 +78,8 @@ import {
  * 日本語
  * このルートが必要とするセッションブリッジの一部分。構造的型（structural type）に絞っているので、
  * テストではブリッジ全体を用意せずにスタブできる。
- * 【補足】実体は AcpSessionBridge（packages/cli/src/serve/acp-session-bridge.ts）など。
+ * 【補足】実体は AcpSessionBridge（@qwen-code/acp-bridge の createAcpSessionBridge が生成し、
+ * packages/cli/src/serve/acp-session-bridge.ts から再エクスポート）など。
  * TypeScript はメソッドの形が合えば implements 宣言なしで代入できる（Java の公称型との違い）。
  */
 export interface GoalsSessionBridge {

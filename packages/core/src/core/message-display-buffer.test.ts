@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: message-display-buffer.ts の純粋関数
+// （createInitialMessageDisplayState / stepMessageDisplay）の単体テスト。
+// MessageDisplay フックへの通知をデバウンス（debounce）する判定ロジックを、実タイマーを使わず
+// 「現在時刻 nowMs を引数で渡す」形で検証する。stepMessageDisplay の引数順は
+// (前の状態, チャンク, 現在時刻ms, デバウンス間隔ms, isFinal)。
+// 実際にこの関数を使うのは message-display-dispatcher.ts の MessageDisplayDispatcher。
 import { describe, it, expect } from 'vitest';
 import {
   createInitialMessageDisplayState,
@@ -23,6 +29,8 @@ describe('messageDisplayBuffer', () => {
     });
   });
 
+  // 【補足】フラッシュ条件「isFinal、または（新しいテキストあり かつ 前回から debounceMs 経過）」を
+  // 1 条件ずつ切り分けて確認する。
   describe('stepMessageDisplay', () => {
     it('does not flush a chunk that arrives before the debounce window elapses', () => {
       const initial = createInitialMessageDisplayState(0);
@@ -53,6 +61,8 @@ describe('messageDisplayBuffer', () => {
       state = first.next;
 
       // No new chunk arrived, but plenty of time has passed.
+      // 新しいチャンクは来ていないが、時間は十分に経過している。
+      // 【補足】時間だけ経っても内容が同じならフックを無駄に起動しないことの確認。
       const second = stepMessageDisplay(state, '', 500, 200, false);
       expect(second.flush).toBeUndefined();
     });
@@ -71,6 +81,7 @@ describe('messageDisplayBuffer', () => {
 
       // Nothing new to say AND still inside the debounce window: isFinal must
       // be the sole reason this flushes.
+      // 新しい内容もなく、デバウンス間隔の内側でもある: フラッシュの理由は isFinal だけであるべき。
       const final = stepMessageDisplay(state, '', 250, 200, true);
       expect(final.flush).toEqual({ displayedText: 'Hello', isFinal: true });
     });
@@ -85,6 +96,8 @@ describe('messageDisplayBuffer', () => {
       });
     });
 
+    // 【補足】フラッシュ時刻（lastFlushMs）が更新され、次のデバウンス間隔がそこから数え直されること、
+    // および間引かれたチャンクも捨てられず累積テキストに残ることを確認する。
     it('resets the debounce clock after each flush, independent of the caller-supplied window', () => {
       let state = createInitialMessageDisplayState(0);
       const first = stepMessageDisplay(
@@ -98,6 +111,7 @@ describe('messageDisplayBuffer', () => {
       state = first.next;
 
       // Immediately after the flush, a new chunk should NOT flush yet.
+      // フラッシュ直後に来た新しいチャンクは、まだフラッシュしてはならない。
       const tooSoon = stepMessageDisplay(
         state,
         'b',
@@ -108,6 +122,7 @@ describe('messageDisplayBuffer', () => {
       expect(tooSoon.flush).toBeUndefined();
 
       // Once the window elapses again, it flushes with everything accumulated.
+      // 間隔が再び経過したら、それまでに蓄積したすべてをまとめてフラッシュする。
       state = tooSoon.next;
       const later = stepMessageDisplay(
         state,

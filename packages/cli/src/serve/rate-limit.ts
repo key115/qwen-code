@@ -7,11 +7,12 @@
 // 【補足】このファイルの役割: `qwen serve` の HTTP デーモン用レート制限（rate limiting）を実装する。
 // - トークンバケット（token bucket）方式で、クライアントキー × ティア（prompt / mutation / read）ごとに
 //   リクエスト数を制限し、超過時は 429 と Retry-After ヘッダーを返す Express ミドルウェアを生成する。
-// - 主な呼び出し元: packages/cli/src/serve/server.ts の createServeApp 相当処理（createRateLimiter /
-//   setRateLimiter）、packages/cli/src/serve/server/rate-limiter-setup.ts。
+// - 主な呼び出し元: packages/cli/src/serve/server.ts の createServeApp()（createRateLimiter /
+//   setRateLimiter）、packages/cli/src/serve/server/rate-limiter-setup.ts の installRateLimiter()。
 // - checkRate() は Express を経由しない ACP-over-HTTP / WebSocket 経路
 //   （packages/cli/src/serve/acp-http/index.ts）からも呼ばれ、同じバケットを共有する。
-// - getRateLimiter() は health ルート（routes/health.ts）や run-qwen-serve.ts でヒット数の取得に使われる。
+// - getRateLimiter() は run-qwen-serve.ts でヒット数の取得などに使われる（routes/health.ts は
+//   server.ts から渡される同名の依存関数経由で limiter を参照する）。
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { isLoopbackBind } from './loopback-binds.js';
 import {
@@ -107,8 +108,8 @@ function resolveTier(
 
   // Exempt: OPTIONS, health, heartbeat, SSE events, ACP transport
   // 除外対象: OPTIONS（CORS プリフライト）、ヘルスチェック、ハートビート、SSE イベント購読、ACP トランスポート
-  // 【補足】これらは長時間接続や定期ポーリングで頻繁に呼ばれるため、制限するとセッション維持が壊れる。
-  // ACP トランスポートは acp-http 側で checkRate() により個別に制限される。
+  // 【補足】【推測】これらは長時間接続や定期ポーリングで頻繁に呼ばれるため、制限するとセッション維持が壊れる。
+  // ACP トランスポートは acp-http/index.ts 側で、server.ts から渡された checkRate によりメッセージ単位で制限される。
   if (method === 'OPTIONS') return null;
   if ((method === 'GET' || method === 'HEAD') && p === '/health') return null;
   if (
@@ -275,7 +276,8 @@ export function createRateLimiter(
 
   // GC: sweep stale buckets
   // GC: 古くなったバケットを掃除する
-  // 【補足】あるキーの全ティアが windowMs の 2 倍以上補充されていなければ（＝満タンに戻っているはず）削除する。
+  // 【補足】あるキーの全ティアで最後の補充（＝最後の消費試行）から windowMs の 2 倍以上経過していれば
+  // （＝バケットは満タンに戻っているはずなので）そのキーを削除する。
   function sweep(): void {
     const now = Date.now();
     for (const [key, tierMap] of buckets) {

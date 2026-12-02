@@ -9,7 +9,7 @@
 // 作成・取得・一覧・復元（load/resume）・名前変更・エクスポート・アーカイブ・削除を一手に担うサービス層。
 // - 生成: packages/cli/src/serve/server.ts（new StandaloneSessionService({...})）。
 // - 主な呼び出し元: packages/cli/src/serve/routes/standalone-sessions.ts（/standalone/sessions 系 HTTP ルート）、
-//   packages/cli/src/serve/live/live-task-service.ts（スケジュールタスク実行での createWithInitialPrompt 等）、
+//   packages/cli/src/serve/live/live-task-service.ts（Live Voice のタスクツール create_thread での createWithInitialPrompt 等）、
 //   packages/cli/src/serve/create-sub-session.ts（子セッション作成）、routes/session.ts / acp-http/dispatch.ts（互換経路）。
 // - 下位層: ACP ブリッジ（runtime.bridge = ACP 子プロセスを管理する @qwen-code/acp-bridge）、
 //   ConversationWorkspace（conversation-workspace.ts: ディレクトリの同一性検証）、
@@ -179,7 +179,7 @@ export type StandaloneSessionServiceErrorCode =
   | 'working_directory_recovery_failed';
 
 // 【補足】このサービス固有の例外クラス。retryable = クライアントが再試行してよいか、
-// capacity = ACP 子プロセス数の上限超過時の内訳（429/503 応答で返す）。
+// capacity = ACP 子プロセス数の上限超過時の内訳（server/error-response.ts が 503 応答に含める）。
 // コンストラクタ引数の `readonly code` のように修飾子付き引数は TypeScript の
 // 「パラメータプロパティ」で、Java でいうフィールド宣言＋代入を一度に書く省略記法。
 export class StandaloneSessionServiceError extends Error {
@@ -763,7 +763,7 @@ export class StandaloneSessionService {
 
   // 【補足】終端隔離の開始時に呼ばれ、以後の作成を拒否（terminal=true）し、その runtime 上で作成中の
   // エントリを 'quarantine-frozen' にする（凍結エントリは createInternal() の finally でも削除されず、
-  // 同じ ID の再作成を防ぎ続ける）。public なのは外部（runtime 管理側）からも呼べるようにするため【推測】。
+  // 同じ ID の再作成を防ぎ続ける）。外部からは server.ts の onTerminalQuarantine コールバック経由でも呼ばれる。
   freezeForTerminalQuarantine(runtime: WorkspaceRuntime): void {
     this.terminal = true;
     for (const entry of this.creating.values()) {
@@ -2868,7 +2868,7 @@ export class StandaloneSessionService {
   }
 
   // 【補足】作成の入口群。すべて private createInternal() に委譲する。
-  // - createWithInitialPrompt: 作成直後に最初のプロンプトを受理させる（live-task-service.ts のスケジュールタスク実行用）。
+  // - createWithInitialPrompt: 作成直後に最初のプロンプトを受理させる（live-task-service.ts の createThread() で projectless スレッドを作る際に使用）。
   // - create: POST /standalone/sessions。プロンプトなしで作成のみ。
   // - createChildWithInitialPrompt: 親セッション配下の子セッションを作り、初期プロンプトを受理させる
   //   （create-sub-session.ts 用）。初期プロンプト情報が無い結果は想定外なので outcome_unknown。

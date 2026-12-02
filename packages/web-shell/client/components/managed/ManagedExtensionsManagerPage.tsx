@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: マネージドエージェント（Java 製 managed-agent-server 等）側で
+// 管理される「拡張機能（extension）パッケージ」と「スキル（skills）」を一覧・選択・適用・公開・
+// 設定するための Web Shell 管理画面コンポーネント。
+// - 呼び出し元: components/extensions/ExtensionsManagerPage.tsx が props.managed を持つ場合にこの
+//   コンポーネントへ委譲する（view='skills' でスキル専用表示にもなる）。
+// - 通信はすべて provider.extensions（managed-agent-provider.ts の ManagedAgentProvider['extensions']）
+//   経由。実装は java-managed-agent-provider.ts 側。
+// - 子コンポーネント: ManagedExtensionInstaller（新規インストール/MCP 編集）、
+//   ManagedRuntimeSkillsImporter（実行中セッションのスキル取り込み）。
+// - 「適用（apply）」中のリクエストは sessionStorage に保存し、リロード後も同じ冪等キー
+//   （idempotency key）で再試行できるようにしている。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeftIcon, RefreshCwIcon } from 'lucide-react';
 import { useOptionalWorkspace } from '../../daemon-react-sdk';
@@ -41,6 +52,11 @@ import {
 import { ManagedExtensionInstaller } from './ManagedExtensionInstaller';
 import { ManagedRuntimeSkillsImporter } from './ManagedRuntimeSkillsImporter';
 
+// 【補足】props の意味:
+// - provider: マネージドエージェントとの通信窓口。extensions が未実装なら「未サポート」表示になる。
+// - workspaceId / sessionId: 対象のワークスペースとセッション。どちらか欠けると選択を促す表示のみ。
+// - view: 'extensions'（既定）は全拡張、'skills' は skills コンポーネントを含む拡張だけに絞り込む。
+//   TypeScript の文字列リテラルのユニオン型で、Java の enum に近い役割。
 export interface ManagedExtensionsManagerPageProps {
   provider: ManagedAgentProvider;
   workspaceId?: string;
@@ -49,9 +65,13 @@ export interface ManagedExtensionsManagerPageProps {
   view?: 'extensions' | 'skills';
 }
 
+// 【補足】2 つのピン（拡張 ID・パッケージリビジョン・ダイジェスト・設定リビジョンの組）が同一かを
+// JSON 文字列化して比較する簡易な深い等価判定。キー順が同じ前提（同じ API 由来）で成り立つ。
 function samePin(a: ManagedExtensionPin, b: ManagedExtensionPin) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
+// 【補足】送信済み（または送信中）で結果未確定の「適用」リクエスト。key は冪等キーで、同じ key で
+// 再送すればサーバー側で二重適用されない。sessionStorage に JSON で保存される。
 interface PendingApply {
   selection: ManagedExtensionSelection;
   key: string;
@@ -91,6 +111,11 @@ export function ManagedExtensionsManagerPage({
     extensionId: string;
     inspection: ManagedExtensionInspection;
   }>();
+  // 【補足】generation は「世代番号」。対象セッションが切り替わるたびに増やし、古い非同期処理の
+  // 結果が新しい画面状態を上書きしないよう、完了時に current === generation.current を確認する。
+  // request は実行中リクエストの AbortController（中断用）。
+  // publication / settingsSubmission は「同じ入力内容（identity）なら同じ冪等キーを再利用する」ための
+  // 記録で、失敗後の再送でもサーバー側の重複作成を防ぐ。
   const generation = useRef(0);
   const request = useRef<AbortController | undefined>(undefined);
   const publication = useRef<{ identity: string; key: string } | undefined>(
@@ -106,12 +131,20 @@ export function ManagedExtensionsManagerPage({
     management?.storageScope && workspaceId && sessionId
       ? `managed-extension-apply:${management.storageScope}:${workspaceId}:${sessionId}`
       : undefined;
+  // 【補足】blocked: 拡張の適用操作（operation）が進行中、または recoverPrevious（以前の構成への
+  // 復旧）が失敗した状態。この間は選択変更・適用ボタンを無効化し、「続行」ボタンを表示する。
   const blocked =
     !!snapshot?.operation &&
     (!['active', 'failed'].includes(snapshot.operation.state) ||
       (snapshot.operation.mode === 'recoverPrevious' &&
         snapshot.operation.state === 'failed'));
 
+  // 【補足】load: カタログ（ワークスペースで公開済みの拡張一覧）・スナップショット（セッションに
+  // 適用中/要求中の拡張）・（skills 表示時のみ）静的スキル一覧を Promise.all で並列取得する。
+  // スキル一覧の失敗は then の第 2 引数で { failed: true } に変換し、全体を失敗させずエラー表示だけ出す。
+  // 取得後に世代や中断（signal.aborted）を確認し、古い結果は捨てる。
+  // 選択状態は、適用操作が進行中なら「要求中の拡張（requestedExtensions）」、そうでなければ
+  // 「現在有効な拡張（extensions）」で初期化する。
   const load = useCallback(
     async (signal: AbortSignal, current: number) => {
       if (!workspaceId || !sessionId) return;
@@ -139,6 +172,12 @@ export function ManagedExtensionsManagerPage({
     [management, workspaceId, sessionId, clientId, provider, view],
   );
 
+  // 【補足】対象（load の依存値や storageKey）が変わるたびに実行される初期化処理:
+  // 1. 世代番号を進め、表示状態をすべてリセットする。
+  // 2. sessionStorage に未確定の適用リクエストがあれば、形式を検証して pending に復元する
+  //    （不正なら削除）。
+  // 3. load() で最新状態を取得する。
+  // クリーンアップ（return の関数）でリクエストを中断し、世代を進めて結果を無効化する。
   useEffect(() => {
     const current = ++generation.current;
     const controller = new AbortController();
@@ -171,6 +210,7 @@ export function ManagedExtensionsManagerPage({
         }
       } catch {
         /* Storage is optional. */
+        // （訳）ストレージは任意機能（埋め込み先で無効化されていても動作を続ける）。
       }
     }
     void load(controller.signal, current)
@@ -188,6 +228,9 @@ export function ManagedExtensionsManagerPage({
     };
   }, [load, storageKey]);
 
+  // 【補足】run: ボタン操作の共通ラッパー。busy 中は二重実行しない。直前のリクエストを中断して
+  // 新しい AbortController を作り、action 実行後（refresh=true なら）一覧を再読み込みする。
+  // 例外はまとめて error フラグに変換する（詳細メッセージは出さない）。
   const run = async (
     action: (signal: AbortSignal) => Promise<void>,
     refresh = true,
@@ -214,6 +257,13 @@ export function ManagedExtensionsManagerPage({
       if (current === generation.current) setBusy(false);
     }
   };
+  // 【補足】apply: 選択した拡張セットをセッションに適用する。
+  // 1. pending（未確定の前回リクエスト）があればそれを再送、無ければ新しい冪等キーと
+  //    expectedConfigRevision（楽観的排他制御用の期待リビジョン）で入力を作る。
+  // 2. 送信前に sessionStorage へ保存（リロードしても再試行できるように）。
+  // 3. サーバーが「不正リクエスト」または「リビジョン競合」で拒否した場合
+  //    （isManagedExtensionApplyRejected）は、再送しても無意味なので pending を消して再読み込みする。
+  // 4. 成功したら pending を消す。
   const apply = () =>
     run(async (signal) => {
       if (!management || !sessionId || !snapshot) return;
@@ -230,6 +280,7 @@ export function ManagedExtensionsManagerPage({
           sessionStorage.setItem(storageKey, JSON.stringify(input));
         } catch {
           /* Storage is optional. */
+          // （訳）ストレージは任意機能。
         }
       }
       const clearPending = () => {
@@ -239,6 +290,7 @@ export function ManagedExtensionsManagerPage({
             sessionStorage.removeItem(storageKey);
           } catch {
             /* Storage is optional. */
+            // （訳）ストレージは任意機能。
           }
         }
       };
@@ -263,6 +315,18 @@ export function ManagedExtensionsManagerPage({
       if (!signal.aborted && current === generation.current) clearPending();
     });
 
+  // 【補足】画面構成（上から）:
+  // - ヘッダー（再読み込み・戻る）とエラー表示
+  // - skills 表示時: セッションに組み込みの静的スキル一覧
+  // - ManagedExtensionInstaller / ManagedRuntimeSkillsImporter（新規追加・取り込み）
+  // - 適用操作の状態バッジと「続行」「復旧」ボタン（resume の第 3 引数 recoverPrevious で切替）
+  // - カタログの各拡張カード: チェックボックスで選択（最大 32 件。managed-extension-types.ts の
+  //   isManagedExtensionPins の上限と一致）、更新・設定・中身の確認（inspect）ボタン
+  // - 「適用」ボタン、ローカルデーモン経由でソースからパッケージを作って公開する「公開」フォーム
+  //   （daemon が無いと公開不可。prepareManagedPackage → readPreparedManagedPackage → publish）
+  // - 設定ダイアログ: キーは環境変数風の識別子のみ許可・重複不可。値は password 入力で秘匿。
+  //   保存すると新しい settingsRevision を選択中のピンに反映する。
+  // - 確認（inspection）ダイアログ: スキル・ファイル一覧。MCP サーバー 1 つだけの拡張なら編集可能。
   return (
     <section
       className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4"

@@ -54,11 +54,12 @@ export function isHostedHarnessCapabilityDigest(value: string): boolean {
   return CAPABILITY_DIGEST_PATTERN.test(value);
 }
 
-// 【補足】ハーネスの契約オブジェクトを生成する。各引数のデフォルト値は環境変数から読む（テストでは明示的に渡す）。
+// 【補足】ハーネスの契約オブジェクトを生成する。lifecycleV2Profiles / instanceId / workPull のデフォルト値は
+// 環境変数から読む（テストでは明示的に渡す）。capabilityDigest・bootId・instanceId の形式も検証し、不正なら例外。
 //   - bootId: プロセス起動ごとに変わる世代 ID（デフォルトはランダム UUID）。再起動を制御プレーンが検出するのに使う
 //   - lifecycleV2Profiles: 対応するワークスペースプロファイル。既知の値のみ・重複なしでなければ例外
 //   - instanceId: プール所属時のインスタンス識別子。ある場合のみプール関連の features を広告する
-//   - workPull: ワーク URL 環境変数があればワークポーリングを行う
+//   - workPull: ワーク URL 環境変数があれば true。instanceId もある場合に限り work-pull 系の features を広告する
 // 戻り値は Object.freeze で凍結（不変）にされ、後から features 等を書き換えられない。
 // features は制御プレーンが「このハーネスがどの機能をサポートするか」を判断するための広告リスト。
 export function createHostedHarnessContract(

@@ -31,7 +31,8 @@ export const HOSTED_MEMORY_TOOLS = [
   'context_get',
   'context_forget',
 ] as const;
-// 【補足】読み取り専用（副作用なし）のツール。承認フローや再実行の扱いを分けるために使われる【推測】。
+// 【補足】読み取り専用（副作用なし）のツール。hosted-workspace-tool-turn.ts でのツール呼び出しの扱い分けや、
+// hosted-runtime-recovery.ts での復旧時の結果（読み取りなら 'unavailable'、書き込みなら 'unknown'）の選択に使われる。
 export const HOSTED_MEMORY_READS = new Set<string>([
   'context_search',
   'context_get',
@@ -245,7 +246,7 @@ export class HostedMemorySession {
   // 【補足】ユーザー入力に関連する記憶を検索し、LLM のコンテキストに注入する文字列を返す。
   // 中断シグナル（AbortSignal）を問い合わせの前後で確認し、中断されていれば例外で抜ける。
   // 結果は最大 5 件・各 1000 文字までで、囲みタグを含めた全体が 4000 文字を超えない範囲で詰め込む。
-  // '<' を < にエスケープするのは、記憶内容が閉じタグ等を偽装して囲みから抜け出す
+  // JSON 化した後に '<' を JSON の Unicode エスケープ `<` に置き換えるのは、記憶内容が閉じタグ等を偽装して囲みから抜け出す
   // （プロンプトインジェクション）のを防ぐため。
   async recall(
     inputId: string,

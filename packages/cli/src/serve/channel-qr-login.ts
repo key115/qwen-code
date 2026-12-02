@@ -293,6 +293,8 @@ export class ChannelQrLoginRegistry {
   }
 
   /** Stop every session; used when the owning service is torn down. （すべてのセッションを止める。所有するサービスの破棄時に使う） */
+  // 【注意: 実装との差異】現状、本番コードでは所有元の channel-management-service.ts を含めどこからも
+  // dispose() は呼ばれていない（テストからのみ呼ばれる）。
   dispose(): void {
     for (const entry of this.entries.values()) this.stop(entry);
     this.entries.clear();

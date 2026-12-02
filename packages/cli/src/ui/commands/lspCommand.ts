@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド `/lsp` の定義。
+// LSP（Language Server Protocol）クライアントが管理している各言語サーバーの状態を Markdown の表で表示する。
+// - LSP が有効なときだけ登録される（packages/cli/src/services/BuiltinCommandLoader.ts で
+//   config.isLspEnabled() を見て追加）。ただし実行時にも再確認している。
+// - canRunDuringStreaming: true なので、モデル応答のストリーミング中でも即時実行できる（状態を読むだけのため）。
 import {
   type CommandContext,
   type MessageActionReturn,
@@ -13,6 +18,9 @@ import {
 import { MessageType } from '../types.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】実行モードに応じてメッセージの出し方を切り替える補助関数。
+// - 対話モード（TUI）: context.ui.addItem() で履歴に直接追加し、何も返さない（void）
+// - 非対話 / ACP: MessageActionReturn を返し、呼び出し側（nonInteractiveCli.ts や ACP Session）に表示を任せる
 function emitMessage(
   context: CommandContext,
   messageType: 'info' | 'error',
@@ -74,6 +82,7 @@ export const lspCommand: SlashCommand = {
       );
     }
 
+    // 【補足】getServerStatus は任意実装のメソッド（インターフェース上 optional）なので、存在を確認してから呼ぶ。
     if (!client.getServerStatus) {
       return emitMessage(
         context,
@@ -94,6 +103,7 @@ export const lspCommand: SlashCommand = {
       );
     }
 
+    // 【補足】サーバーごとに 1 行の Markdown 表を組み立てる。エラーがあれば状態の後ろに理由を併記する。
     const lines: string[] = ['**LSP Server Status**', ''];
     lines.push('| Server | Command | Languages | Status |');
     lines.push('|--------|---------|-----------|--------|');

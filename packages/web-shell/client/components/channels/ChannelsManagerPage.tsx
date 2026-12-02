@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell の「チャネル設定」画面（ページ全体）。チャネル＝ DingTalk / Feishu /
+// WeCom / WeChat / GitHub / GitLab / Email / Webhook など外部サービスとエージェントをつなぐ連携設定。
+// - 親: ../../App.tsx（サイドバーのチャネル設定から表示される）。
+// - データ取得・更新は daemon-react-sdk の useChannels（カタログ・インスタンス一覧・作成/更新/削除・起動/停止・
+//   ペアリング・QR ログイン）を使う。操作対象のワークスペースを切り替えられる。
+// - 画面構成: ワークスペース選択と更新ボタン → 状態アラート（未対応・読み取り専用・読み込み中・エラー）→
+//   設定済みチャネルのカード一覧（起動/停止/再起動/編集/削除、サーブ時の自動起動スイッチ）→
+//   追加可能なプラットフォーム一覧 → 接続方式の選択ダイアログ → 編集ダイアログ（./ChannelEditorDialog.tsx）→
+//   削除確認ダイアログ。
+// - WeChat ログイン API（./weixin-auth-api.ts）はここで束ねて編集ダイアログへ渡す。
 import {
   useCallback,
   useEffect,
@@ -107,28 +117,41 @@ import {
   PLATFORM_MARKS,
 } from './channel-platform';
 
+// 【補足】props:
+// - onClose: 戻るボタン押下時（未指定なら戻るボタンを出さない）
+// - initialFocusRef: 表示時にフォーカスを当てる見出し要素の ref（アクセシビリティ用）
+// - initialWorkspaceCwd / navigationRequest: 外部から特定ワークスペースを開かせる指示。navigationRequest の値が
+//   変わるたびに（カウンター的に）選択ワークスペースを切り替え、開いているダイアログを閉じる
 interface ChannelsManagerPageProps {
   onClose?: () => void;
   initialFocusRef?: Ref<HTMLHeadingElement>;
-  /** This tab's daemon-registered client id, for QR-login attribution. */
+  /** This tab's daemon-registered client id, for QR-login attribution. （このタブがデーモンに登録したクライアント ID。QR ログインの帰属（誰が開始したか）に使う） */
   clientId?: string;
   /**
    * The workspace this tab's session belongs to. The client id is registered
    * with that workspace's bridge only, and the daemon validates the header
    * against the *target* workspace's bridge — so sending it while managing a
    * different workspace is a hard `400 invalid_client_id`.
+   *
+   * 日本語
+   * このタブのセッションが属するワークスペース。クライアント ID はそのワークスペースのブリッジにだけ登録されており、
+   * デーモンはヘッダーを *対象* ワークスペースのブリッジに照らして検証する — したがって別のワークスペースを管理中に
+   * 送ると、確実に `400 invalid_client_id` になる。
    */
   sessionWorkspaceCwd?: string;
   initialWorkspaceCwd?: string;
   navigationRequest?: number;
 }
 
+// 【補足】チャネルカード上の操作種別（startup は「サーブ時に自動起動」スイッチの切り替え）。
 type ChannelAction = 'start' | 'stop' | 'restart' | 'startup';
 
+// 【補足】操作エラーの保存キー。ワークスペース + チャネル名を NUL 文字（\0）で連結し、名前の衝突を避けている。
 function actionErrorKey(workspaceCwd: string | undefined, name: string) {
   return `${workspaceCwd ?? ''}\0${name}`;
 }
 
+// 【補足】チャネルの実行状態 → 表示ラベル / 説明文の i18n キー。Record 型なので状態が増えたら型エラーで気付ける。
 const STATUS_KEYS: Record<DaemonChannelRuntimeState['state'], string> = {
   stopped: 'channels.status.stopped',
   starting: 'channels.status.starting',
@@ -148,6 +171,7 @@ const STATUS_DESCRIPTION_KEYS: Record<
   error: 'channels.statusDescription.error',
 };
 
+// 【補足】状態バッジの見た目: エラーは赤（destructive）、接続中は secondary、その他は枠線のみ。
 function badgeVariant(
   state: DaemonChannelRuntimeState['state'],
 ): 'secondary' | 'outline' | 'destructive' {
@@ -168,6 +192,9 @@ export function ChannelsManagerPage({
   const workspace = useWorkspace();
   // WeChat login is process-global, so it uses the root client rather than the
   // workspace-scoped one the channel management calls go through.
+  // WeChat ログインはプロセス全体で 1 つなので、チャネル管理の呼び出しが通るワークスペース単位のクライアントではなく、
+  // ルートのクライアントを使う。
+  // 【補足】useMemo で接続先が変わったときだけ API オブジェクトを作り直す（WeixinLoginPanel 側は ref で最新を参照する）。
   const weixinLogin = useMemo<WeixinLoginApi>(() => {
     const target = {
       baseUrl: workspace.baseUrl,
@@ -182,6 +209,11 @@ export function ChannelsManagerPage({
       revoke: () => revokeWeixinLogin(target),
     };
   }, [workspace.baseUrl, workspace.token, workspace.client]);
+  // 【補足】権限まわりの判定:
+  // - supportsManagement: デーモンが 'channel_management' 機能を公開しているか（古いデーモンでは false）
+  // - hasOperatorAuthority: 管理操作をしてよい立場か。Bearer トークンを持っているか、またはデーモンが
+  //   ループバック（127.0.0.1 等）にのみバインドされ、トークン未設定かつ認証不要の場合（＝ローカル利用）に true。
+  //   トークンが無い場合だけ状態レポート（useStatusReport）を取得してセキュリティ設定を確認する。
   const supportsManagement =
     workspace.capabilities?.features.includes('channel_management') === true;
   const bearerConfigured = Boolean(workspace.token);
@@ -194,6 +226,9 @@ export function ChannelsManagerPage({
     (statusReport?.security.loopbackBind === true &&
       statusReport.security.tokenConfigured === false &&
       statusReport.security.requireAuth === false);
+  // 【補足】管理対象として選べるワークスペースの一覧（kind が 'live' のものは除外）。デーモンが一覧を返さない
+  // （古いデーモン等）場合は、現在のワークスペースを primary として 1 件だけ扱うフォールバック。
+  // 既定の選択は primary → trusted → 先頭の順。
   const registeredWorkspaces = useMemo<DaemonWorkspaceCapability[]>(() => {
     const listed = (workspace.capabilities?.workspaces ?? []).filter(
       (entry) => entry.kind !== 'live',
@@ -220,6 +255,8 @@ export function ChannelsManagerPage({
     registeredWorkspaces.find(
       (entry) => entry.cwd === managementWorkspaceCwd,
     ) ?? defaultWorkspace;
+  // 【補足】編集ダイアログの状態（undefined なら閉じている）。instance が無ければ新規作成。
+  // methodChoices は接続方式が複数あるプラットフォームで方式選択ダイアログを開くための状態。
   const [editor, setEditor] = useState<{
     workspaceCwd: string;
     descriptor: DaemonChannelTypeDescriptor;
@@ -230,6 +267,7 @@ export function ChannelsManagerPage({
     displayName: string;
     methods: DaemonChannelTypeDescriptor[];
   }>();
+  // 【補足】プラットフォーム名の翻訳。t() は訳が無いとキー文字列をそのまま返すので、その場合はデーモンの displayName を使う。
   const getPlatformName = (platform: { type: string; displayName: string }) => {
     const key = `channels.platform.name.${platform.type}`;
     const name = t(key);
@@ -238,10 +276,13 @@ export function ChannelsManagerPage({
   const methodPlatformVariables = methodChoices && {
     platform: getPlatformName(methodChoices),
   };
+  // 【補足】非同期の保存完了時点で「まだ同じエディターが開いているか」を確認するための最新値の ref（saveChannel で使用）。
   const editorRef = useRef(editor);
   useEffect(() => {
     editorRef.current = editor;
   }, [editor]);
+  // 【補足】実際に操作対象とするワークスペース。編集ダイアログが開いていればそのワークスペース
+  // （ダイアログ内で切り替え可能）、そうでなければページ上部で選択中のワークスペース。
   const activeWorkspaceCwd =
     editor?.workspaceCwd ?? selectedManagementWorkspace?.cwd;
   const activeWorkspace = registeredWorkspaces.find(
@@ -270,12 +311,17 @@ export function ChannelsManagerPage({
     // Every managed workspace owns its own bridge, and the daemon checks the
     // header against the target's — a foreign id is a hard 400, which would
     // break a flow that worked while no header was sent at all.
+    // このタブのセッションがいるワークスペースを管理しているときだけ帰属情報（クライアント ID）を付ける。管理対象の
+    // ワークスペースはそれぞれ独自のブリッジを持ち、デーモンはヘッダーを対象側のブリッジで検証する — 他所の ID は
+    // 確実に 400 となり、ヘッダーを一切送らなければ動いていたフローを壊してしまう。
     clientId:
       activeWorkspaceCwd !== undefined &&
       activeWorkspaceCwd === sessionWorkspaceCwd
         ? clientId
         : undefined,
   });
+  // 【補足】編集操作を許可する条件: 機能対応 + 操作権限 + ワークスペース選択済み + そのワークスペースが信頼済み（trusted）。
+  // busyByWorkspace はワークスペースごとの「実行中の操作」（同一ワークスペースでは同時に 1 操作まで）。
   const canManage =
     supportsManagement &&
     hasOperatorAuthority &&
@@ -302,6 +348,7 @@ export function ChannelsManagerPage({
   const [deleteError, setDeleteError] = useState<string>();
   const [deleting, setDeleting] = useState(false);
 
+  // 【補足】操作対象ワークスペースが変わったら、前のワークスペース向けの方式選択・削除確認を閉じる。
   useEffect(() => {
     setMethodChoices(undefined);
     setDeleteTarget(undefined);
@@ -309,6 +356,8 @@ export function ChannelsManagerPage({
     setDeleting(false);
   }, [activeWorkspaceCwd]);
 
+  // 【補足】外部からのナビゲーション要求（App.tsx 側で `(n ?? 0) + 1` とカウンターを増やす）を受けたら、指定ワークスペースに
+  // 切り替えて編集・削除ダイアログを閉じる。
   useEffect(() => {
     if (navigationRequest === undefined) return;
     if (initialWorkspaceCwd !== undefined) {
@@ -319,6 +368,7 @@ export function ChannelsManagerPage({
     setDeleteError(undefined);
   }, [initialWorkspaceCwd, navigationRequest]);
 
+  // 【補足】選択中／編集中のワークスペースが一覧から消えた（登録解除された）ら、選択を解除しダイアログを閉じる。
   useEffect(() => {
     if (
       managementWorkspaceCwd &&
@@ -340,6 +390,9 @@ export function ChannelsManagerPage({
     () => catalog.filter(isChannelPlatformAvailable),
     [catalog],
   );
+  // 【補足】カタログ（デーモンが提供するチャネル種別の一覧）を、CHANNEL_METHOD_PLATFORMS に従ってプラットフォーム単位に
+  // まとめる。例: dingtalk と dingtalk-webhook → DingTalk カード 1 枚（methods に 2 つの接続方式）。
+  // Map は挿入順を保つので、カードの並びはカタログの順序になる。
   const platformGroups = useMemo(() => {
     const groups = new Map<
       string,
@@ -365,6 +418,7 @@ export function ChannelsManagerPage({
     }
     return [...groups.values()];
   }, [availablePlatforms]);
+  // 【補足】設定済みチャネル（この UI が扱える種別のみ）を名前順に並べたもの。
   const instances = useMemo(
     () =>
       Object.values(channels)
@@ -391,6 +445,8 @@ export function ChannelsManagerPage({
     [availablePlatforms],
   );
 
+  // 【補足】編集ダイアログの保存（onSave）。作成/更新後、保存したワークスペースのエディターがまだ開いていれば、
+  // ページの選択ワークスペースもそこに合わせる（ダイアログ内でワークスペースを切り替えて保存した場合に一覧が追従する）。
   const saveChannel = useCallback(
     async (name: string, request: DaemonChannelUpsertRequest) => {
       const workspaceCwd = editor?.workspaceCwd;
@@ -403,6 +459,8 @@ export function ChannelsManagerPage({
     [createOrUpdate, editor?.workspaceCwd],
   );
 
+  // 【補足】削除確認ダイアログでの削除実行。snapshot.revision を expectedRevision として渡す楽観ロックで、
+  // 他所で設定が更新されていればデーモンが拒否し、エラーと「最新を再読込」ボタンを表示する。
   const deleteChannel = useCallback(async () => {
     if (
       !deleteTarget ||
@@ -433,6 +491,12 @@ export function ChannelsManagerPage({
     }
   }, [activeWorkspaceCwd, deleteTarget, deleting, remove, snapshot]);
 
+  // 【補足】起動・停止・再起動・自動起動切り替えの共通ラッパー。
+  // 1. 実行中フラグをワークスペース単位で立て、そのチャネルの前回エラーを消す
+  // 2. operation（useChannels の start/stop 等）を await
+  // 3. 失敗したらエラーをチャネルごとに記録（カード上に表示）
+  // 4. finally で、自分が立てたフラグのままなら解除（別の操作に置き換わっていれば触らない）
+  // setState に関数を渡す形（current => next）は、非同期中に他の更新があっても最新状態を基に更新するため。
   const runAction = useCallback(
     async (
       channel: DaemonChannelInstanceSnapshot,
@@ -476,6 +540,7 @@ export function ChannelsManagerPage({
     [activeWorkspaceCwd, busy, canManage],
   );
 
+  // 【補足】カードの主ボタン: 停止中 → 「起動」、エラー → 「再試行」（restart）、それ以外 → 「停止」。
   const renderPrimaryAction = (channel: DaemonChannelInstanceSnapshot) => {
     const disabled = !canManage || busy !== null;
     if (channel.runtime.state === 'stopped') {
@@ -533,6 +598,10 @@ export function ChannelsManagerPage({
     );
   };
 
+  // 【補足】以下の JSX: ヘッダー → 本体（ワークスペース選択・各種アラート・設定済みチャネル・追加可能プラットフォーム）→
+  // 接続方式選択ダイアログ（Dialog）→ 編集ダイアログ（ChannelEditorDialog）→ 削除確認（AlertDialog）。
+  // プラットフォームカードは接続方式が 1 つなら直接エディターを開き、複数なら方式選択ダイアログを開く。
+  // `activeWorkspaceCwd!` の `!` は非 null アサーション（undefined でないとコンパイラに伝える。canManage が真なら確定）。
   return (
     <div className={styles.page}>
       <header className={styles.pageHeader}>

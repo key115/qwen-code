@@ -9,6 +9,16 @@ import yargs from 'yargs';
 import type { Argv, CommandModule } from 'yargs';
 import { commandMetadata } from './command-metadata.js';
 
+// 【補足】このファイルの役割: packages/cli/src/commands/register-top-level-commands.ts の
+// registerTopLevelCommands()（トップレベルサブコマンドの遅延登録）のユニットテスト。
+// 起動高速化のため、argv にコマンド名が現れたものだけ本体モジュールを動的 import し、他はメタデータだけの
+// スタブとして登録する。その最適化が yargs の挙動（既定値、別名、ネストしたサブコマンド、同期的な検証と
+// .fail() による表示、例外の伝播、--help、シェル補完）を変えないことを確認する。
+// 各コマンドモジュール（./mcp.js 等）は vi.doMock で「本物と同じメタデータ + 共通のフィクスチャ builder/handler」
+// に差し替え、読み込まれたモジュール名を loaded 配列に記録して「どれが import されたか」を検証する。
+
+// 【補足】i18n をモックし、t(key) が「現在の言語:キー」を返すようにする。言語は language.current で切り替え、
+// 説明文がいつ翻訳されるか（読み込み時に固定されるか、参照時に評価されるか）を観測できるようにする。
 const language = vi.hoisted(() => ({ current: 'en' }));
 vi.mock('../i18n/index.js', () => ({
   t: (key: string) => `${language.current}:${key}`,
@@ -16,6 +26,9 @@ vi.mock('../i18n/index.js', () => ({
   resolveLanguageSetting: (value: string) => value,
 }));
 
+// 【補足】keys: commandMetadata の全キー（= ./<key>.js というモジュール名）。`keyof typeof` は
+// オブジェクトのキー名をユニオン型として取り出す TypeScript の構文。
+// builder: 既定値付きオプション、必須値・選択肢の検証、ネストしたサブコマンドを持つ共通フィクスチャ。
 const keys = Object.keys(commandMetadata) as Array<
   keyof typeof commandMetadata
 >;
@@ -33,6 +46,8 @@ const builder = vi.fn((parser: Argv, _help?: boolean) =>
     .command('nested <value>', 'nested fixture', {}, nestedHandler),
 );
 
+// 【補足】本番の CLI パーサー（packages/cli/src/config/config.ts）に近い設定の yargs を作るヘルパー。
+// strict() で未知オプションをエラーにし、.fail() で例外として投げてテストから検証できるようにする。
 function parserFor(args: string[]) {
   return yargs(args)
     .scriptName('qwen')
@@ -46,6 +61,8 @@ function parserFor(args: string[]) {
     });
 }
 
+// 【補足】vi.resetModules() でモジュールキャッシュを捨て、各テストで register-top-level-commands.js を
+// 新しく import し直す。vi.doMock は vi.mock と違い巻き上げられないので、ループで動的に登録できる。
 beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
@@ -69,6 +86,7 @@ afterEach(() => {
 });
 
 describe('lazy top-level commands', () => {
+  // 【補足】サブコマンドを含まない引数（--acp のみ）では、どのコマンド本体も import されないこと（起動高速化の前提）。
   it('registers and parses the default ACP options without loading commands', async () => {
     const { registerTopLevelCommands } = await import(
       './register-top-level-commands.js'
@@ -81,6 +99,8 @@ describe('lazy top-level commands', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  // 【補足】argv にあるコマンド（attach）だけを import し、本物の builder/handler で登録されること。
+  // builder で定義した既定値（fixtureValue: 'default'）が handler に届くことも確認する。
   it('loads only the selected command and preserves its builder defaults', async () => {
     const { registerTopLevelCommands } = await import(
       './register-top-level-commands.js'
@@ -100,6 +120,7 @@ describe('lazy top-level commands', () => {
     );
   });
 
+  // 【補足】別名（hook → hooks）でも本体が読み込まれ、ネストしたサブコマンドの handler が呼ばれること。
   it('preserves command aliases and nested handlers', async () => {
     const { registerTopLevelCommands } = await import(
       './register-top-level-commands.js'
@@ -115,6 +136,9 @@ describe('lazy top-level commands', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  // 【補足】前半: 非同期 handler が完了するまで parseAsync() が完了しないこと（finish() を呼ぶまで complete は未呼び出し）。
+  // 後半: モジュールの import 失敗が registerTopLevelCommands() の reject として伝わり、元のエラーが cause に残ること。
+  // `let finish!: ...` の `!` は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション。
   it('awaits the selected handler and propagates import failures', async () => {
     const { registerTopLevelCommands } = await import(
       './register-top-level-commands.js'
@@ -144,6 +168,8 @@ describe('lazy top-level commands', () => {
     });
   });
 
+  // 【補足】必須値の欠落・選択肢外の値・未知オプションなどの検証エラーが、遅延登録でも同期的に
+  // .fail() へ届き、handler が実行されないこと。`--_=attach` のような特殊な書き方でも同様。
   it.each([
     ['attach', '--required-value'],
     ['attach', '--required-value', 'invalid'],
@@ -169,6 +195,8 @@ describe('lazy top-level commands', () => {
     },
   );
 
+  // 【補足】builder が投げた例外は .fail() を通らずそのまま、非同期 handler の reject は .fail() に元の例外が渡ること
+  // （遅延 import のラッパーが例外を別物に包み替えないこと）。
   it('preserves original builder and asynchronous handler exceptions', async () => {
     const { registerTopLevelCommands } = await import(
       './register-top-level-commands.js'
@@ -194,6 +222,8 @@ describe('lazy top-level commands', () => {
     expect(fail).toHaveBeenCalledWith(null, failure, expect.anything());
   });
 
+  // 【補足】コマンド名の判定は部分一致なので、オプション値（'path/to/attach.log'）に名前が含まれると本体を
+  // import してしまうが、コマンドとしては実行されない（builder/handler が呼ばれない）ことを確認する。保守的な判定の許容範囲。
   it('allows conservative command-name matches in option values without dispatching them', async () => {
     const { registerTopLevelCommands } = await import(
       './register-top-level-commands.js'
@@ -207,6 +237,8 @@ describe('lazy top-level commands', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  // 【補足】`daemon --help` では本体の builder がヘルプ生成モード（第 2 引数 true）で呼ばれ、
+  // オプション説明がヘルプに出る一方、handler は実行されないこと。
   it('loads the requested help builder without running a handler', async () => {
     const { registerTopLevelCommands } = await import(
       './register-top-level-commands.js'
@@ -227,6 +259,8 @@ describe('lazy top-level commands', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  // 【補足】シェル補完の生成（get-yargs-completions を含む引数）では、全コマンドの本体を読み込み
+  // 本物の builder で登録する（補完候補にサブコマンドのオプションまで含めるため）。
   it.each([
     '--get-yargs-completions',
     '--no-get-yargs-completions',
@@ -250,6 +284,8 @@ describe('lazy top-level commands', () => {
     },
   );
 
+  // 【補足】説明文の翻訳タイミングの検証。auth は auth-command-metadata.ts の読み込み時に t() が評価されて固定され（en のまま）、
+  // update は getter なので参照するたびに現在の言語（zh → fr）で翻訳される。
   it('retains auth translation before a delayed real-module import and update getter', async () => {
     const { registerTopLevelCommands } = await import(
       './register-top-level-commands.js'
@@ -281,6 +317,8 @@ describe('lazy top-level commands', () => {
     expect(loaded).toEqual([]);
   });
 
+  // 【補足】command-metadata.ts（翻訳を含まない純粋なメタデータ）を import しただけでは auth の翻訳は固定されず、
+  // 言語変更後に auth.js を読み込むとその時点の言語で翻訳されること。
   it('does not freeze auth translation when only pure metadata is imported', async () => {
     await import('./command-metadata.js');
     language.current = 'zh';

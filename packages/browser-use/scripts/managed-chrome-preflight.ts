@@ -15,6 +15,17 @@ import {
 } from '../src/bridge/protocol.js';
 import { withManagedChrome } from './managed-chrome.js';
 
+// 【補足】このファイルの役割: 管理下 Chrome（scripts/managed-chrome.ts）上で Browser Use の
+// 主要機能を一通り通す事前チェック（preflight）スモークテスト。package.json の
+// "smoke:managed-chrome-preflight" から、ビルド済みの dist/scripts/managed-chrome-preflight.js として実行される。
+// SDK を経由せず、ChromeExtensionTransport（Native Host への接続）と PlaywrightRuntime を直接使い、
+// runtime.dispatch('<メソッド名>', 引数) で SDK 内部の RPC を 1 つずつ呼んで検証する。検証内容:
+//   ping による拡張 ID・プロトコル版の一致 → タブ作成・遷移 → ユーザータブの発見と claim →
+//   DOM スナップショットと ref による操作 → スクロール後のクリップ付きスクリーンショット →
+//   CDP 入力が isTrusted なイベントになるか → ログインフォーム送信と遷移 → ダウンロード →
+//   履歴 API → finalize 後のタブ再 claim → 65 秒無通信後も接続が生きているか（MV3 のアイドル対策）。
+// 成功時は観測できた項目を JSON で標準出力に書く。
+// トップレベル await を使っているのは ESM モジュールだから。
 const fixture = await startFixture();
 try {
   await withManagedChrome('preflight', async (chrome) => {
@@ -28,6 +39,8 @@ try {
       assert(
         // Any trusted id, so this runs against a store-keyed build too; the
         // harness registers the same set.
+        // 信頼済みの ID ならどれでもよいとすることで、ストア版の key でビルドした拡張でも
+        // 実行できる。テストハーネス（managed-chrome.ts）も同じ ID 集合を登録している。
         CHROME_EXTENSION_IDS.includes(String(ping['extensionId'])) &&
           ping['protocolVersion'] === CHROME_BRIDGE_PROTOCOL_VERSION,
         'Chrome extension identity did not match',
@@ -60,6 +73,8 @@ try {
         typeof snapshot === 'string' && snapshot.includes('Username'),
         'Fixture DOM snapshot was not observed: ' + String(snapshot),
       );
+      // 【補足】AI 向けスナップショットは `textbox "Username" [ref=e12]` のような形式で、
+      // 要素ごとの ref（参照 ID）を含む。その ref で dom_cua.click できるかを後で検証する。
       const usernameRef =
         typeof snapshot === 'string'
           ? /textbox "Username".*\[ref=([^\]]+)\]/.exec(snapshot)?.[1]
@@ -68,6 +83,8 @@ try {
         usernameRef !== undefined,
         'Username ref was not present in the AI snapshot: ' + String(snapshot),
       );
+      // 【補足】ページを縦に伸ばして 900px スクロールし、スクロール後でも clip（CSS ピクセル座標）
+      // どおりのサイズ（100x50）で JPEG が撮れるかを確認する。
       const scrollY = await runtime.dispatch('playwright.evaluate', {
         tabId: claimed['id'],
         script:
@@ -94,6 +111,10 @@ try {
           dimensions.height === 50,
         'Screenshot did not preserve the CSS-pixel clip contract',
       );
+      // 【補足】ページ側にイベントリスナーを仕込み、event.isTrusted を sessionStorage に記録する。
+      // isTrusted=true は「ユーザーの実操作（またはブラウザー本体由来）」を意味し、JS の
+      // dispatchEvent で作った合成イベントは false になる。CDP 経由の入力が本物の操作として
+      // 扱われることを確かめるため。
       await runtime.dispatch('playwright.evaluate', {
         tabId: claimed['id'],
         script: `
@@ -173,6 +194,11 @@ try {
       // The waiter is only awaited after the click succeeds; if downloadMedia
       // rejects first, this keeps the waiter's own rejection from surfacing
       // as an unhandled rejection while the later await still reports it.
+      //
+      // 日本語
+      // この待機 Promise はクリック成功後にしか await されない。downloadMedia が先に reject した
+      // 場合でも、待機側の reject が「未処理の reject（unhandled rejection）」として表面化しない
+      // ようにここで catch を付けておく。後の await では引き続きエラーとして報告される。
       mediaDownload.catch(() => undefined);
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
       await runtime.dispatch('locator.downloadMedia', {
@@ -219,6 +245,8 @@ try {
           fixture.origin + '/inventory.html',
         'Finalized deliverable tab could not be reclaimed',
       );
+      // 【補足】65 秒間あえて何も通信しない。Manifest V3 の拡張サービスワーカーは無通信だと
+      // 約 30 秒で停止されうるため、keepalive によって接続が維持されることを確認する。
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 65_000));
       const titleAfterIdle = await runtime.dispatch('tab.title', {
         tabId: reclaimed['id'],
@@ -258,6 +286,7 @@ try {
   await fixture.close();
 }
 
+// 【補足】unknown を「プレーンなオブジェクト」に絞り込むヘルパー。配列や null は拒否する。
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error('Expected an object');
@@ -265,6 +294,9 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+// 【補足】127.0.0.1 のランダムポートで動くテスト用 HTTP サーバー。
+// '/' はログインフォーム、'/inventory.html' は見出しとダウンロードリンク、
+// '/fixture.txt' は attachment としてダウンロードされるテキストを返す。
 async function startFixture(): Promise<{
   origin: string;
   close(): Promise<void>;
@@ -316,6 +348,8 @@ async function startFixture(): Promise<{
   };
 }
 
+// 【補足】`asserts condition` はアサーション関数の戻り値型。この関数が例外を投げずに戻れば、
+// 以降のコードで condition が truthy だと TypeScript が型を絞り込む（Java には無い仕組み）。
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }

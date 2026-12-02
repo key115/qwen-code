@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: 実行中のマネージドセッション（ランタイム）内に存在するスキルを
+// 走査し、選んだスキルを拡張パッケージとして公開・セッションに適用（取り込み）するカード UI。
+// - 呼び出し元: ManagedExtensionsManagerPage.tsx（カタログとスナップショットが揃った後に描画）。
+// - 手順: 1) 候補走査 runtimeSkillCandidates → 2) 対象プラットフォームを選びスナップショット作成
+//   runtimeSkillSnapshot（＝プレビュー）→ 3) インストールコマンドを作成し
+//   continueManagedExtensionInstall()（managed-extension-install.ts）で
+//   「公開 → 設定 → 適用」の各段階（stage）を冪等キー付きで進める。
+// - 途中状態のコマンドは sessionStorage に保存し、リロード後に「再試行」「再確認」で続行できる。
+// - provider や権限（selfService）が必要な機能を持たない場合は何も描画しない（null を返す）。
 import { useEffect, useRef, useState } from 'react';
 import { useI18n } from '../../i18n';
 import { Alert, AlertDescription } from '../ui/alert';
@@ -55,6 +64,8 @@ export function ManagedRuntimeSkillsImporter({
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [status, setStatus] = useState('');
+  // 【補足】request は実行中リクエストの中断用、mounted はアンマウント後に state 更新しないための
+  // フラグ（React の useRef は再描画をまたいで値を保持する可変の箱）。
   const request = useRef<AbortController | undefined>(undefined);
   const mounted = useRef(true);
   const clientId = getManagedClientId(
@@ -63,6 +74,8 @@ export function ManagedRuntimeSkillsImporter({
   const storageKey = api?.storageScope
     ? `managed-runtime-skill-install:${api.storageScope}:${workspaceId}:${sessionId}`
     : undefined;
+  // 【補足】save: 進行中のインストールコマンドを state と sessionStorage の両方に保存する
+  // （undefined なら削除）。continueManagedExtensionInstall の進捗コールバックからも呼ばれる。
   const save = (value: ManagedExtensionInstallCommand | undefined) => {
     if (!mounted.current) return;
     setPending(value);
@@ -72,8 +85,13 @@ export function ManagedRuntimeSkillsImporter({
         else sessionStorage.removeItem(storageKey);
       } catch {
         /* Storage is optional. */
+        // （訳）ストレージは任意機能（使えなくても動作を続ける）。
       }
   };
+  // 【補足】対象セッション等が変わったら表示状態をリセットし、sessionStorage に保存された
+  // 「ランタイムスキル由来（runtimeSnapshot あり）」のコマンドだけを復元する。
+  // parseManagedExtensionInstall が形式・ワークスペース/セッション一致を検証し、不正なら例外または
+  // undefined になり、保存値は削除される。
   useEffect(() => {
     mounted.current = true;
     setPending(undefined);
@@ -95,12 +113,14 @@ export function ManagedRuntimeSkillsImporter({
         } else if (raw) sessionStorage.removeItem(storageKey);
       } catch {
         /* Storage is optional. */
+        // （訳）ストレージは任意機能。
       }
     return () => {
       mounted.current = false;
       request.current?.abort();
     };
   }, [storageKey, workspaceId, sessionId, provider]);
+  // 【補足】run: ボタン操作の共通ラッパー（多重実行防止・前回リクエスト中断・失敗表示）。
   const run = async (action: (signal: AbortSignal) => Promise<void>) => {
     if (busy) return;
     const abort = new AbortController();
@@ -128,7 +148,18 @@ export function ManagedRuntimeSkillsImporter({
     !snapshot.selfService.runtimeSkillImportSupported
   )
     return null;
+  // 【補足】blocked: セッションで別の拡張適用操作が進行中ならインストールを開始させない。
   const blocked = isManagedExtensionConfigurationPending(snapshot);
+  // 【補足】ボタンの処理概要:
+  // - 走査: 候補一覧を取得。応答の sessionId が違えば（対象が変わった）エラーにする。
+  // - 確認（review）: 選択候補とターゲットでスナップショットを作り、owner（bindingId と
+  //   generation）が走査時と同じか検証してからプレビュー表示する。
+  // - インストール/再試行: pending が無ければ最新の設定リビジョンを確認（プレビュー後に変化していたら
+  //   中止）してコマンドを作り保存し、continueManagedExtensionInstall で段階を進める。
+  //   完了して期待どおり有効化されたらコマンドを破棄、そうでなければ「保存済み・未適用」のまま残す。
+  // - 再確認: reviewManagedExtensionInstall でサーバー側の適用結果を照会し、未完了ならコマンドを
+  //   最新リビジョン基準に更新する。
+  // - 下書き破棄: まだ適用リクエストを送っていない（applySubmitted でない）場合のみ可能。
   return (
     <Card data-managed-runtime-skills>
       <CardHeader>

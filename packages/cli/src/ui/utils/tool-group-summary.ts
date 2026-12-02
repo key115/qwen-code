@@ -10,6 +10,13 @@ import { ToolCallStatus, type IndividualToolCallDisplay } from '../types.js';
 import { t } from '../../i18n/index.js';
 import { SHELL_COMMAND_NAME } from '../constants.js';
 
+// 【補足】このファイルの役割: 1 ターン内で実行された複数のツール呼び出しを、「Read a.ts, b.ts, ran npm test」の
+// ような 1 行の要約にまとめる処理と、読み取り系ツールを折りたたみ対象にするかの判定を提供する。
+// 呼び出し元: ui/components/messages/CompactToolGroupDisplay.tsx（buildToolSummary / getActiveToolHint を使い、
+// isCollapsibleTool を ToolGroupMessage.tsx へ再エクスポート）、ui/components/messages/ToolMessage.tsx、
+// ui/hooks/useReactToolScheduler.ts、ui/utils/resumeHistoryUtils.ts、ui/opentui/transcript-view.tsx・item-projection.ts。
+
+// 【補足】ツールの分類。要約文の動詞（Read / Ran など）と並び順はこの分類単位で決まる。
 type ToolCategory =
   | 'read'
   | 'edit'
@@ -20,6 +27,8 @@ type ToolCategory =
   | 'agent'
   | 'other';
 
+// 【補足】ツールの「表示名」→ 分類の対応表（内部名ではなく表示名がキー）。`[式]: 値` は計算されたプロパティ名
+// （computed property name）で、定数の値をそのままキーに使う。未登録のツール（MCP ツールなど）は 'other' になる。
 const TOOL_NAME_TO_CATEGORY: Record<string, ToolCategory> = {
   [ToolDisplayNames.READ_FILE]: 'read',
   [ToolDisplayNames.EDIT]: 'edit',
@@ -37,6 +46,7 @@ const TOOL_NAME_TO_CATEGORY: Record<string, ToolCategory> = {
   'Read File(s)': 'read',
   'Read Directory': 'list',
   // Legacy display names (keys from ToolDisplayNamesMigration)
+  // 旧表示名（ToolDisplayNamesMigration のキー）。過去のセッション履歴を再開したときにも正しく分類するため【推測】。
   SearchFiles: 'search',
   FindFiles: 'search',
   ReadFolder: 'list',
@@ -51,6 +61,11 @@ type CategoryTemplate = {
   // phrase — keep these as literals here so they stay greppable and aligned
   // with the locale files. Used for the multi-tool case and the single-tool
   // case that has no usable description.
+  //
+  // 日本語
+  // 件数ベースの言い回し（i18n のキーであり、英語の原文でもある）。`{{count}}` は t() で埋め込むので、
+  // 各言語が自然な表現を用意できる — grep で探せてロケールファイルと対応が取れるよう、ここでは文字列リテラルのまま置く。
+  // 複数ツールの場合と、使える説明（description）が無い単一ツールの場合に使う。
   past: SummaryForms;
   active: SummaryForms;
   // Bare verb prefixed to a concrete single-tool description ("Read a.ts").
@@ -59,6 +74,12 @@ type CategoryTemplate = {
   // collide with unrelated existing i18n entries. English matches upstream
   // behavior (#6448); the localized count phrases above still cover the
   // multi-tool and no-description paths.
+  //
+  // 日本語
+  // 単一ツールの具体的な説明の前に付ける動詞だけの接頭辞（"Read a.ts"）。
+  // 意図的に t() を通さない: 後ろに続く説明は言語に依存しない生のファイルパスやコマンドであり、また 1 単語の動詞キーは
+  // 無関係な既存の i18n エントリと衝突してしまう。英語のままなのはアップストリームの挙動（#6448）に合わせたもの。
+  // 複数ツールや説明なしの経路は、上の翻訳済みの件数表現が引き続きカバーする。
   pastVerb: string;
   activeVerb: string;
 };
@@ -132,6 +153,7 @@ const CATEGORY_TEMPLATES: Record<ToolCategory, CategoryTemplate> = {
   },
 };
 
+// 【補足】要約文に並べる分類の順序（ツールの実行順ではなくこの順で出力する）。
 const CATEGORY_ORDER: ToolCategory[] = [
   'search',
   'read',
@@ -143,6 +165,7 @@ const CATEGORY_ORDER: ToolCategory[] = [
   'other',
 ];
 
+// 【補足】折りたたみ（1 行要約にまとめ、結果出力を隠す）対象の分類: 読み取り・検索・一覧のみ。
 const COLLAPSIBLE_CATEGORIES: ReadonlySet<ToolCategory> = new Set([
   'read',
   'search',
@@ -163,6 +186,16 @@ function getToolCategory(toolName: string): ToolCategory {
  * Adding a category here suppresses individual rendering AND result output
  * for completed tools of that type. Only add categories whose results are
  * disposable (file contents, search hits) — never agent/command results.
+ *
+ * 日本語
+ * ツールが情報収集系（読み取り/検索/一覧）か、変更・操作系かを判定する。
+ *
+ * 2 か所の判断で使われる:
+ * 1. ToolGroupMessage — 折りたたみ可能なツールを要約行に振り分ける
+ * 2. ToolMessage.shouldCollapseResult — 完了したツールのテキスト/ANSI 出力を隠す
+ *
+ * ここに分類を追加すると、その種類の完了済みツールは個別表示も結果出力も抑制される。
+ * 結果が使い捨てでよいもの（ファイル内容、検索ヒット）の分類だけを追加すること — エージェントやコマンドの結果は決して入れない。
  */
 export function isCollapsibleTool(toolName: string): boolean {
   return COLLAPSIBLE_CATEGORIES.has(getToolCategory(toolName));
@@ -174,28 +207,43 @@ export function isCollapsibleTool(toolName: string): boolean {
  * When a tool call errors, `useReactToolScheduler` sets description to
  * `JSON.stringify(request.args)` which produces `{...}` blobs. Return
  * `undefined` for those so the caller falls back to count format.
+ *
+ * 日本語
+ * ANSI 制御シーケンスを取り除き、JSON のように見えるエラー時の代替表示を拒否する。
+ *
+ * ツール呼び出しがエラーになると、`useReactToolScheduler` は description に `JSON.stringify(request.args)` を設定し、
+ * `{...}` のような塊になる。その場合は `undefined` を返し、呼び出し側が件数表記にフォールバックするようにする。
+ *
+ * 【補足】ツールの説明文はモデルが生成した引数から作られるので、端末を操作する制御文字が混入しうる。表示前に必ず無害化する。
  */
 function safeDescription(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
 
   /* eslint-disable no-control-regex */
   // Strip all common ANSI escape sequences: OSC, charset, CSI, and single-byte ESC
+  // 一般的な ANSI エスケープシーケンスをすべて除去する: OSC、文字セット指定、CSI、1 バイトの ESC
   const stripped = raw.replace(
     /\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]|\x1b\[[0-9;]*[a-zA-Z]|\x1b./g,
     '',
   );
   // Replace all C0 control characters (including \n, \r) with spaces
+  // C0 制御文字（\n、\r を含む）をすべて空白に置き換える
   const cleaned = stripped.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
   /* eslint-enable no-control-regex */
 
   // Reject JSON blobs (error fallback from args) without rejecting legitimate
   // paths such as "[id].tsx" or "{draft}.md".
+  //
+  // 日本語
+  // JSON の塊（引数からのエラー時代替表示）は拒否するが、"[id].tsx" や "{draft}.md" のような正当なパスは拒否しない。
+  // 【補足】先頭が { か [ でも、実際に JSON.parse でオブジェクト/配列として解釈できた場合だけ拒否する。
   if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
     try {
       const parsed = JSON.parse(cleaned) as unknown;
       if (typeof parsed === 'object' && parsed !== null) return undefined;
     } catch {
       // The description only resembles JSON, so keep it.
+      // 説明は JSON に似ているだけなので、そのまま残す。
     }
   }
 
@@ -206,6 +254,10 @@ function safeDescription(raw: string | undefined): string | undefined {
  * Whether all tools in the given category have usable descriptions and the
  * count is within the inline limit — meaning the summary already shows each
  * description individually, so a separate hint line would be redundant.
+ *
+ * 日本語
+ * 指定分類のツールすべてに使える説明があり、件数がインライン表示の上限以内かを判定する。
+ * つまり要約が既に各説明を個別に表示しているので、別のヒント行は冗長になる。
  */
 function categoryShowsDescriptionsInline(
   toolCalls: IndividualToolCallDisplay[],
@@ -220,6 +272,10 @@ function categoryShowsDescriptionsInline(
   );
 }
 
+// 【補足】実行中の要約の下に出す「今まさに処理中のツール」のヒント行（そのツールの説明）を返す。
+// 状態の優先順（確認待ち → 実行中 → 待機中）に、末尾（最新）から該当ツールを探す。
+// ヒントを出さない（undefined）条件: ツールが 1 個以下 / 同じ分類の仲間がいない（要約にそのまま出ている）/
+// 要約が既に全説明をインライン表示している。
 export function getActiveToolHint(
   toolCalls: IndividualToolCallDisplay[],
 ): string | undefined {
@@ -242,6 +298,7 @@ export function getActiveToolHint(
         );
         if (!hasCategoryPeers) return undefined;
         // Summary already shows descriptions inline → no hint needed.
+        // 要約が既に説明をインライン表示している → ヒントは不要。
         if (categoryShowsDescriptionsInline(toolCalls, category))
           return undefined;
         return safeDescription(tool.description);
@@ -256,12 +313,19 @@ export function getActiveToolHint(
  * Maximum number of tools within one category whose individual descriptions
  * are shown inline. Beyond this, the first `DESCRIPTION_PREVIEW_COUNT` are
  * shown followed by "...and N more".
+ *
+ * 日本語
+ * 1 つの分類内で、個々の説明をインライン表示するツールの最大数。これを超えると、先頭の
+ * `DESCRIPTION_PREVIEW_COUNT` 件を表示し、その後に "...and N more"（ほか N 件）を続ける。
  */
 const DESCRIPTION_INLINE_LIMIT = 3;
 
 /**
  * Number of descriptions shown as a preview when the category exceeds
  * `DESCRIPTION_INLINE_LIMIT`.
+ *
+ * 日本語
+ * 分類のツール数が `DESCRIPTION_INLINE_LIMIT` を超えたときに、プレビューとして表示する説明の件数。
  */
 const DESCRIPTION_PREVIEW_COUNT = 2;
 
@@ -278,6 +342,19 @@ const DESCRIPTION_PREVIEW_COUNT = 2;
  * Uses past tense when all tools are done, present progressive when active.
  * Falls back to count format when description is missing, cleans to empty,
  * or parses as a JSON object or array (e.g. error args).
+ *
+ * 日本語
+ * 一連のツール呼び出しから、意味の分かる要約行を組み立てる。
+ *
+ * 単一ツール（説明あり）  → "Read a.ts" / "Ran ls -la"
+ * 単一ツール（説明なし）  → "Read 1 file" / "Ran 1 command"
+ * 3 個以下（説明あり）    → "Read a.ts, b.ts, c.ts"
+ * 3 個以下（説明なし）    → "Read 3 files"
+ * 3 個超                  → "Read a.ts, b.ts, ... and 3 more"
+ * 分類が混在              → "Read 2 files, ran npm test"
+ *
+ * すべてのツールが完了していれば過去形、実行中なら進行形（isActive = true）を使う。
+ * 説明が無い、無害化すると空になる、または JSON のオブジェクト/配列として解釈できる（例: エラー時の引数）場合は件数表記にフォールバックする。
  */
 export function buildToolSummary(
   toolCalls: IndividualToolCallDisplay[],
@@ -286,6 +363,7 @@ export function buildToolSummary(
   if (toolCalls.length === 0) return '';
 
   // Group by category to preserve tool references for description access
+  // 説明を参照できるようツールそのものを保持したまま、分類ごとにグループ化する
   const toolsByCategory = new Map<ToolCategory, IndividualToolCallDisplay[]>();
 
   for (const tool of toolCalls) {
@@ -309,15 +387,22 @@ export function buildToolSummary(
         // Single tool with a concrete description: show it ("Read a.ts").
         // Verb is English (see CategoryTemplate note) but the description is
         // language-neutral, so the line reads correctly in every locale.
+        //
+        // 日本語
+        // 具体的な説明を持つ単一ツール: それを表示する（"Read a.ts"）。動詞は英語（CategoryTemplate の注記を参照）だが、
+        // 説明は言語に依存しないので、どのロケールでも正しく読める行になる。
         part = `${verb} ${safeDesc}`;
       } else {
         // No usable description → localized count phrase ("Read 1 file").
+        // 使える説明が無い → 翻訳済みの件数表現（"Read 1 file"）。
         part = t(isActive ? template.active.one : template.past.one, {
           count: '1',
         });
       }
     } else if (tools.length <= DESCRIPTION_INLINE_LIMIT) {
       // ≤ 3 tools: show all descriptions if available.
+      // 3 個以下: 説明がそろっていれば全部表示する。
+      // 【補足】`.filter((d): d is string => ...)` は型ガード付きの filter で、結果の型を (string | undefined)[] から string[] に絞る。
       const descriptions = tools
         .map((tc) => safeDescription(tc.description))
         .filter((d): d is string => d !== undefined);
@@ -325,11 +410,13 @@ export function buildToolSummary(
         part = `${verb} ${descriptions.join(', ')}`;
       } else {
         // Not all tools have usable descriptions → count phrase.
+        // 使える説明が無いツールがある → 件数表現。
         const forms = isActive ? template.active : template.past;
         part = t(forms.many, { count: String(tools.length) });
       }
     } else {
       // > 3 tools: show first N descriptions + "...and M more".
+      // 3 個超: 先頭 N 件の説明 + "...and M more"（ほか M 件）。
       const previewDescs = tools
         .slice(0, DESCRIPTION_PREVIEW_COUNT)
         .map((tc) => safeDescription(tc.description))
@@ -342,6 +429,7 @@ export function buildToolSummary(
         part = `${verb} ${previewDescs.join(', ')}, ${morePhrase}`;
       } else {
         // Not enough preview descriptions → count phrase.
+        // プレビュー用の説明が足りない → 件数表現。
         const forms = isActive ? template.active : template.past;
         part = t(forms.many, { count: String(tools.length) });
       }
@@ -349,6 +437,10 @@ export function buildToolSummary(
     // Lowercase the leading character for every part after the first ("Read 3
     // files, edited 2 files"). Operating on the first char only keeps already-
     // lowercase nouns intact and is a no-op for caseless scripts (e.g. CJK).
+    //
+    // 日本語
+    // 2 つ目以降の部分は先頭の 1 文字を小文字にする（"Read 3 files, edited 2 files"）。先頭 1 文字だけを対象にするので、
+    // 既に小文字の名詞はそのまま残り、大文字小文字の区別が無い文字体系（例: CJK）では何も変わらない。
     if (parts.length > 0) {
       part = part.charAt(0).toLowerCase() + part.slice(1);
     }
@@ -361,6 +453,11 @@ export function buildToolSummary(
 /**
  * Predicate: tool entry whose `resultDisplay` is an `AgentResultDisplay`
  * (i.e. a `task_execution` subagent invocation), regardless of status.
+ *
+ * 日本語
+ * 判定関数: `resultDisplay` が `AgentResultDisplay`（つまり `task_execution` のサブエージェント呼び出し）である
+ * ツールエントリなら、状態にかかわらず true。
+ * 【補足】呼び出し元は ui/components/messages/ToolGroupMessage.tsx（サブエージェントを専用表示に振り分ける）。
  */
 export function isSubagentToolEntry(tool: IndividualToolCallDisplay): boolean {
   const rd = tool.resultDisplay;

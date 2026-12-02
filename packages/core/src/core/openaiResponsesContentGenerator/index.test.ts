@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./index.ts（OpenAIResponsesContentGenerator: OpenAI Responses API を使う
+// ContentGenerator 実装）のテスト。生成処理（generateContent / generateContentStream）は
+// ResponsesPipeline（./responses-pipeline.ts）をモック化して「正しく委譲されるか」だけを確認し、
+// embedContent は OpenAI SDK をモック化して、モデル選択・テキスト抽出・エラー処理・SDK クライアントの
+// 設定（baseURL / timeout / maxRetries / API キー / カスタムヘッダー）を検証する。
+// 本番での生成元: core/contentGenerator.ts が動的 import で createOpenAIResponsesContentGenerator() を呼ぶ。
 import {
   afterEach,
   beforeAll,
@@ -14,12 +20,16 @@ import {
   vi,
 } from 'vitest';
 
+// 【補足】パイプラインのメソッドを差し替えるモック関数。vi.mock のファクトリはファイル先頭へ巻き上げ（hoist）
+// られるが、ファクトリ内の参照はモジュール読み込み時に評価されるため、ここで宣言した変数を使える。
 const mockExecute = vi.fn();
 const mockExecuteStream = vi.fn();
 const mockConnectStream = vi.fn();
 vi.mock('./responses-pipeline.js', async (importOriginal) => {
   // Keep the module's real exports (normalizeOpenAiWireBaseUrl drives the
   // embeddings baseURL below); only the pipeline class is stubbed.
+  // モジュールの本物のエクスポートは残す（normalizeOpenAiWireBaseUrl が下の embeddings の
+  // baseURL を決める）。差し替えるのはパイプラインクラスだけ。
   const actual =
     await importOriginal<typeof import('./responses-pipeline.js')>();
   return {
@@ -32,6 +42,8 @@ vi.mock('./responses-pipeline.js', async (importOriginal) => {
   };
 });
 
+// 【補足】openai SDK の既定エクスポート（OpenAI クラス）を、embeddings.create だけを持つオブジェクトを返す
+// モックに置き換える。mockOpenAIConstructor の呼び出し引数で SDK クライアント設定を検証する。
 const mockEmbeddingsCreate = vi.fn();
 const mockOpenAIConstructor = vi.fn();
 vi.mock('openai', () => ({
@@ -43,6 +55,12 @@ vi.mock('openai', () => ({
 // embedContent's client is built with buildRuntimeFetchOptions' pinned
 // fetch. Handing back a spy keeps the base fetch the session-aware wrapper
 // delegates to observable without a live network call.
+//
+// 日本語
+// embedContent のクライアントは buildRuntimeFetchOptions が固定した fetch で組み立てられる。
+// ここでスパイを返すことで、セッション対応ラッパー（session-aware wrapper）が委譲する元の fetch を、
+// 実際のネットワーク呼び出し無しで観測できるようにする。
+// 【補足】vi.hoisted() は vi.mock と同じく先頭へ巻き上げられるため、vi.mock のファクトリから安全に参照できる。
 const { embedBaseFetchMock } = vi.hoisted(() => ({
   embedBaseFetchMock: vi.fn(),
 }));
@@ -71,6 +89,8 @@ import {
 } from '../openaiContentGenerator/constants.js';
 import { streamOf, userText } from '../../test-utils/model-fixtures.js';
 
+// 【補足】テスト用の最小 Config。sessionId と、動的ヘッダー値（${session_id} などのプレースホルダー展開）を
+// 許可するかどうかの同意フラグを引数で切り替えられる。
 function makeCliConfig(
   sessionId = '',
   allowDynamicHeaderValues = false,
@@ -80,6 +100,9 @@ function makeCliConfig(
     // The session-aware fetch this generator installs resolves
     // customHeaders placeholders and the first-party session_id header from
     // live Config state; the consent gate defaults to off, as in production.
+    // このジェネレーターが組み込むセッション対応 fetch は、customHeaders のプレースホルダーと
+    // ファーストパーティの session_id ヘッダーを、その時点の Config 状態から解決する。
+    // 同意ゲートは本番と同じく既定でオフ。
     getSessionId: () => sessionId,
     getOutboundAllowDynamicHeaderValues: () => allowDynamicHeaderValues,
   } as unknown as Config;
@@ -102,6 +125,8 @@ describe('OpenAIResponsesContentGenerator', () => {
     // embedContent's client builds runtime fetch options, which lazy-loads
     // undici; production always calls this via createContentGenerator before
     // constructing any generator.
+    // embedContent のクライアントは実行時 fetch オプションを組み立て、その際に undici を遅延読み込みする。
+    // 本番では、どのジェネレーターを作るよりも前に createContentGenerator 経由で必ずこれが呼ばれる。
     await preloadRuntimeFetchModule();
   });
 
@@ -120,6 +145,11 @@ describe('OpenAIResponsesContentGenerator', () => {
   type Req = Parameters<typeof generator.generateContent>[0];
   // generateContent delegates to the pipeline's execute, generateContentStream
   // to its connectStream; both forward the prompt id and abort signal.
+  // generateContent はパイプラインの execute に、generateContentStream は connectStream に委譲する。
+  // どちらもプロンプト ID と中断シグナル（AbortSignal）を転送する。
+  // 【補足】viaExecute / viaStream は「どのモックに委譲されるか・どう呼ぶか・戻り値をどう作るか」を
+  // まとめた表で、下の it.each で両経路を同じテスト本体で検証するために使う。
+  // Parameters<typeof fn>[0] は関数の第 1 引数の型を取り出す型演算。
   const viaExecute = {
     pipe: mockExecute,
     call: (req: Req) => generator.generateContent(req, 'prompt-1'),
@@ -146,6 +176,8 @@ describe('OpenAIResponsesContentGenerator', () => {
     );
   });
 
+  // 【補足】ストリームの初回接続（connectStream）が失敗した場合、エラーがそのまま呼び出し元に伝わること。
+  // リトライ層（retry.ts 等）はこの例外の status を見て再試行を判断するため、握りつぶしてはならない。
   it('rejects generateContentStream when the initial connection fails', async () => {
     mockConnectStream.mockRejectedValue(
       Object.assign(new Error('Responses API error 500'), { status: 500 }),
@@ -177,6 +209,7 @@ describe('OpenAIResponsesContentGenerator', () => {
     },
   );
 
+  // 【補足】request.config.abortSignal が null の場合は undefined に正規化して渡す（【推測】下流の fetch/SDK が null ではなく undefined を「シグナル無し」として期待するため）。
   it.each([
     ['', viaExecute],
     [' stream', viaStream],
@@ -197,6 +230,8 @@ describe('OpenAIResponsesContentGenerator', () => {
     },
   );
 
+  // 【補足】埋め込み（embedding）API のテスト群。embedContent は Responses API ではなく OpenAI SDK の
+  // embeddings.create を直接使うため、その SDK クライアントの構築設定もここで確認する。
   describe('embedContent', () => {
     const embedHi = (gen = generator) =>
       gen.embedContent({
@@ -204,7 +239,7 @@ describe('OpenAIResponsesContentGenerator', () => {
         contents: [userText('hi')],
       });
 
-    /** Embeds 'hi' through a fresh generator built from `config`. */
+    /** Embeds 'hi' through a fresh generator built from `config`. （`config` から新しく作ったジェネレーターで 'hi' を埋め込む） */
     function embedWith(config: ContentGeneratorConfig, cli = makeCliConfig()) {
       mockEmbeddingsCreate.mockResolvedValue({ data: [{ embedding: [0.1] }] });
       return embedHi(new OpenAIResponsesContentGenerator(config, cli));
@@ -222,6 +257,9 @@ describe('OpenAIResponsesContentGenerator', () => {
       // fallback branch of `model.includes('embed') ? model :
       // 'text-embedding-ada-002'`, previously untested by any embedContent
       // assertion.
+      // `generator` のモデルは 'gpt-5' で 'embed' を含まない。そのため
+      // `model.includes('embed') ? model : 'text-embedding-ada-002'` のフォールバック側の分岐を
+      // カバーする（以前はどの embedContent のアサーションでも未検証だった）。
       expect(mockEmbeddingsCreate).toHaveBeenCalledWith(
         expect.objectContaining({
           input: 'hello world',
@@ -231,6 +269,7 @@ describe('OpenAIResponsesContentGenerator', () => {
       expect(result).toEqual({ embeddings: [{ values: [0.1, 0.2] }] });
     });
 
+    // 【補足】設定上のモデル名に embed が含まれれば、リクエストのモデル名ではなく設定のモデルを使う。
     it('uses the configured model when it contains "embed"', async () => {
       mockEmbeddingsCreate.mockResolvedValue({
         data: [{ embedding: [0.1] }],
@@ -247,6 +286,7 @@ describe('OpenAIResponsesContentGenerator', () => {
       );
     });
 
+    // 【補足】contents の様々な形（単一 Content、文字列配列、素の文字列）から埋め込み対象テキストを取り出せるか。
     it.each<[string, ContentListUnion, string]>([
       [
         'extracts text from a single non-array Content',
@@ -287,12 +327,17 @@ describe('OpenAIResponsesContentGenerator', () => {
     it('redacts proxy credentials from a thrown error message', async () => {
       // The sibling openaiContentGenerator already redacted here; this one
       // leaked a configured proxy's credentials into the surfaced error.
+      // 兄弟実装の openaiContentGenerator は既にここで秘匿化していたが、こちらは設定された
+      // プロキシの認証情報を、表に出るエラーメッセージへ漏らしていた。
+      // 【補足】セキュリティ上の回帰テスト。URL 中の user:secret が <redacted> に置き換わることを確認する。
       mockEmbeddingsCreate.mockRejectedValue(
         new Error('connect ECONNREFUSED http://user:secret@proxy.local:8080'),
       );
       await expect(embedHi()).rejects.toThrow(/<redacted>@proxy\.local:8080/);
     });
 
+    // 【補足】timeout: 0 は「タイムアウト無効」を意味し、SDK には DISABLED_REQUEST_TIMEOUT_MS として渡る。
+    // baseUrl 末尾に /v1 が付与されることも確認する。
     it('applies SDK client defaults and configured credentials', async () => {
       await embedWith(
         makeGeneratorConfig({ baseUrl: 'https://api.openai.com/', timeout: 0 }),
@@ -317,6 +362,8 @@ describe('OpenAIResponsesContentGenerator', () => {
       );
     });
 
+    // 【補足】API キーを直接設定せず、環境変数名（apiKeyEnvKey）で指定した場合にその環境変数から読むこと。
+    // vi.stubEnv で設定した環境変数は afterEach の vi.unstubAllEnvs() で元に戻る。
     it('uses apiKeyEnvKey when no direct API key is configured', async () => {
       vi.stubEnv('TEST_EMBED_KEY', 'env-key');
       await embedWith({
@@ -339,6 +386,9 @@ describe('OpenAIResponsesContentGenerator', () => {
       // The streaming pipeline applies config.customHeaders to every request;
       // embedContent's own SDK client skipped them, so a header set for
       // streaming (e.g. proxy auth) never reached embedding calls.
+      // ストリーミングパイプラインは config.customHeaders をすべてのリクエストに適用するが、
+      // embedContent 独自の SDK クライアントはそれを飛ばしていた。そのため、ストリーミング用に設定した
+      // ヘッダー（例: プロキシ認証）が埋め込み呼び出しには届いていなかった。
       await embedWith(
         makeGeneratorConfig({ customHeaders: { 'X-Proxy-Auth': 'token' } }),
       );
@@ -353,6 +403,9 @@ describe('OpenAIResponsesContentGenerator', () => {
       // Issue #11936: defaultHeaders is fixed at client construction, so a
       // placeholder in it can only be corrected by a per-request fetch
       // wrapper -- the same one the Chat wire installs on its client.
+      // Issue #11936: defaultHeaders はクライアント構築時に固定されるため、その中のプレースホルダーは
+      // リクエストごとの fetch ラッパーでしか正しく置き換えられない。これは Chat 側の送信経路が
+      // 自分のクライアントに組み込んでいるのと同じラッパーである。
       await embedWith(
         makeGeneratorConfig({
           customHeaders: { 'x-opencode-session': '${session_id}' },
@@ -367,6 +420,8 @@ describe('OpenAIResponsesContentGenerator', () => {
 
       // What the SDK does with defaultHeaders on every request: hand them to
       // fetch as request headers.
+      // SDK がリクエストのたびに defaultHeaders に対して行うこと（リクエストヘッダーとして fetch に渡す）を再現する。
+      // 【補足】その結果、元の fetch（embedBaseFetchMock）には展開済みの 'session-embed' が届くはず。
       embedBaseFetchMock.mockResolvedValue(new Response('{}'));
       await clientOptions.fetch!('https://api.openai.com/v1/embeddings', {
         headers: { 'x-opencode-session': '${session_id}' },
@@ -376,6 +431,7 @@ describe('OpenAIResponsesContentGenerator', () => {
       expect(sent.get('x-opencode-session')).toBe('session-embed');
     });
 
+    // 【補足】既に /v1 で終わる baseUrl（末尾スラッシュ有無とも）に /v1 を二重に付けないこと。
     it.each(['https://api.openai.com/v1', 'https://api.openai.com/v1/'])(
       'does not append a second /v1 to %s',
       async (baseUrl) => {

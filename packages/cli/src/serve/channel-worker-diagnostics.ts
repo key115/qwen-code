@@ -16,7 +16,8 @@ import { isCredentialName } from '../utils/credential-names.js';
 //   - channel-worker-supervisor.ts（ワーカーのログ行・起動失敗レポートの秘匿化）
 //   - run-qwen-serve.ts（チャネル起動時のエラー表示）
 //   - commands/channel/startup-failure-format.ts、channel-management-service.ts、
-//     routes/workspace-channel-control.ts（normalizeWorkerDiagnostic のみ）
+//     channel-restore-failures.ts、routes/workspace-channel-control.ts（normalizeWorkerDiagnostic のみ）
+//   - commands/channel/daemon-worker.ts（ワーカー子プロセス側。sanitizeWorkerDiagnostic のみ）
 // なぜ必要か: ワーカーの出力には API キー等の秘密情報や、端末を乗っ取る ANSI エスケープ・
 // 制御文字・不可視文字が混入し得る。そのままログや画面へ出すと情報漏えいや表示偽装につながる。
 

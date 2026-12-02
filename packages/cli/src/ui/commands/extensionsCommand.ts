@@ -23,14 +23,29 @@ import {
   isExtensionCommittedWithWarningsError,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/extensions` とそのサブコマンドの定義。
+// 拡張機能（extension: MCP サーバー・スキル・コマンドなどを束ねた追加パッケージ）を管理する。
+//   /extensions list            : インストール済み拡張の一覧をテキストで表示（全モード）
+//   /extensions manage          : 管理ダイアログ（'extensions_manage'）を開く（対話モードのみ）
+//   /extensions install <source>: git リポジトリやローカルパスからインストール（対話モードのみ）
+//   /extensions explore <source>: 拡張の公開ギャラリーをブラウザーで開く（対話モードのみ）
+// 引数なしの `/extensions` は、対話モードなら manage、それ以外なら list と同じ。
+// 実処理はコアの ExtensionManager（packages/core/src/extension/）に委譲する。
+
 const debugLogger = createDebugLogger('EXTENSIONS_COMMAND');
+// 【補足】explore で開けるギャラリーの URL。Gemini CLI と Claude Code 向けの拡張の公開一覧
+// （Qwen Code はこれらの形式の拡張も取り込める）。
 const EXTENSION_EXPLORE_URL = {
   Gemini: 'https://geminicli.com/extensions/',
   ClaudeCode: 'https://claudemarketplaces.com/',
 } as const;
 
+// 【補足】`keyof typeof X` は「値 X の型」のキー名のユニオン型を作る構文。ここでは 'Gemini' | 'ClaudeCode'。
 type ExtensionExploreSource = keyof typeof EXTENSION_EXPLORE_URL;
 
+// 【補足】explore の action。引数のソース名から URL を引き、未知なら UI にエラーを出す。
+// 存在しないキーで引くと undefined になるので、`as ExtensionExploreSource` で型だけ合わせて検索している。
+// ブラウザーを開く条件は docsCommand.ts と同様（テスト環境・コンテナ型サンドボックスでは URL 表示のみ）。
 async function exploreAction(context: CommandContext, args: string) {
   const mode = context.executionMode ?? 'interactive';
   if (mode !== 'interactive') {
@@ -55,6 +70,7 @@ async function exploreAction(context: CommandContext, args: string) {
     return;
   }
   // Only check for NODE_ENV for explicit test mode, not for unit test framework
+  // NODE_ENV は明示的なテストモードの判定だけに使い、単体テストフレームワークの検出には使わない
   if (process.env['NODE_ENV'] === 'test') {
     context.ui.addItem(
       {
@@ -105,6 +121,7 @@ async function exploreAction(context: CommandContext, args: string) {
   return undefined;
 }
 
+// 【補足】manage の action。対話モードならダイアログを開き、それ以外はテキスト一覧にフォールバックする。
 async function listAction(context: CommandContext, args: string) {
   const mode = context.executionMode ?? 'interactive';
   if (mode !== 'interactive') {
@@ -116,6 +133,9 @@ async function listAction(context: CommandContext, args: string) {
   };
 }
 
+// 【補足】インストール済み拡張をマークダウン風のテキストで一覧表示する。
+// 各行: 有効/無効（✓/✗）、表示名（ロケールに応じた名前）、含まれる MCP サーバー・スキル・コマンドの数。
+// 説明文は 80 文字を超えたら末尾を「…」で切り詰める。単数/複数で翻訳キーを使い分けている。
 async function listTextAction(context: CommandContext, _args: string) {
   const config = context.services.config;
   if (!config) {
@@ -206,6 +226,13 @@ async function listTextAction(context: CommandContext, _args: string) {
   };
 }
 
+// 【補足】install の action。手順:
+// 1. 対話モード以外は拒否。ExtensionManager が使えない環境（instanceof で判定）では何もしない。
+// 2. parseInstallSource() でソース文字列（git URL / ローカルパスなど）をインストール情報に変換する。
+// 3. installExtension() でインストールし、成功したら reloadCommands() でスラッシュコマンド一覧を再読み込みする
+//    （拡張が追加するコマンドを使えるようにするため）。
+// 4. 「インストールは完了したが再読み込みで警告が出た」エラーは warning として扱い、コマンドの再読み込みは行う。
+// URL に含まれる認証情報（https://user:token@host/... など）は redactUrlCredentials() で伏せ字にしてから表示する。
 async function installAction(context: CommandContext, args: string) {
   const mode = context.executionMode ?? 'interactive';
   if (mode !== 'interactive') {
@@ -258,6 +285,7 @@ async function installAction(context: CommandContext, args: string) {
       Date.now(),
     );
     // FIXME: refresh command controlled by ui for now, cannot be auto refreshed by extensionManager
+    // FIXME: 現状コマンドの再読み込みは UI 側が制御しており、extensionManager から自動では再読み込みできない
     context.ui.reloadCommands();
   } catch (error) {
     if (isExtensionCommittedWithWarningsError(error)) {
@@ -289,6 +317,11 @@ async function installAction(context: CommandContext, args: string) {
   return undefined;
 }
 
+// 【補足】拡張名の補完候補を返す。呼び出されたサブコマンド名（context.invocation?.name）に応じて絞り込む:
+// enable なら無効な拡張だけ、disable/restart なら有効な拡張だけ。uninstall/detail 以外では `--all` も候補に加える。
+// 【補足】このファイル内のサブコマンドは enable/disable などを持たず、これら 3 つの補完関数
+// （completeExtensions / completeExtensionsAndScopes / completeExtensionsExplore のうち前 2 つ）は
+// リポジトリ内のどこからも参照されていない（explore だけは exploreExtensionsCommand.completion で使用）。
 export async function completeExtensions(
   context: CommandContext,
   partialArg: string,
@@ -321,6 +354,8 @@ export async function completeExtensions(
   return suggestions;
 }
 
+// 【補足】拡張名の各候補に `--scope user` / `--scope workspace` を付けた候補を作る。
+// flatMap は「各要素を配列に変換して 1 段平坦化する」配列メソッド（Java の Stream.flatMap に相当）。
 export async function completeExtensionsAndScopes(
   context: CommandContext,
   partialArg: string,
@@ -332,6 +367,7 @@ export async function completeExtensionsAndScopes(
   ]);
 }
 
+// 【補足】explore のソース名（'Gemini' / 'ClaudeCode'）の補完。
 export async function completeExtensionsExplore(
   context: CommandContext,
   partialArg: string,
@@ -397,6 +433,7 @@ export const extensionsCommand: SlashCommand = {
     installCommand,
     exploreExtensionsCommand,
   ],
+  // 【補足】`action!` の `!` は非 null アサーション（manageExtensionsCommand.action は必ず定義済み）。
   action: async (context, args) => {
     const executionMode = context.executionMode ?? 'interactive';
     if (executionMode === 'interactive') {

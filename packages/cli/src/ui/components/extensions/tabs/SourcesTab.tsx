@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 拡張機能管理ダイアログの「Sources」タブ（コメント中では旧称の「Marketplaces」タブとも呼ばれる）。
+// - 一覧: 「+ 拡張機能を直接インストール」「+ マーケットプレイスを追加」の 2 つの操作行と、登録済みマーケットプレイスの行。
+// - マーケットプレイスの詳細: ExtensionManager.loadSource() で marketplace.json を読み、プラグイン数とインストール済みの
+//   プラグインを表示。「Browse」（Discover タブへ絞り込み付きで移動）/「Update」（再取得）/「Remove」（登録解除）を選べる。
+// - 呼び出す core API（packages/core/src/extension/extensionManager.ts）: addSource / removeSource / loadSource /
+//   markSourceUpdated / installExtension、およびインストール元の解析 parseInstallSource。
+// - マーケットプレイス名・URL は信頼できない外部入力なので、表示時に stripUnsafeCharacters / redactUrlCredentials を通す。
+// - 呼び出し元: ExtensionsManagerDialog.tsx（activeTab が SOURCES のとき描画）。
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../../../semantic-colors.js';
@@ -31,8 +39,12 @@ const debugLogger = createDebugLogger('SOURCES_TAB');
 
 // How many installed plugins to list in the marketplace detail before
 // collapsing the rest into a "… and N more" summary (keeps the view short).
+// マーケットプレイスの詳細で、インストール済みプラグインを何件まで列挙するか。それを超えた分は
+// 「… and N more」という要約にまとめる（画面を短く保つため）。
 const INSTALLED_PREVIEW_LIMIT = 5;
 
+// 【補足】タブ内の画面状態: 一覧 / 拡張機能の直接インストール入力 / マーケットプレイス追加入力 /
+// マーケットプレイス詳細 / 削除確認。SourceDetailAction は詳細画面で選べる操作。
 type SourcesView =
   | 'list'
   | 'install-extension'
@@ -43,6 +55,9 @@ type SourceDetailAction = 'browse' | 'update' | 'remove';
 
 // Flat, navigable entries shown on the Marketplaces tab list. Installed
 // extensions are not listed here — they live on the Installed tab.
+// Marketplaces タブ（現 Sources タブ）の一覧に表示する、平坦で移動可能な項目。
+// インストール済みの拡張機能はここには並べない（それらは Installed タブにある）。
+// 【補足】kind を判別子とする判別可能ユニオン。'marketplace' の場合だけ source プロパティを持つ。
 type Entry =
   | { kind: 'install-extension' }
   | { kind: 'add-marketplace' }
@@ -53,14 +68,16 @@ interface SourcesTabProps {
   isActive: boolean;
   onLockChange: (locked: boolean) => void;
   onStatus: (status: StatusMessage | null) => void;
+  // 【補足】onChanged: ソースやインストール状態が変わったことをダイアログへ通知する（reloadSignal を増やし他タブを再読み込みさせる）。
   onChanged: () => void;
-  /** Switch to the Discover tab filtered to the given marketplace. */
+  /** Switch to the Discover tab filtered to the given marketplace. （指定したマーケットプレイスで絞り込んだ Discover タブに切り替える） */
   onBrowse: (marketplaceName: string) => void;
-  /** Provide a context-aware footer hint for the list (null = default). */
+  /** Provide a context-aware footer hint for the list (null = default). （一覧用に、状況に応じたフッターのヒントを提供する（null = 既定のヒント）） */
   onFooter: (hint: string | null) => void;
   reloadSignal: number;
 }
 
+// 【補足】ISO 8601 形式の日時文字列を、実行環境のロケールに合わせた日付表記に変換する（解析できなければ null）。
 function formatDate(iso?: string): string | null {
   if (!iso) return null;
   const time = Date.parse(iso);
@@ -88,12 +105,17 @@ export const SourcesTab = ({
     useState<ClaudeMarketplaceConfig | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   // The marketplace currently being viewed or confirmed.
+  // 現在表示中、または削除確認中のマーケットプレイス。
+  // 【補足】detailConfig は読み込んだ marketplace.json の内容（読み込み失敗時は null）、
+  // input はテキスト入力欄の値、busy は追加/インストール処理の実行中フラグ。
   const [detailSource, setDetailSource] = useState<ExtensionSource | null>(
     null,
   );
 
   const extensionManager = config.getExtensionManager();
 
+  // 【補足】インストール済み拡張機能（詳細画面で「インストール済み」を判定するため）と、登録済みソースを読み直す。
+  // refreshCache() が失敗してもログを出すだけで、手元の情報で一覧を更新する。
   const load = useCallback(async () => {
     if (!extensionManager) return;
     try {
@@ -110,6 +132,8 @@ export const SourcesTab = ({
   }, [load, reloadSignal]);
 
   // Entries: two action rows, then the configured marketplaces.
+  // 項目: 2 つの操作行の後に、登録済みのマーケットプレイスを並べる。
+  // 【補足】`'marketplace' as const` は kind を string ではなくリテラル型にして Entry 型に合わせるための指定。
   const entries = useMemo<Entry[]>(
     () => [
       { kind: 'install-extension' },
@@ -120,6 +144,7 @@ export const SourcesTab = ({
   );
 
   // Keep the cursor in range as the list changes.
+  // 一覧が変わってもカーソルが範囲内に収まるようにする。
   useEffect(() => {
     if (selectedIndex >= entries.length) {
       setSelectedIndex(0);
@@ -130,6 +155,10 @@ export const SourcesTab = ({
 
   // Context-aware footer hint. Mostly list-view only, but the marketplace
   // detail surfaces an R-to-retry hint when its load failed.
+  // 状況に応じたフッターのヒント。ほぼ一覧画面専用だが、マーケットプレイスの詳細で読み込みに失敗したときは
+  // 「R で再試行」のヒントを表示する。
+  // 【補足】onFooter はダイアログの setTabFooter。useEffect の戻り値（クリーンアップ関数）で null に戻すので、
+  // 依存値が変わるときやアンマウント時にヒントが残らない。
   useEffect(() => {
     if (!isActive) {
       onFooter(null);
@@ -138,6 +167,8 @@ export const SourcesTab = ({
     if (view === 'detail') {
       // R re-fetches in the detail view either way; advertise it in the
       // footer (as a retry on failure, a refresh once loaded).
+      // 詳細画面ではどちらの場合も R で再取得できるので、それをフッターで知らせる
+      // （失敗時は再試行として、読み込み済みなら更新として）。
       if (detailLoading) {
         onFooter(null);
       } else if (!detailConfig) {
@@ -177,6 +208,8 @@ export const SourcesTab = ({
     onLockChange(false);
   }, [onLockChange]);
 
+  // 【補足】マーケットプレイス追加の確定（入力欄で Enter）。addSource() はソースを解決して名前を得て登録する。
+  // エラーメッセージには URL が含まれ得るため redactUrlCredentials で認証情報を伏せて表示する。
   const submitAdd = useCallback(async () => {
     if (!extensionManager || !input.trim()) return;
     setBusy(true);
@@ -199,6 +232,9 @@ export const SourcesTab = ({
     }
   }, [extensionManager, input, onStatus, load, onChanged, goToList]);
 
+  // 【補足】拡張機能の直接インストールの確定。parseInstallSource() で入力（GitHub の owner/repo、SSH、npm、
+  // ローカルパスなど）を解析し、installExtension() を既定の引数（user スコープ）で呼ぶ。
+  // 「コミット済みだが警告あり」の例外は失敗ではなく警告として扱い、成功時と同様に一覧へ戻る。
   const submitInstall = useCallback(async () => {
     if (!extensionManager || !input.trim()) return;
     setBusy(true);
@@ -232,6 +268,8 @@ export const SourcesTab = ({
     }
   }, [extensionManager, input, onStatus, load, onChanged, goToList]);
 
+  // 【補足】マーケットプレイスの詳細を開く。先に画面を切り替えてロックし、loadSource() の完了を待つ間は
+  // 「Loading...」を表示する。失敗時は detailConfig が null のままになり、再試行/削除の画面が表示される。
   const openSourceDetail = useCallback(
     async (source: ExtensionSource) => {
       onStatus(null);
@@ -254,6 +292,8 @@ export const SourcesTab = ({
 
   // Re-fetch the marketplace config for the currently-open detail. Used by the
   // R key so a failed load can be retried without leaving the detail view.
+  // 現在開いている詳細のマーケットプレイス設定を再取得する。R キーで使われ、詳細画面を離れずに
+  // 読み込みの失敗を再試行できるようにする。
   const refetchDetail = useCallback(async () => {
     if (!extensionManager || !detailSource) return;
     setDetailLoading(true);
@@ -275,6 +315,9 @@ export const SourcesTab = ({
     // this runs synchronously inside the keypress broadcast loop, so an
     // unguarded throw would tear down the whole TUI session. Degrade to an
     // error toast instead.
+    // removeSource() → atomicWriteFileSync は例外を投げ得る（EACCES/EROFS/ENOSPC や、Windows での
+    // marketplaces.json のロック）。非同期の兄弟ハンドラーと違って、この処理はキー入力のブロードキャストループ内で
+    // 同期的に実行されるため、捕捉しない例外は TUI セッション全体を落としてしまう。代わりにエラー表示へ格下げする。
     try {
       const removed = extensionManager.removeSource(detailSource.name);
       if (removed) {
@@ -293,6 +336,8 @@ export const SourcesTab = ({
     goToList();
   }, [extensionManager, detailSource, onStatus, load, onChanged, goToList]);
 
+  // 【補足】詳細画面の「Update marketplace」。marketplace.json を再取得し、成功時だけ最終更新日時を記録する
+  // （markSourceUpdated() は探索キャッシュも無効化するので、次の Discover 表示で再取得される）。
   const updateSource = useCallback(async () => {
     if (!extensionManager || !detailSource) return;
     setDetailLoading(true);
@@ -302,6 +347,9 @@ export const SourcesTab = ({
       // loadSource returns null when the marketplace is unreachable / invalid.
       // Only advance the lastUpdated timestamp and report success on a real
       // refresh — otherwise a failed update would show "Updated marketplace X".
+      // loadSource はマーケットプレイスに到達できない/内容が不正なときに null を返す。
+      // 実際に更新できたときだけ lastUpdated の日時を進めて成功を報告する。そうしないと、
+      // 失敗した更新でも「Updated marketplace X」と表示されてしまう。
       if (cfg === null) {
         onStatus({
           type: 'error',
@@ -329,6 +377,8 @@ export const SourcesTab = ({
     }
   }, [extensionManager, detailSource, load, onChanged, onStatus]);
 
+  // 【補足】詳細画面の操作選択（RadioButtonSelect の onSelect）。browse は親の handleBrowseSource()
+  // （ExtensionsManagerDialog.tsx）を呼んで Discover タブへ移動し、remove は削除確認画面へ進む。
   const handleSourceDetailAction = useCallback(
     (action: SourceDetailAction) => {
       if (!detailSource) return;
@@ -344,6 +394,8 @@ export const SourcesTab = ({
   );
 
   // List keyboard: navigate entries, Enter dispatches by kind, d removes.
+  // 一覧のキー操作: 項目間を移動し、Enter は項目の種類に応じて処理を振り分け、d で削除する。
+  // 【補足】削除はマーケットプレイス行でのみ有効で、x キーでも同じ動作になる。
   useKeypress(
     (key) => {
       if (entries.length === 0) return;
@@ -390,6 +442,7 @@ export const SourcesTab = ({
   );
 
   // Input views: Escape cancels.
+  // 入力画面: Esc で取り消す（処理の実行中は無視する）。
   useKeypress(
     (key) => {
       if (key.name === 'escape' && !busy) {
@@ -403,6 +456,7 @@ export const SourcesTab = ({
 
   // Marketplace detail: Escape goes back; R re-fetches (retry on load failure);
   // the selector owns Enter.
+  // マーケットプレイスの詳細: Esc で戻り、R で再取得する（読み込み失敗時の再試行）。Enter は操作選択側が処理する。
   useKeypress(
     (key) => {
       if (key.name === 'escape') {
@@ -420,6 +474,7 @@ export const SourcesTab = ({
   );
 
   // Remove-marketplace confirmation.
+  // マーケットプレイス削除の確認（y / Enter で削除、n / Esc で取り消し）。
   useKeypress(
     (key) => {
       if (key.name === 'return' || key.sequence === 'y') {
@@ -499,6 +554,9 @@ export const SourcesTab = ({
     );
   }
 
+  // 【補足】詳細画面: マーケットプレイス名と取得元、プラグイン数、このマーケットプレイスのうちインストール済みの
+  // プラグイン（名前一致で判定、最大 INSTALLED_PREVIEW_LIMIT 件）と操作一覧を表示する。
+  // 読み込みに失敗した場合は、エラーと「削除」だけを選べる操作一覧を表示する。
   if (view === 'detail' && detailSource) {
     const plugins = detailConfig?.plugins ?? [];
     const availableCount = plugins.length;
@@ -633,6 +691,9 @@ export const SourcesTab = ({
   }
 
   // List view.
+  // 一覧画面。
+  // 【補足】renderRow は 1 行分の描画ヘルパー。index は entries 上の位置で、選択判定に使う。
+  // 操作行（isAction）はリンク色で表示する。
   const renderRow = (
     index: number,
     label: string,
@@ -662,6 +723,7 @@ export const SourcesTab = ({
     );
   };
 
+  // 【補足】entries の先頭 2 件は操作行なので、マーケットプレイス行のインデックスは 2 から始まる。
   const sourcesStart = 2;
 
   return (
@@ -690,6 +752,8 @@ export const SourcesTab = ({
               // Persisted marketplace name is stored raw from untrusted config;
               // scrub it at the render site (also defends already-persisted
               // entries) like the detail header does.
+              // 永続化されたマーケットプレイス名は、信頼できない設定から未加工のまま保存されている。
+              // 詳細画面の見出しと同様に描画箇所で除去する（既に永続化済みの項目への防御にもなる）。
               stripUnsafeCharacters(source.name),
               `${redactUrlCredentials(source.source)} (${source.type})`,
             ),

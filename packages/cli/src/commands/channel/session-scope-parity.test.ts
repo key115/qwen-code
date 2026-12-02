@@ -15,6 +15,12 @@ import {
   multiSessionCompatibilityError,
 } from './config-utils.js';
 
+// 【補足】このファイルの役割: デーモン側（config-utils.ts の effectiveSessionScope）と Web Shell 側
+// （packages/web-shell/client/components/channels/channel-editor-state.ts の createChannelEditorDraft）で、
+// チャネルのセッションスコープ（会話をどの単位で 1 セッションにまとめるか: user / thread / chat_thread / single）
+// の決定結果が一致することを確かめる「パリティ（同等性）テスト」。
+// 同じ規則が 2 か所に重複実装されているため、片方だけ変更されたときにここで検出する。
+
 // The Web Shell editor re-derives the multiSession-forced scope instead of
 // importing the daemon rule (it is browser code; the SDK is the only shared
 // boundary). This test is the coupling: the client copy must resolve the same
@@ -36,6 +42,7 @@ const clientModulePath = fileURLToPath(
   ),
 );
 
+// 【補足】動的 import の戻り値は型が付かないため、使う関数のシグネチャだけを手書きした型でキャストする。
 type ClientDraftModule = {
   createChannelEditorDraft: (
     descriptor: unknown,
@@ -43,8 +50,11 @@ type ClientDraftModule = {
   ) => { values: Record<string, string | boolean> };
 };
 
+// 【補足】文字列リテラル型のユニオン。Java の enum に近いが、実体はただの文字列で、undefined（既定値なし）も含む。
 type ScopeDefault = 'user' | 'thread' | 'chat_thread' | 'single' | undefined;
 
+// 【補足】テスト用のチャネル種別記述子（descriptor）を作る。sessionScope 列挙フィールドの default に
+// プラグイン既定値を入れ（undefined なら default 自体を付けない）、multiSession 真偽フィールドも持たせる。
 function descriptorFor(defaultSessionScope: ScopeDefault) {
   const field: Record<string, unknown> = {
     key: 'sessionScope',
@@ -70,6 +80,7 @@ function descriptorFor(defaultSessionScope: ScopeDefault) {
   } as unknown as DaemonChannelTypeDescriptor;
 }
 
+// 【補足】保存済み設定（rawConfig）を持つ停止中のチャネルインスタンスのスナップショットを作る。
 function instanceFor(
   rawConfig: Record<string, unknown>,
 ): DaemonChannelInstanceSnapshot {
@@ -82,6 +93,8 @@ function instanceFor(
   } as unknown as DaemonChannelInstanceSnapshot;
 }
 
+// 【補足】検証ケース一覧: プラグイン既定値（thread / chat_thread / なし）× multiSession の有無、
+// および「明示的に保存されたスコープが強制スコープより優先される」ケース。
 const CASES: Array<{
   label: string;
   pluginDefault: ScopeDefault;
@@ -137,6 +150,12 @@ const CASES: Array<{
   },
 ];
 
+// 【補足】各ケースで次を行う:
+//   1. Web Shell のモジュールを実行時に動的 import する
+//   2. デーモン側 effectiveSessionScope でスコープを求める
+//   3. Web Shell 側 createChannelEditorDraft でエディターの初期値を作る
+//   4. 両者の sessionScope が一致すること、保存値が無い場合はその値がストアの検証を通ることを確認する
+// it.each の '$label' はケースオブジェクトの label プロパティをテスト名に埋め込む書式。
 describe('web-shell/daemon session scope parity', () => {
   it.each(CASES)('$label', async (testCase) => {
     const { createChannelEditorDraft } = (await import(

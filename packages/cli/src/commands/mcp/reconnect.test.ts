@@ -11,6 +11,16 @@ import { assembleMcpServers } from '../../config/mcpServers.js';
 import { isWorkspaceTrusted } from '../../config/trustedFolders.js';
 import { Config, ExtensionManager } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: `qwen mcp reconnect [server-name] [--all]`（packages/cli/src/commands/mcp/reconnect.ts の
+// reconnectCommand）のユニットテスト。このコマンドは使い捨ての Config（createMinimalConfig()）を作り、
+// ToolRegistry.discoverToolsForServer() で MCP サーバーへ再接続し、状態レジストリ（getMCPServerStatus）で
+// 実際に接続できたかを確認してから成功/失敗/スキップを表示し、最後に config.shutdown() する。
+// 主な検証観点:
+//   1. 単一サーバー / --all の成功・失敗表示と終了コード（process.exit(1)）
+//   2. 「接続を試して失敗」と「意図的にスキップ（無効化・承認待ち・未信頼・allowed/excluded）」の区別
+//   3. 使い捨て Config に渡す設定（信頼状態、allowed/excluded、利用統計、プロキシ）が通常セッションと一致すること
+// Config 等の core クラスはすべてモックし、実プロセス起動やネットワーク接続は行わない。
+
 const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 const mockProcessExit = vi.hoisted(() => vi.fn());
@@ -62,6 +72,8 @@ vi.mock('@qwen-code/qwen-code-core', () => ({
     value === undefined ? undefined : value === 'true' || value === '1',
 }));
 
+// 【補足】`as vi.Mock` は型アサーション（Java のキャストに近いがコンパイル時のみで実行時チェックはない）。
+// import した関数は vi.mock() で既にモックに置き換わっているので、モック用 API（mockReturnValue 等）を使えるように型を付け直す。
 const mockedLoadSettings = loadSettings as vi.Mock;
 const mockedAssembleMcpServers = assembleMcpServers as vi.Mock;
 const mockedIsWorkspaceTrusted = isWorkspaceTrusted as vi.Mock;
@@ -132,6 +144,8 @@ describe('mcp reconnect command', () => {
       source: 'file',
     });
 
+    // 【補足】process.exit を何もしないモックに差し替え、テストランナー自体が終了しないようにする。
+    // 終了コードは mockProcessExit の呼び出し引数で検証する。
     Object.defineProperty(process, 'exit', {
       value: mockProcessExit,
       writable: true,
@@ -142,6 +156,8 @@ describe('mcp reconnect command', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】サーバー名を指定した単一再接続の経路。各テストは handler を直接呼び、
+  // yargs が組み立てる argv（'server-name' と all）を手で渡している。
   describe('reconnect specific server', () => {
     it('should successfully reconnect a specific server', async () => {
       mockedLoadSettings.mockReturnValue({
@@ -168,6 +184,8 @@ describe('mcp reconnect command', () => {
       );
     });
 
+    // 【補足】承認待ちのサーバー名一覧（pendingMcpServers）が Config に渡ることを確認する。
+    // Config 側がそれらへの接続をスキップできるようにするため。
     it('passes pending gated servers to the reconnect config', async () => {
       const mcpServers = {
         approved: { command: '/path/to/server' },
@@ -219,6 +237,8 @@ describe('mcp reconnect command', () => {
       );
     });
 
+    // 【補足】settings の mcpServers だけでなく、assembleMcpServers() が .mcp.json などを統合した結果から
+    // 対象サーバーを探すこと（project スコープのサーバーも再接続できること）を確認する。
     it('reconnects project servers from assembled MCP config', async () => {
       const settingsServers = {
         user: { command: '/path/to/user' },
@@ -295,6 +315,7 @@ describe('mcp reconnect command', () => {
     });
   });
 
+  // 【補足】--all 指定時の一括再接続。各サーバーの結果を ✓ / ✗ / - の記号付きで 1 行ずつ出力する。
   describe('reconnect all servers', () => {
     it('should successfully reconnect all servers', async () => {
       mockedLoadSettings.mockReturnValue({
@@ -393,6 +414,9 @@ describe('mcp reconnect command', () => {
     });
   });
 
+  // 【補足】このコマンドは別プロセスで動くため、既に起動中の対話セッションの MCP ツールは更新できない。
+  // その旨の注意書きが成功・失敗の両方で出ること、および初期化時に不要な処理（バックグラウンド検出・LLM 初期化・
+  // ファイル監視）を省くことを検証する。
   describe('process scope (issue #9944)', () => {
     it.each([false, true])(
       'initializes without background discovery, chat or file hooks (all=%s)',
@@ -877,6 +901,7 @@ describe('mcp reconnect command', () => {
     });
   });
 
+  // 【補足】isTrusted が undefined（未決定）のときは true として扱う。trustedFolder の既定値の検証。
   describe('workspace trust in the throwaway config (issue #9944)', () => {
     // createMinimalConfig must carry the real workspace trust state so the
     // untrusted-skip branch is reachable and consistent with a normal

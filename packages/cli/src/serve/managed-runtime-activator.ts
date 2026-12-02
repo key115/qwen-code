@@ -41,7 +41,8 @@ export interface ManagedWorkerBoot {
   readonly outputRoot: string;
 }
 // 【補足】起動済みワーカーへの接続先。deadline は起動（準備）の期限（Date.now() 基準のミリ秒時刻）で、
-// local-process-runtime-activator.ts では起動開始時刻 + MANAGED_RUNTIME_STARTUP_MS から計算される。
+// local-process-runtime-activator.ts では起動開始時刻 + MANAGED_RUNTIME_STARTUP_MS（options.startupMs で
+// 上書き可）から計算され、既に ready な世代を再利用する場合は現在時刻から計算し直される。
 export interface ManagedRuntimeEndpoint {
   readonly url: string;
   readonly boot: ManagedWorkerBoot;

@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-runtime-skill-source.ts の ManagedRuntimeSkillSources と
+// parseManagedRuntimeSkillControl のユニットテスト。
+// ManagedRuntimeSkillSources は、セッションのワークスペース内にあるプロジェクト Skill
+// （.qwen/skills/<名前>/SKILL.md や .agents/skills/... ）を列挙し（candidates）、
+// 指定 Skill を tar.gz のスナップショットにまとめ（snapshot）、それを 256KiB 単位のチャンクで
+// base64 にして返す（archive）制御操作を提供する。
+// 本番では packages/cli/src/serve/managed-extension-runtime.ts がインスタンスを生成して使う。
+// ここでは実ファイルシステム上の一時ディレクトリを使い、列挙・スナップショット・チャンク配信・
+// 所有権チェック（admits）・期限切れ・入力検証が仕様どおりかを確かめる。
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -16,6 +25,12 @@ import {
   type ManagedRuntimeSkillCandidate,
 } from './managed-runtime-skill-source.js';
 
+// 【補足】各テストで共有する可変状態。beforeEach で毎回作り直す。
+// - temporary: テストごとの一時ディレクトリ（mkdtemp で作成）
+// - root: セッションのワークスペースとして扱うディレクトリ
+// - sources: テスト対象のインスタンス
+// - active: false にするとワークスペースの所有権チェック（admits）が常に拒否になる
+// - denied: このパス接頭辞で始まるファイルを admits で拒否する（別セッションの所有を模擬）
 let temporary: string;
 let root: string;
 let sources: ManagedRuntimeSkillSources;
@@ -27,6 +42,10 @@ beforeEach(async () => {
   await fs.mkdir(root);
   active = true;
   denied = undefined;
+  // 【補足】第 1 引数はスナップショットのキャッシュ置き場、第 2 引数はセッション ID から
+  // ワークスペース情報（directory / origin / admits）を解決する非同期関数。
+  // admits はファイルがこのセッションの管理下にあるかを判定するコールバックで、
+  // テストでは active と denied を通じて結果を切り替えられるようにしている。
   sources = new ManagedRuntimeSkillSources(
     path.join(temporary, 'cache'),
     async () => ({
@@ -41,16 +60,22 @@ beforeEach(async () => {
     }),
   );
 });
+// 【補足】vi.restoreAllMocks() で Date.now のスパイ等を元に戻し、
+// sources.close() でタイマーとキャッシュを片付けてから一時ディレクトリを削除する。
 afterEach(async () => {
   vi.restoreAllMocks();
   await sources.close();
   await fs.rm(temporary, { recursive: true, force: true });
 });
+// 【補足】以下はテスト用ヘルパー。
+// file(): ワークスペース（root）からの相対パスにファイルを作る。mode で実行権限なども指定可能。
 async function file(relative: string, body: string | Buffer, mode?: number) {
   const name = path.join(root, relative);
   await fs.mkdir(path.dirname(name), { recursive: true });
   await fs.writeFile(name, body, { mode });
 }
+// 【補足】skill(): `<provider>/skills/<directory>/SKILL.md` を YAML フロントマター付きで作る。
+// provider は '.qwen' や '.agents' などの設定ディレクトリ名。extra はフロントマターへの追加行。
 async function skill(
   provider: string,
   directory: string,
@@ -62,6 +87,8 @@ async function skill(
     `---\nname: ${name}\ndescription: Inspect files\n${extra}---\nInspect resources.`,
   );
 }
+// 【補足】candidates(): 'extension-skill-candidates' 操作で Skill 候補一覧を取得する。
+// operationId は操作ごとの一意 ID（randomUUID）。
 async function candidates() {
   return (
     await sources.control('session', {
@@ -70,6 +97,8 @@ async function candidates() {
     })
   )['candidates'] as ManagedRuntimeSkillCandidate[];
 }
+// 【補足】snapshot(): 'extension-skill-snapshot' 操作で候補の tar.gz スナップショットを準備させる。
+// 同じ operationId を渡すと冪等な再試行（同じ結果が返る）になることを後続テストで確かめる。
 async function snapshot(
   candidate: ManagedRuntimeSkillCandidate,
   operationId = randomUUID(),
@@ -85,7 +114,13 @@ async function snapshot(
   };
 }
 
+// 【補足】プロジェクト Skill の列挙・スナップショット・チャンク配信の振る舞いを検証するテスト群。
 describe('Runtime project Skill snapshots', () => {
+  // 【補足】name が長すぎる（300 文字）、description が長すぎる（5000 文字）、
+  // description に NUL 文字を含む、という不正なフロントマターの Skill があっても、
+  // 一覧全体は失敗せず、その候補だけが compatible: false（説明は空）として隔離されることを検証する。
+  // 正常な Skill まで巻き添えで使えなくならないことが目的。
+  // it.each は Java の JUnit のパラメータ化テストに相当する。
   it.each([
     ['name', 'x'.repeat(300)],
     ['description', 'x'.repeat(5000)],
@@ -110,6 +145,10 @@ describe('Runtime project Skill snapshots', () => {
     });
   });
 
+  // 【補足】9 個の Skill を連続でスナップショット化できること（同時準備数の上限に
+  // 引っかからず、順次ならいくらでも処理できること）と、同じチャンクを再要求しても
+  // 同一の内容が返る（ダウンロード再試行が可能）ことを検証する。
+  // 最後に、最初の operationId で再度 snapshot すると前回と同じ結果が返る（冪等性）ことも確認する。
   it('prepares nine consecutive snapshots and preserves downloaded chunk retries', async () => {
     for (let i = 0; i < 9; i++) await skill('.qwen', 'skill' + i);
     const listed = await candidates();
@@ -141,6 +180,11 @@ describe('Runtime project Skill snapshots', () => {
     );
   });
 
+  // 【補足】スナップショット準備中に close()（リタイア）された場合の競合状態を検証する。
+  // admits の 2 回目のルート確認（最終所有権チェック）で処理を止め、その間に close() してから再開させる。
+  // 期待結果: スナップショットは公開されず 'unavailable' で失敗し、キャッシュディレクトリにも何も残らない。
+  // release/reached は Promise の resolve 関数を外に取り出したもので、テストから処理の進行を
+  // 手動で制御するための典型的な手法。
   it('does not publish a snapshot that finishes its ownership check after retirement', async () => {
     await skill('.qwen', 'review');
     const candidate = (await candidates())[0];
@@ -177,6 +221,11 @@ describe('Runtime project Skill snapshots', () => {
       [],
     );
   });
+  // 【補足】プロバイダーの優先順位を検証する。.qwen と .agents に同名 'review' の Skill があれば
+  // .qwen 側が有効（shadowed: false）、.agents 側が隠される（shadowed: true）。
+  // また allowed-tools のような未対応フロントマターを持つ Skill は compatible: false になり、
+  // プロジェクトの Skill ルート外（user-skills/）のファイルは発見されないこと、
+  // digest がすべて SHA-256 の 16 進 64 文字であることも確かめる。
   it('uses project provider precedence and reports unsupported frontmatter', async () => {
     await skill('.qwen', 'review');
     await skill('.agents', 'other', 'review');
@@ -198,6 +247,13 @@ describe('Runtime project Skill snapshots', () => {
     );
   });
 
+  // 【補足】スナップショットのチャンク配信の性質を総合的に検証する。
+  // 1. 同じ operationId での再要求は同じ結果（冪等）、異なる digest を渡すと 'conflict' で拒否
+  // 2. 600KB のバイナリを含むため、チャンクは 1 個 256KiB 以下で複数個に分割される
+  // 3. 全チャンクを連結した SHA-256 が sourceDigest と一致する
+  // 4. 展開すると .env（秘密情報）は含まれず、実行権限 0o755 は保持され、
+  //    出所情報 .qwen-managed-skill-origin.json（workspaceId / path / digest）が生成されている
+  // 5. 別セッション（other-session）からは同じ preparationId でも取得できない（セッションに束縛）
   it('serves immutable scope-bound chunks with matching digest and generated origin', async () => {
     await skill('.qwen', 'review');
     await file('.qwen/skills/review/assets/random.bin', randomBytes(600_000));
@@ -268,6 +324,9 @@ describe('Runtime project Skill snapshots', () => {
     ).rejects.toThrow('unavailable');
   });
 
+  // 【補足】候補を列挙した後に Skill の内容が変わった場合、スナップショットが 'source_changed' で
+  // 拒否されること（列挙時の digest と一致しない）を検証する。
+  // さらに所有権チェックが失敗する（active=false）と列挙自体が 'unavailable' になることも確かめる。
   it('rejects source changes after discovery and unavailable owners', async () => {
     await skill('.qwen', 'review');
     const candidate = (await candidates())[0];
@@ -277,6 +336,9 @@ describe('Runtime project Skill snapshots', () => {
     await expect(candidates()).rejects.toThrow('unavailable');
   });
 
+  // 【補足】セキュリティ検証: Skill ディレクトリ内のシンボリックリンク（/etc/passwd を指す）は
+  // ワークスペース外への脱出になり得るため拒否される。また別セッションが所有するファイル
+  // （denied で拒否される）を含む場合も 'unavailable' で拒否されることを確認する。
   it('refuses links and another Session file ownership', async () => {
     await skill('.qwen', 'review');
     await fs.symlink(
@@ -289,6 +351,10 @@ describe('Runtime project Skill snapshots', () => {
     await expect(candidates()).rejects.toThrow('unavailable');
   });
 
+  // 【補足】スナップショットの有効期限（15 分）を過ぎたチャンク要求が 'unavailable' になることを、
+  // Date.now をスパイで 16 分先に進めて検証する。
+  // 加えて parseManagedRuntimeSkillControl が、'..' を含むパス（ディレクトリ脱出）や
+  // 未知のフィールド（source）を含む操作を例外で拒否することも確かめる。
   it('expires chunks and rejects changed operation shapes', async () => {
     await skill('.qwen', 'review');
     const { operationId, result } = await snapshot((await candidates())[0]);

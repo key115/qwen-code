@@ -675,7 +675,7 @@ export class ManagedRuntimeProviderWorker {
 
   // 【補足】ブローカーから渡されたファイル履歴（スナップショット群）をこのランタイムに結び付ける。
   // 実行ディレクトリや実行コンテキストのダイジェストが一致しなければ拒否する。既にバインド済みなら
-  // 同一内容（ダイジェスト一致）の再バインドだけを許して現在の状態を返す。ターン開始後の初回バインドは拒否する。
+  // 同一内容（ダイジェスト一致）の再バインドだけを許して現在の状態を返す。ランタイムに実行中の作業がある間の初回バインドは拒否する（ターン開始前にバインドする必要がある）。
   private async bindHistory(
     value: ProviderRuntime,
     binding: ManagedToolFileHistoryBinding,
@@ -823,11 +823,12 @@ export class ManagedRuntimeProviderWorker {
 // ミドルウェアの順: キャッシュ禁止ヘッダー → リクエスト元の認証（authorizeManagedRuntime）→ サイズ上限付き JSON ボディ解析 → 本処理。
 // 本処理の流れ:
 //   1. リクエストを厳格に検証（parseManagedRuntimeProviderRequest）
-//   2. sshForegroundOnly（SSH ランタイム）なら、ファイル履歴系と release 以外の操作は 501 で拒否
+//   2. sshForegroundOnly（SSH ランタイム）なら、workspace-context / raw-file-history / history / release 以外の操作は 501 で拒否
 //   3. provider.control() を実行し、結果を JSON 往復でプレーンなデータに正規化（クラスインスタンス等を除去）
 //   4. レスポンスのエンベロープ分を差し引いた予算に収まるよう fitManagedRuntimeProviderResult() で縮小
 //   5. 自己検証（parseManagedRuntimeProviderResult）してから送信。それでも上限超過なら 413
-// エラーは種類に応じて 400（プロトコル・引数不正）または 409（競合・利用不可・その他）に変換する。
+// エラーは種類に応じて変換する: ManagedRuntimeProviderProtocolError はその status（400/409/501）、
+// ツールの準備エラー・プロトコルエラーは 400、それ以外（競合・利用不可・その他）は 409。
 export function registerManagedRuntimeProviderRoute(
   app: Application,
   identity: ManagedRuntimeRequestIdentity,

@@ -422,7 +422,7 @@ export async function launchAgentViewPtyHost(
     // 日本語
     // Windows 標準の ConPTY バックエンドでは、ワーカーが自然終了するたびに
     // `conhost.exe --headless` が残る（microsoft/node-pty#965）。
-    // 同梱バックエンドは起動直後にホストへの参照を解放する。#11497 と #11352 も参照。
+    // 同梱バックエンドは起動直後にホストへの参照を解放する。#11497 / #11352 と同じ対応。
     useConptyDll: process.platform === 'win32',
   });
   // 【補足】入力はバイト列（Buffer）で届くが、node-pty の write は文字列を受け取る。
@@ -491,8 +491,8 @@ export async function launchAgentViewPtyHost(
     shutdown(): void {
       ptyProcess.kill(process.platform === 'win32' ? undefined : 'SIGTERM');
     },
-    // 【補足】アタッチし直す時などに、前のクライアントの途中バイトが残らないよう
-    // デコーダーを作り直す【推測】。
+    // 【補足】新しいクライアントがアタッチした時（pty-host-process.ts の 'attachStream' 処理）に
+    // 呼ばれ、前のクライアントが送りかけた多バイト文字の途中バイトが残らないようデコーダーを作り直す。
     resetInput(): void {
       inputDecoder = new StringDecoder('utf8');
     },

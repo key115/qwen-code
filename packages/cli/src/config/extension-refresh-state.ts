@@ -4,12 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 拡張機能の「再読み込みが必要か」という状態と、その通知イベントを管理する状態クラス。
+// - ExtensionFileWatcher（extension-file-watcher.ts）がファイル変更を mark*() で知らせる。
+// - UI 側（packages/cli/src/ui/hooks/slashCommandProcessor.ts、packages/cli/src/ui/opentui/commands-dispatch.ts）が
+//   AppEvent.ExtensionRefreshNeeded（再読み込みが必要な旨をユーザーに通知）と
+//   AppEvent.ExtensionContentChanged（中身だけの変更なので自動で読み直す）を購読する。
+// - 再読み込みの実行中に起きた変更や、CLI 自身による書き換え中の変更（抑止）も考慮して、通知の重複や取りこぼしを防ぐ。
+// 生成元: packages/cli/src/llm.tsx。
 import { EventEmitter } from 'node:events';
 import { AppEvent } from '../utils/events.js';
 
+// 【補足】抑止を解除した後も、この時間（ミリ秒）だけ通知を抑止し続ける。
+// 書き換え直後に遅れて届くファイル監視のイベントを無視するため【推測】。
 const SUPPRESS_AFTER_MS = 1000;
 export const EXTENSION_RELOAD_FAILED_REASON = 'extension reload failed';
 
+// 【補足】主な状態:
+// - extensionRefreshNeeded: 再読み込み待ち（通知済み）。立っている間は追加の通知をしない。
+// - reloadInProgress / reloadRevision: 再読み込みの実行中フラグと、実行ごとの通し番号。
+// - changedDuringReload / contentChangedDuringReload: 再読み込み中に起きた変更。完了後に改めて通知する。
+// - suppressionDepth / suppressUntil: 抑止の入れ子の深さと、抑止を続ける時刻（Date.now() 基準）。
 export class ExtensionRefreshState {
   private extensionRefreshNeeded = false;
   private reloadInProgress = false;
@@ -29,6 +43,8 @@ export class ExtensionRefreshState {
     this.events.off(event, listener);
   }
 
+  // 【補足】再読み込みが必要な変更を記録する。戻り値は実際にイベントを発行したかどうか。
+  // 抑止中は無視、再読み込み中は完了後に回し、既に再読み込み待ちなら重複して通知しない。
   markExtensionsChanged(reason?: string): boolean {
     if (this.isSuppressed()) {
       return false;
@@ -45,6 +61,8 @@ export class ExtensionRefreshState {
     return true;
   }
 
+  // 【補足】自動で読み直せる中身の変更を記録する。markExtensionsChanged() と同じ条件で抑止されるが、
+  // extensionRefreshNeeded は立てない（自動反映できるので、待ち状態にはならない）。
   markExtensionContentChanged(reason?: string): boolean {
     if (this.isSuppressed()) {
       return false;
@@ -60,6 +78,8 @@ export class ExtensionRefreshState {
     return true;
   }
 
+  // 【補足】再読み込みが成功したときに呼ぶ。revision が現在の通し番号と違う（より新しい再読み込みが始まっている）なら
+  // 何もしない。再読み込み中に変更があれば、完了後にもう一度通知する（取りこぼし防止）。
   clearExtensionsChanged(revision?: number): void {
     if (revision !== undefined && revision !== this.reloadRevision) return;
     const changedDuringReload = this.changedDuringReload;
@@ -83,6 +103,7 @@ export class ExtensionRefreshState {
     }
   }
 
+  // 【補足】再読み込みの開始を記録し、通し番号を返す。呼び出し元は完了・失敗時にこの番号を渡す。
   notifyExtensionsReloadStarted(): number {
     const revision = ++this.reloadRevision;
     this.reloadInProgress = true;
@@ -92,6 +113,7 @@ export class ExtensionRefreshState {
     return revision;
   }
 
+  // 【補足】再読み込みが失敗したときに呼ぶ。再読み込み待ちの状態に戻し、失敗を通知する。
   markExtensionsReloadFailed(
     reason = EXTENSION_RELOAD_FAILED_REASON,
     revision?: number,
@@ -120,6 +142,8 @@ export class ExtensionRefreshState {
     return this.reloadInProgress;
   }
 
+  // 【補足】通知の抑止を開始し、抑止を終える関数を返す（Java でいえば AutoCloseable の close() を返すイメージ）。
+  // 返した関数は何度呼んでも 1 回分しか効かない（settled フラグ）。入れ子の抑止がすべて終わったら onSettle を呼ぶ。
   beginSuppression(onSettle?: () => void): () => void {
     this.suppressionDepth++;
     let settled = false;
@@ -134,6 +158,8 @@ export class ExtensionRefreshState {
     };
   }
 
+  // 【補足】fn を実行している間、通知を抑止する。ジェネリクス <T> で fn の戻り値の型をそのまま返す。
+  // fn が Promise を返した場合は、その完了（成功・失敗とも）まで抑止を続ける。
   suppressNotifications<T>(fn: () => T, onSettle?: () => void): T {
     const endSuppression = this.beginSuppression(onSettle);
 
@@ -160,6 +186,7 @@ export class ExtensionRefreshState {
   }
 }
 
+// 【補足】then メソッドを持つオブジェクト（thenable）かどうかを判定する型ガード。
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
     typeof value === 'object' &&

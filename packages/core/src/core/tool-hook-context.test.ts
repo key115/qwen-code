@@ -18,35 +18,54 @@ import {
   TOOL_HOOK_CONTEXT_TRUNCATION_NOTICE,
 } from './tool-hook-context.js';
 
+// 【補足】このファイルの役割: tool-hook-context.ts のユニットテスト。
+// フック（PreToolUse / PostToolUse 等）が返す追加コンテキスト（additionalContext）を
+// 1. boundToolHookContext(): 連結して文字数上限内に切り詰める
+// 2. appendToolHookContextToParts(): ツール結果（functionResponse）のテキストへ追記する
+// の 2 段階を検証する。どちらも packages/core/src/core/coreToolScheduler.ts から呼ばれ、
+// ここで作った内容がツール結果として LLM に送られる。
+
 describe('boundToolHookContext', () => {
+  // 【補足】undefined や空文字列のセグメントは捨て、残りを空行（\n\n）区切りで順序どおり連結すること。
   it('joins non-empty segments in order', () => {
     expect(boundToolHookContext(['pre', undefined, '', 'fail'], 100)).toBe(
       'pre\n\nfail',
     );
   });
 
+  // 【補足】有効なセグメントがない場合や上限が 0 の場合は、空文字列ではなく undefined を返すこと
+  // （呼び出し側は undefined で「追記なし」と判断する）。
   it('returns undefined when there is nothing to deliver', () => {
     expect(boundToolHookContext([undefined, ''], 100)).toBeUndefined();
     expect(boundToolHookContext(['x'], 0)).toBeUndefined();
   });
 
+  // 【補足】上限が無限大（Number.POSITIVE_INFINITY）なら長い文字列でも切り詰めないこと。
   it('does not bound an unlimited threshold', () => {
     const long = 'a'.repeat(50_000);
     expect(boundToolHookContext([long], Number.POSITIVE_INFINITY)).toBe(long);
   });
 
+  // 【補足】切り詰めた場合、末尾に付く切り詰め表示（TOOL_HOOK_CONTEXT_TRUNCATION_NOTICE）の文字数も
+  // 上限に含めて、結果全体がちょうど上限長になること。
+  // 末尾の `!` は非 null アサーション（undefined でないと型チェッカーに伝える TypeScript 構文）。
   it('counts the truncation notice against the limit', () => {
     const result = boundToolHookContext(['a'.repeat(200)], 100)!;
     expect(result).toHaveLength(100);
     expect(result.endsWith(TOOL_HOOK_CONTEXT_TRUNCATION_NOTICE)).toBe(true);
   });
 
+  // 【補足】上限はセグメントごとではなく連結後の全体に適用されること。
+  // 100 文字から切り詰め表示の長さを引いた分だけ先頭が残るので、少なくとも先頭 63 文字は 'a' のはず。
   it('shares the limit across segments', () => {
     const result = boundToolHookContext(['a'.repeat(80), 'b'.repeat(80)], 100)!;
     expect(result.length).toBeLessThanOrEqual(100);
     expect(result.startsWith('a'.repeat(63))).toBe(true);
   });
 
+  // 【補足】JavaScript の文字列は UTF-16 なので、絵文字（😀）は 2 つのコード単位（サロゲートペア）で表される。
+  // 切り詰め位置がペアの途中に来ても、前半（上位サロゲート）だけが残る壊れた文字列にならず、
+  // 絵文字ごと落とすことを確認する。
   it('never splits a surrogate pair', () => {
     const notice = TOOL_HOOK_CONTEXT_TRUNCATION_NOTICE.length;
     // Cut lands between the halves of the emoji.
@@ -59,21 +78,30 @@ describe('boundToolHookContext', () => {
     expect(result.length).toBeLessThanOrEqual(10 + notice);
   });
 
+  // 【補足】上限が切り詰め表示より短い場合は、表示を付けずに先頭部分だけを返すこと。
   it('returns a bare prefix when the limit cannot fit the notice', () => {
     expect(boundToolHookContext(['abcdefgh'], 4)).toBe('abcd');
   });
 });
 
 describe('appendToolHookContextToParts', () => {
+  // 【補足】テスト用ヘルパー: 指定 ID・応答内容の functionResponse パートを作る。
   const fr = (id: string, response: Record<string, unknown>): Part => ({
     functionResponse: { id, name: 'tool', response },
   });
 
+  // 【補足】追記するコンテキストがなければ、コピーせず同じ配列参照をそのまま返すこと（toBe は参照の同一性を比較）。
   it('returns the same array when there is no context', () => {
     const parts = [fr('c1', { output: 'ok' })];
     expect(appendToolHookContextToParts(parts, 'c1', undefined)).toBe(parts);
   });
 
+  // 【補足】ID が一致するパートの output にだけ追記し、
+  // - 戻り値は新しい配列（入力配列は変更しない＝イミュータブル）
+  // - 他のパート（別 ID・画像などのメディア）は同じ参照のまま
+  // - 元のパートの response は書き換わらない
+  // - 復旧情報（tool-output-recovery）が付いていなかったパートには付かない
+  // ことを確認する。
   it('appends to the matching functionResponse output without mutating', () => {
     const media: Part = { inlineData: { mimeType: 'image/png', data: 'AA' } };
     const parts = [fr('other', { output: 'x' }), fr('c1', { output: 'ok' })];
@@ -91,6 +119,11 @@ describe('appendToolHookContextToParts', () => {
     expect(getToolOutputRecovery(result[1])).toBeUndefined();
   });
 
+  // 【補足】サブエージェントのタイムアウト時など、ツール側が「復旧用テキスト」（再実行方法の案内と
+  // トランスクリプトの位置）を setToolOutputRecovery() で付けている場合の検証。
+  // コンテキスト追記後に enforceFunctionResponseBudget()（tools/tool-response-finalizer.ts、ツール結果の文字数予算を
+  // 強制する処理）で 660 文字に切り詰めても、復旧テキスト（reason と marker）と追記した 'ctx' が残ることを確認する。
+  // 追記で新しいパートを作る際に復旧情報が引き継がれないと、切り詰めで重要な案内が消えてしまうため。
   it.each(['output', 'error'])(
     'preserves producer recovery through context and another budget (%s)',
     (key) => {
@@ -123,6 +156,7 @@ describe('appendToolHookContextToParts', () => {
     },
   );
 
+  // 【補足】output がなく文字列の error を持つ応答（ツール失敗時）では、error に追記すること。
   it('appends to the error text of an error response', () => {
     const [part] = appendToolHookContextToParts(
       [fr('c1', { error: 'boom' })],
@@ -132,6 +166,8 @@ describe('appendToolHookContextToParts', () => {
     expect(part.functionResponse!.response).toEqual({ error: 'boom\n\nctx' });
   });
 
+  // 【補足】output が文字列でなくオブジェクトの場合は、JSON 文字列にしてから追記すること
+  // （文字列連結で "[object Object]" や undefined にならないように）。
   it('serializes a structured output instead of emitting undefined', () => {
     const [part] = appendToolHookContextToParts(
       [fr('c1', { output: { a: 1 } })],
@@ -143,11 +179,14 @@ describe('appendToolHookContextToParts', () => {
     });
   });
 
+  // 【補足】output も error もない応答では、output にコンテキストだけを設定すること。
   it('sets output when the response carries no text field', () => {
     const [part] = appendToolHookContextToParts([fr('c1', {})], 'c1', 'ctx');
     expect(part.functionResponse!.response).toEqual({ output: 'ctx' });
   });
 
+  // 【補足】プロバイダー側の ID と内部の callId が一致しなくても、functionResponse が 1 つしかなければ
+  // それを対象として追記すること（ID の不一致による追記漏れを防ぐフォールバック）。
   it('falls back to the only functionResponse when ids do not match', () => {
     const parts: Part[] = [
       { text: 'lead' },
@@ -159,6 +198,8 @@ describe('appendToolHookContextToParts', () => {
     });
   });
 
+  // 【補足】ID が一致せず functionResponse が複数ある場合や 1 つもない場合は、対象を一意に決められないので
+  // 誤ったツール結果へ追記しないよう、入力をそのまま返すこと。
   it('leaves ambiguous parts unchanged', () => {
     const parts = [fr('a', { output: 'x' }), fr('b', { output: 'y' })];
     expect(appendToolHookContextToParts(parts, 'c1', 'ctx')).toBe(parts);

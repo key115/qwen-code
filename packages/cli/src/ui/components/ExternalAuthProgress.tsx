@@ -10,6 +10,11 @@ import { theme } from '../semantic-colors.js';
 import { t } from '../../i18n/index.js';
 import { useKeypress } from '../hooks/useKeypress.js';
 
+// 【補足】このファイルの役割: 外部の認証フロー（OpenAI 互換プロバイダーでブラウザ等を使う認証）の
+// 進行中に表示する「認証完了をお待ちください」パネル。タイトル・メッセージ・詳細は呼び出し側が渡す。
+// 主な呼び出し元: components/DialogManager.tsx（uiState.auth.pendingAuthType === USE_OPENAI かつ
+// externalAuthState があるとき。onCancel で認証を取り消し、認証ダイアログに戻る）。
+
 interface ExternalAuthProgressProps {
   title: string;
   message: string;
@@ -23,6 +28,7 @@ export function ExternalAuthProgress({
   detail,
   onCancel,
 }: ExternalAuthProgressProps): React.JSX.Element {
+  // 【補足】onCancel が渡されたときだけキー購読を有効にする（isActive）。Esc と Ctrl+C の両方でキャンセル。
   useKeypress(
     (key) => {
       if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {

@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Runtime で拡張機能が起動する子プロセス（MCP サーバー・フック・
+// シェルコマンド）を「所有者（owner）」単位で管理し、確実に停止できるようにする。
+// 2 つのモードがある:
+// - 'linux-cgroup'（Linux 本番）: プロセスごとに cgroup ユニット（core の HookCommandCgroup）を作り、
+//   子孫プロセスを含むプロセスツリー全体を停止・空になったことの確認ができる（scope: process_tree）。
+// - 'developer-process-group'（macOS の開発環境）: 独立したプロセスグループで起動し、ランタイム台帳
+//   （ManagedRuntimeLedger）に登録してグループ単位で停止する（scope: process_group）。
+// 所有者情報はディスク上のジャーナル（options.directory）に永続化され、デーモンが再起動しても
+// 同じブート中であれば以前の所有者を復元して停止できる。停止が確認できなければ結果は outcome_unknown。
+// 呼び出し元: managed-context-worker.ts が生成し、managed-extension-hook.ts / managed-extension-shell.ts /
+// managed-mcp-runtime.ts が start() / stop() 等を使う。
 import { ManagedExtensionExecutionUnknownError } from './managed-extension-error.js';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
@@ -24,6 +35,9 @@ export type ManagedExtensionProcessMode =
   | 'linux-cgroup'
   | 'developer-process-group';
 
+// 【補足】停止の受領証。state が 'stopped' なら停止確認済み、'outcome_unknown' なら確認できなかった。
+// coverage: 'registered-owners' と journalId は stopSession() が付け足す「このセッションの登録済み所有者は
+// すべて停止した」ことを表す包括的な受領証で使われる。
 export interface ManagedExtensionProcessReceipt {
   readonly ownerId: string;
   readonly sessionId: string;
@@ -35,6 +49,9 @@ export interface ManagedExtensionProcessReceipt {
   readonly journalId?: string;
 }
 
+// 【補足】所有者 1 件の記録。child は現在のプロセスが起動した場合のみ存在（ジャーナルから復元した所有者には無い）、
+// pgid はプロセスグループ ID（developer モード）、unit は cgroup ユニット（linux-cgroup モード）。
+// startedAt（時刻）と uptimeMs（起動時点の OS 稼働時間）は再起動後の照合に使う。
 interface Owner {
   readonly ownerId: string;
   readonly sessionId: string;
@@ -47,6 +64,10 @@ interface Owner {
 }
 
 // The target command is not even read until its group is durably registered.
+// 対象コマンドは、そのプロセスグループが永続的に登録されるまで読み込まれすらしない。
+// 【補足】developer モードで node --eval として実行するランチャースクリプト（CommonJS）。fd 3 のパイプから
+// 改行までの 1 行 JSON（実行ファイル・引数・環境変数）を読み、それを stdio 継承で起動して終了コードを引き継ぐ。
+// 親は台帳へのグループ登録を終えてから fd 3 に JSON を書くので、登録前に対象コマンドが動き出すことはない。
 const DEVELOPER_LAUNCHER = String.raw`
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
@@ -63,6 +84,11 @@ child.on('error', () => process.exit(1));
 child.on('exit', code => process.exit(code ?? 1));
 `;
 
+// 【補足】主なフィールド: owners は所有者 ID → 所有者、receipts は停止確認済みの受領証、journalId はジャーナルの
+// 識別子（.journal-id に永続化）、recovering はジャーナルからの復元処理（各公開メソッドは最初にこれを待つ）、
+// journalUpdates は .owners.json 書き込みの直列化チェーン、bootIdentity は OS のブート ID
+// （Linux: /proc/sys/kernel/random/boot_id、macOS: kern.bootsessionuuid）で、再起動の検知に使う。
+// stopping は同一所有者への同時 stop() 要求を 1 つの Promise にまとめるためのもの。
 export class ManagedExtensionProcessOwners {
   private readonly owners = new Map<string, Owner>();
   private readonly receipts = new Map<string, ManagedExtensionProcessReceipt>();
@@ -83,6 +109,9 @@ export class ManagedExtensionProcessOwners {
     Promise<ManagedExtensionProcessReceipt>
   >();
 
+  // 【補足】モードとプラットフォームの組み合わせを検証し（linux-cgroup は Linux のみ、developer は macOS かつ
+  // 台帳が必要）、ジャーナルディレクトリがあれば journalId を読み込む（初回なら新規作成し、空の .owners.json も作る）。
+  // コンストラクタは非同期にできないので、復元処理 loadOwners() は Promise として保持し後で待つ。
   constructor(
     readonly mode: ManagedExtensionProcessMode,
     private readonly options: {
@@ -116,6 +145,15 @@ export class ManagedExtensionProcessOwners {
     void this.recovering.catch(() => undefined);
   }
 
+  // 【補足】子プロセスを起動して所有者として登録する。手順:
+  //   1. 復元完了を待ち、入力を検証。所有者 ID を採番し、起動「前」にジャーナルへ記録（クラッシュしても追跡できる）
+  //   2. linux-cgroup: cgroup ユニットを作り、ユニットに参加してから対象を起動するラッパーで spawn する
+  //      developer: node --eval でランチャーを detached（新しいプロセスグループ）で spawn する（環境変数は最小限）
+  //   3. prereadOutput 指定時は spawn 直後に stdout/stderr の読み取りを開始（下記英語コメント参照）
+  //   4. pgid 付きで所有者を再保存し、linux-cgroup なら fd 3 の 'joined' 通知を最大 40 回 × 50ms 待つ
+  //      （cgroup に参加したことの証明）。developer なら台帳にグループを登録してから fd 3 にコマンドを送る
+  //   5. 失敗したら強制終了して stop() し、停止を確認できなければ ManagedExtensionExecutionUnknownError を投げる
+  // stdio の 4 番目（fd 3）は親子間の制御用パイプ。
   async start(input: {
     readonly sessionId: string;
     readonly configRevision: number;
@@ -170,6 +208,12 @@ export class ManagedExtensionProcessOwners {
     // Attaching here, synchronously after spawn, leaves no window for bytes to
     // be drained unread; the caller detaches and replays these buffers before
     // wiring its live capture.
+    //
+    // 日本語
+    // 子プロセスが存在した瞬間から出力を捕捉する。後続のメンバーシップ待ち（およびその前の永続化保存）は
+    // イベントループに制御を譲るので、高速なコマンドは呼び出し元が自分のリスナーを登録する前に出力して
+    // 終了してしまうことがある。spawn 直後に同期的にここで登録すれば、読まれないまま流れ去るバイトが
+    // 生じる隙間がなくなる。呼び出し元は、自身のライブ捕捉を接続する前にこれを切り離し、バッファを再生する。
     let preread:
       | { stdout: Buffer[]; stderr: Buffer[]; overflow: boolean }
       | undefined;
@@ -185,6 +229,12 @@ export class ManagedExtensionProcessOwners {
       // child never blocks on a full pipe, but flag the overflow so the shell
       // can report outputCaptureLimitExceeded truthfully instead of silently
       // dropping bytes.
+      //
+      // 日本語
+      // 事前読み取りの量を、シェル自身の 1MiB の捕捉予算で制限する。予算を使い切った後も読み捨てを続ける
+      // （リスナーは付けたまま）ことで子プロセスがパイプ満杯でブロックしないようにしつつ、溢れたことを
+      // フラグで記録する。これによりシェルは、黙ってバイトを捨てるのではなく outputCaptureLimitExceeded を
+      // 正直に報告できる。
       let retained = 0;
       const capture = (id: 'stdout' | 'stderr') => (chunk: Buffer) => {
         const remaining = Math.max(0, 1024 * 1024 - retained);
@@ -260,6 +310,12 @@ export class ManagedExtensionProcessOwners {
       // owner map, so otherwise child -> listener -> buffer would retain every
       // preread byte for the lifetime of this instance, accumulating across
       // repeated failed starts.
+      //
+      // 日本語
+      // 起動に失敗した場合、detachPreread が呼び出し元に渡されることはない。そのため早期リスナーとその
+      // バッファをここで解放する。停止した子プロセスは所有者 Map に残るので、そうしないと
+      // 子プロセス → リスナー → バッファ の参照が事前読み取りした全バイトをこのインスタンスの存続期間中
+      // 保持し続け、起動失敗を繰り返すたびに蓄積してしまう（メモリリーク）。
       detachPreread?.();
       if (preread) {
         preread.stdout.length = 0;
@@ -267,6 +323,8 @@ export class ManagedExtensionProcessOwners {
       }
       // Unknown cleanup keeps the owner: nobody can reinterpret a failed
       // startup as permission to discard its process identity.
+      // 後片付けの結果が不明な場合は所有者の記録を残す。起動失敗を「そのプロセスの身元情報を捨ててよい」
+      // という許可だと解釈し直すことは誰にもできない。
       child.stdio[3]?.destroy();
       child.kill('SIGKILL');
       const receipt = await this.stop(ownerId).catch(() => undefined);
@@ -278,6 +336,7 @@ export class ManagedExtensionProcessOwners {
     }
   }
 
+  // 【補足】指定セッションに、停止確認が済んでいない所有者（except に含まれるものを除く）が残っているか。
   async hasLiveSessionOwners(
     sessionId: string,
     except: ReadonlySet<string> = new Set(),
@@ -291,6 +350,9 @@ export class ManagedExtensionProcessOwners {
     );
   }
 
+  // 【補足】セッションの「カバレッジ」記録（.scope-<sessionId の SHA-256>.json）を書く。これは「このセッションの
+  // プロセスはすべてこのジャーナルに登録される」という宣言で、stopSession() が全停止を報告するときの根拠になる。
+  // 呼び出し元: managed-context-worker.ts の拡張機能ステージング（stage）処理。永続ジャーナル必須。
   async coverSession(sessionId: string, configRevision: number): Promise<void> {
     await this.recovering;
     if (!this.options.directory)
@@ -311,6 +373,9 @@ export class ManagedExtensionProcessOwners {
     );
   }
 
+  // 【補足】セッションの所有者をすべて（except を除き）並列に停止し、受領証を返す。除外が無く、ジャーナルがあり、
+  // 全員の停止が確認できた場合に限り、カバレッジ記録を読み、整合していれば coverage: 'registered-owners' の
+  // 包括受領証を追加する（= 登録済みの全プロセスが停止したことの証明）。
   async stopSession(
     sessionId: string,
     except: ReadonlySet<string> = new Set(),
@@ -361,6 +426,7 @@ export class ManagedExtensionProcessOwners {
     ];
   }
 
+  // 【補足】所有者を停止する（冪等）。進行中の停止があれば同じ Promise を返し、終わったら stopping から外す。
   stop(ownerId: string): Promise<ManagedExtensionProcessReceipt> {
     let pending = this.stopping.get(ownerId);
     if (!pending) {
@@ -372,11 +438,19 @@ export class ManagedExtensionProcessOwners {
     return pending;
   }
 
+  // 【補足】登録されているすべての所有者を停止する。
   async stopAll(): Promise<readonly ManagedExtensionProcessReceipt[]> {
     await this.recovering;
     return Promise.all([...this.owners.keys()].map((id) => this.stop(id)));
   }
 
+  // 【補足】停止の実処理。既に停止確認済みならその受領証を返す。
+  // - linux-cgroup: ユニット内の全プロセスに終了シグナルを送り（1 秒の猶予で空にならなければ cgroup.kill で強制終了）、5 秒以内に空になれば停止とみなし
+  //   ユニットを削除する
+  // - developer: 台帳が整合性エラーを起こしていなければ、台帳経由でプロセスグループを停止し 'gone' を確認する
+  // 停止を確認できたときだけ受領証を <ownerId>.receipt.json に永続化し receipts に記録する。
+  // 確認できなければ outcome_unknown を返す（記録しないので後で再試行できる）。
+  // `stopped &&= x` は stopped が真のときだけ x を代入する論理代入演算子。
   private async stopOwner(
     ownerId: string,
   ): Promise<ManagedExtensionProcessReceipt> {
@@ -419,6 +493,9 @@ export class ManagedExtensionProcessOwners {
     }
     return receipt;
   }
+  // 【補足】所有者の記録を <ownerId>.json にアトミックに書き、所有者 ID の索引 .owners.json を更新する。
+  // 索引の書き込みは journalUpdates の Promise チェーンで直列化し、並行する start() 同士で上書きし合わないようにする。
+  // `Omit<Owner, 'child' | 'unit'>` は Owner 型から指定プロパティを除いた型（永続化できない値を除外）。
   private async saveOwner(owner: Omit<Owner, 'child' | 'unit'>): Promise<void> {
     if (!this.options.directory) return;
     await fs.mkdir(this.options.directory, { recursive: true, mode: 0o700 });
@@ -448,6 +525,13 @@ export class ManagedExtensionProcessOwners {
     await this.journalUpdates;
   }
 
+  // 【補足】ジャーナルから所有者を復元する（コンストラクタから 1 回だけ起動）。
+  //   1. 索引 .owners.json を検証し、索引にある ID の記録ファイルがすべて存在することを確認
+  //   2. extension-*.json をそれぞれ検証。ブート ID とモードが現在と一致し、記録された稼働時間が現在の
+  //      稼働時間を超えていないこと（超えていれば再起動後なので、PID の再利用で別プロセスを殺す危険がある）
+  //   3. 所有者を復元し、cgroup ユニットに再接続、developer モードなら台帳にグループを再登録
+  //   4. 停止受領証があれば検証して読み込む（無ければ未停止のまま）
+  // どれかが不整合なら例外になり、以後の start() / stop() なども recovering の reject で失敗する。
   private async loadOwners(): Promise<void> {
     if (!this.options.directory) return;
     await fs.mkdir(this.options.directory, { recursive: true, mode: 0o700 });
@@ -488,6 +572,7 @@ export class ManagedExtensionProcessOwners {
       )
         throw new Error('Extension owner journal is invalid.');
       // Never infer ownership after a reboot or a clock-domain inconsistency.
+      // 再起動の後や、時刻系の不整合がある場合には、決して所有権を推測しない。
       if (Number(value['uptimeMs']) > os.uptime() * 1000)
         throw new Error('Original extension owner boot is unavailable.');
       const owner: Owner = {

@@ -23,8 +23,21 @@ import {
   validateSettingValue,
 } from '../../config/settingsUtils.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/config` の定義。
+// ドット区切りのキー（例: `ui.theme`, `general.vimMode`）で任意の設定を取得・変更する。
+//   - `/config` または `/config --help`: 設定可能な全キーの一覧（型・現在値・説明）を表示
+//   - `/config <key>`: boolean ならトグル（反転して保存）、それ以外は現在値を表示
+//   - `/config <key>=<value>`: 型に応じて値を変換・検証してユーザースコープの設定に保存
+// 設定のスキーマは config/settingsSchema.ts、補助関数は config/settingsUtils.ts にある。
+// services/BuiltinCommandLoader.ts で登録される。
+
+// 【補足】/config で値を設定できる型。array / object は文字列 1 つで表せないため対象外
+// （settings.json を直接編集してもらう）。
 const SETTABLE_TYPES = new Set(['boolean', 'string', 'number', 'enum']);
 
+// 【補足】秘密情報（API キー・トークン・パスワード等）と思われるキー名のパターン。
+// 一致したキーの値は一覧表示や設定完了メッセージで伏せ字（マスク）にする。
+// 画面共有やログ・スクリーンショットで認証情報が漏れるのを防ぐためのセキュリティ対策。
 const SENSITIVE_KEY_PATTERNS = [
   /apikey/i,
   /api[_-]?key/i,
@@ -35,6 +48,8 @@ const SENSITIVE_KEY_PATTERNS = [
   /private[_-]?key/i,
 ];
 
+// 【補足】URL 系の設定もマスク対象にする。ベース URL やプロキシ URL には
+// 認証情報（`https://user:pass@host` 形式）や社内ホスト名が含まれうるため【推測】。
 const SENSITIVE_URL_PATTERNS = [/baseurl/i, /base_url/i, /proxy/i];
 
 function isSensitiveKey(key: string): boolean {
@@ -44,6 +59,7 @@ function isSensitiveKey(key: string): boolean {
   );
 }
 
+// 【補足】値を伏せ字にする。文字列は先頭 4 文字だけ残して `****` を付ける（4 文字以下は全部伏せる）。
 function maskValue(value: unknown): string {
   if (value === undefined) return t('(not set)');
   if (typeof value === 'string') {
@@ -54,6 +70,8 @@ function maskValue(value: unknown): string {
   return '****';
 }
 
+// 【補足】未知のキーが入力されたとき「もしかして」候補を出すため、設定可能なキーの中から
+// 編集距離（レーベンシュタイン距離）が最小かつ 3 以下のものを探す（大文字小文字は無視）。
 function findClosestKey(input: string): string | undefined {
   const allKeys = getAllSettingKeys();
   let bestMatch: string | undefined;
@@ -75,6 +93,10 @@ function findClosestKey(input: string): string | undefined {
   return bestMatch;
 }
 
+// 【補足】動的計画法（DP）による編集距離の計算。matrix[i][j] は a の先頭 i 文字を b の先頭 j 文字に
+// 変えるのに必要な挿入・削除・置換の最小回数。`!`（非 null アサーション）は
+// 「ここでは undefined にならない」とコンパイラーに伝える TypeScript の記法
+// （noUncheckedIndexedAccess 相当の厳格設定で配列アクセスが undefined を含む型になるため）。
 function levenshteinDistance(a: string, b: string): number {
   const matrix: number[][] = [];
 
@@ -99,6 +121,13 @@ function levenshteinDistance(a: string, b: string): number {
   return matrix[a.length]![b.length]!;
 }
 
+// 【補足】文字列で入力された値を、設定定義（SettingDefinition）の型に合わせて変換・検証する。
+// 戻り値は `{ value }`（成功）か `{ value: undefined, error }`（失敗）。例外ではなく値でエラーを返す設計。
+//   boolean: true/1/false/0 を受け付ける
+//   number/integer: 有限の数値であること＋スキーマの検証（validateSettingValue）
+//   string: スキーマの検証のみ
+//   enum: 定義済みの選択肢のいずれかであること
+//   array/object: /config では設定不可
 function coerceValue(
   def: SettingDefinition,
   rawValue: string | undefined,
@@ -155,6 +184,8 @@ function coerceValue(
 
     case 'enum': {
       const validValues = def.options?.map((o) => o.value) ?? [];
+      // 【補足】`as never` は includes() の引数型（選択肢の値の型）に合わせるための型キャスト。
+      // 実行時の動作には影響しない。
       if (!validValues.includes(rawValue as never)) {
         return {
           value: undefined,
@@ -193,12 +224,16 @@ function formatValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
+// 【補足】一覧表示の列揃え用。長すぎる文字列は `... ` で切り詰め、短ければ空白で埋める。
 function padRight(str: string, len: number): string {
   if (str.length > len) return str.slice(0, len - 3) + '... ';
   if (str.length === len) return str + ' ';
   return str + ' '.repeat(len - str.length);
 }
 
+// 【補足】設定可能な全キーを「キー / 型 / 現在値 / 説明」の表形式で一覧表示する。
+// 現在値はマージ済み設定（ユーザー・ワークスペース等の各スコープを統合したもの）から取り、
+// 未設定ならスキーマの既定値を表示する。秘密情報らしきキーはマスクする。
 function listAllSettings(context: CommandContext): MessageActionReturn {
   const flattened = getFlattenedSchema();
   const merged = context.services.settings.merged;
@@ -263,6 +298,7 @@ export const configCommand: SlashCommand = {
       return listAllSettings(context);
     }
 
+    // 【補足】`=` が無ければ「キーのみ」の指定（boolean ならトグル、それ以外は値の表示）。
     const eqIndex = trimmed.indexOf('=');
     const isToggle = eqIndex === -1;
     const key = isToggle ? trimmed : trimmed.slice(0, eqIndex).trim();
@@ -299,6 +335,9 @@ export const configCommand: SlashCommand = {
       };
     }
 
+    // 【補足】boolean のトグル。現在値があれば反転し、未設定なら既定値の反転
+    // （既定値も無ければ設定定義の unsetToggleValue）を新しい値にする（nextBooleanSettingValue）。
+    // 保存先は常にユーザースコープ（~/.qwen/settings.json）。
     if (isToggle && def.type === 'boolean') {
       const newValue = nextBooleanSettingValue(
         currentValue,
@@ -343,6 +382,9 @@ export const configCommand: SlashCommand = {
       };
     }
 
+    // 【補足】セキュリティ上の理由で、yolo（全ツールを無確認で実行）モードを /config から
+    // 恒久設定することは禁止している。モデル自身がこのコマンドを誘導して権限を上げる、
+    // といった経路を塞ぐ意図もあると考えられる【推測】。
     if (key === 'tools.approvalMode' && result.value === 'yolo') {
       return {
         type: 'message',
@@ -393,6 +435,8 @@ export const configCommand: SlashCommand = {
     };
   },
 
+  // 【補足】入力補完。`=` を入力した後（値の部分）は補完しない（null を返す）。
+  // キー部分は前方一致で、設定可能な型のキーだけを説明付きで候補にする。
   completion: async (_context, partialArg) => {
     const current = partialArg.trimStart();
     if (current.includes('=')) return null;

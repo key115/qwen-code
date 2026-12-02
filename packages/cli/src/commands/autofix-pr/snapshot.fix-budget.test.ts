@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「修正プッシュ予算（fix budget）」の単体テスト（設計書の第 10 節に対応）。
+// autofix-pr は CI が失敗すると修正してプッシュするが、同じチェックが監視自身のプッシュの後も失敗し続けると
+// 無限に修正を繰り返しかねない。そこで snapshot.ts の trackFailingChecks() がチェックごとの消費回数（pushes）を
+// 状態ファイルの failingChecks に記録し、MAX_CHECK_FIX_PUSHES（3）回に達したら buildSnapshot() が
+// ci_failed に exhausted: true を付けて人に任せる。主な検証対象:
+//   - trackFailingChecks(): 回数の消費・返却・途中のプッシュの結果照会（resultsOn）・保持件数の上限
+//   - buildSnapshot(): exhausted の付与
+//   - runSnapshot(): gh をモックした上での状態ファイルへの記録、ロックとの関係、照会回数の上限
+//   - commitCheckResults() / readState() / withKnownHead()
+// 用語: 「先端（head）」は PR ブランチの先頭コミット、「ラウンド（round）」はスキルの 1 周期。
+// H0〜H4 は異なるコミット SHA を表すダミー値。
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   mkdirSync,
@@ -37,6 +49,11 @@ import {
   type FailingCheck,
 } from './state.js';
 
+// 【補足】モックの準備。vi.hoisted() で作った値は、ファイル先頭に巻き上げられる vi.mock() のファクトリから参照できる。
+// - gh.js: gh CLI 呼び出し（mockGh）と認証確認を差し替え、ネットワークに出ないようにする。
+// - state.js: 監視ルートだけを一時ディレクトリ（mocks.root）に向け、ほかは本物の実装を使う（importOriginal）。
+// - stdioHelpers.js: 標準出力を捕捉する。
+// - worktree.js: remoteRef（リモートのブランチが指すコミットの読み取り）を差し替え、遅延判定を制御する。
 const mockGh = vi.hoisted(() => vi.fn());
 const mocks = vi.hoisted(() => ({
   root: '',
@@ -67,6 +84,7 @@ const H1 = sha('b');
 const H2 = sha('c');
 const H3 = sha('d');
 const H4 = sha('e');
+// 【補足】チェック「Test」の identity（アプリ 15368 = GitHub Actions、ワークフロー 2、トリガー pull_request、名前 Test）。
 const TEST = 'run:15368:2:pull_request:Test';
 
 function state(overrides: Partial<AutofixPrState> = {}): AutofixPrState {
@@ -162,6 +180,8 @@ function status(state: string): Contexts[number] {
   };
 }
 
+// 【補足】failingChecks の 1 件（FailingCheck）を作るヘルパー。head は最後に失敗を確認した先端、
+// pushes は消費済みの回数、lastPush は回数を数える起点となる監視自身の直近のプッシュ。
 const record = (
   head: string,
   pushes: number,
@@ -174,13 +194,17 @@ const record = (
   ...(lastPush === undefined ? {} : { lastPush }),
 });
 
+// 【補足】trackFailingChecks() 単体の検証。第 3 引数 resultsOn を使うテストでは、
+// 「途中のプッシュでそのチェックはどうなったか」を問い合わせるコールバックをスタブ（answers()）で与える。
 describe('trackFailingChecks', () => {
+  // 【補足】初めて失敗を確認したときは記録だけ作り、回数は消費しない（pushes: 0）。
   it('records a check the first time a round sees it fail, spending nothing', () => {
     expect(trackFailingChecks(pr(H0, [checkRun('FAILURE')]), state())).toEqual([
       record(H0, 0),
     ]);
   });
 
+  // 【補足】監視自身がプッシュした先端で再び失敗するたびに 1 回消費し、同じ先端を何度読んでも追加消費しない。
   it("spends one push per head of the watch's own pushes the check fails on again", () => {
     let watch = state({ failingChecks: [record(H0, 0)] });
     for (const [head, pushes] of [
@@ -207,6 +231,7 @@ describe('trackFailingChecks', () => {
     }
   });
 
+  // 【補足】他者（PR 作者など）がプッシュした先端では回数を返却する（他者の変更で状況が変わったため）。
   it('gives a check its pushes back on a head someone else pushed', () => {
     // With heads it had no result for, which have nothing left to give.
     // 結果が不明だった先端も含む。
@@ -233,6 +258,7 @@ describe('trackFailingChecks', () => {
     ).toEqual([record(H1, 0, H1)]);
   });
 
+  // 【補足】チェック集計がページ上限で打ち切られていると、未読部分に新しい実行があり得るので記録を変えない。
   it('changes nothing on a rollup cut at the page limit', () => {
     const watch = state({
       pushedShas: [H1, H2, H3],
@@ -259,6 +285,8 @@ describe('trackFailingChecks', () => {
     }
   });
 
+  // 【補足】作者が以前に監視がプッシュした先端へ戻した（ロールバック）場合や、先端を行き来した場合は二重に消費しない。
+  // lastPush（起点）より新しい監視のプッシュだけが消費対象になるため。
   it('spends nothing again on a rollback to a head the watch pushed before', () => {
     const pushes = { pushedShas: [H1, H2] };
     // Pushed H1 and H2, both still failing; the author resets to H1.
@@ -297,9 +325,12 @@ describe('trackFailingChecks', () => {
       },
     };
   };
+  // 【補足】TEST チェックの結果だけを持つ CheckResults（チェック identity → passed/failed/pending の Map）を作る。
   const results = (result: CheckResult) =>
     new Map([[TEST, result]]) as CheckResults;
 
+  // 【補足】記録した先端と今回の先端の間にある監視自身のプッシュ（H2）の結果を問い合わせ、
+  // 成功なら記録をリセット、失敗なら消費、実行中・応答なしなら unanswered に入れて後で再照会することを検証する。
   it("asks what the check ended in on the watch's pushes in between", () => {
     // Pushed H2 to fix it, then H3 for a comment before H2's checks ended.
     // 修正のために H2 をプッシュし、H2 のチェック終了前にコメントに対応して H3 をプッシュした。
@@ -344,6 +375,7 @@ describe('trackFailingChecks', () => {
     expect(read(new Map())).toEqual([record(H3, 2, H3)]);
   });
 
+  // 【補足】間にプッシュがなければ問い合わせない。先端で結果がない・成功した場合も問い合わせない（無駄な API 呼び出しを避ける）。
   it('asks nothing when the push follows the one it last failed on', () => {
     const ask = answers({});
     expect(
@@ -363,6 +395,7 @@ describe('trackFailingChecks', () => {
     expect(ask.asked).toEqual([]);
   });
 
+  // 【補足】途中のプッシュは新しい順に問い合わせ、成功が見つかったらそれより古いものは問い合わせない。
   it('asks about the pushes in between newest first, and none past a pass', () => {
     const between = ['1', '2', '3', '4', '5'].map(sha);
     const watch = state({
@@ -384,6 +417,7 @@ describe('trackFailingChecks', () => {
     expect(ask.asked).toEqual([between[4], between[3]]);
   });
 
+  // 【補足】結果不明の先端（unanswered）は新しい方から MAX_PUSHES 件までに制限する（状態ファイルの肥大化防止）。
   it(`keeps the newest ${MAX_PUSHES} heads it had no result for`, () => {
     const between = Array.from({ length: MAX_PUSHES + 1 }, (_, i) =>
       i.toString(16).padStart(2, '0').repeat(20),
@@ -406,6 +440,7 @@ describe('trackFailingChecks', () => {
     ]);
   });
 
+  // 【補足】最後に失敗した先端（H1）で再実行していた場合は、途中のプッシュより先にその先端を問い合わせる。
   it('asks about a re-run on the head it last failed on before the pushes in between', () => {
     const ask = answers({});
     trackFailingChecks(
@@ -420,6 +455,8 @@ describe('trackFailingChecks', () => {
     expect(ask.asked).toEqual([H1, H3, H2]);
   });
 
+  // 【補足】複数のチェック記録がある場合、各記録の途中の先端（ここでは ci/jenkins の記録の s5・s4）を新しい順に先に、
+  // 前回結果不明だった再照会の先端（Test の unanswered の s1）を後に問い合わせることを検証する。
   it("asks about every record's recent heads before the ones asked about again", () => {
     const [s1, s2, s3, s4, s5] = ['1', '2', '3', '4', '5'].map(sha);
     const other = { ...record(s3, 1, s3), identity: 'status:ci/jenkins' };
@@ -438,6 +475,8 @@ describe('trackFailingChecks', () => {
     expect(ask.asked).toEqual([s5, s4, s1]);
   });
 
+  // 【補足】最後に失敗した先端で再実行（rerunChecks）していれば、その後成功したかを問い合わせる。
+  // 再実行キーは実行 ID 付き（`@100`）・なしの両形式を受け付ける。保留しただけ（heldChecks）なら問い合わせない。
   it('asks whether a re-run on the head it last failed on passed since', () => {
     const watch = (extra: Partial<AutofixPrState>) =>
       state({
@@ -483,6 +522,8 @@ describe('trackFailingChecks', () => {
     }
   });
 
+  // 【補足】再実行が未完了だった先端は unanswered に残り、次のプッシュ時に再照会され、
+  // 後から成功が分かればそれ以降のプッシュ分だけが消費として残ることを検証する。
   it('asks again on the next push about a re-run that had not ended', () => {
     const rerun = { rerunChecks: [`${TEST}@${H2}@100`] };
     // H2's re-run is still going (or GitHub does not answer) when H3 fails.
@@ -536,6 +577,7 @@ describe('trackFailingChecks', () => {
     }
   });
 
+  // 【補足】後から成功が判明した先端が複数あり得るとき、最も新しい成功の先端から数え直すこと。
   it('counts from the newest head a late pass was found on', () => {
     // A fix pushed as H1 had no result when H2 failed, nor did a re-run
     // on H2 when H3 failed; H1 passed after all.
@@ -593,6 +635,7 @@ describe('trackFailingChecks', () => {
     expect(later.asked).toEqual([H2]);
   });
 
+  // 【補足】ロールバック後に後から成功が判明した場合も、即座に成功が分かっていた場合と同じ回数になること。
   it('counts a late pass after a rollback as an answer at once would', () => {
     // H1 had no result when H2 failed; the branch goes back to H1, and a
     // round sees it fail there: H1 has its answer.
@@ -644,6 +687,7 @@ describe('trackFailingChecks', () => {
     ).toEqual([record(H3, 0, H3)]);
   });
 
+  // 【補足】上限まで消費したチェックでも、他者のプッシュ後は回数が 0 に戻ること。
   it("gives a spent check back after someone else's push", () => {
     const watch = state({
       pushedShas: [H1, H2, H3],
@@ -664,6 +708,7 @@ describe('trackFailingChecks', () => {
     ).toEqual([record(H4, 1, H4)]);
   });
 
+  // 【補足】他者の先端で初めて失敗を見たチェックは、監視の直近のプッシュ（H1）を起点（lastPush）にする。
   it("counts a check first seen on someone else's head from the watch's latest push", () => {
     const watch = state({ pushedShas: [H1] });
     const first = trackFailingChecks(pr(H2, [checkRun('FAILURE')]), watch);
@@ -678,6 +723,7 @@ describe('trackFailingChecks', () => {
     ).toEqual([record(H1, 0, H1)]);
   });
 
+  // 【補足】監視自身のプッシュで初めて失敗を見たチェックは、そのプッシュを起点にする。
   it("starts a check first seen on the watch's own push from that push", () => {
     const first = trackFailingChecks(
       pr(H1, [checkRun('FAILURE')]),
@@ -692,6 +738,7 @@ describe('trackFailingChecks', () => {
     ).toEqual([record(H2, 1, H2)]);
   });
 
+  // 【補足】記録を終了するのは成功（SUCCESS/NEUTRAL）を見たときだけ。実行中・キャンセル・スキップ・未掲載では変えない。
   it('ends the record on a pass, and only on a pass', () => {
     const watch = state({
       lastKnownHeadSha: H1,
@@ -725,6 +772,7 @@ describe('trackFailingChecks', () => {
     ).toEqual([record(H1, 2, H1)]);
   });
 
+  // 【補足】同じチェックの最新の実行（databaseId が大きい方）で判定するので、再実行で成功すれば記録が終わる。
   it('follows the latest run of a check, so a re-run that passed ends it', () => {
     expect(
       trackFailingChecks(
@@ -737,6 +785,7 @@ describe('trackFailingChecks', () => {
     ).toEqual([]);
   });
 
+  // 【補足】同名でもワークフローが違えば別チェック（identity が異なる）として回数を管理する。
   it('keeps checks of the same name in two workflows apart', () => {
     const next = trackFailingChecks(
       pr(H1, [
@@ -754,6 +803,8 @@ describe('trackFailingChecks', () => {
     expect(next).toEqual([record(H1, 2, H1)]);
   });
 
+  // 【補足】コミットステータス（StatusContext）は `status:<context>` を identity として同様に数える。
+  // FAILURE/ERROR は失敗、PENDING は変化なし、SUCCESS で記録終了。
   it('counts a commit status by its context', () => {
     const watch = state({
       pushedShas: [H1],
@@ -783,6 +834,7 @@ describe('trackFailingChecks', () => {
     expect(trackFailingChecks(pr(H1, [status('SUCCESS')]), watch)).toEqual([]);
   });
 
+  // 【補足】PR が閉じている、または集計が別コミットのものなら記録を変えない。
   it('changes nothing for a closed PR or a rollup of another commit', () => {
     const watch = state({ pushedShas: [H1], failingChecks: [record(H0, 1)] });
     const merged = {
@@ -795,6 +847,8 @@ describe('trackFailingChecks', () => {
     expect(trackFailingChecks(stale, watch)).toEqual([record(H0, 1)]);
   });
 
+  // 【補足】記録は MAX_FAILING_CHECKS（100）件まで。超えたら最も長く更新されていない記録から捨て、
+  // 今回更新した記録は末尾へ移る（LRU に近い管理）。
   it('drops the records no read changed for longest', () => {
     const many = [
       record(H0, 1),
@@ -819,6 +873,7 @@ describe('trackFailingChecks', () => {
     expect(next.some((r) => r.identity === 'status:old-0')).toBe(false);
   });
 
+  // 【補足】今回の読み取りで変化しなかった記録は並び順も変えない（不要な状態ファイルの書き換えを避ける）。
   it('keeps a record a read leaves as it was in its place', () => {
     // Test fails again on the head it last failed on; ci/jenkins, later in
     // the list, is still running there.
@@ -844,6 +899,7 @@ describe('trackFailingChecks', () => {
     ).toEqual(watch.failingChecks);
   });
 
+  // 【補足】上限超過時は先頭（最古）が押し出され、新しく追加した記録が末尾に入る。
   it('keeps the most recently added checks', () => {
     const many = Array.from({ length: 100 }, (_, i) => ({
       ...record(H0, 0),
@@ -860,6 +916,8 @@ describe('trackFailingChecks', () => {
   });
 });
 
+// 【補足】buildSnapshot() が failingChecks の消費回数を見て ci_failed に exhausted: true を付けるかを検証する。
+// exhausted が付いたチェックは、スキルが再修正せず人に任せる。
 describe('buildSnapshot: the fix budget of a check', () => {
   it(`offers a check for a fix until ${MAX_CHECK_FIX_PUSHES} pushes left it red, then as spent`, () => {
     const at = (pushes: number) =>
@@ -884,6 +942,7 @@ describe('buildSnapshot: the fix budget of a check', () => {
     ]);
   });
 
+  // 【補足】2 つ失敗していても、上限に達したチェックだけに exhausted を付ける。
   it('marks only the spent check of a round with two failing', () => {
     const events = buildSnapshot(
       pr(H3, [
@@ -910,6 +969,7 @@ describe('buildSnapshot: the fix budget of a check', () => {
     expect(events[1]).toMatchObject({ check: 'Lint' });
   });
 
+  // 【補足】起動失敗（STARTUP_FAILURE）のワークフローには exhausted を付けない（修正プッシュで直す対象ではないため）。
   it('never marks a workflow GitHub could not start, which has no fix to spend', () => {
     const data = pr(H3);
     data.commits.nodes[0]!.commit.checkSuites = {
@@ -951,6 +1011,7 @@ describe('buildSnapshot: the fix budget of a check', () => {
     expect(events[0]).not.toHaveProperty('exhausted');
   });
 
+  // 【補足】上限に達したチェックでも、その先端で対処済み（handledChecks）なら再報告しない。
   it('still answers a spent check once per head: a handled key is quiet', () => {
     const snapshot = buildSnapshot(
       pr(H3, [checkRun('FAILURE')]),
@@ -966,6 +1027,12 @@ describe('buildSnapshot: the fix budget of a check', () => {
   });
 });
 
+// 【補足】runSnapshot()（`qwen autofix-pr snapshot <pr>` の本体）が実際に状態ファイルへ failingChecks を記録する流れの検証。
+// gh はモック（respond() で PR の GraphQL 応答、github() でコミット別のチェック照会にも応答）。
+// runSnapshot() はまずロックなしで PR を読み、記録を変える必要があるときだけ withWatchLock() 内で
+// 状態を読み直して再計算・書き込みする。その「読み取り中に別ヘルパーが状態を書き換えた」ケースを多く扱う。
+// stored() は保存された状態、written() は出力されたスナップショットファイル、
+// compareCalls() はベースとの比較（/compare/）API 呼び出しを取り出すヘルパー。
 describe('runSnapshot: recording the fix budget', () => {
   let savedHost: string | undefined;
   let savedSession: string | undefined;
@@ -1028,6 +1095,8 @@ describe('runSnapshot: recording the fix budget', () => {
     else process.env['QWEN_CODE_SESSION_ID'] = savedSession;
   });
 
+  // 【補足】一連のシナリオ: 失敗を記録 → 監視のプッシュごとに 1、2 と消費 → 3 回目で exhausted、
+  // ベース遅れの確認（compare API）も省略 → 成功で記録終了 → 再び失敗すれば新規記録。
   it(`leaves a check for a person once ${MAX_CHECK_FIX_PUSHES} of the watch's pushes left it red`, () => {
     respond(pr(H0, [checkRun('FAILURE')]));
     runSnapshot({ pr: 7 });
@@ -1077,12 +1146,14 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written().events[0]).not.toHaveProperty('exhausted');
   });
 
+  // 【補足】記録が変わらなければ状態ファイルに failingChecks を書かない。
   it('writes nothing for a read that changes no record', () => {
     respond(pr(H0, [checkRun('SUCCESS')]));
     runSnapshot({ pr: 7 });
     expect(stored()).not.toHaveProperty('failingChecks');
   });
 
+  // 【補足】API が古い先端を返している（lagging）間は記録しない。
   it('records nothing while the API has not caught up with the branch', () => {
     pushTo(H1);
     // The API still shows the head before the push; the branch is at it.
@@ -1106,6 +1177,8 @@ describe('runSnapshot: recording the fix budget', () => {
     );
   };
 
+  // 【補足】監視が知る先端と異なる先端の読み取りからは記録しない。その場合は記録の変更がないのでロックも取らず、
+  // 別ヘルパーがロック中でも resync を返せる。
   it('records nothing from a read of another head than the one the watch knows', () => {
     // The watch pushed H1, the API still shows H0, and the branch could not
     // be read: the round is not lagging, but H0 is no push of anyone's now.
@@ -1128,6 +1201,8 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written().action).toBe('resync');
   });
 
+  // 【補足】mockImplementationOnce() で「gh 呼び出し中＝PR 読み取り中」に状態ファイルを書き換え、
+  // 並行して sync が先端を進めた状況を再現する。ロック内で読み直した状態を基準にするので記録せず resync になる。
   it('records nothing once a sync during the read moved the head the watch knows', () => {
     writeState(paths().statePath, state({ failingChecks: [record(H0, 0)] }));
     mockGh.mockImplementationOnce(() => {
@@ -1148,6 +1223,8 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written().action).toBe('resync');
   });
 
+  // 【補足】読み取り中に別ヘルパーが失敗を対処済み・記録済みにした場合、ロック内の再読結果から周期を組み立て、
+  // 対処済みの失敗を再提示しない（action: 'wait'）。
   it('builds the round from the state re-read under the lock when that read changes nothing', () => {
     mockGh.mockImplementationOnce(() => {
       // A helper answers the failure, and a read records it, while the PR
@@ -1169,6 +1246,8 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written()).toMatchObject({ action: 'wait', events: [] });
   });
 
+  // 【補足】commitCheckResults()（特定コミットのチェック結果の照会）の検証。ページ上限まで続く集計は null（結果不明）、
+  // 複数ページは after カーソルで続きを読み最新の実行を採用、コミットでない・集計なしは空の Map。
   it('takes a rollup cut at the page limit for no answer', () => {
     // Every page says there is another.
     // どのページも次のページがあることを示す。
@@ -1226,6 +1305,7 @@ describe('runSnapshot: recording the fix budget', () => {
     );
   });
 
+  // 【補足】記録を変える必要があるのに別ヘルパーがロック中なら、何も書かずに拒否する。
   it('refuses, writing nothing, while another helper holds the lock', () => {
     holdLock();
     respond(pr(H0, [checkRun('FAILURE')]));
@@ -1233,6 +1313,7 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(stored()).not.toHaveProperty('failingChecks');
   });
 
+  // 【補足】記録を変えない読み取り（マージ済み・全成功）ならロックを取らないので、ロック中でも応答できる。
   it('leaves the lock alone for a read that changes no record', () => {
     holdLock();
     // Merged, or green: answered as before, whoever holds the lock.
@@ -1245,6 +1326,7 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written().action).toBe('wait');
   });
 
+  // 【補足】読み取り中に「その先端は監視のプッシュ」と記録された場合、ロック内で再計算して 1 回消費として記録する。
   it('recomputes under the lock from the state re-read there', () => {
     // The head is known; that the watch pushed it is recorded during the
     // read (by a helper another process of the session ran).
@@ -1269,6 +1351,9 @@ describe('runSnapshot: recording the fix budget', () => {
 
   /** Answers the PR query with `data`, and a commit's checks from `commits`. */
   // PR のクエリには `data` を返し、コミットごとのチェックには `commits` から応答する。
+  // 【補足】gh モックの振り分け: クエリに `object(oid:` を含めばコミット別のチェック照会として commits から返し
+  // （Error なら throw して API 失敗を再現）、それ以外の graphql は PR 応答、graphql 以外（compare）は 'ahead'。
+  // commitQueries() は実際に照会されたコミット SHA を順に取り出す。
   const github = (data: PrData, commits: Record<string, Contexts | Error>) =>
     mockGh.mockImplementation((...args: string[]) => {
       const query = args.find((arg) => arg.startsWith('query=')) ?? '';
@@ -1310,6 +1395,7 @@ describe('runSnapshot: recording the fix budget', () => {
         (call as string[]).find((arg) => arg.startsWith('oid='))!.slice(4),
       );
 
+  // 【補足】途中のプッシュ（H2）について GitHub への照会は 1 回だけ（ロック前に照会し、ロック内では結果を再利用）。
   it("asks GitHub once about the watch's push in between, and counts what it says", () => {
     writeState(
       paths().statePath,
@@ -1330,6 +1416,8 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written().events[0]).not.toHaveProperty('exhausted');
   });
 
+  // 【補足】1 回の読み取りでのコミット照会は MAX_CHECK_LOOKUPS（4）件まで。超えた分は unanswered に残し次回に回す
+  // （API 呼び出し回数と実行時間を抑えるため）。
   it(`asks GitHub about ${MAX_CHECK_LOOKUPS} commits a read at most`, () => {
     const [s1, s2, s3, s4, s5] = ['1', '2', '3', '4', '5'].map(sha);
     const other = (id: string, head: string): FailingCheck => ({
@@ -1377,6 +1465,7 @@ describe('runSnapshot: recording the fix budget', () => {
     ]);
   });
 
+  // 【補足】照会が失敗（HTTP 502）しても結果不明として unanswered に残し、周期の出力は通常どおり書く。
   it('takes no answer about a commit for no result, and still writes the round', () => {
     writeState(
       paths().statePath,
@@ -1396,6 +1485,7 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written().action).toBe('fix');
   });
 
+  // 【補足】trackFailingChecks 単体の同名テストを runSnapshot 経由（gh モック込み）で確認する版。
   it('asks again on the next push about a re-run that had not ended', () => {
     writeState(
       paths().statePath,
@@ -1426,6 +1516,7 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written().events[0]).not.toHaveProperty('exhausted');
   });
 
+  // 【補足】先端のチェック集計が打ち切られていれば記録も照会もせず、truncated に 'checks' を出す。
   it('records nothing from a head rollup cut at the page limit', () => {
     writeState(
       paths().statePath,
@@ -1452,6 +1543,8 @@ describe('runSnapshot: recording the fix budget', () => {
     }
   });
 
+  // 【補足】再実行を依頼したが GitHub の一覧にまだ載っていない（元の実行 150 が最新のまま）場合は、
+  // 失敗とは扱わず「これから来る」結果不明として unanswered に残すことを検証する。
   it('takes a re-run GitHub has not listed yet for one still to come', () => {
     writeState(
       paths().statePath,
@@ -1487,6 +1580,8 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(stored().failingChecks).toEqual([record(H4, 1, H4)]);
   });
 
+  // 【補足】保留しただけの再実行（heldChecks）は、その後プッシュされた時点で開始されないので、
+  // 「この実行 ID 以下は古い」という下限（floor）として使わない。H2 の失敗 150 はそのまま失敗として数える。
   it('takes no floor from a re-run only held, which a push has left behind', () => {
     writeState(
       paths().statePath,
@@ -1508,6 +1603,8 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(stored().failingChecks).toEqual([record(H3, 3, H3)]);
   });
 
+  // 【補足】commitCheckResults() が「まだ実行中（pending / running: true）」と「結果なしで終了（キャンセル・
+  // スキップ・STALE、空の Map）」を区別することを検証する。前者は再照会、後者はもう結果が来ないと判断される。
   it('tells a commit whose check still runs from one where it ended with no result', () => {
     const answer = (nodes: Contexts) => {
       mockGh.mockReset();
@@ -1548,6 +1645,7 @@ describe('runSnapshot: recording the fix budget', () => {
     }
   });
 
+  // 【補足】上限に達したチェックと並んで新しい失敗がある場合は、ベースからの遅れ（baseBehind）の確認を行う。
   it('still hints a stale base for a fresh failure beside a spent check', () => {
     writeState(
       paths().statePath,
@@ -1575,6 +1673,7 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written().baseBehind).toBe(true);
   });
 
+  // 【補足】読み取り中に別ヘルパーが書いた内容（handledChecks）を、ロック内の再読で取り込み、上書きで消さないこと。
   it('keeps what another helper wrote while the PR was being read', () => {
     const key = `Other@${H0}@#5`;
     mockGh.mockImplementationOnce(() => {
@@ -1596,6 +1695,8 @@ describe('runSnapshot: recording the fix budget', () => {
   });
 });
 
+// 【補足】readState() の failingChecks 検証。既知フィールド以外は捨て、負数・小数・SHA でない値・
+// 欠けたフィールドなどの不正な記録があれば `invalid failingChecks` で拒否することを検証する。
 describe('readState: failingChecks', () => {
   let root: string;
   beforeEach(() => {
@@ -1644,6 +1745,9 @@ describe('readState: failingChecks', () => {
   });
 });
 
+// 【補足】withKnownHead()（監視が把握する先端を更新した状態を返す関数）の検証。sync.ts・prepare.ts から呼ばれる。
+// 他者の先端なら全チェックの回数を返却し、監視自身のプッシュなら回数を保持する。
+// また、別の先端を採用したら前の周期のプッシュ証跡 lastPush を消し、同じ先端なら保持する。
 describe('withKnownHead', () => {
   const spent = {
     ...record(H2, 2, H2),

@@ -113,8 +113,8 @@ async function readConfig(file: string): Promise<ManagedWebConfig> {
 
 // 【補足】ゲートウェイを起動し、{ url, finished, close } を返す。処理の流れ:
 // 1. 設定と署名鍵を読み、ブラウザ用トークンが空でないこと・署名鍵（32 バイト以上）と別物であることを確認
-//    （同じ値だとブラウザに渡したトークンで要求を偽造できてしまうため）。
-// 2. Express を組み立てる: Host ヘッダー許可リスト → 自己 origin の扱い → CORS →
+//    【推測】同じ値だとブラウザに渡したトークンで署名付き要求を偽造できてしまうため。
+// 2. Express を組み立てる: 自己 origin ヘッダーの除去 → Host ヘッダー許可リスト → リモート自己 origin の扱い → CORS →
 //    静的アセット（認証前に配信）→ bearerAuth → /health・/capabilities → Java 中継 → 404。
 // 3. HTTP サーバーを listen し（port=0 なら OS が割り当てた実ポートを後から反映）、
 //    'upgrade' イベントでターミナル用パスだけを Java へ転送、それ以外のアップグレードは切断する。

@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/terminal-setup` コマンドの定義。
+// 実処理は packages/cli/src/ui/utils/terminalSetup.ts の terminalSetup() で、エディタ内蔵ターミナル
+// （VS Code 系）の keybindings.json に Shift+Enter / Ctrl+Enter で改行入力できる設定を追加する。
+// このファイルはその結果を MessageActionReturn（画面に表示するメッセージ）に変換するだけ。
+
 import type { MessageActionReturn, SlashCommand } from './types.js';
 import { CommandKind } from './types.js';
 import { terminalSetup } from '../utils/terminalSetup.js';
@@ -14,6 +19,13 @@ import { t } from '../../i18n/index.js';
  *
  * This command automatically detects and configures VS Code, Cursor, and Windsurf
  * to support Shift+Enter and Ctrl+Enter for multiline input.
+ *
+ * 日本語
+ * 複数行入力に対応させるため、ターミナルのキーバインドを設定するコマンド。
+ *
+ * VS Code、Cursor、Windsurf を自動検出して設定し、Shift+Enter と Ctrl+Enter で
+ * 複数行入力ができるようにする。
+ * 【補足】description の文言には Trae も含まれている（terminalSetup.ts 側で対応）。
  */
 export const terminalSetupCommand: SlashCommand = {
   name: 'terminal-setup',
@@ -31,6 +43,7 @@ export const terminalSetupCommand: SlashCommand = {
       const result = await terminalSetup();
 
       let content = result.message;
+      // 【補足】設定ファイルを書き換えた場合はターミナルの再起動が必要なため、その案内を追記する。
       if (result.requiresRestart) {
         content +=
           '\n\n' +
@@ -43,6 +56,7 @@ export const terminalSetupCommand: SlashCommand = {
         messageType: result.success ? 'info' : 'error',
       };
     } catch (error) {
+      // 【補足】ファイル書き込み失敗などの例外は、throw せずエラーメッセージとして表示する。
       return {
         type: 'message',
         content: t('Failed to configure terminal: {{error}}', {

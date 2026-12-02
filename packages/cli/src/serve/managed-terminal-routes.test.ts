@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-terminal-routes.ts の registerManagedTerminalRoutes()（ワーカーに
+// 端末制御ルートを登録する関数）と managed-runtime-terminal.ts の ManagedRuntimeTerminals の結合テスト。
+// 実際に HTTP サーバーと WebSocket で擬似端末（PTY）に接続し、Java 側の検証テストと共有する
+// 契約フィクスチャ（contracts/managed-terminal-control-v1.fixtures.json）の各ケースについて、
+// 端末を該当状態（running / released / spawn 失敗 / unknown）にしてから制御ルートの応答が
+// フィクスチャと完全一致することを確認する。加えて、不正なエンベロープが 400 で拒否されることも検証する。
+
 import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -24,6 +31,11 @@ import {
 // The shared envelope fixture is also consumed by the Java validator test
 // (ManagedTerminalProtocolTest), so a key rename on either side reds its own
 // suite instead of drifting into a runtime managed_terminal_response_invalid.
+// 共有エンベロープのフィクスチャは Java の検証テスト（ManagedTerminalProtocolTest）からも読まれる。
+// そのため、どちらかの側でキー名を変えると、実行時に managed_terminal_response_invalid として
+// ずれが表面化する前に、その側のテストスイートが失敗（赤に）する。
+// 【補足】`new URL(相対パス, import.meta.url)` は ESM で現在のファイル基準の URL を作る定番の書き方で、
+// readFileSync は URL オブジェクトもパスとして受け取れる。
 const fixtures = JSON.parse(
   readFileSync(
     new URL(
@@ -55,6 +67,7 @@ const fixtures = JSON.parse(
   }>;
 };
 
+// 【補足】ワーカーの身元（トークン・リース ID・エポック）と、それに一致する認証ヘッダー。
 const IDENTITY = { token: 'test-token', leaseId: 'lease-1', epoch: 7 };
 const AUTH_HEADERS = {
   Authorization: 'Bearer test-token',
@@ -69,12 +82,14 @@ let server: Server | undefined;
 let terminals: ManagedRuntimeTerminals | undefined;
 const sockets: WebSocket[] = [];
 
+// 【補足】後始末: 開いた WebSocket を強制切断し、端末群を破棄（PTY プロセスの終了）、HTTP サーバーを閉じる。
 afterEach(async () => {
   for (const ws of sockets.splice(0)) {
     try {
       ws.terminate();
     } catch {
       // already gone
+      // 既に切断済み
     }
   }
   terminals?.dispose();
@@ -89,6 +104,9 @@ afterEach(async () => {
   }
 });
 
+// 【補足】ManagedRuntimeTerminals と Express アプリを組み立て、制御ルートを登録し、
+// terminals.register(server) で HTTP サーバーの upgrade（WebSocket 接続）を処理させる。
+// ポート 0 で空きポートに listen し、origin URL を返す。
 async function start(): Promise<string> {
   terminals = new ManagedRuntimeTerminals(IDENTITY, process.cwd(), process.env);
   const app = express();
@@ -99,6 +117,7 @@ async function start(): Promise<string> {
   return `http://127.0.0.1:${(server!.address() as AddressInfo).port}`;
 }
 
+// 【補足】制御ルートに JSON を POST し、ステータスと応答ボディを返すヘルパー。
 async function post(
   origin: string,
   body: unknown,
@@ -111,6 +130,8 @@ async function post(
   return { status: response.status, body: await response.json() };
 }
 
+// 【補足】端末 WebSocket に接続する。terminalId・cwd（ここではセッション ID）・replay=1 をクエリで渡し、
+// 'open' で resolve、'error' または 15 秒のタイムアウトで reject する Promise を返す。
 function connect(origin: string, terminalId: string): Promise<WebSocket> {
   const url =
     origin.replace('http://', 'ws://') +
@@ -134,6 +155,8 @@ function connect(origin: string, terminalId: string): Promise<WebSocket> {
   });
 }
 
+// 【補足】端末に接続して `echo mwt-echo-ok` を送り、出力にマーカーが現れるまで待つ。
+// これにより「シェルが実際に起動して入出力できる（running）」状態を確実に作る。
 async function attachAndEcho(
   origin: string,
   terminalId: string,
@@ -160,7 +183,7 @@ async function attachAndEcho(
   return ws;
 }
 
-/** Drives the real producer into the state each fixture case names. */
+/** Drives the real producer into the state each fixture case names. （各フィクスチャケースが名指しする状態へ、実際の端末プロデューサーを遷移させる） */
 async function prepare(
   name: string,
   terminalId: string,
@@ -170,12 +193,16 @@ async function prepare(
     case 'running-status':
       await attachAndEcho(origin, terminalId);
       return;
+    // 【補足】released-terminate: 端末を起動しておき、続くリクエスト（terminal-terminate）で解放させる。
     case 'released-terminate':
       await attachAndEcho(origin, terminalId);
       return;
     case 'released-status':
       // The preceding released-terminate case already released this id.
+      // 直前の released-terminate ケースで、この ID は既に解放されている。
       return;
+    // 【補足】failed-spawn-status: 実際に spawn 失敗を起こすのは難しいため、内部状態（owners と
+    // registry.failedCreations）を型キャストで直接書き換えて「生成に失敗した端末」を再現する。
     case 'failed-spawn-status': {
       const internals = terminals as unknown as {
         owners: Map<string, string>;
@@ -195,11 +222,14 @@ async function prepare(
 }
 
 describe('managed terminal control route envelope conformance', () => {
+  // 【補足】ルートパスが共有フィクスチャ（Java 側も参照）のパスと一致することを固定する。
   it('pins the route path to the shared fixture the Java validator reads', () => {
     expect(MANAGED_TERMINAL_WORKER_ROUTE.path).toBe(fixtures.path);
     expect(MANAGED_TERMINAL_ROUTE).toBe(fixtures.path);
   });
 
+  // 【補足】フィクスチャの全ケースを順番に実行する（順序依存: released-status は直前の
+  // released-terminate の結果を前提にする）。応答が 200 かつフィクスチャと完全一致することを検証。
   it('answers every shared case with the exact fixture body', async () => {
     const origin = await start();
     for (const testCase of fixtures.cases) {
@@ -215,6 +245,9 @@ describe('managed terminal control route envelope conformance', () => {
     }
   });
 
+  // 【補足】有効なリクエストを基準に 1 箇所ずつ壊した不正入力（空オブジェクト・配列・欠落・余分なキー・
+  // 誤ったバージョン・空/非文字列の ID・未知の操作種別・513 文字の長すぎる ID など）が、すべて
+  // 400 + managed_terminal_invalid で拒否されることを検証する。
   const valid = fixtures.cases[0].request;
   const operation = valid.operation;
   it.each([

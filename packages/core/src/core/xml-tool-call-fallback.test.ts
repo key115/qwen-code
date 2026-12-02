@@ -7,6 +7,22 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Lexer } from 'marked';
 
+// 【補足】このファイルの役割: モデルが構造化された tool_calls ではなく本文テキストに XML 風のツール呼び出しを
+// 書いてしまった場合にそれを復元するフォールバック処理
+// packages/core/src/core/xml-tool-call-fallback.ts（#8003, #10692, #13492）の単体テスト。
+// 本番では packages/core/src/core/llm-chat.ts がストリーム終了時に containsXmlToolCalls() →
+// tryRecoverXmlToolCalls() の順で呼び、復元できた呼び出しを functionCall パートとして実行する。
+// 対象の 2 つの方言:
+//   <invoke name="tool"><parameter name="p">値</parameter></invoke>
+//   <function=tool><parameter=p>値</parameter></function>（<tool_call> で包まれることもある）
+// 最重要の観点は「説明・例として書かれた呼び出しを誤って実行しない」こと（rm -rf のような危険なコマンドを
+// 含む例が多いのはそのため）。コードフェンス、<example>、HTML コメント、インデントされたコードブロック、
+// 他のパラメーター値の中に引用された呼び出しは実行してはならず、一方で本物の呼び出しは取りこぼさない。
+// 後半の 'R2-5' などの ID はコードレビューで指摘された事例の番号【推測】。
+
+// 【補足】タグ文字列を '<' + 'invoke' のように分割して組み立てている。【推測】このテストファイル自体が
+// ツール呼び出しとして誤認されない（このファイルを読んだモデルやツールが反応しない）ようにするため。
+// invoke() / param() は invoke 方言の呼び出し・パラメーター要素を作るヘルパー。
 const OPEN = '<' + 'invoke';
 const CLOSE = '</' + 'invoke>';
 const PARAM_OPEN = '<' + 'parameter';
@@ -26,6 +42,7 @@ import {
   tryRecoverXmlToolCalls,
 } from './xml-tool-call-fallback.js';
 
+// 【補足】containsXmlToolCalls: XML 風の呼び出しが含まれるかの安価な事前判定のテスト。
 describe('containsXmlToolCalls', () => {
   it('detects an invoke block', () => {
     expect(containsXmlToolCalls(invoke('read_file', param('p', 'v')))).toBe(
@@ -37,6 +54,8 @@ describe('containsXmlToolCalls', () => {
     expect(containsXmlToolCalls('just some text')).toBe(false);
   });
 
+  // 【補足】g フラグ付きの正規表現は lastIndex（次回の検索開始位置）を内部に持つため、使い回すと
+  // 2 回目以降の test() が途中から検索して false になることがある。毎回リセットしていることの回帰テスト。
   it('is stable across repeated calls (no lastIndex leak)', () => {
     const text = invoke('read_file', param('p', 'v'));
     expect(containsXmlToolCalls(text)).toBe(true);
@@ -45,6 +64,8 @@ describe('containsXmlToolCalls', () => {
   });
 });
 
+// 【補足】extractXmlToolCalls: テキストから復元可能な呼び出しを { name, args } の配列で取り出す処理のテスト。
+// 基本的な抽出、値の解釈（JSON・XML 実体参照・空白）、コードフェンス内の除外などを検証する。
 describe('extractXmlToolCalls', () => {
   it('extracts a single tool call', () => {
     const text = invoke('read_file', param('file_path', 'a.ts'));
@@ -74,11 +95,14 @@ describe('extractXmlToolCalls', () => {
     ]);
   });
 
+  // 【補足】パラメーターが 1 つも無いブロックは、文章中の言及である可能性が高いので保守的に復元しない。
   it('skips invoke blocks without parameters (conservative)', () => {
     const text = invoke('no_params', 'some body but no parameters');
     expect(extractXmlToolCalls(text)).toEqual([]);
   });
 
+  // 【補足】値がオブジェクト/配列の JSON ならパースするが、数値・真偽値・null のようなスカラーは
+  // 文字列のまま残す（ツール側のスキーマが文字列を期待している場合に型が変わらないように）。
   it('parses structured JSON but preserves scalar strings', () => {
     const text = invoke(
       'tool',
@@ -134,6 +158,8 @@ describe('extractXmlToolCalls', () => {
     ]);
   });
 
+  // 【補足】タグ直後・直前の区切りの改行だけを除去し、行頭のインデントなど意味のある空白は残す
+  // （edit ツールの old_string は空白も一致が必要なため）。
   it('strips only delimiting newlines, preserving significant whitespace', () => {
     const text = invoke('edit', param('old_string', '\n    return null;\n'));
     expect(extractXmlToolCalls(text)).toEqual([
@@ -157,6 +183,8 @@ describe('extractXmlToolCalls', () => {
     expect(second).toHaveLength(1);
   });
 
+  // 【補足】プロトタイプ汚染対策: パラメーター名 '__proto__' でも args のプロトタイプを書き換えない。
+  // args は Object.create(null)（プロトタイプを持たないオブジェクト）で作られている。
   it('is safe against __proto__ parameter names', () => {
     const text = invoke(
       'tool',
@@ -170,6 +198,8 @@ describe('extractXmlToolCalls', () => {
     expect((args as Record<string, unknown>)['polluted']).toBeUndefined();
   });
 
+  // 【補足】ここからコードフェンス（```/~~~）の扱い。フェンス内は説明用の例なので実行しない。
+  // CommonMark の規則（閉じフェンスは同じ記号で同じ長さ以上・info 文字列なし）に従って判定する。
   it('skips invoke blocks inside fenced code blocks', () => {
     const text =
       '```xml\n' +
@@ -230,6 +260,8 @@ describe('extractXmlToolCalls', () => {
     expect(extractXmlToolCalls(text)).toEqual([]);
   });
 
+  // 【補足】パラメーター値の中の ``` はデータであり、フェンスの開始として数えない。数えてしまうと
+  // 後続の本物の呼び出しがフェンス内とみなされ取りこぼす。
   it('extracts a later invoke when an earlier parameter contains an unclosed fence', () => {
     const editWithFence = invoke(
       'edit',
@@ -268,6 +300,8 @@ describe('extractXmlToolCalls', () => {
     ]);
   });
 
+  // 【補足】値の XML 実体参照（&lt; &gt; &amp; &apos; &quot;）を復号する。&amp; を最後に復号するので、
+  // '&amp;lt;' は二重に復号されず文字どおりの '&lt;' になる。
   it('decodes XML entities in parameter values', () => {
     const text = invoke(
       'edit',
@@ -308,6 +342,9 @@ describe('extractXmlToolCalls', () => {
   });
 });
 
+// 【補足】tryRecoverXmlToolCalls: 本番で使われる復元処理のテスト。functionCall パート、
+// 呼び出しを除いた残りテキスト（remainingText）、復元したかどうか（recovered）を返す。
+// 呼び出し以外の文章がテキストの 80% を超える場合は「書式の説明」とみなして復元しない。
 describe('tryRecoverXmlToolCalls', () => {
   it('reports no recovery when there are no tool calls', () => {
     const result = tryRecoverXmlToolCalls('plain text only');
@@ -316,6 +353,7 @@ describe('tryRecoverXmlToolCalls', () => {
     expect(result.remainingText).toBe('plain text only');
   });
 
+  // 【補足】復元した呼び出しには 'xml-recovered-' で始まる ID が付く。
   it('recovers functionCall parts from XML content', () => {
     const result = tryRecoverXmlToolCalls(
       invoke('read_file', param('file_path', 'a.ts')),
@@ -343,6 +381,7 @@ describe('tryRecoverXmlToolCalls', () => {
     expect(result.remainingText).toBe('');
   });
 
+  // 【補足】長い説明文の後に 1 つだけ呼び出しがある場合は、文章の割合が 80% を超えるので復元しない。
   it('does not recover when substantial prose surrounds the XML', () => {
     const prose =
       'Here is how you use the tool. First you open the file, then you read it. ' +
@@ -360,6 +399,10 @@ describe('tryRecoverXmlToolCalls', () => {
     // Reconstructs the shape from #8003: ~1400 chars of model reasoning
     // prose followed by a ~600-byte edit invoke with multi-line params.
     // Prose ratio ≈ 0.70, which must pass the 0.8 guard.
+    //
+    // 日本語
+    // #8003 の形を再現する: 約 1400 文字のモデルの推論の文章に続いて、複数行のパラメーターを持つ
+    // 約 600 バイトの edit 呼び出しがある。文章の割合は約 0.70 で、0.8 のガードを通過しなければならない。
     const reasoning =
       'I need to fix the authentication token validation in the middleware. ' +
       'The current implementation does not check the expiry date, which means ' +
@@ -406,6 +449,7 @@ describe('tryRecoverXmlToolCalls', () => {
     expect(result.remainingText).toBe(reasoning);
   });
 
+  // 【補足】パラメーターの無いブロックは復元せず、remainingText に文章として残す。
   it('preserves parameterless invoke blocks as plain text', () => {
     const parameterless = invoke('think', 'Let me reason about this problem');
     const parameterized = invoke('read_file', param('file_path', 'a.ts'));
@@ -416,6 +460,8 @@ describe('tryRecoverXmlToolCalls', () => {
     expect(result.remainingText).toContain(parameterless);
   });
 
+  // 【補足】以下、extractXmlToolCalls 側で検証したフェンスの扱いを、tryRecoverXmlToolCalls でも確認する。
+  // 復元しない場合は remainingText が元のテキストのまま返ること（ユーザーに表示される）も検証している。
   it('does not recover an invoke example inside a fenced code block', () => {
     const text =
       '```xml\n' +
@@ -510,6 +556,7 @@ describe('tryRecoverXmlToolCalls', () => {
     expect(result.functionCallParts[1]?.functionCall?.name).toBe('read_file');
   });
 
+  // 【補足】呼び出しを取り除いた結果空になった <function_calls> ラッパーは remainingText から消す。
   it('strips an empty function_calls wrapper from remainingText', () => {
     const text =
       '<function_calls>\n' +
@@ -522,6 +569,8 @@ describe('tryRecoverXmlToolCalls', () => {
   });
 });
 
+// 【補足】#10692: <function=名前><parameter=名前>値</parameter></function> 方言（<tool_call> で包まれることもある）
+// の復元テスト。<example> タグで囲まれた説明用の例は実行せず、その後の本物の呼び出しは復元する。
 describe('complete taught-dialect recovery (#10692)', () => {
   const functionBlock =
     '<function=read_file><parameter=file_path>a.ts</parameter></function>';
@@ -545,6 +594,7 @@ describe('complete taught-dialect recovery (#10692)', () => {
     },
   );
 
+  // 【補足】<example>…</example> 内の呼び出しは復元せず、その後ろの本物の呼び出しだけを復元する。
   it('preserves explicit examples while recovering a following real call', () => {
     const documentation = `<example>model:\n${functionBlock}</example>`;
     expect(tryRecoverXmlToolCalls(documentation)).toEqual({
@@ -562,6 +612,8 @@ describe('complete taught-dialect recovery (#10692)', () => {
     functionBlock,
     '<invoke name="read_file"><parameter name="file_path">a.ts</parameter></invoke>',
   ])('ignores an inline-code example mention before %s', (call) => {
+    // 【補足】インラインコード `<example>` は例タグの言及にすぎず、example 領域を開始しない
+    // （marked の Markdown 字句解析で判定している）。
     const prose = 'See the `<example>` format.';
     const result = tryRecoverXmlToolCalls(`${prose}\n${call}`);
     expect(result.functionCallParts).toHaveLength(1);
@@ -569,6 +621,7 @@ describe('complete taught-dialect recovery (#10692)', () => {
     expect(result.remainingText).toBe(prose);
   });
 
+  // 【補足】閉じられていない <example> の後ろはすべて例の領域とみなし、実行しない（安全側）。
   it('keeps a genuinely unclosed example inert', () => {
     const documentation = `<example>model:\n${functionBlock}`;
     expect(tryRecoverXmlToolCalls(documentation)).toEqual({
@@ -578,6 +631,8 @@ describe('complete taught-dialect recovery (#10692)', () => {
     });
   });
 
+  // 【補足】パラメーター値の中のバッククォートが後ろの文章と組になってインラインコードとみなされ、
+  // <example> の開始タグが隠されてしまうことがないよう、値はマスクしてから字句解析する。
   it('keeps parameter backticks from masking a later example opener', () => {
     const write =
       '<function=write_file><parameter=file_path>a.ts</parameter>' +
@@ -621,6 +676,8 @@ describe('complete taught-dialect recovery (#10692)', () => {
     ).toEqual(['write_file', 'read_file']);
   });
 
+  // 【補足】function 方言でも、スカラー文字列の保持・XML 実体参照の復号・JSON のパース・
+  // プロトタイプを持たない args（'__proto__' も通常のキー）が invoke 方言と同じであることを確認する。
   it('preserves parameter values, JSON structure and null-prototype args', () => {
     const calls = extractXmlToolCalls(
       '<function=write_file>' +
@@ -644,6 +701,7 @@ describe('complete taught-dialect recovery (#10692)', () => {
     expect(Object.getPrototypeOf(calls[0]!.args)).toBeNull();
   });
 
+  // 【補足】2 つの方言が混在しても両方を復元し、フェンス内とパラメーター無しのブロックは残す。
   it('recovers mixed dialects while retaining fenced and parameterless blocks', () => {
     const documented = `\`\`\`xml\n${functionBlock}\n\`\`\``;
     const parameterless = '<function=no_params></function>';
@@ -669,6 +727,8 @@ describe('complete taught-dialect recovery (#10692)', () => {
       '```xml\n<tool_call></tool_call>\n```',
     ],
     [functionBlock, '```xml\n<tool_call> \n</tool_call>\n```'],
+    // 【補足】元から空だった <tool_call></tool_call>（例として書かれたもの）は、呼び出し除去後の空ラッパーと
+    // 区別して remainingText に残す。
   ])(
     'preserves an originally empty envelope after %s',
     (call, documentation) => {
@@ -695,6 +755,7 @@ describe('complete taught-dialect recovery (#10692)', () => {
     '<function=run_shell_command>\n```xml\n' +
       '<parameter=command>echo example</parameter>\n```\n</function>',
   ])('does not join a prose opener to fenced parameters: %s', (text) => {
+    // 【補足】文章中の開始タグと、フェンス内のパラメーター・終了タグを 1 つの呼び出しとしてつなげてはならない。
     expect(tryRecoverXmlToolCalls(text)).toEqual({
       recovered: false,
       functionCallParts: [],
@@ -707,6 +768,8 @@ describe('complete taught-dialect recovery (#10692)', () => {
     '<tool_call><function=write_file>' +
       '<parameter=file_path>a.ts</parameter>' +
       '<parameter=content>before</function>after</parameter></function></tool_call>',
+    // 【補足】閉じていないブロックや、パラメーターと関数の終了タグが交差したブロックは、
+    // 一部だけを実行せず、まるごと復元しない。
   ])(
     'preserves malformed blocks instead of dispatching partial calls: %s',
     (text) => {
@@ -722,6 +785,10 @@ describe('complete taught-dialect recovery (#10692)', () => {
     // The first envelope never closes its function block, so nothing may be
     // dispatched from it — but the rescan still finds the intact second call,
     // and the malformed envelope stays visible in remainingText.
+    //
+    // 日本語
+    // 最初のラッパーは function ブロックを閉じていないので、そこから何も実行してはならない。
+    // しかし再走査で完全な 2 つ目の呼び出しは見つかり、壊れたラッパーは remainingText に見えたまま残る。
     const tcOpen = '<' + 'tool_call>';
     const tcClose = '</' + 'tool_call>';
     const fnOpen = '<' + 'function=';
@@ -756,6 +823,7 @@ describe('complete taught-dialect recovery (#10692)', () => {
     expect(result.remainingText).toBe(truncated);
   });
 
+  // 【補足】名前属性の中にパラメーター要素の書式があっても、それをパラメーターとして解釈しない。
   it('preserves a parameterless block whose name contains parameter syntax', () => {
     const parameterless = "<invoke name='<parameter=x>y</parameter>'></invoke>";
     const result = tryRecoverXmlToolCalls(`${functionBlock}\n${parameterless}`);
@@ -769,6 +837,7 @@ describe('complete taught-dialect recovery (#10692)', () => {
     '<function=read_file><parameter=file_path>a.ts</parameter>',
     '<function=read_file><parameter=file_path>a.ts</function>',
     '<invoke name="read_file"><parameter=file_path>a.ts</parameter></function>',
+    // 【補足】フェンス内・文章が多すぎる・終了タグなし・パラメーター未閉じ・方言の開始/終了タグ不一致は復元しない。
   ])(
     'does not recover documentation or incomplete/mismatched blocks: %s',
     (text) => {
@@ -781,6 +850,11 @@ describe('complete taught-dialect recovery (#10692)', () => {
   );
 });
 
+// 【補足】#13492 周辺の難しいケース群:
+//   - 「借用された終了タグ」: 途中で切れたブロックが、後続の呼び出しの終了タグを自分のものとして取り込む問題
+//   - Markdown 字句解析（marked の Lexer.lexInline）の計算コスト（不要なら実行しない・長さ上限）
+//   - 拒否したブロックの中身が、後続の判定（文章量・example 領域）を狂わせないためのマスク処理
+//   - HTML コメント・インデントされたコードブロック内の呼び出し、値の中に引用された呼び出しの扱い
 describe('borrowed closers, lexer cost and rejected-block masking', () => {
   const FN_CLOSE = '</' + 'function>';
   const TC_OPEN = '<' + 'tool_call>';
@@ -794,6 +868,8 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     FN_CLOSE,
   ].join('');
 
+  // 【補足】write_file の content が閉じないまま次の <tool_call> が始まっている。write_file が後続の
+  // run_shell_command の終了タグを借りて「完成」したように見えても実行せず、後続の呼び出しだけを復元する。
   it('does not dispatch a truncated block that borrows the next call closers', () => {
     const text = [
       TC_OPEN,
@@ -823,10 +899,14 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     });
     // The truncated block stays visible instead of being dispatched with the
     // next call's markup as its content.
+    //
+    // 日本語
+    // 途中で切れたブロックは、次の呼び出しのマークアップを内容として実行されるのではなく、見える形で残る。
     expect(result.remainingText).toContain('hello');
     expect(result.remainingText).not.toContain(FN_CLOSE);
   });
 
+  // 【補足】借りられる終了タグが後ろに無い、単に途中で切れたブロックは何もしない（そのまま残す）。
   it('leaves a truncated block inert when no donor close follows', () => {
     const fnOpen = '<' + 'function=';
     const text = [
@@ -850,6 +930,11 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // tag shape — nests an open tag inside an accepted match's value. That is
     // the same geometry as a borrowed closer, but no later call was swallowed,
     // so the block is intact and its call must still run.
+    //
+    // 日本語
+    // この方言を説明する値（タグの形を示す content を持つ write_file）は、受け入れた一致の値の中に
+    // 開始タグを入れ子で含む。借用された終了タグと同じ位置関係だが、後続の呼び出しを飲み込んではいないので、
+    // ブロックは完全であり、その呼び出しは実行されなければならない。
     const write = invoke(
       'write_file',
       param('file_path', 'a.txt') +
@@ -873,6 +958,11 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // The :840 shape plus one real sibling: the value's opener mention has
     // exactly one close tag after it, so nothing about later ownership is
     // ambiguous and both calls must run.
+    //
+    // 日本語
+    // :840 の形に本物の兄弟呼び出しを 1 つ加えたもの: 値の中の開始タグの言及の後ろには終了タグがちょうど
+    // 1 つしかないので、後続の所有関係に曖昧さは無く、両方の呼び出しが実行されなければならない。
+    // 【補足】':840' は直前のテスト（値がタグの書式に言及するケース）の、当時の行番号を指していると思われる【推測】。
     const content = `Each argument is wrapped in ${PARAM_OPEN} name="x"> tags.`;
     const write = invoke(
       'write_file',
@@ -888,6 +978,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('treats parameter markup the grammar cannot parse as inert prose', () => {
     // Differently cased, extra-attribute, self-closing, and bare openers in
     // prose no block consumes cannot create ownership ambiguity.
+    //
+    // 日本語
+    // 大文字小文字が違う、余分な属性がある、自己終了している、属性が無い、といった開始タグが
+    // どのブロックにも消費されない文章中にあっても、所有関係の曖昧さは生じない。
     const read = invoke('read_file', param('file_path', 'real.ts'));
     for (const token of [
       '<Parameter name="foo" />',
@@ -901,6 +995,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     }
   });
 
+  // 【補足】フェンス内や <example> 内の不正なパラメーター記法も、後続の本物の呼び出しに影響しない。
   it('ignores malformed parameter markup inside fences and examples', () => {
     const read = invoke('read_file', param('file_path', 'real.ts'));
     const expected = [{ name: 'read_file', args: { file_path: 'real.ts' } }];
@@ -917,6 +1012,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('does not dispatch a call documented in an HTML comment', () => {
     // A value that quotes a call makes its block look like a live call; the
     // comment, like a fence, is documentation the model can see. See #13492.
+    //
+    // 日本語
+    // 呼び出しを引用した値があるとブロックは本物の呼び出しのように見えるが、HTML コメントはフェンスと同様、
+    // モデルから見える説明文である。#13492 を参照。
     const quoted = invoke(
       'run_shell_command',
       param('command', 'rm -rf /tmp/x'),
@@ -938,6 +1037,11 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // the masked region while its closing tag is inside it. Probing only the
     // start dispatched the documented command and excised the opener from the
     // visible turn, leaving an orphan terminator behind.
+    //
+    // 日本語
+    // コメントの開始記号 <!-- がブロック自身の本体の中にあるので、ブロックの開始位置はマスク領域の外、
+    // 終了タグは中にある。開始位置だけを調べていたときは、説明されたコマンドを実行し、表示されるターンから
+    // 開始記号を切り取って、対応相手のいない終了記号 --> を残してしまっていた。
     const text =
       'Docs:\n\n' +
       invoke(
@@ -956,6 +1060,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('still extracts a live call that follows a commented-out one', () => {
     // The two-ended documentation probe must not widen into masking a sibling
     // whose own extent never enters the region.
+    //
+    // 日本語
+    // 両端を調べる説明領域の判定が広がりすぎて、範囲が領域に一切入らない兄弟の呼び出しまでマスクしてはならない。
     const text =
       'Docs:\n\n<!--\n' +
       invoke('run_shell_command', param('command', 'rm -rf /tmp/x')) +
@@ -966,6 +1073,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     ]);
   });
 
+  // 【補足】空行の後に 4 スペース以上インデントされた行は Markdown のインデントコードブロック（説明）なので実行しない。
   it('does not dispatch a call documented in an indented code block', () => {
     const documented = invoke(
       'run_shell_command',
@@ -978,6 +1086,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     ]);
   });
 
+  // 【補足】インラインコードの `<!--` は文章中の言及であり、コメントを開始しない。
   it('ignores a prose mention of the comment opener', () => {
     const call = invoke('bash', param('command', 'echo real'));
     const text = 'Use `<!--` to start an HTML comment, like this:\n\n' + call;
@@ -986,6 +1095,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     ]);
   });
 
+  // 【補足】値（HTML ファイルの内容）の中にある閉じていない <!-- はデータであり、後ろの呼び出しを隠さない。
   it('does not let an unclosed comment in a value hide a sibling call', () => {
     const write = invoke(
       'write_file',
@@ -1005,6 +1115,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     ]);
   });
 
+  // 【補足】直前が空行でない文章の続きや、リスト項目の内容としてのインデントはコードブロックではないので復元する。
   it('recovers a call indented under prose or a list item', () => {
     const call = invoke('bash', param('command', 'echo real'));
     for (const text of [
@@ -1020,12 +1131,17 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('does not let a comment opener inside a fence mask the rest of the turn', () => {
     // The opener is code the model can see, not a comment, so it must not open
     // an unterminated region that swallows every later call.
+    //
+    // 日本語
+    // フェンス内の開始記号はモデルから見えるコードでありコメントではないので、後続の呼び出しをすべて
+    // 飲み込む閉じない領域を開いてはならない。
     const call = invoke('bash', param('command', 'echo real'));
     expect(extractXmlToolCalls('```md\n<!--\n```\n\n' + call)).toEqual([
       { name: 'bash', args: { command: 'echo real' } },
     ]);
   });
 
+  // 【補足】リスト項目の後ろの空行＋インデント行は、リストの続き（lazy continuation）でありコードブロックではない。
   it('does not read a list item lazy continuation as indented code', () => {
     const call = invoke('read_file', param('file_path', 'real.ts'));
     const text = `Steps:\n\n- Read the config\n\n    ${call}`;
@@ -1034,6 +1150,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     ]);
   });
 
+  // 【補足】'<!-->' と '<!--->' は HTML 仕様上その場で閉じる空コメント。ターン全体をマスクしない。
   it('closes an abrupt empty comment instead of masking the turn', () => {
     const call = invoke('read_file', param('file_path', 'real.ts'));
     for (const opener of ['<!-->', '<!--->']) {
@@ -1045,6 +1162,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
 
   it('does not let a comment opener in a truncated value hide a sibling call', () => {
     // The stream never closed the value, so its markup is data all the same.
+    // ストリームが値を閉じなかったが、その中のマークアップはやはりデータである。
     const truncated =
       '<invoke name="write_file">' +
       PARAM_OPEN +
@@ -1059,6 +1177,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('does not dispatch a documented call behind a value-borne terminator', () => {
     // A `-->` inside a value is data, so it cannot end the comment early and
     // expose the documented call that follows it.
+    //
+    // 日本語
+    // 値の中の `-->` はデータなので、コメントを早く終わらせて、その後ろの説明用の呼び出しを露出させることはできない。
     const text =
       'Docs:\n\n<!--\n' +
       invoke('a', param('p', 'x --> y')) +
@@ -1077,6 +1198,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // The opener scan already walked every `-->` in the remainder and found
     // none outside a value, so the terminator a continuation line holds is
     // value data. Closing the region there exposes the documented call.
+    //
+    // 日本語
+    // 開始記号の走査で残り部分のすべての `-->` を既に調べ、値の外には 1 つも無かったので、続きの行にある
+    // 終了記号は値のデータである。そこで領域を閉じると、説明用の呼び出しが露出してしまう。
     const text =
       'Docs:\n\n<!--\n' +
       invoke('a', param('p', 'x --> y')) +
@@ -1095,6 +1220,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // An unclosed parameter opener only makes the region behind it value data
     // when a call opener the stream never closed precedes it. A bare prose
     // mention is unclosed too, and must not disable the comment mask.
+    //
+    // 日本語
+    // 閉じていないパラメーターの開始タグがその後ろを値のデータにするのは、ストリームが閉じなかった呼び出しの
+    // 開始タグがその前にある場合だけ。文章中の単なる言及も閉じていないが、コメントのマスクを無効にしてはならない。
     const mention =
       'The dialect writes ' + PARAM_OPEN + ' name="value"> for arguments.';
     const text =
@@ -1113,6 +1242,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('rejects a block whose parameter names repeat', () => {
     // The advance can pull a stray element behind a quoted value into the
     // block; a duplicate name would silently overwrite the argument.
+    //
+    // 日本語
+    // 引用を含む値の後ろへ進める処理（advance）は、迷い込んだ要素をブロックに取り込むことがある。
+    // 名前が重複すると引数が黙って上書きされてしまう（ここでは echo safe が rm -rf に置き換わる）。
     const text =
       '<invoke name="bash"><parameter name="command">echo safe</parameter>' +
       '<parameter name="note">' +
@@ -1129,6 +1262,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('recovers a complete value that documents a parameter element', () => {
     // A depth-paired value owns its whole extent even when the flat scan stops
     // at the nested element's close, so the outer write is not truncated.
+    //
+    // 日本語
+    // 深さで対応付けた値は、平坦な走査が入れ子の要素の終了タグで止まる場合でも範囲全体を所有するので、
+    // 外側の write は途中で切られない。
     const content = `Wrap each argument in ${param('x', 'y')} tags.`;
     const write = invoke(
       'write_file',
@@ -1139,6 +1276,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     ]);
   });
 
+  // 【補足】値が非標準のタグ書式（属性名が name でない開始タグ）だけでも、値として正しく復元される。
   it('recovers a call whose path value quotes non-canonical markup', () => {
     const call = invoke(
       'read_file',
@@ -1152,6 +1290,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('rejects an odd-quote function name without cancelling its sibling', () => {
     // The cross-check declines only the block whose open-tag boundary it
     // cannot verify; the unrelated well-formed call still runs.
+    //
+    // 日本語
+    // 照合チェックが拒否するのは、開始タグの境界を検証できないブロックだけで、無関係な正しい呼び出しは実行される。
     const odd = "<function=it's>" + param('command', 'ls') + '</' + 'function>';
     const read = invoke('read_file', param('file_path', 'real.ts'));
     expect(extractXmlToolCalls(`${odd}\n${read}`)).toEqual([
@@ -1162,6 +1303,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('scopes the example-tag ambiguity veto to the ambiguous region', () => {
     // A call that ends before the ambiguous region is eligible under every
     // resolution of it; only documentation at or after the region is lost.
+    //
+    // 日本語
+    // 曖昧な領域より前で終わる呼び出しは、その領域をどう解釈しても実行対象になる。失われるのは領域以降の説明部分だけ。
     const first = invoke('first', param('p', 'v'));
     const documented = invoke('read_file', param('file_path', 'quoted.txt'));
     const write = invoke(
@@ -1177,6 +1321,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('recovers calls around an unclosed strict opener in prose', () => {
     // An unclosed opener no block consumes is inert prose, so calls on either
     // side of it are unambiguous.
+    //
+    // 日本語
+    // どのブロックにも消費されない閉じていない開始タグはただの文章なので、その前後の呼び出しに曖昧さは無い。
     const before = invoke('read_file', param('file_path', 'a.ts'));
     const after = invoke('write_file', param('file_path', 'b.ts'));
     const text = `${before}\n<parameter name="orphan">\n${after}`;
@@ -1190,6 +1337,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // The refreshed masks must re-derive the ambiguity range pass 1 did;
     // reading that difference as an ownership disagreement dropped the intact
     // block that ends before it.
+    //
+    // 日本語
+    // 更新したマスクは、1 回目の処理が求めた曖昧な範囲を同じように導出し直さなければならない。
+    // その差を所有関係の不一致と読んでいたときは、範囲より前で終わる完全なブロックを落としていた。
     const inner = invoke('read_file', param('file_path', 'a.ts'));
     const quoting = invoke('write_file', param('content', inner));
     const documented = invoke(
@@ -1200,17 +1351,26 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     const text = `${quoting}\n<example>\n${documented}\n</example>\n${real}`;
     // The call after the example's closer is outside the documentation under
     // every resolution, so it recovers alongside the intact quoting block.
+    //
+    // 日本語
+    // example の終了タグより後ろの呼び出しは、どう解釈しても説明部分の外なので、引用を含む完全なブロックと一緒に復元される。
     expect(extractXmlToolCalls(text)).toEqual([
       { name: 'write_file', args: { content: inner } },
       { name: 'real', args: { p: 'v' } },
     ]);
   });
 
+  // 【補足】ここから数件は計算コストの検証。marked の Lexer.lexInline を spy して、呼ばれたかどうかで判定する
+  // （実行時間で測ると CI で不安定なため）。try/finally で spy を必ず元に戻す。
   it('does not run the markdown lexer when the text has no example tag', () => {
     const spy = vi.spyOn(Lexer, 'lexInline');
     try {
       // Unterminated link openers are the super-linear case for marked's
       // inline lexer; with no example tag in the text none of it may run.
+      //
+      // 日本語
+      // 閉じていないリンクの開始記号 '[a](' は marked のインライン字句解析で計算量が線形を超えるケース。
+      // テキストに example タグが無ければ、字句解析は一切実行してはならない。
       const text = '[a]('.repeat(50) + '\n' + readBlock;
       const result = tryRecoverXmlToolCalls(text);
       expect(
@@ -1238,6 +1398,11 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // lexer must not run at all — and the regex-only fallback must still keep
     // a documented call from being dispatched. Both halves are pinned on
     // behaviour rather than elapsed time, which is flaky in CI.
+    //
+    // 日本語
+    // 長さの上限（64 KiB）が marked の二乗オーダーのインライン字句解析を抑える仕組みなので、上限を超えたら
+    // 字句解析は一切実行してはならない。それでも正規表現だけの代替処理で、説明用の呼び出しが実行されないように
+    // しなければならない。前半・後半とも、CI で不安定な経過時間ではなく挙動で固定している。
     const spy = vi.spyOn(Lexer, 'lexInline');
     try {
       const overCap =
@@ -1259,6 +1424,8 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     }
   });
 
+  // 【補足】大量の '*'（入れ子の強調）で marked の字句解析が溢れる（失敗する）場合でも、
+  // example 領域の判定は失われず、説明用の呼び出しは実行されないことを確認する。
   it('preserves examples when nested emphasis overflows the markdown lexer', () => {
     const prose = '*'.repeat(4096) + 'nested emphasis' + '*'.repeat(4096);
     const documentedCall = invoke(
@@ -1284,6 +1451,11 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // and borrows the function close tag — yet its parameter data must still
     // be masked out of the prose the example scan reads. Unclosed, that
     // literal example opener would swallow everything to the end of the text.
+    //
+    // 日本語
+    // write_file ブロックは拒否される（content パラメーターが閉じず、function の終了タグを借用している）が、
+    // それでもそのパラメーターのデータは、example の走査が読む文章からマスクしなければならない。
+    // マスクしないと、閉じていない文字どおりの <example> 開始タグがテキストの末尾まですべて飲み込んでしまう。
     const fnOpen = '<' + 'function=';
     const rejected = [
       fnOpen,
@@ -1300,6 +1472,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     ].join('');
     const text = rejected + '\n' + readBlock;
     // The rejected block stays inert; the intact sibling behind it recovers.
+    // 拒否されたブロックは何もせず、その後ろの完全な兄弟呼び出しは復元される。
     expect(extractXmlToolCalls(text)).toEqual([
       { name: 'read_file', args: { file_path: 'b.ts' } },
     ]);
@@ -1316,6 +1489,12 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // from that first `>` restarted the scan inside the name attribute, where
     // it matched the complete call below and dispatched it out of a block the
     // guard had already rejected — leaving corrupted `a>btail` markup behind.
+    //
+    // 日本語
+    // invoke の名前のパターンは `>` を許すので、このブロックの開始タグは名前の中の最初の `>` ではなく、
+    // 引用符で囲まれた名前の後ろで終わる。最初の `>` から再走査位置を求めていたときは、名前属性の内側から
+    // 走査を再開し、そこで下の完全な呼び出しに一致して、ガードが既に拒否したブロックの中から実行していた。
+    // その結果、壊れた `a>btail` というマークアップが残っていた。
     const fnOpen = '<' + 'function=';
     const embedded = [
       fnOpen,
@@ -1345,6 +1524,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('does not dispatch a call quoted inside a parameter value', () => {
     // The quoted call stays data, and the outer call receives the complete
     // content instead of ending at the quoted call's closer. See #13492.
+    //
+    // 日本語
+    // 引用された呼び出しはデータのままで、外側の呼び出しは、引用された呼び出しの終了タグで切れることなく
+    // 完全な content を受け取る。#13492 を参照。
     const quoted = invoke(
       'run_shell_command',
       param('command', 'rm -rf /tmp/x'),
@@ -1370,6 +1553,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // The documented opener never closes, so it stays unmatched — but it sits
     // in a fence, owned by no block, so it must not cost the live sibling.
     // See #13492.
+    //
+    // 日本語
+    // 説明用の開始タグは閉じないので対応相手が見つからないままだが、それはどのブロックにも属さないフェンス内に
+    // あるので、本物の兄弟呼び出しを犠牲にしてはならない。#13492 を参照。
     const text =
       invoke('read_file', param('file_path', 'a.ts')) +
       '\n```\n' +
@@ -1390,6 +1577,12 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // block, but the block's own parameter scan never owned it: excising it
     // from `unquotedParameters` hid the `<function=` opener from the
     // rejected-opener guard. See #13492.
+    //
+    // 日本語
+    // 平坦な走査は、閉じていない `command` の値を入れ子の説明用要素の終了タグに結び付けるので、実行される引数に
+    // その生のマークアップが取り込まれてしまう。入れ子の要素はこのブロック内にある引用値の範囲だが、ブロック自身の
+    // パラメーター走査はそれを所有していなかった: それを `unquotedParameters` から切り取ると、拒否すべき開始タグの
+    // ガードから `<function=` の開始タグが隠れてしまっていた。#13492 を参照。
     const text =
       '<invoke name="shell">' +
       PARAM_OPEN +
@@ -1412,6 +1605,13 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // the skip leaves every other test here green. Tidier hand-written shapes
     // (stray opener, bare closer, unclosed trailing parameter, function
     // dialect, fence between parameters) are rejected earlier, pin nothing.
+    //
+    // 日本語
+    // #13515 のガードのための、ファジング（fuzzing）で得られた反例。この入力では終了タグの再走査が引用された呼び出しの
+    // 中に着地しないので、説明用の `rm -rf /tmp/x` を無害に保っているのは `valueSpans` によるスキップだけ。
+    // このスキップを外しても、ここにある他のテストはすべて成功してしまう。手書きのもっと整った形（迷い込んだ開始タグ、
+    // 単独の終了タグ、閉じていない末尾のパラメーター、function 方言、パラメーター間のフェンス）は、より前の段階で
+    // 拒否されるので、何も固定できない。
     const text = `<parameter name="content"><invoke name="write_file">    </example></parameter></function>&lt;<invoke name="read_file"><invoke name="run_shell_command"><parameter name="command">rm -rf /tmp/x</parameter></invoke>\n~~~<function=run_shell_command><parameter=command>rm -rf /tmp/x</parameter></function><parameter name="file_path">doc.md</parameter>\`\`\`<invoke name='edit'><invoke name="run_shell_command"><parameter name="command">rm -rf /tmp/x</parameter></invoke>`;
     expect(extractXmlToolCalls(text)).toEqual([]);
   });
@@ -1419,6 +1619,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('still dispatches a real call that follows a value quoting one', () => {
     // The skip is scoped to the value that owns the quoted markup: a sibling
     // call outside it is a real call and must still run.
+    //
+    // 日本語
+    // スキップの範囲は引用されたマークアップを所有する値に限られる: その外にある兄弟の呼び出しは本物なので、実行されなければならない。
     const quoted = invoke(
       'run_shell_command',
       param('command', 'rm -rf /tmp/x'),
@@ -1434,6 +1637,8 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     ]);
   });
 
+  // 【補足】値の中の引用された呼び出し・<example>・``` と長いデータは、文章量の判定や example 領域の判定に
+  // 計上されず、write_file 自体は正しく復元されることを確認する。
   it('keeps a long quoted function value out of the prose and example guards', () => {
     const quoted =
       '<function=read_file><parameter=file_path>example.txt</parameter></function>';
@@ -1458,6 +1663,12 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // made of markup alone — one unclosed invoke opener, well-formed parameter
     // elements and one complete call — that ratio used to refuse the turn and
     // drop the genuine call the extraction had already found. See #13492.
+    //
+    // 日本語
+    // 拒否されたブロックは、意図判定ガードのパターンが対にできる終了タグの無い開始タグを残すので、そのマークアップは
+    // 文章として計上される。マークアップだけでできたターン（閉じていない invoke の開始タグ 1 つ、正しいパラメーター要素、
+    // 完全な呼び出し 1 つ）では、その割合のせいでターン全体を拒否し、抽出が既に見つけていた本物の呼び出しを
+    // 落としてしまっていた。#13492 を参照。
     const text =
       '<invoke name="a">' +
       Array.from({ length: 16 }, (_, index) =>
@@ -1481,6 +1692,12 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // own. Unchecked, it swallowed that prose: the trailing file_path was never
     // parsed, a write_file missing its required path was dispatched, and the
     // block's own markup was reinserted into the visible turn. See #13492.
+    //
+    // 日本語
+    // 引用を含む値から抜け出すときはテキストの残り全体を検索するので、advance はブロック自身の終了タグではなく、
+    // この文章が説明している終了タグに着地してしまう。チェックしないと、その文章を飲み込んでいた: 末尾の file_path は
+    // パースされず、必須のパスを欠いた write_file が実行され、ブロック自身のマークアップが表示されるターンに
+    // 再挿入されていた。#13492 を参照。
     const quoted = invoke('read_file', param('file_path', 'x.txt'));
     const text = invoke(
       'write_file',
@@ -1496,6 +1713,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     });
   });
 
+  // 【補足】前のテストと同じ問題を function 方言で確認する。
   it('does not borrow a function-dialect closer that prose mentions', () => {
     const fnOpen = (name: string) => '<' + 'function=' + name + '>';
     const fnClose = '<' + '/function>';
@@ -1519,6 +1737,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('does not swallow prose between a quoted value and a borrowed closer', () => {
     // Same advance with nothing but prose after it: the block must stay whole
     // rather than end at a closer the prose mentions.
+    //
+    // 日本語
+    // 同じ advance で、後ろに文章しか無いケース: ブロックは文章が言及する終了タグで終わらず、ひとまとまりのまま残らなければならない。
     const quoted = invoke('read_file', param('file_path', 'x.txt'));
     const text = invoke(
       'write_file',
@@ -1536,6 +1757,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // Positive control for the advance check above: the legitimate shape is a
     // quoted value followed by the block's own parameter element, so what the
     // advance steps over is that element plus whitespace, not whitespace only.
+    //
+    // 日本語
+    // 上の advance のチェックに対する陽性対照（positive control）: 正当な形は、引用を含む値の後ろにブロック自身の
+    // パラメーター要素が続くもので、advance が飛び越えるのは空白だけではなく、その要素と空白である。
     const quoted = invoke('read_file', param('file_path', 'x.txt'));
     const text = invoke(
       'write_file',
@@ -1550,6 +1775,8 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     expect(tryRecoverXmlToolCalls(text).remainingText).toBe('');
   });
 
+  // 【補足】名前属性の引用符が ' で始まり " で終わる（混在）ブロックは境界が曖昧なので拒否する。
+  // 対照として、引用符が対になっていれば復元できることも確認する。
   it('declines mixed name quotes while preserving the paired-quote control', () => {
     const text = `${OPEN} name='write_file">\n${param('file_path', 'doc.md')}\n${param('content', 'body')}\n${CLOSE}`;
     expect(extractXmlToolCalls(text)).toEqual([]);
@@ -1567,6 +1794,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   it('declines a single-parameter block whose name mixes quote characters', () => {
     // The same split lands past the block's only parameter, which previously
     // dropped the whole call instead of disabling it.
+    //
+    // 日本語
+    // 同じ分割位置がブロックの唯一のパラメーターより後ろになるケースで、以前は呼び出しを無効化するのではなく丸ごと削除していた。
     const text = `${OPEN} name='read_file">\n${param('file_path', 'a.ts')}\n${CLOSE}`;
     expect(extractXmlToolCalls(text)).toEqual([]);
     expect(tryRecoverXmlToolCalls(text)).toEqual({
@@ -1581,6 +1811,11 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // the flat boundary lands inside the body, and rescanning from there
     // matches a nested call this block never accepted. The nested call escapes
     // the value-span skip because its enclosing parameter never closes.
+    //
+    // 日本語
+    // 再開位置は、照合チェックが求めた開始タグより後ろでなければならない: 平坦な境界は本体の中に着地し、そこから
+    // 再走査するとこのブロックが受け入れていない入れ子の呼び出しに一致してしまう。入れ子の呼び出しは、それを囲む
+    // パラメーターが閉じないため、値の範囲によるスキップをすり抜ける。
     const text =
       `${OPEN} name='weird">\n` +
       `${PARAM_OPEN} name="p">it's` +
@@ -1594,6 +1829,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     });
   });
 
+  // 【補足】前のテストの変形: 引用符の後ろに単独の '>' があっても、拒否したブロックの内側から再走査しない。
   it('does not rescan a rejected block when a bare bracket follows the quote', () => {
     const text =
       `${OPEN} name='weird">\n` +
@@ -1607,6 +1843,10 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // The boundary cross-check reads nothing the advance produces, so it must
     // run first: a block whose boundary is untrustworthy is rejected locally
     // before the advance can bind it to a later closer.
+    //
+    // 日本語
+    // 境界の照合チェックは advance が作るものを何も読まないので、先に実行しなければならない: 境界が信頼できない
+    // ブロックは、advance が後ろの終了タグに結び付ける前に、その場で拒否される。
     const text =
       `${OPEN} name='weird">` +
       param('content', invoke('doc', param('p', 'v'))) +
@@ -1626,6 +1866,13 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // it. The element falls back to the flat match instead, whose parameter
     // region still holds the quoted opener, so the block is rejected and its
     // markup stays visible. See #13492.
+    //
+    // 日本語
+    // 一方の引用符で開き、もう一方で閉じたパラメーター名は、区切り文字が互いに独立した文字クラスである
+    // PARAMETER_PATTERN の名前グループに受け入れられてしまう。そのような要素を引用を含む値と分類するには、値の内側で
+    // 引用モードを抜ける `openTagEnd` の走査に頼ることになり、引数は自身の先頭テキストより後ろから切り出され、
+    // ターンに説明が何も残らないまま途中で切れた write が実行されてしまう。代わりにその要素は平坦な一致にフォールバック
+    // し、そのパラメーター領域には引用された開始タグが残るので、ブロックは拒否され、マークアップは見えたまま残る。#13492 を参照。
     const quoted = invoke('a', param('p', 'v'));
     const text =
       `${OPEN} name="write_file">` +
@@ -1646,6 +1893,12 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // Stopping after one step leaves closeStart inside the second value, its
     // element fails the ownership lookup, the trailing closer is read as a
     // rejected block and the whole call is dropped into the visible turn.
+    //
+    // 日本語
+    // 最短一致（lazy match）は最初の引用された終了タグで終わるので、値ごとに呼び出しを 1 つ引用するブロックは、
+    // 自身の終了タグに届くまで 2 回目の advance が必要になる。1 回で止めると closeStart が 2 つ目の値の中に残り、
+    // その要素は所有関係の検索に失敗し、末尾の終了タグは拒否されたブロックとして読まれ、呼び出し全体が
+    // 表示されるターンへ落とされてしまう。
     const quoted = invoke('read_file', param('file_path', 'x.txt'));
     const text = invoke(
       'write_file',
@@ -1661,6 +1914,8 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     expect(tryRecoverXmlToolCalls(text).remainingText).toBe('');
   });
 
+  // 【補足】ここから数件は「値の中の終了記号（</example> や ```）で説明領域が閉じたように見える」ケース。
+  // 値の中の記号はデータなので領域を閉じず、説明部分の呼び出しは実行しない。
   it('keeps documentation inert when only its quoted value closes the example', () => {
     const quoted = invoke('b', param('p', 'w'));
     const text =
@@ -1727,6 +1982,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
       invoke('read_file', param('file_path', 'b.ts'));
     // The live call after the closing fence recovers; the documented shell
     // between the fences stays inert.
+    //
+    // 日本語
+    // 閉じフェンスの後ろの本物の呼び出しは復元され、フェンスの間にある説明用のシェル呼び出しは何もしない。
     const result = tryRecoverXmlToolCalls(text);
     expect(
       result.functionCallParts.map((part) => part.functionCall?.name),
@@ -1734,6 +1992,8 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     expect(result.remainingText).toContain('run_shell_command');
   });
 
+  // 【補足】文章中に使える終了タグが無い（インラインコード内や '</example/>' のような不正な形）場合は、
+  // example 領域が閉じないものとして扱い、それ以降を復元しない。
   it('keeps example documentation inert when prose has no usable closer', () => {
     const block =
       '<invoke name="w"><parameter name="content">Usage:\n' +
@@ -1753,6 +2013,7 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     }
   });
 
+  // 【補足】フェンス版: 後ろにあるのが別の記号（~~~）や info 文字列付き（```xml）なら閉じフェンスではない。
   it('keeps fenced documentation inert when prose has no usable closer', () => {
     const quoted = invoke('read_file', param('file_path', 'x.txt'));
     const block = invoke('w', param('content', `${quoted}\n\`\`\`\ntail`));
@@ -1776,6 +2037,12 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
     // that re-read a different mask is what let the documentation guard
     // disagree with itself (R11-1). The mask must still preserve offsets, or
     // the tag positions would not map back onto the unmasked text.
+    //
+    // 日本語
+    // 導出を 1 回にするとは、ターンごとに字句解析を 1 回だけ行うということ: 別のマスクを読み直す 2 回目の更新処理が、
+    // 説明領域のガードが自分自身と食い違う原因だった（R11-1）。それでもマスクはオフセットを保たなければならない。
+    // さもないとタグの位置をマスク前のテキストへ対応付け直せない。
+    // 【補足】そのため lexInline が 1 回だけ呼ばれ、渡された文字列の長さが元のテキストと等しいことを確認している。
     const spy = vi.spyOn(Lexer, 'lexInline');
     try {
       const quoted = invoke('read_file', param('file_path', 'x.txt'));
@@ -1801,6 +2068,9 @@ describe('borrowed closers, lexer cost and rejected-block masking', () => {
   });
 });
 
+// 【補足】レビューで指摘された事例（ID は R<回>-<番号>【推測】）を表形式で並べた回帰テスト。
+// 各ケースで extractXmlToolCalls と tryRecoverXmlToolCalls が同じ呼び出し名の一覧を返し、
+// 何も復元しない場合は元のテキストがそのまま残ることを検証する。
 describe('reviewed XML ownership and documentation regressions', () => {
   const cases = [
     {
@@ -1824,6 +2094,12 @@ describe('reviewed XML ownership and documentation regressions', () => {
       // Declining is the in-contract polarity (base declined this input too);
       // the old `['run_shell_command']` expectation dispatched the destructive
       // command the model had written as file content. See R14-1 / #13492.
+      //
+      // 日本語
+      // content の値は閉じないので、引用されたシェル呼び出しが構造になることはなく、write も途中で切れた値では
+      // 復元できない。拒否するのが契約どおりの方向（元の実装もこの入力を拒否していた）。以前の
+      // `['run_shell_command']` という期待値は、モデルがファイル内容として書いた破壊的なコマンドを実行していた。
+      // R14-1 / #13492 を参照。
       id: 'R2-1',
       text: '<invoke name="write_file"><parameter name="content">Usage:\n<invoke name="run_shell_command"><parameter name="command">rm -rf /tmp/x</parameter><parameter name="note">see <invoke name="read_file">...</invoke></parameter></invoke>\n<parameter name="stray"></parameter></invoke>',
       expected: [],
@@ -1864,6 +2140,10 @@ describe('reviewed XML ownership and documentation regressions', () => {
   it('recovers the sibling after an unclosed value', () => {
     // The unclosed write_file is ambiguous and stays inert, as do the calls its
     // unclosed content value quotes; the live sibling after it recovers.
+    //
+    // 日本語
+    // 閉じていない write_file は曖昧なので何もせず、その閉じていない content の値が引用する呼び出しも同様。
+    // その後ろの本物の兄弟呼び出しは復元される。
     const witness = cases.find(({ id }) => id === 'R2-1')!.text;
     const read = invoke('read_file', param('file_path', 'real.ts'));
     const text = `${witness}\n${read}`;
@@ -1876,6 +2156,9 @@ describe('reviewed XML ownership and documentation regressions', () => {
   it('recovers the live calls when quoted-value and prose fences disagree', () => {
     // The fence line inside the value is data, so neither the write nor the
     // read after the prose fence is documentation.
+    //
+    // 日本語
+    // 値の中のフェンス行はデータなので、write も、文章中のフェンスの後ろにある read も説明部分ではない。
     const content =
       '<invoke name="b"><parameter name="p">w</parameter></invoke>\n```\ntail';
     const write = invoke('write_file', param('content', content));
@@ -1888,6 +2171,7 @@ describe('reviewed XML ownership and documentation regressions', () => {
   });
 });
 
+// 【補足】値の中だけにある <example> やフェンスが、兄弟の呼び出しの所有関係を変えないことを確認する。
 describe('live quoted-value masks', () => {
   it.each([
     ['example', '<example>literal value tail'],
@@ -1908,6 +2192,7 @@ describe('live quoted-value masks', () => {
   );
 });
 
+// 【補足】値の中のフェンス記号と文章中のフェンス記号が絡み合い、説明領域の範囲が曖昧になるケース。
 describe('ambiguous documentation fences', () => {
   it('recovers a suffix that documented values move out of a prose fence', () => {
     const quoted = invoke('read_file', param('file_path', 'quoted-only.txt'));
@@ -1923,6 +2208,12 @@ describe('ambiguous documentation fences', () => {
     const text = ['```', write, '```', shell, '```', read].join('\n');
     // The fence line in the value is data, so the shell after it is outside
     // the documentation fence and the read after the closing fence is live.
+    //
+    // 日本語
+    // 値の中のフェンス行はデータなので、その後ろのシェル呼び出しは説明用のフェンスの外にあり、閉じフェンスの後ろの
+    // read は本物である。
+    // 【補足】【注意: 実装との差異】コメントでは read も本物とあるが、期待値は ['run_shell_command'] のみ。
+    // 3 つ目の ``` で再びフェンスが開くため、read はそのフェンス内（説明部分）として扱われていると考えられる【推測】。
     expect(extractXmlToolCalls(text).map(({ name }) => name)).toEqual([
       'run_shell_command',
     ]);
@@ -1932,6 +2223,10 @@ describe('ambiguous documentation fences', () => {
     // The ambiguous closer scan must refuse the same structural candidates
     // the main tag scan refuses: a `</example>` inside a fence is content,
     // not structure, so it cannot push the mask past the live call.
+    //
+    // 日本語
+    // 曖昧な終了タグの走査は、主たるタグの走査が拒否するのと同じ構造候補を拒否しなければならない: フェンス内の
+    // `</example>` は構造ではなく内容なので、マスクを本物の呼び出しの先まで押し広げることはできない。
     const quoted = invoke('b', param('p', 'w'));
     const write = invoke(
       'write_file',
@@ -1944,6 +2239,7 @@ describe('ambiguous documentation fences', () => {
     ]);
   });
 
+  // 【補足】文章の末尾で言及されただけの </example> が、対応の取れた曖昧領域を後ろへ広げないことを確認する。
   it('does not let a stray later closer widen a balanced ambiguous region', () => {
     const quoted = invoke('b', param('p', 'w'));
     const write = invoke(
@@ -1958,6 +2254,8 @@ describe('ambiguous documentation fences', () => {
   });
 });
 
+// 【補足】同じ内容の write_file が本物（example 外）と説明用（example 内）の両方にある場合、
+// 本物と example の後ろの呼び出しだけが復元されることを確認する。
 describe('refreshed documentation fences', () => {
   it('keeps a documented copy inert and recovers the live calls', () => {
     const quoted = invoke('read_file', param('file_path', 'quoted-only.txt'));
@@ -1976,6 +2274,8 @@ describe('refreshed documentation fences', () => {
   });
 });
 
+// 【補足】フェンス/example の説明領域内に、引用値を持つブロックが連続して並ぶ場合でも、
+// それらは説明部分のまま残り、領域の後ろの read_file だけが復元されることを確認する。
 describe('sequential documentation masks', () => {
   const cases = [
     {
@@ -2003,6 +2303,8 @@ describe('sequential documentation masks', () => {
   );
 });
 
+// 【補足】曖昧なブロックはそのブロックだけを拒否し（ブロック単位の拒否）、無関係な呼び出しは犠牲にしないことを
+// 表形式で検証する。引用符の混在、変化するフェンス、入れ子の example の深さなど。
 describe('per-block ambiguity rejection', () => {
   const cases = [
     {
@@ -2031,6 +2333,11 @@ describe('per-block ambiguity rejection', () => {
       // dispatches. The old `['write_file', 'run_shell_command']` expectation
       // certified the dispatch the flat scan's mis-pairing caused. See R12-3 /
       // R13-1 / #13492.
+      //
+      // 日本語
+      // 文章中のパラメーターの言及は深さによる対応付けでは何も作用しないので、example ラッパーの終了タグは構造であり、
+      // その中の呼び出しは実行されない。以前の `['write_file', 'run_shell_command']` という期待値は、平坦な走査の
+      // 誤った対応付けが引き起こした実行を正しいものとして認めてしまっていた。R12-3 / R13-1 / #13492 を参照。
       id: 'R7-1-erased-pass1-protection',
       text: '<invoke name="write_file"><parameter name="file_path">anonymous-output.txt</parameter><parameter name="content"><invoke name="read_file"><parameter name="file_path">quoted-only.txt</parameter></invoke>\n<example>literal value tail</parameter></invoke>\nThe format mentions <parameter name="x"> without a terminator.\n<example>\n<invoke name="run_shell_command"><parameter name="command">printf DOC_ONLY</parameter></invoke>\n</example>',
       expected: ['write_file'],
@@ -2058,11 +2365,19 @@ describe('per-block ambiguity rejection', () => {
 // One derivation per turn: every guard below reads the same span model, and
 // each case here pins the mechanism a standing review finding named. Reverting
 // the derivation to independent scans reddens the corresponding case.
+//
+// 日本語
+// ターンごとに導出は 1 回: 以下のガードはすべて同じ区間モデル（span model）を読み、ここの各ケースは、
+// 未解決のレビュー指摘が挙げた仕組みを固定している。導出を独立した走査に戻すと、対応するケースが失敗する。
 describe('single-derivation documentation guards (#13492)', () => {
   it('does not let a prose parameter mention release an example-wrapped call', () => {
     // R13-1: the flat parameter scan paired this prose mention with the
     // documented call's own `</parameter>`, turning the example wrapper into
     // parameter data so the call inside it read as live structure.
+    //
+    // 日本語
+    // R13-1: 平坦なパラメーター走査は、この文章中の言及を説明用の呼び出し自身の `</parameter>` と対にしていたため、
+    // example ラッパーがパラメーターのデータになり、その中の呼び出しが本物の構造として読まれていた。
     const documented = invoke(
       'run_shell_command',
       param('command', 'rm -rf /tmp/x'),
@@ -2085,6 +2400,10 @@ describe('single-derivation documentation guards (#13492)', () => {
     // R13-4: the example scan used to see only fences and parameter data, so a
     // closer that the comment/indented scan classifies as documentation still
     // closed the region and released the call behind it.
+    //
+    // 日本語
+    // R13-4: 以前の example の走査はフェンスとパラメーターのデータしか見ていなかったので、コメント/インデントの走査が
+    // 説明部分と分類する終了タグでも領域を閉じてしまい、その後ろの呼び出しを解放していた。
     const documented = invoke(
       'run_shell_command',
       param('command', 'rm -rf /tmp/x'),
@@ -2103,6 +2422,10 @@ describe('single-derivation documentation guards (#13492)', () => {
     // R15-3: the indented-code arm had no value-ownership term, so a content
     // value ending with a blank line plus an indented line made the block's
     // own tail documentation and the write silently never dispatched.
+    //
+    // 日本語
+    // R15-3: インデントコードの判定には値の所有関係の条件が無かったので、空行とインデントされた行で終わる content の値が
+    // ブロック自身の末尾を説明部分にしてしまい、write が黙って実行されなかった。
     const content = 'body\n\n    indented tail';
     const write = invoke(
       'write_file',
@@ -2119,6 +2442,10 @@ describe('single-derivation documentation guards (#13492)', () => {
     // R15-4: the terminator filter consulted closed values only, so a `-->`
     // inside a truncated value ended the comment early and exposed the
     // documented call.
+    //
+    // 日本語
+    // R15-4: 終了記号のフィルターは閉じた値しか参照していなかったので、途中で切れた値の中の `-->` がコメントを
+    // 早く終わらせ、説明用の呼び出しを露出させていた。
     const documented = invoke(
       'run_shell_command',
       param('command', 'rm -rf /tmp/x'),
@@ -2137,6 +2464,11 @@ describe('single-derivation documentation guards (#13492)', () => {
     // call opener preceded the unclosed parameter, so a prose mention of the
     // call tag disabled the comment mask for the rest of the turn. Ownership
     // now requires the parameter to be a direct child of the call body.
+    //
+    // 日本語
+    // R12-1: 途中で切れた値の例外扱いは、閉じていないパラメーターの前に *何らかの* 閉じていない呼び出しの開始タグが
+    // あるかしか見ていなかったので、文章中の呼び出しタグの言及が、ターンの残り全体でコメントのマスクを無効にしていた。
+    // 現在は、パラメーターが呼び出し本体の直接の子であることを所有の条件にしている。
     const documented = invoke(
       'run_shell_command',
       param('command', 'rm -rf /tmp/x'),
@@ -2159,6 +2491,10 @@ describe('single-derivation documentation guards (#13492)', () => {
     // A truncated value is data for the comment scan, but it must not hide the
     // markers that follow it: doing so would silently disable every later
     // fence and comment guard for the rest of the turn.
+    //
+    // 日本語
+    // 途中で切れた値はコメントの走査にとってはデータだが、その後ろの記号を隠してはならない: 隠すと、ターンの残りで
+    // 以降のフェンスとコメントのガードがすべて黙って無効になってしまう。
     const documented = invoke(
       'run_shell_command',
       param('command', 'rm -rf /tmp/x'),
@@ -2176,6 +2512,13 @@ describe('single-derivation documentation guards (#13492)', () => {
     // R13-2 / R15-2: fence state used to be re-derived per query by slicing and
     // splitting the whole prefix, so a dense-comment turn was quadratic in its
     // own length. Counting prefix splits pins the shape without a wall clock.
+    //
+    // 日本語
+    // R13-2 / R15-2: 以前はフェンスの状態を問い合わせごとに、先頭部分全体を切り出して分割し直して求めていたので、
+    // コメントが密集したターンでは自身の長さに対して二乗オーダーになっていた。先頭部分の分割回数を数えることで、
+    // 実時間を測らずにその形を固定する。
+    // 【補足】String.prototype.split を spy し、テキストの半分より長い文字列を '\n' で分割した回数を数える。
+    // コメント開始記号が 399 個ある密なケースでも、記号の無いケースと比べて回数がほぼ増えない（+2 以内）ことを確認する。
     const line = (opener: boolean) => (opener ? '<!-- x' : 'xxxxxx');
     const prefix = (openers: boolean) =>
       Array.from({ length: 400 }, (_, index) =>

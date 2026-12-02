@@ -14,6 +14,20 @@ import {
   isClosingCodeFence,
 } from '../utils/pending-rendered-height.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/copy [N] [<lang>|code|latex|mermaid] [<index>]` の定義
+// （対話モード専用）。AI の応答（モデルの発言）またはその一部をクリップボードにコピーする。
+//   - `/copy`            : 直近の AI 応答全体（思考（thought）部分は除く）
+//   - `/copy 2`          : 2 つ前の AI 応答（N=1 が最新）
+//   - `/copy ts`         : 直近応答内の最後の ts コードブロック。`/copy ts 2` は 2 個目の ts ブロック
+//   - `/copy code 3`     : 言語を問わず 3 番目のコードブロック
+//   - `/copy latex [i]`  : `$$ ... $$` の LaTeX ブロック。`/copy inline-latex` や `/copy latex inline` は
+//                          文中の `$...$` 数式
+//   - `/copy mermaid`    : 言語名が mermaid のコードブロック（言語指定の一種として扱われる）
+// 会話履歴は LLM クライアントのチャット（getHistoryShallow()）から取得する。
+// コピー自体は ui/utils/commandUtils.ts の copyToClipboard()。services/BuiltinCommandLoader.ts で登録される。
+
+// 【補足】Markdown 中のフェンス付きコードブロック（``` や ~~~ で囲まれた部分）。
+// index は応答内の通し番号（1 始まり）、langIndex は同じ言語のブロックの中での番号（言語なしなら null）。
 interface FencedCodeBlock {
   lang: string | null;
   content: string;
@@ -46,6 +60,10 @@ interface SelectedInlineLatexExpression {
   label: string;
 }
 
+// 【補足】Markdown を 1 行ずつ走査してフェンス付きコードブロックを抽出する簡易パーサー。
+// 開始フェンスで「ブロック内」状態に入り、同じ種類で十分な長さの閉じフェンス（isClosingCodeFence）で
+// ブロックを確定する。開始フェンスの情報文字列の最初の語を小文字にして言語名とする
+// （例: ```TypeScript title="x" → 'typescript'）。閉じられないまま終わったブロックは捨てる。
 function parseFencedCodeBlocks(markdown: string): FencedCodeBlock[] {
   const blocks: FencedCodeBlock[] = [];
   const lines = markdown.split(/\r?\n/);
@@ -94,6 +112,8 @@ function parseFencedCodeBlocks(markdown: string): FencedCodeBlock[] {
   return blocks;
 }
 
+// 【補足】文中のインライン数式（`$...$` など）を抽出する。コードブロック内と `$$` ブロック内は
+// 数式として扱わないよう状態を持って読み飛ばす。各行の数式検出は ui/utils/inline-math.ts に委譲。
 function parseInlineLatexExpressions(
   markdown: string,
 ): InlineLatexExpression[] {
@@ -141,6 +161,8 @@ function parseInlineLatexExpressions(
   return expressions;
 }
 
+// 【補足】トークン中の数字（最後に現れたもの）を番号として該当するインライン数式を選ぶ。
+// 番号指定が無ければ最後の数式を選ぶ。該当なしなら null（＝「見つからない」メッセージ用）。
 function selectInlineLatexExpression(
   markdown: string,
   tokens: string[],
@@ -168,6 +190,7 @@ function selectInlineLatexExpression(
     : null;
 }
 
+// 【補足】単独行の `$$` で囲まれた LaTeX ブロックを抽出する（コードブロック内の `$$` は無視）。
 function parseLatexBlocks(markdown: string): LatexBlock[] {
   const blocks: LatexBlock[] = [];
   const lines = markdown.split(/\r?\n/);
@@ -215,6 +238,11 @@ function parseLatexBlocks(markdown: string): LatexBlock[] {
   return blocks;
 }
 
+// 【補足】LaTeX 系の指定（latex / math / inline-latex）を解釈する。戻り値は 3 状態:
+//   undefined: LaTeX 指定ではない（呼び出し元はコードブロック選択へ進む）
+//   null     : LaTeX 指定だが該当するものが無い
+//   オブジェクト: 選択されたブロックまたはインライン数式
+// `latex inline 2` のように inline を含む場合はインライン数式の選択に切り替える。
 function selectLatexBlock(
   markdown: string,
   args: string,
@@ -264,6 +292,9 @@ function selectLatexBlock(
     : null;
 }
 
+// 【補足】コードブロックの選択。戻り値は selectLatexBlock() と同じ 3 状態（引数なしなら undefined＝
+// 応答全体をコピー）。数字のトークンは番号、それ以外（`code` 以外）は言語名として扱う。
+// 言語指定ありのときの番号は「その言語のブロックの中での番号（langIndex）」、無しなら通し番号。
 function selectCodeBlock(
   markdown: string,
   args: string,
@@ -285,6 +316,14 @@ function selectCodeBlock(
   // this set lang to "2" while the loop set requestedIndex to 2, the filter
   // looked for blocks written in a language called "2", found none, and
   // reported that no code block matched.
+  //
+  // 日本語
+  // ここで消費するのは先頭の `code` キーワードだけ。それ以外のトークンはすべて下のループで分類され、
+  // 数字でないものには既にそのループが `lang` を設定する。事前に最初のトークンから `lang` を
+  // 設定していたのは、`/copy ts` では冗長であり、さらにメッセージ番号が先頭から取り除かれた後では
+  // 誤りだった。`/copy 1 2` では "2" だけが引数として残るため、事前処理が lang を "2" に設定し、
+  // 一方でループは requestedIndex を 2 に設定した。その結果、フィルターは "2" という言語で
+  // 書かれたブロックを探して見つけられず、一致するコードブロックが無いと報告していた。
   const selectorTokens = firstToken === 'code' ? tokens.slice(1) : tokens;
 
   for (const token of selectorTokens) {
@@ -315,6 +354,7 @@ function selectCodeBlock(
     : null;
 }
 
+// 【補足】コピー完了メッセージ用のラベル（例: "ts code block 2" / "Code block 3"）を作る。
 function formatCodeBlockLabel(
   block: FencedCodeBlock,
   selectedLanguage: string | null,
@@ -325,6 +365,9 @@ function formatCodeBlockLabel(
   return `Code block ${block.index}`;
 }
 
+// 【補足】引数の先頭が数字なら「何番目に新しい AI 応答か（N）」として取り出し、残りを subArgs として返す。
+// 例: `/copy 2 ts 1` → messageIndex=2, subArgs='ts 1'。先頭が数字でなければ messageIndex=null。
+// 注意: `/copy 1 2` のように数字が 2 つ続く場合、先頭が応答番号、2 つ目がブロック番号になる。
 function parseLeadingMessageIndex(args: string): {
   messageIndex: number | null;
   subArgs: string;
@@ -357,6 +400,8 @@ export const copyCommand: SlashCommand = {
   kind: CommandKind.BUILT_IN,
   supportedModes: ['interactive'] as const,
   action: async (context, args): Promise<SlashCommandActionReturn | void> => {
+    // 【補足】会話履歴からモデル（role === 'model'）の発言だけを取り出す。
+    // getHistoryShallow() は履歴を深くコピーせずに返すので、ここでは読み取り専用で扱う。
     const chat = await context.services.config?.getLlmClient()?.getChat();
     const history = chat?.getHistoryShallow();
     const aiMessages = history?.filter((item) => item.role === 'model') ?? [];
@@ -404,12 +449,17 @@ export const copyCommand: SlashCommand = {
       : 'Last AI output';
 
     // Extract text from the parts
+    // parts からテキストを取り出す
+    // 【補足】part.thought が true のもの（モデルの思考過程）は除外し、表示された回答本文だけを連結する。
     const aiOutput = selectedAiMessage.parts
       ?.filter((part) => part.text && !part.thought)
       .map((part) => part.text)
       .join('');
 
     if (aiOutput) {
+      // 【補足】まず LaTeX 指定かを判定し、該当しなければコードブロック指定として処理する。
+      // どちらの指定も無ければ（undefined）応答全体をコピーする。
+      // クリップボード操作は OS コマンドに依存し失敗しうるので、例外はエラーメッセージに変換する。
       try {
         const selectedLatexBlock = selectLatexBlock(aiOutput, subArgs);
         if (selectedLatexBlock === null) {

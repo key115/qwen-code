@@ -83,7 +83,8 @@ import {
 
 // 【補足】セッションが保持している「後始末が必要なリソース」の数を数える。
 // フック・MCP・未解放ゲート・出力公開者（publisher）・保持中 Runtime・リース・モニターループ・
-// 未完了の子実行/モニター実行（child_run / monitor_run）をそれぞれ 1 として合計する。
+// 未完了の子実行/モニター実行（child_run / monitor_run）を合計する。フック・MCP・ゲート・publisher・
+// リースは有無で 0/1、保持中 Runtime・モニターループ・未完了の実行は件数で数える。
 // `Number(Boolean(x))` は「x があれば 1、無ければ 0」に変換する慣用句。
 // 呼び出し元: releaseIdleOwner()（0 でなければ解放しない）と ../hosted-harness-session.ts の
 // インスタンス負荷報告（heldResources の合計）。
@@ -603,7 +604,7 @@ export function createHostedSessionSuspension({
                 !['settled', 'failed', 'cancelled'].includes(entry.run.state),
             ),
         ))) ||
-    // 【補足】公開シェル系プロファイルで MCP を使っていて、ライフサイクルプロトコルが v2 未満のときは
+    // 【補足】公開シェル系プロファイルで MCP を使っていて、ライフサイクルプロトコルが v2 でない（未設定または v1）ときは
     // 停止に対応していないとみなし、常に「作業中」扱いにする。
     (session.mcp !== undefined &&
       isHostedWorkspacePublicShellProfile(session.toolProfile) &&
@@ -867,7 +868,8 @@ export function createHostedSessionSuspension({
             done.owners = true;
           }
           // 【補足】手順: Runtime リースを解放し、Broker 上の後始末負債（cleanup debt）を清算する。
-          // releaseLeaseNow が true を返す＝解放が証明できなかった、なので例外にして再試行させる。
+          // releaseLeaseNow が true を返す＝再ロードでも残る所有者（reload-stable owner）を動かしたまま残し、
+          // 停止を証明できなかった、なので例外にして再試行させる。
           if (!done.lease) {
             if (
               await releaseLeaseNow(

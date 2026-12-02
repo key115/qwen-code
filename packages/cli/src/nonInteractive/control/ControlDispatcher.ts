@@ -247,7 +247,8 @@ export class ControlDispatcher implements IPendingRequestRegistry {
    * （特定のリクエスト、またはすべての保留中リクエストをキャンセルする）
    *
    * 【補足】対象は受信リクエスト（SDK → CLI）のみ。AbortController.abort() で処理中のハンドラーに
-   * 中断を伝え、SDK には 'Request cancelled' のエラー応答を返す。requestId 省略時は全件キャンセル。
+   * 中断を伝え、SDK にはエラー応答を返す（個別指定時は 'Request cancelled'、requestId 省略時は
+   * 全件キャンセルして各リクエストに 'All requests cancelled'）。
    */
   handleCancel(requestId?: string): void {
     if (requestId) {
@@ -449,7 +450,6 @@ export class ControlDispatcher implements IPendingRequestRegistry {
    * The pendingIncomingRequests map is managed by BaseController:
    * - Registered when handler starts (in handleRequest)
    * - Deregistered when handler completes (success or error)
-   *
    *
    * 日本語
    * すべての受信リクエストのハンドラーが完了するまで待つ。

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-runtime-tool-v4-routes.ts の
+// registerManagedRuntimeToolV4Routes()（Tool v4「計測付き（measured）」プロトコル）の HTTP 結合テスト。
+// v4 は /internal/managed-runtime/v4/{execute,status,cancel,acknowledge} を提供し、v2（通常ツール）
+// または v3（Shell 出力キャプチャ）の実行結果に、実行時間・ファイル変更の行数などの計測値
+// （ManagedToolMeasurements）と、結果全体のダイジェスト（resultDigest）を付けて返す。
+// resultDigest は最初の settle 時点で「凍結」され、再送・status・cancel でも同じ値を返し、
+// acknowledge はこのダイジェストの一致で結果を確定する。
+// v4 ルートは計測対応の Workspace 能力（MEASURED_WORKSPACE_CAPABILITY_DIGEST）のときだけ登録される。
+// 本番では packages/cli/src/serve/managed-context-worker.ts から登録される。
+
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import * as fs from 'node:fs/promises';
@@ -51,6 +61,8 @@ import {
   WORKSPACE_CONTEXT_CONFIG_REF,
 } from './managed-workspace-activation.js';
 
+// 【補足】ワーカー内部ルートの認証用ヘッダーと、それに対応するサーバー側の身元情報
+// （トークン・リース ID・エポック・ランタイム世代 runtimeIncarnation・能力ダイジェスト）。
 const headers = {
   authorization: 'Bearer test-measured-token',
   'cache-control': 'no-store',
@@ -66,6 +78,8 @@ const identity = {
   capabilityDigest: MEASURED_WORKSPACE_CAPABILITY_DIGEST,
 };
 
+// 【補足】v4 ルートの応答形（measuredToolView() が組み立てる）。settled かつ結果がある場合だけ
+// measurements と resultDigest が付く。executionProtocol は 2（通常ツール）か 3（キャプチャ付き Shell）。
 interface MeasuredView {
   protocolVersion: 4;
   executionProtocol: 2 | 3;
@@ -108,6 +122,9 @@ afterEach(async () => {
   captureLease = undefined;
 });
 
+// 【補足】v2・v3・v4 のルートを同じ executor で登録した Express サーバーを 127.0.0.1 の空きポートで
+// 起動するヘルパー。capabilityDigest を変えると v4 ルートが登録されないケースを試せる。
+// suppliedExecutor を省略すると、テスト用 workspace に対する標準の executor を使う。
 async function start(
   capabilityDigest = MEASURED_WORKSPACE_CAPABILITY_DIGEST,
   suppliedExecutor?: ManagedToolExecutor,
@@ -140,6 +157,7 @@ function reference(
   };
 }
 
+// 【補足】v4 リクエストの共通部分（executionProtocol: 2 = 通常ツール）を作る。
 function body(reference: ManagedToolReference) {
   return { protocolVersion: 4, executionProtocol: 2, reference };
 }
@@ -156,6 +174,8 @@ async function post(
   });
 }
 
+// 【補足】v4 execute を呼び、200・no-store・ランタイム世代ヘッダーを確認したうえで、
+// 使った reference と応答本文を返すヘルパー。
 async function execute(
   callId: string,
   toolName: string,
@@ -176,6 +196,14 @@ async function execute(
 }
 
 describe('Tool v4 measured HTTP routes', () => {
+  // 【補足】v4 + executionProtocol 3（キャプチャ付き Shell）の総合テスト。executeV3 をスパイして
+  // 「実行は完了したが execute の HTTP 応答はまだ返さない」状態を作り、その間に:
+  //   1. v4 status が settled・計測値・resultDigest（凍結値）を返し、stdout が実際にストアへ保存されている
+  //   2. v3 acknowledge で配信を committed にする
+  //   3. ackBeforeReturn=true なら execute が返る前に v4 acknowledge する（応答は 'acknowledged' になる）
+  // その後、status / cancel / 再 execute が凍結値（または acknowledged）を返し、キャプチャ準備は 1 回、
+  // Shell の副作用（shell-effect.txt への追記）も 1 回だけであること、ACK の再送は冪等で、
+  // 入力・ツール名・capture・プロトコルを変えた再 execute は 409、異なる受領での ACK も 409 になることを検証する。
   it.each([false, true])(
     'freezes a real v3 Shell capture while execute waits and retains the acknowledged identity (v4 ACK before execute returns: %s)',
     async (ackBeforeReturn) => {
@@ -456,6 +484,9 @@ describe('Tool v4 measured HTTP routes', () => {
     },
   );
 
+  // 【補足】本物の計測対応コンテキスト Worker（startManagedRuntimeAttestationWorker）を起動し、
+  // v3 context で Session をインストール → v3 activation で計測プロファイルを有効化した後に、
+  // v4 execute（read_file）が計測値付きで成功することを検証する（本番の組み立て経路の確認）。
   it('serves v4 from the measured context Worker using its installed and activated Session', async () => {
     const boot: ManagedContextBoot = {
       type: 'boot',
@@ -508,6 +539,9 @@ describe('Tool v4 measured HTTP routes', () => {
     expect(result.value.measurements?.file?.operation).toBe('read');
   });
 
+  // 【補足】read_file の計測値が read 操作として記録され、ワークスペースのパスやファイル内容を
+  // 含まない（計測値から情報が漏れない）こと、resultDigest が「結果 + 計測値」から計算されること、
+  // ファイルを書き換えた後でも status / cancel / 再 execute が最初の応答と完全一致することを検証。
   it('returns bounded native read measurements and freezes the full result digest across retries/status/cancel', async () => {
     await start();
     const input = { file_path: path.join(workspace, 'fixture.txt') };
@@ -559,6 +593,8 @@ describe('Tool v4 measured HTTP routes', () => {
     expect(repeated.value).toEqual(value);
   });
 
+  // 【補足】write_file の計測値に、モデルが意図した行数（model*）と実際に適用された行数（applied*）
+  // が入ること、外部でファイルが変わった後の再 execute は書き込みを再実行せず元の応答を返すことを検証。
   it('preserves the file write effect, model/applied line measurements and the original result on execute replay', async () => {
     await start();
     const file = path.join(workspace, 'created.txt');
@@ -581,6 +617,10 @@ describe('Tool v4 measured HTTP routes', () => {
     expect(await fs.readFile(file, 'utf8')).toBe('external edit after result');
   });
 
+  // 【補足】ツールの build / execute をスパイで包み、ファイル書き込み完了後・結果返却前で止めた状態で
+  // cancel を送る。結果の executionStatus は 'cancelled' になるが、計測値は実際に起きた書き込み
+  // （executionOutcome: success と行数）をそのまま記録すること、実行は 1 回だけで、再 execute でも
+  // 再実行されないことを検証（物理的に起きた副作用をキャンセルで隠さない）。
   it('preserves a proven native write and applied diff when cancellation arrives after the physical effect', async () => {
     const tools = createManagedToolSet(workspace, 'measured-session');
     const write = tools.tools.get('write_file')!;
@@ -659,6 +699,9 @@ describe('Tool v4 measured HTTP routes', () => {
     }
   });
 
+  // 【補足】上と同じ手法を Shell に適用。Shell の完了後・結果配信前に cancel が来ても、計測値は
+  // executionOutcome: success（file は null: Shell はファイル計測の対象外）を保ち、再実行しないことを検証。
+  // 変数名は write だが中身は run_shell_command ツールである点に注意。
   it('preserves a proven Shell completion when cancellation arrives before result delivery', async () => {
     const tools = createManagedToolSet(workspace, 'measured-session');
     const write = tools.tools.get('run_shell_command')!;
@@ -732,6 +775,9 @@ describe('Tool v4 measured HTTP routes', () => {
     }
   });
 
+  // 【補足】ツールの build（引数検証を含む呼び出し生成）が例外を投げた場合、結果は従来どおり error
+  // のまま、計測値は executionOutcome: not_started・実行時間 null・file null となり、ファイルも
+  // 作られないことを検証。
   it('records not_started measurement for a native build failure while retaining the legacy error result', async () => {
     const tools = createManagedToolSet(workspace, 'measured-session');
     const build = vi
@@ -759,6 +805,8 @@ describe('Tool v4 measured HTTP routes', () => {
     await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】書き込み実行後、結果の llmContent を読むと例外を投げる getter で「出力変換の失敗」を
+  // 再現する。結果は error になるが、計測値は実際の書き込み（success と行数）を保持することを検証。
   it('keeps a native write and diff when output conversion fails after execution', async () => {
     const tools = createManagedToolSet(workspace, 'measured-session');
     const write = tools.tools.get('write_file')!;
@@ -794,6 +842,9 @@ describe('Tool v4 measured HTTP routes', () => {
     });
   });
 
+  // 【補足】edit の表示結果（FileDiff）の変更前／変更後の内容が切り詰められている場合、適用行数は
+  // 計算できないので status: 'unmeasured'・applied* は null とし、モデル側の行数（diffStat）だけを
+  // 記録することを検証。`[truncated]: true` は計算されたプロパティ名（computed property）の構文。
   it.each(['originalContentTruncated', 'newContentTruncated'] as const)(
     'does not calculate applied lines from a FileDiff whose %s preview is incomplete',
     async (truncated) => {
@@ -854,6 +905,8 @@ describe('Tool v4 measured HTTP routes', () => {
     },
   );
 
+  // 【補足】切り詰められているのがパッチ文字列（fileDiff）だけで、変更前後の全内容が揃っていれば、
+  // 内容同士の差分から適用行数（追加 1・削除 1）を計測できる（status: 'measured'）ことを検証。
   it('can measure full old/new file contents when only the textual patch preview is truncated', async () => {
     const display: FileDiff = {
       fileDiff: 'truncated patch',
@@ -912,6 +965,9 @@ describe('Tool v4 measured HTTP routes', () => {
     });
   });
 
+  // 【補足】resultDigest が一致しない ACK は 409 で、結果は残ったまま。正しい ACK は 2 回送っても
+  // 200・'acknowledged'（冪等）で、ACK 後は結果本体を手放して status も 'acknowledged' だけを返す。
+  // その後に違うダイジェストで ACK すると 409 になる（回収後も元のダイジェストは覚えている）。
   it('rejects a wrong full-result ACK and makes the original ACK idempotent after payload reclamation', async () => {
     await start();
     const { ref, value } = await execute('ack-read', 'read_file', {
@@ -953,6 +1009,8 @@ describe('Tool v4 measured HTTP routes', () => {
     expect(conflict.status).toBe(409);
   });
 
+  // 【補足】v4 を登録したサーバーでも、従来の v2 execute と v3 status の応答形は変わらず
+  // （measurements や resultDigest を付け足さない）閉じたスキーマのままであることを検証（後方互換性）。
   it('retains the closed legacy v2 result and v3 status envelope on a new executor', async () => {
     await start();
     const input = { file_path: path.join(workspace, 'fixture.txt') };
@@ -985,6 +1043,8 @@ describe('Tool v4 measured HTTP routes', () => {
     expect(v3).not.toHaveProperty('resultDigest');
   });
 
+  // 【補足】計測非対応の従来の Workspace 能力（WORKSPACE_CAPABILITY_DIGEST）では v4 ルート自体が
+  // 登録されず 404 になり、計測値も記録されないことを検証。
   it('does not register v4 for the original Workspace capability', async () => {
     await start(WORKSPACE_CAPABILITY_DIGEST);
     const input = { file_path: path.join(workspace, 'fixture.txt') };
@@ -997,6 +1057,9 @@ describe('Tool v4 measured HTTP routes', () => {
     expect(executor!.measurements(reference('old-profile', input))).toBeNull();
   });
 
+  // 【補足】誤ったトークンは 401（ランタイム世代ヘッダーも付けない＝情報を漏らさない）、
+  // 誤ったリース ID は 409、未知のフィールドは 400 となり、いずれもツールに到達する前に拒否されて
+  // ファイルが作られないことを検証。
   it('rejects wrong credentials, lease identity and unknown fields before dispatch', async () => {
     await start();
     const file = path.join(workspace, 'must-not-exist.txt');
@@ -1029,6 +1092,8 @@ describe('Tool v4 measured HTTP routes', () => {
     await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】sessionId だけを別 Session に差し替えた reference での status / acknowledge は 'unknown' を返し、
+  // 元の結果を見せも確定もしない（元の Session からの status は元の応答のまま）ことを検証。
   it('treats a reference from another Session as unknown without exposing or acknowledging its result', async () => {
     await start();
     const { ref, value } = await execute('owned-read', 'read_file', {
@@ -1060,6 +1125,8 @@ describe('Tool v4 measured HTTP routes', () => {
     expect(await original.json()).toEqual(value);
   });
 
+  // 【補足】既存の呼び出し（同じ promptId / callId / 引数）を別 Session として再ディスパッチしようと
+  // すると 409 managed_runtime_identity_conflict になり、元の結果は影響を受けないことを検証。
   it('returns a protocol conflict when redispatch attempts to reuse an existing invocation under another Session', async () => {
     await start();
     const input = { file_path: path.join(workspace, 'fixture.txt') };

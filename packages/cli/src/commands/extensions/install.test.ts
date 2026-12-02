@@ -8,6 +8,15 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { handleInstall, installCommand } from './install.js';
 import yargs from 'yargs';
 
+// 【補足】このファイルの役割: install.ts（`qwen extensions install <source>`）のテスト。
+// 処理本体 handleInstall() が、インストール元の種類（http / https / git / sso / local / archive-url）ごとに
+// ExtensionManager.installExtension() を呼び、成功・失敗・警告付き確定・スコープ保存を正しく扱うかを検証する。
+// install.ts は utils.ts の getExtensionManager() を使わず自前で ExtensionManager を new するため、
+// core パッケージ全体をモックして ExtensionManager コンストラクタ自体を差し替えている。
+// 呼び出しの流れ: parseInstallSource()（入力文字列の種類判定）→ new ExtensionManager() → refreshCache()
+// → installExtension() → --scope 指定時に setExtensionScope()。
+
+// 【補足】vi.mock() のファクトリから参照するため、モック関数はすべて vi.hoisted() で先に作る。
 const mockInstallExtension = vi.hoisted(() => vi.fn());
 const mockRefreshCache = vi.hoisted(() => vi.fn());
 const mockSetExtensionScope = vi.hoisted(() => vi.fn());
@@ -30,6 +39,10 @@ const mockResolveExtensionTelemetryProxy = vi.hoisted(() =>
   vi.fn((settingsProxy?: string) => settingsProxy),
 );
 
+// 【補足】core パッケージを丸ごと置き換えるモック（importOriginal を使わないので、ここに無い export は存在しない扱い）。
+// ExtensionManager は「new されるとモック関数を持つオブジェクトを返す」コンストラクタになる。
+// isExtensionCommittedWithWarningsError は「インストール自体は確定したが再読み込みで警告が出た」エラーの判定を
+// 本物と同じ条件（code と committed フラグ）で再現している。
 vi.mock('@qwen-code/qwen-code-core', () => ({
   ExtensionManager: vi.fn().mockImplementation(() => ({
     installExtension: mockInstallExtension,
@@ -56,6 +69,7 @@ vi.mock('../../config/trustedFolders.js', () => ({
   isWorkspaceTrusted: mockIsWorkspaceTrusted,
 }));
 
+// 【補足】設定読み込みをモック化。SettingScope 列挙もここで文字列の定数として再定義している。
 vi.mock('../../config/settings.js', () => ({
   loadSettings: mockLoadSettings,
   SettingScope: {
@@ -88,6 +102,8 @@ describe('extensions install command', () => {
   });
 });
 
+// 【補足】handleInstall() は失敗時に process.exit(1) を呼ぶので、多くのテストで process.exit をスパイして無害化している。
+// beforeEach で既定値（キャッシュ更新成功、設定は空、ワークスペースは信頼済み）を与え、afterEach で履歴を消す。
 describe('handleInstall', () => {
   beforeEach(() => {
     mockRefreshCache.mockResolvedValue(undefined);
@@ -121,6 +137,9 @@ describe('handleInstall', () => {
     processSpy.mockRestore();
   });
 
+  // 【補足】利用統計の送信可否（usageStatisticsEnabled）とプロキシ設定が、resolve* 関数を経由して
+  // ExtensionManager のコンストラクタ引数に渡ることを確認する。拡張機能のインストール時にもテレメトリーや
+  // 外部通信の設定を尊重させるためのテスト。
   it('forwards the resolved telemetry opt-out and proxy to the ExtensionManager', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')
@@ -209,6 +228,7 @@ describe('handleInstall', () => {
     processSpy.mockRestore();
   });
 
+  // 【補足】未対応のインストール元は parseInstallSource() が拒否し、エラーメッセージを stderr に出して終了コード 1 で終わる。
   it('throws an error from an unknown source', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')
@@ -273,6 +293,8 @@ describe('handleInstall', () => {
     processSpy.mockRestore();
   });
 
+  // 【補足】installExtension() の 6 つの位置引数（メタデータ, 同意関数, 設定入力関数, 作業ディレクトリ, 旧設定, 有効化範囲）を
+  // まとめて検証する。expect.any(Function) / expect.any(String) は「型さえ合えば値は問わない」マッチャー。
   it('should install an extension from an archive URL', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')
@@ -308,6 +330,7 @@ describe('handleInstall', () => {
     processSpy.mockRestore();
   });
 
+  // 【補足】--ref（git のブランチ・タグ指定）は zip などのアーカイブには意味がないので、インストール前に拒否する。
   it('should reject --ref for archive URL extensions', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')
@@ -355,6 +378,9 @@ describe('handleInstall', () => {
     processSpy.mockRestore();
   });
 
+  // 【補足】installExtension() が「確定済み・警告あり」のエラーを投げた場合は失敗扱いにせず、
+  // 警告を表示したうえでスコープ設定も保存し、process.exit は呼ばない。
+  // Object.assign で Error オブジェクトに code / committed / identity などのプロパティを後付けしている。
   it('reports a committed install warning without failing', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')
@@ -389,6 +415,8 @@ describe('handleInstall', () => {
     processSpy.mockRestore();
   });
 
+  // 【補足】--scope project ではインストールと同時に「このワークスペースだけで有効」として確定させる
+  // （第 6 引数が { scope: 'workspace', workspacePath }）。別操作で後から有効範囲を変えると途中失敗時に不整合が出るため【推測】。
   it('commits project-scope activation with the install', async () => {
     mockParseInstallSource.mockResolvedValue({
       type: 'git',
@@ -418,6 +446,7 @@ describe('handleInstall', () => {
     );
   });
 
+  // 【補足】インストール確定後にスコープ設定の保存だけが失敗しても、インストール成功の表示は維持し、警告を追加で出す。
   it('keeps a committed install successful when saving scope preference fails', async () => {
     mockParseInstallSource.mockResolvedValue({
       type: 'git',
@@ -438,6 +467,7 @@ describe('handleInstall', () => {
     );
   });
 
+  // 【補足】インストール自体が失敗したら、スコープ設定の保存は行わない（存在しない拡張機能の設定を残さない）。
   it('reports a failed project-scope install without a follow-up scope mutation', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')
@@ -456,6 +486,7 @@ describe('handleInstall', () => {
     processSpy.mockRestore();
   });
 
+  // 【補足】--scope workspace は project の別名として扱われ、保存されるスコープ名は 'project' に正規化される。
   it('should accept workspace as an alias of project scope', async () => {
     mockParseInstallSource.mockResolvedValue({
       type: 'git',
@@ -505,6 +536,8 @@ describe('handleInstall', () => {
     );
   });
 
+  // 【補足】アーカイブ内にマニフェスト（qwen-extension.json 等）が無いなど、ExtensionManager の検証エラーが
+  // そのまま利用者に表示されることを確認。
   it('should print archive validation errors from the extension manager', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')

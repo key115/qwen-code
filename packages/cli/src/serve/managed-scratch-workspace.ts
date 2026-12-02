@@ -61,6 +61,7 @@ const isWithinRoot = (candidate: string, root: string): boolean => {
 };
 
 /** Returns whether a canonical path is a daemon-shaped direct scratch child. */
+// 正規化済みパスが、デーモンが作る形（ルート直下の `scratch-*`）のスクラッチ子ディレクトリかを返す。
 export function isManagedScratchChild(
   canonicalCwd: string,
   canonicalRoot: string,
@@ -201,6 +202,9 @@ async function revalidateManagedScratchRoot(
 }
 
 /** Atomically creates one private, canonical direct child of the accepted root. */
+// 受け入れ済みルートの直下に、非公開で正規パスの子ディレクトリを 1 つアトミックに作成する。
+// 【補足】mkdtemp は `scratch-` の後ろにランダムな接尾辞を付けて衝突なく作成する（Node.js では
+// 権限 0o700 で作られる）。作成の前後でルートを再検証し、作成結果がルート直下から外れていれば例外を投げる。
 export async function createManagedScratchDirectory(
   root: ManagedScratchRoot,
 ): Promise<string> {

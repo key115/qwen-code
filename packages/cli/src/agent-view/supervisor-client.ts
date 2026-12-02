@@ -483,7 +483,7 @@ export function subscribeAgentViewSupervisor(
           // Keep malformed subscribers from crashing the socket reader.
           //
           // 日本語
-          // 不正な購読処理でソケットの読み取りが停止するのを防ぐ。
+          // 購読者のコールバック（onEvent）が例外を投げても、ソケットの読み取り処理が落ちないようにする。
         }
       }
     }

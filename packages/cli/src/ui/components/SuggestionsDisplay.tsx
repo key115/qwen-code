@@ -161,7 +161,7 @@ export function SuggestionsDisplay({
   // Calculate the visible slice based on scrollOffset
   //
   // 日本語
-  // scrollOffset を基に表示する範囲を求めます。
+  // scrollOffset を基に表示する範囲を求める。
   const startIndex = scrollOffset;
   const endIndex = Math.min(
     scrollOffset + MAX_SUGGESTIONS_TO_SHOW,
@@ -211,6 +211,13 @@ export function SuggestionsDisplay({
   // 4. 候補が MAX_SUGGESTIONS_TO_SHOW を超える場合の「(選択位置/総数)」。
   // 各候補行の originalIndex（= startIndex + index）は全体リストでの位置で、activeIndex との比較に使う。
   // 選択中かつラベルが MAX_WIDTH 以上の長い候補には、展開（→）/折りたたみ（←）の目印を付ける。
+  // JSX 内の既存コメントの訳:
+  // - 「修飾キーなしの ←/→ を使う: 当初の Ctrl+←/→ は、ターミナルや macOS の Mission Control に
+  //   横取りされて届かなかった（#8069）」。
+  // - 「ラベル本体は PrepareLabel 自身の折り返しに任せる。Ctrl+R の展開/折りたたみのスナップショットは
+  //   長いラベルを複数行で描画するので、コンテナで切り詰めてはならない。切り詰めるのは引数ヒントと
+  //   バッジだけ。折り返し可能のままにしていた頃は、半幅の列の残り幅より長い所有者バッジが
+  //   1 行に 1 文字ずつ折り返されていた」。
   return (
     <Box flexDirection="column" width={width} ref={containerRef}>
       {mouseEnabled && onHoverIndex && onSelectIndex && (
@@ -257,9 +264,7 @@ export function SuggestionsDisplay({
             );
           })}
           {/* Bare ←/→: the original Ctrl+←/→ was unreachable because terminals
-              and macOS Mission Control intercept it (#8069).
-              （修飾キーなしの ←/→ でタブを切り替える。当初の Ctrl+←/→ は、ターミナルや
-              macOS の Mission Control に横取りされて届かなかったため（#8069）。） */}
+              and macOS Mission Control intercept it (#8069). */}
           <Box marginLeft={2}>
             <Text color={theme.text.secondary}>{t('(←/→ to switch)')}</Text>
           </Box>
@@ -310,11 +315,7 @@ export function SuggestionsDisplay({
                   lines, so the container must not truncate. Only hint and
                   badge truncate; left wrappable, an owner badge longer than
                   the half-width column's leftover wrapped one character per
-                  line.
-                  （ラベル本体は PrepareLabel 自身の折り返しに任せる。Ctrl+R の展開/折りたたみの
-                  スナップショットでは長いラベルを複数行にわたって描画するため、コンテナ側で
-                  切り詰めてはいけない。切り詰めるのは引数ヒントとバッジだけ。これらを折り返し可能のまま
-                  にすると、半幅の列の残り幅より長い所有者バッジが 1 行 1 文字ずつ折り返されてしまっていた。） */}
+                  line. */}
               <Box>
                 <Box flexShrink={0}>{labelElement}</Box>
                 {suggestion.argumentHint && (

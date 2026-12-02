@@ -197,7 +197,7 @@ export function ThemeDialog({
   // Combined horizontal padding from the dialog and preview pane.
   //
   // 日本語
-  // 画面とプレビュー欄の左右の内側余白を合計した幅。
+  // ダイアログとプレビュー欄の左右の内側余白（padding）を合計した幅。
   const TOTAL_HORIZONTAL_PADDING = 4;
   const colorizeCodeWidth = Math.max(
     Math.floor(
@@ -246,7 +246,7 @@ export function ThemeDialog({
   // The right column doesn't need to ever be shorter than the left column.
   //
   // 日本語
-  // 右列が左列より短くなる必要はありません。
+  // 右列を左列より短くする必要はない。
   availableTerminalHeight = Math.max(
     availableTerminalHeight,
     totalLeftHandSideHeight,
@@ -271,6 +271,9 @@ export function ThemeDialog({
   // コードブロックの方が差分より少し長いので、多めに高さを割り当てる。
   const codeBlockHeight = Math.ceil(availableHeightForPanes * 0.6);
   const diffHeight = Math.floor(availableHeightForPanes * 0.4);
+  // 【補足】JSX 内の既存コメントの訳: Left Column: Selection = 左列（テーマの選択）、
+  // Right Column: Preview = 右列（プレビュー）、「カーソル中のテーマの Theme オブジェクトを取得し、
+  // 見つからなければ既定テーマにフォールバックする」。
   return (
     <Box
       borderStyle="round"
@@ -284,7 +287,7 @@ export function ThemeDialog({
     >
       {mode === 'theme' ? (
         <Box flexDirection="row">
-          {/* Left Column: Selection （左列: テーマの選択） */}
+          {/* Left Column: Selection */}
           <Box flexDirection="column" width="45%" paddingRight={2}>
             <Text bold={mode === 'theme'} wrap="truncate">
               {mode === 'theme' ? '> ' : '  '}
@@ -305,12 +308,12 @@ export function ThemeDialog({
             />
           </Box>
 
-          {/* Right Column: Preview （右列: プレビュー） */}
+          {/* Right Column: Preview */}
           <Box flexDirection="column" width="55%" paddingLeft={2}>
             <Text bold color={theme.text.primary}>
               {t('Preview')}
             </Text>
-            {/* Get the Theme object for the highlighted theme, fall back to default if not found （カーソル中のテーマの Theme オブジェクトを取得し、見つからなければ既定テーマを使う。） */}
+            {/* Get the Theme object for the highlighted theme, fall back to default if not found */}
             {(() => {
               // For 'auto', show the currently resolved theme (set by onHighlight → applyTheme)
               // 'auto' の場合は、現在解決済みのテーマ（onHighlight → applyTheme で設定されたもの）を表示する。

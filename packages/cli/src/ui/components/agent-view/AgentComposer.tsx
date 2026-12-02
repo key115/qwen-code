@@ -311,6 +311,10 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   );
 
   // ── Input buffer (independent from main agent) ──
+  // （入力バッファ。メインエージェントの入力欄とは独立している）
+  // 【補足】useTextBuffer は複数行テキスト編集の状態（テキスト・カーソル・折り返し済みの表示行）を
+  // 管理するフック。isValidPath を常に false にしているので、ドラッグ＆ドロップされたパスの
+  // 特別扱い（@path 形式への変換）は行わない。
 
   const isValidPath = useCallback((): boolean => false, []);
 
@@ -343,6 +347,9 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   // WaitingForConfirmation → Responding のような遷移でも effect を再実行させるため。承認の
   // キー入力はタブバーのフォーカスを解除する（印字可能文字のハンドラー）が、isInputActive は
   // その間ずっと false のままなので、この追加の依存が無いとフォーカスが二度と戻らない。
+  // 【注意: 実装との差異】useAgentStreamingState の isInputActive は Idle だけでなく Responding
+  // （実行中）でも true になる。実際に false になるのは確認待ち（WaitingForConfirmation）や
+  // 終了状態（完了・失敗・中止）のとき。
   useEffect(() => {
     if (!isInputActive) {
       setAgentTabBarFocused(true);
@@ -432,6 +439,15 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   // the layout keys this component by the active view, so a flush effect in
   // this component would only run while the agent's tab is focused (#10069,
   // #10148).
+  //
+  // 日本語
+  // ── メッセージキューの表示 ──
+  // キューに積まれた追加メッセージは AgentViewContext 内（agentId ごと）にあり、配送はここではなく
+  // プロバイダー側で常時マウントされているエージェント単位の flusher（AgentQueueFlusher）が行う。
+  // レイアウトはこのコンポーネントをアクティブなビューでキー付けしているため、ここに配送用の
+  // effect を置くと、そのエージェントのタブが表示されている間しか動かないからである（#10069, #10148）。
+  // 【補足】handleSubmit: エージェントが待機中（Idle）なら enqueueMessage() で即座に渡し、
+  // 実行中などそれ以外の状態ならキューに積んで後で配送させる。空文字やエージェント不在なら何もしない。
 
   const messageQueue = agentMessageQueues.get(agentId) ?? EMPTY_MESSAGE_QUEUE;
 
@@ -449,6 +465,9 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   );
 
   // ── Render ──
+  // （描画）
+  // 【補足】statusLabel は終了ステータス行の文言と色。完了・失敗・中止以外（実行中など）では null で、
+  // 行自体を出さない。t() は i18n（多言語化）の翻訳関数。
 
   const statusLabel = useMemo(() => {
     switch (status) {
@@ -477,6 +496,13 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   // it via AgentViewContext; without the sync, controlsHeight stays
   // stale-high after the footer grows and the transcript viewport pushes the
   // composer and tab bar past the terminal bottom (#9507).
+  //
+  // 日本語
+  // このフッターの高さが変わり得るたびに（ローディング行の表示切替、ステータス行の出現、
+  // キュー済みメッセージの増加、入力の折り返し）変化するレイアウトキーを同期する。AppContainer の
+  // 操作領域の高さ計測 effect は AgentViewContext 経由でこれに依存している。同期しないと、
+  // フッターが伸びた後も controlsHeight が古い（高い）値のままになり、会話履歴のビューポートが
+  // 入力欄とタブバーを端末の下端より外へ押し出してしまう（#9507）。
   const composerLayoutKey = getAgentComposerLayoutKey({
     streamingState,
     statusLabel: statusLabel?.text ?? '',
@@ -488,6 +514,9 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   }, [composerLayoutKey, setAgentComposerLayoutKey]);
 
   // ── Approval-mode styling (mirrors main InputPrompt) ──
+  // （承認モードに応じた見た目。メインの InputPrompt と同じ）
+  // 【補足】プロンプト記号（"> " か "* "）と色を承認モードから決める（../approvalModeVisuals.ts）。
+  // 入力不可またはタブバーにフォーカスがある間は枠線を既定色にして、入力欄が非アクティブだと示す。
 
   const approvalModePromptStyle = getApprovalModePromptStyle(agentApprovalMode);
   const statusColor = approvalModePromptStyle.color;
@@ -502,7 +531,17 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
       {approvalModePromptStyle.prefix}{' '}
     </Text>
   );
-  const prefixWidth = 2; // "> " or "* " = 2 chars
+  const prefixWidth = 2; // "> " or "* " = 2 chars （"> " または "* " で 2 文字）
+
+  // 【補足】描画の構成（上から順に）。下の JSX コメントの訳も兼ねる:
+  // - StreamingContext.Provider: 子コンポーネントが useStreamingContext() で読む値を、
+  //   メインエージェントではなくこのエージェントの streamingState に差し替える。
+  // - 「Loading indicator…」: ローディング表示。メインの Composer と同じだが、差し替えた
+  //   StreamingContext 経由でエージェントのストリーミング状態を読む。
+  // - 「Terminal status…」: 完了・失敗したエージェントの終了ステータス表示。
+  // - QueuedMessageDisplay: 送信待ちキューの表示。
+  // - 「Input prompt…」: 入力プロンプト。メインの Composer と同様に常に表示する。
+  // - 「Footer…」: フッター（承認モード＋コンテキスト使用率）。
 
   return (
     <StreamingContext.Provider value={streamingState}>

@@ -109,6 +109,9 @@ interface InlineParallelAgentsDisplayProps {
  * ここで ID を再構築するのが、ツール結果のパイプラインに ID を通さずに
  * `IndividualToolCallDisplay` と実行中のレジストリエントリを対応付ける最も安上がりな方法である。
  * 【補足】core 側の ID 組み立て形式が変わると、ここでの対応付けが静かに失敗する（経過時間などが出なくなる）点に注意。
+ * 【注意: 実装との差異】現在の core では `AgentTool.executeImpl` というメソッドは無く、ID は
+ * agent.ts の `AgentToolInvocation.execute()` 内で `${subagentConfig.name}-${this.callId ?? randomUUID().slice(0, 8)}`
+ * として組み立てられている（形式自体は一致）。
  */
 function deriveAgentId(
   toolCall: IndividualToolCallDisplay,
@@ -398,20 +401,26 @@ export const InlineParallelAgentsDisplay: React.FC<
     }
   }
 
+  // 【補足】以下の JSX 内にある英語コメントの訳:
+  // - ヘッダー: truncate-end でヘッダーを 1 行に保つ — 高さの安全策はこれを 1 行として計上しており、
+  //   これが無いと狭いターミナルで折り返されてはみ出してしまう。
+  // - 「+N more」表示: 同様に 1 行。安全策はこの表示用に 1 行だけ確保している。
+  // - 不変条件（INVARIANT）: ヘッダー(1) + 任意の「+N more」表示(1) + 各 AgentRow(1) は、それぞれちょうど 1 行で
+  //   描画されなければならない。上の高さの安全策（rowsFit = 予算 - 2）はそれぞれを 1 行として数えている。
+  //   どれかが複数行になるとフレームが予算を超え、ここで防いでいる shouldClearTerminalForFrame による
+  //   巻き戻りが再発する。ここと AgentRow のすべての Text に wrap="truncate-end" を付けることで担保している。
   return (
     <Box flexDirection="column" width={contentWidth} paddingX={1}>
       <Box>
         {/* truncate-end keeps the header to 1 line — the backstop budgets it as
-            one row; without it a narrow terminal would wrap it and overflow.
-            truncate-end でヘッダーを 1 行に保つ — 高さの安全策はこれを 1 行として計上しており、
-            これが無いと狭いターミナルで折り返されてはみ出してしまう。 */}
+            one row; without it a narrow terminal would wrap it and overflow. */}
         <Text bold color={theme.text.accent} wrap="truncate-end">
           {headerLabel}
         </Text>
       </Box>
       {overflowCount > 0 && (
         <Box>
-          {/* Likewise 1 line: the backstop reserves a single row for this. （同様に 1 行: 安全策はこの表示用に 1 行だけ確保している） */}
+          {/* Likewise 1 line: the backstop reserves a single row for this. */}
           <Text color={theme.text.secondary} wrap="truncate-end">
             … +{overflowCount} more {overflowCount === 1 ? 'agent' : 'agents'}
           </Text>
@@ -422,11 +431,7 @@ export const InlineParallelAgentsDisplay: React.FC<
           (rowsFit = budget - 2) counts one line apiece; if any grows to multiple
           lines the frame would exceed the budget and re-trigger the
           shouldClearTerminalForFrame snap-back this guards against. Enforced by
-          wrap="truncate-end" on every Text here and in AgentRow.
-          不変条件: ヘッダー(1) + 任意の「+N more」表示(1) + 各 AgentRow(1) は、それぞれちょうど 1 行で
-          描画されなければならない。上の高さの安全策（rowsFit = 予算 - 2）はそれぞれを 1 行として数えている。
-          どれかが複数行になるとフレームが予算を超え、ここで防いでいる shouldClearTerminalForFrame による
-          巻き戻りが再発する。ここと AgentRow のすべての Text に wrap="truncate-end" を付けることで担保している。 */}
+          wrap="truncate-end" on every Text here and in AgentRow. */}
       {visibleRows.map((row) => (
         <AgentRow key={row.agentId} row={row} now={now} />
       ))}

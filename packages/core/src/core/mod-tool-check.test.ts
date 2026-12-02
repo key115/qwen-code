@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CoreToolScheduler（coreToolScheduler.ts）に渡す Mod の tool.check
+// コールバック（schedulerOptions.modToolCheck、型は mods/tool-events.ts の ModToolCheck）の統合テスト。
+// tool.check は Mod（拡張）がツール実行前の権限判定に介入する仕組みで、headless 実行
+// （nonInteractiveToolExecutor.ts）や CLI の interactive-mod-tool-scheduler.ts から渡される。
+// 中心となる不変条件は「Mod は権限を“狭める”ことしかできない」こと:
+//   - ホスト側の判定（PermissionManager / 既定権限 / PreToolUse フック / 呼び出しガード）が
+//     deny や強制 ask なら、Mod が allow を返しても緩まない
+//   - Mod 自身の ask（plugin 付き）は YOLO / AUTO でも自動承認されず、答えられる相手がいなければ拒否
+//   - コールバックの例外や不正値はフェイルクローズ（fail closed: 安全側に倒して実行しない）
+// 加えて、Mod に渡す入力（approver / isReadOnly / 複製済みの引数）の形や、durable workflow モードの
+// 有無で挙動が変わらないことも検証する。
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -41,6 +52,16 @@ import {
   type WaitingToolCall,
 } from './coreToolScheduler.js';
 
+// 【補足】テストハーネス生成ヘルパー。MockTool 1 個（既定名 checked_tool、引数 { value: string } 必須）を
+// 登録した偽 Config と CoreToolScheduler を組み立て、テストが使う操作を返す。
+// options の意味:
+//   - permission: ツールの既定権限（getDefaultPermission の戻り値。L3 の判定元）
+//   - interaction: requiresUserInteraction（YOLO でも人の操作が必須なツールか）
+//   - config: makeFakeConfig への追加設定（approvalMode / inputFormat / interactive 等）
+//   - hookOutput: 指定すると hooks を有効化し、MessageBus 経由のフック（PreToolUse /
+//     PermissionRequest 等）がイベント名ごとにこの出力を返すようにする
+// 戻り値: run()（スケジュールして完了まで待つ）、schedule()（スケジュールだけ）、settled()（完了待ち）、
+// waiting()（承認待ち awaiting_approval の最新呼び出し）と、検証用のスパイ群。
 function setup(
   modToolCheck?: ModToolCheck,
   options: {
@@ -92,6 +113,8 @@ function setup(
     registry.registerTool(new ExecTool(config));
   }
   vi.spyOn(config, 'getToolRegistry').mockReturnValue(registry);
+  // 【補足】フック実行リクエストのスタブ。hookOutput が無ければ MessageBus は差し替えず、
+  // disableAllHooks: true でフック自体を無効にしている。
   const hookRequest = vi.fn(async ({ eventName }: { eventName: string }) => ({
     type: MessageBusType.HOOK_EXECUTION_RESPONSE,
     correlationId: eventName,
@@ -126,6 +149,8 @@ function setup(
       },
       signal,
     );
+  // 【補足】onAllToolCallsComplete が 1 回呼ばれるまで vi.waitFor でポーリングし、
+  // 完了したツール呼び出し（1 件目）を返す。
   const settled = async () => {
     await vi.waitFor(() => expect(completed).toHaveBeenCalledOnce());
     return completed.mock.calls[0][0][0];
@@ -138,6 +163,8 @@ function setup(
     await schedule(args, signal, name);
     return settled();
   };
+  // 【補足】onToolCallsUpdate で受け取った更新履歴から、承認待ち状態の最新のものを探す。
+  // `call is WaitingToolCall` は型ガード（type predicate）で、戻り値の型を WaitingToolCall に絞り込む。
   const waiting = () =>
     updates.findLast(
       (call): call is WaitingToolCall => call.status === 'awaiting_approval',
@@ -157,12 +184,17 @@ function setup(
 describe('headless-owned Mod tool.check restriction', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  // 【補足】modToolCheck 未指定なら従来どおり実行される（機能追加で既存経路を壊していない）ことの確認。
   it('keeps the existing execution path when no Mod check is supplied', async () => {
     const harness = setup();
     expect((await harness.run()).status).toBe('success');
     expect(harness.execute).toHaveBeenCalledOnce();
   });
 
+  // 【補足】ホストの判定 3 種 × Mod の判定 3 種の全 9 通りを it.each で総当たりし、
+  // 両方 allow のときだけ実行されること（= Mod は狭めるだけ）を確認する。
+  // ホストが deny のときは、エラーメッセージがホスト側の理由になり Mod の reason が混ざらないことも見る。
+  // `as const` はリテラル型（'allow' 等）として扱わせる指定で、string に広がるのを防ぐ。
   it.each(
     (['allow', 'ask', 'deny'] as const).flatMap((host) =>
       (['allow', 'ask', 'deny'] as const).map((mod) => ({ host, mod })),
@@ -190,6 +222,8 @@ describe('headless-owned Mod tool.check restriction', () => {
     }
   });
 
+  // 【補足】YOLO（全自動承認）モードでは、Mod が plugin 名なしで allow / ask を返しても
+  // ホストの YOLO 処理が維持され、確認ダイアログなしで実行されることの確認。
   it.each(['allow', 'ask'] as const)(
     'keeps YOLO host handling for a returned %s decision',
     async (decision) => {
@@ -203,6 +237,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     },
   );
 
+  // 【補足】人の操作が必須なツール（requiresUserInteraction）は、YOLO + Mod allow でも承認が必要なまま。
   it('does not let Mod allow remove a required human interaction under YOLO', async () => {
     const harness = setup(async () => ({ decision: 'allow' }), {
       interaction: true,
@@ -213,6 +248,8 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  // 【補足】Mod が受け取った判定（verdict）をそのまま返す場合、AUTO モードの分類器による自動承認が
+  // 従来どおり働くことの確認。getHistoryTail / getTrustedUserAnswers は分類器の入力なので空でモックする。
   it('keeps AUTO handling for an unchanged native ask', async () => {
     const check = vi.fn<ModToolCheck>(async (_input, verdict) => verdict);
     const harness = setup(check, {
@@ -233,6 +270,9 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.getConfirmationDetails).not.toHaveBeenCalled();
   });
 
+  // 【補足】Mod に渡す入力の形を検証する。approver は「ask になったとき誰が答えるか」で、
+  // stream-json 入力（SDK 等のホスト）なら 'host'、interactive なら 'person'、どちらでもなければ省略。
+  // isReadOnly は Read / Search 系ツールのときだけ付く。
   it.each([
     [{}, Kind.Read, { isReadOnly: true }],
     [{ inputFormat: InputFormat.STREAM_JSON }, Kind.Edit, { approver: 'host' }],
@@ -256,6 +296,10 @@ describe('headless-owned Mod tool.check restriction', () => {
     },
   );
 
+  // 【補足】plugin 名付きの Mod 自身の ask は、どの承認モードでも確認ダイアログとして
+  // 権限ホスト（stream-json の相手）に出され、「常に許可」は隠され（hideAlwaysAllow）、
+  // プロンプトに "Mod guard: 理由" が入ることを確認する。承認すれば実行される。
+  // `waiting!` の `!` は非 null アサーション（undefined でないとコンパイラに伝える。実行時チェックはない）。
   it.each([ApprovalMode.YOLO, ApprovalMode.AUTO_EDIT, ApprovalMode.DEFAULT])(
     'puts a Mod own ask to the permission host under %s',
     async (approvalMode) => {
@@ -282,6 +326,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     },
   );
 
+  // 【補足】AUTO モードの分類器は Mod 自身の ask を自動承認できない（reason が無いときの既定文言も確認）。
   it('does not let the AUTO classifier approve a Mod own ask', async () => {
     const harness = setup(async () => ({ decision: 'ask', plugin: 'guard' }), {
       name: 'read_file',
@@ -307,6 +352,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  // 【補足】非対話の YOLO で確認に答えられる相手がいない場合、Mod の ask は自動承認ではなく拒否になる。
   it('denies a Mod own ask under YOLO where nobody can answer', async () => {
     const harness = setup(async () => ({ decision: 'ask', plugin: 'guard' }), {
       config: { approvalMode: ApprovalMode.YOLO },
@@ -320,6 +366,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  // 【補足】PermissionRequest フックが allow を返しても、Mod 自身の ask は確認待ちのまま残る。
   it('keeps a Mod own ask from a PermissionRequest allow', async () => {
     const harness = setup(async () => ({ decision: 'ask', plugin: 'guard' }), {
       config: { inputFormat: InputFormat.STREAM_JSON },
@@ -338,6 +385,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect((await harness.settled()).status).toBe('cancelled');
   });
 
+  // 【補足】plugin 名なしの Mod ask でも、stream-json の既存確認フローで承認でき、承認後に実行される。
   it('uses the existing stream-json confirmation for Mod ask', async () => {
     const harness = setup(async () => ({ decision: 'ask' }), {
       config: { inputFormat: InputFormat.STREAM_JSON },
@@ -353,6 +401,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.execute).toHaveBeenCalledOnce();
   });
 
+  // 【補足】PermissionManager の ask ルール（セッション単位）で強制された確認は、Mod の allow で消えない。
   it('preserves PermissionManager forced ask when Mod returns allow', async () => {
     const harness = setup(async () => ({ decision: 'allow' }), {
       config: { inputFormat: InputFormat.STREAM_JSON },
@@ -374,6 +423,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect((await harness.settled()).status).toBe('cancelled');
   });
 
+  // 【補足】PermissionManager で deny されたツールは Mod を呼ぶ前に拒否され、Mod で有効化できない。
   it('cannot enable a tool denied by PermissionManager', async () => {
     const check = vi.fn<ModToolCheck>(async () => ({ decision: 'allow' }));
     const harness = setup(check);
@@ -388,6 +438,8 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  // 【補足】PreToolUse フックが引数を書き換えた後の（検証済みの）値が Mod に渡ること、
+  // かつ structuredClone で複製されているので Mod が入力を改ざんしても実ツールの引数に影響しないこと。
   it('checks cloned, validated input after a classic PreToolUse rewrite', async () => {
     const check = vi.fn<ModToolCheck>(async (input, verdict) => {
       expect(input).toEqual({
@@ -410,6 +462,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.execute).toHaveBeenCalledWith({ value: 'rewritten' });
   });
 
+  // 【補足】スキーマ違反の引数（必須 value 欠落）は Mod を呼ぶ前に INVALID_TOOL_PARAMS で弾かれる。
   it('rejects invalid native input before dispatching a Mod check', async () => {
     const check = vi.fn<ModToolCheck>(async (_input, verdict) => verdict);
     const harness = setup(check);
@@ -419,6 +472,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  // 【補足】PreToolUse フックの ask は YOLO + Mod allow でも必須の確認として残る。
   it('keeps a classic PreToolUse ask mandatory under YOLO', async () => {
     const harness = setup(async () => ({ decision: 'allow' }), {
       config: {
@@ -447,6 +501,9 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect((await harness.settled()).status).toBe('cancelled');
   });
 
+  // 【補足】PermissionRequest フックが allow と同時に引数を差し替えた場合、差し替え後の引数で
+  // Mod を再度呼んで判定し直すこと（差し替えで Mod の検査をすり抜けられない）、
+  // かつ PermissionRequest フック自体は 1 回しか呼ばれないことの確認。
   it('checks PermissionRequest replacement input again before granting it', async () => {
     const check = vi.fn<ModToolCheck>(async (input) => ({
       decision:
@@ -484,6 +541,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】設定の toolInvocationGuard（ホストの最終実行ガード）が拒否すれば、Mod allow でも実行されない。
   it('keeps the final host invocation guard authoritative', async () => {
     const harness = setup(async () => ({ decision: 'allow' }), {
       config: {
@@ -494,6 +552,8 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  // 【補足】Mod の判定（非同期）中にキャンセル（AbortController.abort）された場合、判定が allow で
+  // 返ってきても実行しない（cancelPreExecutionIfAborted による再チェック）ことの確認。
   it('does not execute when the check resolves after cancellation', async () => {
     const controller = new AbortController();
     const harness = setup(async () => {
@@ -506,6 +566,7 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  // 【補足】Mod コールバックが例外を投げる / 不正な decision を返す場合は、実行せずエラーにする（フェイルクローズ）。
   it.each(['throw', 'invalid'] as const)(
     'fails closed on a %s callback result',
     async (failure) => {
@@ -520,6 +581,8 @@ describe('headless-owned Mod tool.check restriction', () => {
     },
   );
 
+  // 【補足】code mode（codeModeOnly）で exec ツールが内部から呼ぶネストしたツール呼び出しには、
+  // メインセッションの Mod コールバックが伝播しない（Mod が見るのは exec 1 回だけ）ことの確認。
   it('does not propagate the main-session callback to nested code-mode tools', async () => {
     const check = vi.fn<ModToolCheck>(
       async (input): Promise<ModToolCheckResult> => ({
@@ -539,6 +602,9 @@ describe('headless-owned Mod tool.check restriction', () => {
     expect(check.mock.calls.map(([input]) => input.tool)).toEqual(['exec']);
   });
 
+  // 【補足】durable workflow モード（ワークフローツールを使う実行モード）の無効 / 有効の両方で、
+  // Mod の ask の扱いが変わらないことを検証する。各テストで一時ディレクトリを作り、実際に
+  // セッションのトランスクリプト（JSONL）へ session_workflow_mode レコードが書かれることも確認する。
   describe.each([false, true])('durable workflow mode %s', (enabled) => {
     let root: string;
     let config: Config | undefined;
@@ -555,6 +621,9 @@ describe('headless-owned Mod tool.check restriction', () => {
       await rm(root, { recursive: true, force: true });
     });
 
+    // 【補足】workflow 機能を有効にした Config で setup() し、Config を初期化して workflow モードを
+    // 切り替えるヘルパー。Storage.runWithResolvedRuntimeBaseDir で保存先を一時ディレクトリに向け、
+    // 重い initializeInternal() はモックで省略する。approver で interactive / stream-json を切り替える。
     async function setupWithMode(
       check: ModToolCheck,
       permission: PermissionDecision,
@@ -620,6 +689,9 @@ describe('headless-owned Mod tool.check restriction', () => {
       ApprovalMode.AUTO_EDIT,
       ApprovalMode.AUTO,
     ];
+    // 【補足】承認モード 3 種 × ask の種類（own: Mod 独自の ask / rewritten: ホストの ask を
+    // Mod が理由を書き換えたもの）× approver 3 種の総当たり。approver がいれば確認ダイアログが出て
+    // キャンセルでき、いなければ非対話として拒否される。どの場合も workflow モードは維持される。
     it.each(
       approvalModes.flatMap((approvalMode) =>
         (['own', 'rewritten'] as const).flatMap((ask) =>
@@ -678,6 +750,7 @@ describe('headless-owned Mod tool.check restriction', () => {
       },
     );
 
+    // 【補足】Mod が判定をそのまま返したホスト由来の ask は、各モードで従来どおり自動実行される。
     it.each(approvalModes)(
       'keeps the unchanged native ask executable under %s',
       async (approvalMode) => {

@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: マネージドセッション 1 件に対する操作メニュー（「…」ボタンの
+// ドロップダウン）と、ライフサイクル操作（close / archive / delete など）の確認ダイアログを提供する。
+// - 呼び出し元: ManagedSessionsPage.tsx（セッション一覧・サイドバーの各行、確認ダイアログ）。
+// - 実際の操作実行と進行状態（ManagedLifecycleState）は use-managed-session-lifecycle.ts が管理し、
+//   このファイルは表示とコールバック呼び出しだけを担当する。
 import { EllipsisVerticalIcon, MoreHorizontalIcon } from 'lucide-react';
 import { useI18n } from '../../i18n';
 import { Button } from '../ui/button';
@@ -15,6 +20,13 @@ import type {
 } from './managed-agent-provider';
 import type { ManagedLifecycleState } from './use-managed-session-lifecycle';
 
+// 【補足】managedSessionActions: セッションのライフサイクル状態とサーバーが申告する能力
+// （capabilities）から、実行可能な操作の一覧を返す。
+// - active: 閉じる / 閉じてアーカイブ / 削除
+// - closed: アーカイブ / 削除
+// - archived: アーカイブ解除 / 削除
+// `'close' as const` はリテラル型を保つための記法で、戻り値を ManagedLifecycleAction[] に合わせる。
+// 条件付き要素はスプレッド構文 ...(cond ? [x] : []) で「条件が真のときだけ配列に入れる」イディオム。
 export function managedSessionActions(
   session: ManagedAgentSessionSummary,
 ): ManagedLifecycleAction[] {
@@ -66,6 +78,10 @@ export function ManagedSessionActions({
   onRename?: () => void;
 }) {
   const { t } = useI18n();
+  // 【補足】lifecycle=false ならライフサイクル操作は出さない。canManage は session* 系の能力を
+  // 1 つでも持つか（失敗した操作の「再試行」を出してよいかの判定に使う）。
+  // 表示すべき項目が 1 つも無ければメニュー自体を描画しない。
+  // sidebar=true ではサイドバー用 CSS Modules のボタン、それ以外は共通 Button を使う。
   const actions = lifecycle ? managedSessionActions(session) : [];
   const canManage = Object.entries(session.capabilities).some(
     ([key, value]) => key.startsWith('session') && value === true,
@@ -163,6 +179,8 @@ export function ManagedSessionActions({
   );
 }
 
+// 【補足】ManagedLifecycleConfirmation: 選んだ操作を実行する前の確認ダイアログ。
+// delete は破壊的操作として destructive スタイルと専用の説明文を使う。
 export function ManagedLifecycleConfirmation({
   session,
   action,

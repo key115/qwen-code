@@ -4,11 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 同梱の「Generated UI」機能（モデルが生成した UI ビューを表示する MCP サーバー
+// `generated_ui_show` ツールと、その使い方を教えるスキル）の設定を準備する。
+// - 呼び出し元: packages/cli/src/config/config.ts（Config 生成時に bundledGeneratedUi として渡す）。
+// - 返す型 BundledGeneratedUiConfig は packages/core/src/config/generated-ui.ts で定義されている。
+// - 同梱アセットの場所を探し、必要なファイルが揃っていれば MCP サーバーの起動設定を返す。
 import { existsSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { BundledGeneratedUiConfig } from '@qwen-code/qwen-code-core/config/generated-ui.js';
 import { resolveBundleDir } from '@qwen-code/qwen-code-core/utils/bundlePaths.js';
 
+// 【補足】引数: value は設定値（true / false / 未指定 / 不正値）、supported は実行環境が対応しているか。
+// 戻り値の enabled が true でも、unavailableReason が付いていれば実際には使えない
+// （explicit が付いていればユーザーが明示的に有効化したので、警告として報告される）。
 export function prepareBundledGeneratedUi(
   value: unknown,
   supported: boolean,
@@ -26,6 +34,12 @@ export function prepareBundledGeneratedUi(
       ...requested,
     };
   }
+  // 【補足】アセットの場所を探す。
+  // 1. 配布バンドル: バンドルのディレクトリ直下の generated-ui/ を使う。
+  // 2. 無ければ（ソースからの実行など）親ディレクトリを順に遡り、リポジトリのルート
+  //    （integrations/generated-ui/package.json と scripts/copy_bundle_assets.js がある場所）を探す。
+  //    dist/generated-ui があればそれを、無ければ integrations/generated-ui/dist の bundled-main.js を使う。
+  // `dirname(directory) !== directory` はファイルシステムのルートに達するまで繰り返すための条件。
   let directory = resolveBundleDir(import.meta.url);
   let assetsDir = join(directory, 'generated-ui');
   let entry = 'main.js';
@@ -49,6 +63,7 @@ export function prepareBundledGeneratedUi(
       directory = dirname(directory);
     }
   }
+  // 【補足】必須ファイルが 1 つでも欠けていれば 'assets-missing' として使えない扱いにする。
   const required = [
     entry,
     'app.html',
@@ -66,6 +81,8 @@ export function prepareBundledGeneratedUi(
   ) {
     return { enabled: true, unavailableReason: 'assets-missing', ...requested };
   }
+  // 【補足】MCP サーバーとして、現在の Node.js 実行ファイル（process.execPath）でエントリーファイルを起動する。
+  // includeTools で公開するツールを generated_ui_show だけに絞り、trust: false でツール実行時の承認を省略しない。
   return {
     enabled: true,
     ...requested,
@@ -80,7 +97,7 @@ export function prepareBundledGeneratedUi(
       //
       // 日本語
       // 最初から宣言する。モデルが回答方法を決める時点でビューを選べるようにするため。
-      // 後回しになっているツールの検索後にしか見えない状態を避ける。
+      // 遅延読み込み（deferred）ツールを検索した後にしか見えない状態を避ける。
       alwaysLoadTools: true,
       // When the CLI itself is the Electron binary launched by an IDE
       // companion, the ACP launch scrubs ELECTRON_RUN_AS_NODE from the

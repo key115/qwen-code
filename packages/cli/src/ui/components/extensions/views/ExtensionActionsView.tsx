@@ -104,7 +104,8 @@ export const ExtensionActionsView = ({
   onExit,
   onUpdateStateChange,
 }: ExtensionActionsViewProps) => {
-  // 【補足】ExtensionManager は未初期化だと undefined になり得るため、以降は `manager?.` や `if (!manager) return` で守っている。
+  // 【補足】getExtensionManager() の戻り値型は ExtensionManager だが、Config 側のフィールドは `!`（確定代入アサーション）付きで
+  // 初期化前は実際には undefined になり得る。そのため以降は `manager?.` や `if (!manager) return` で防御している。
   const manager = config.getExtensionManager();
   const [sub, setSub] = useState<SubView>('detail');
   // Authoritative local state. Initialised once on mount and updated
@@ -113,7 +114,7 @@ export const ExtensionActionsView = ({
   // 日本語: 信頼できる（authoritative）ローカル状態。マウント時に一度だけ初期化し、各操作の後に
   // 楽観的（optimistic）に更新する。有効状態をマネージャーのキャッシュから読み戻すことはしない。
   // そのキャッシュは refreshCache() の実行中、一時的に空になるためである。
-  // 【補足】useState に関数を渡す形（遅延初期化）は、初回レンダー時だけその関数を評価する。
+  // 【補足】次の isFavorite のように useState に関数を渡す形（遅延初期化）は、初回レンダー時だけその関数を評価する。
   const [enabled, setEnabled] = useState(extension.isActive);
   const [isFavorite, setIsFavorite] = useState(
     () => manager?.isFavorite(extension.name) ?? false,

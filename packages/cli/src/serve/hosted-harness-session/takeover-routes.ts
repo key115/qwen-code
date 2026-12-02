@@ -1383,8 +1383,9 @@ export function registerHostedTakeoverRoutes({
           // エージェント待ちキャンセルの H4e-b3 版の鏡像：未解決のコマンドランは、そのジャーナルがコミットした内容で応答し
           // （決定 14）、resolve がチェックポイントを待ちの先へ進め、ラウンド内で到達しなかった呼び出しは同じジャーナルから
           // 対になる — 停止すべきブローカーのバインディングは一切存在しない。
-          // 【補足】【推測】commands が無い場合は、切り離した async 内で active を解除してから例外を投げている。
+          // 【補足】commands が無い場合は、切り離した async 内で active を解除してから例外を投げている。
           // この例外は外側の try/catch には届かず（未処理の Promise 拒否になる）、処理はそのまま後続へ進む点に注意。
+          // 【推測】コマンド待ちのチェックポイントがあるなら commands は必ず存在する前提で、到達しない防御コード。
           if (session.commands === undefined) {
             void (async () => {
               session.active = undefined;

@@ -1,6 +1,14 @@
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: status.ts の `qwen channel status` コマンドのテスト。
+// このコマンドには 2 つの動き方がある:
+//   1. ローカル: PID ファイル（readServiceInfo）を読み、チャネルサービスの所有者（単独起動 / qwen serve 管理）と
+//      PID、チャネルごとのセッション数（routes.json / sessions.json の件数）を表示する
+//   2. リモート: --daemon-url 指定時は PID ファイルを見ず、SDK の DaemonClient でデーモンの状態を問い合わせて表示する
+// PID ファイル・ファイルシステム・SDK・出力ヘルパーをすべてモックにして検証する。
+
+// 【補足】vi.mock の工場関数から参照するモック関数は vi.hoisted で先に用意する。
 const mockReadServiceInfo = vi.hoisted(() => vi.fn());
 const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
@@ -15,6 +23,9 @@ const mockExistsSync = vi.hoisted(() => vi.fn((_target: unknown) => false));
 const mockReadFileSync = vi.hoisted(() => vi.fn());
 const mockReaddirSync = vi.hoisted(() => vi.fn());
 
+// 【補足】node:fs は本物を基にして、existsSync / readFileSync / readdirSync だけをモックに差し替える。
+// `import fs from 'node:fs'`（default import）と `import { existsSync } from 'node:fs'`（名前付き import）の
+// どちらで使われても差し替わるよう、default にも同じモックを入れている。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -42,6 +53,7 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
 
 import { statusCommand } from './status.js';
 
+// 【補足】yargs のパースを通さず handler を直接呼ぶヘルパー。
 async function invokeStatus(argv: Record<string, unknown> = {}): Promise<void> {
   const handler = statusCommand.handler;
   if (!handler) throw new Error('status handler missing');
@@ -57,6 +69,9 @@ afterEach(() => {
 });
 
 describe('statusCommand', () => {
+  // 【補足】PID ファイルの owner が 'serve'（qwen serve デーモンがチャネルワーカーを管理）なら、
+  // デーモンの PID とワーカーの PID を表示することを検証する。
+  // process.exit は例外に置き換え、`rejects.toThrow('process.exit: 0')` で正常終了（コード 0）を確認する。
   it('shows serve ownership for daemon-managed channel workers', async () => {
     mockReadServiceInfo.mockReturnValue({
       owner: 'serve',
@@ -78,6 +93,7 @@ describe('statusCommand', () => {
     expect(mockWriteStdoutLine).toHaveBeenCalledWith('Worker PID:      5678');
   });
 
+  // 【補足】serve 管理でもワーカーが動いていない（workerPid が無い）場合は Worker PID 行を出さないことを検証する。
   it('omits worker pid when serve-owned metadata has no live worker', async () => {
     mockReadServiceInfo.mockReturnValue({
       owner: 'serve',
@@ -100,6 +116,8 @@ describe('statusCommand', () => {
     );
   });
 
+  // 【補足】リモートモード: --daemon-url / --token / --timeout がそのまま SDK に渡り、PID ファイルは読まないこと、
+  // デーモンが返した状態（enabled 等）と起動失敗（startupFailures）が整形されて標準出力に出ることを検証する。
   it('reads remote daemon manager state without consulting the pidfile', async () => {
     mockGetChannelWorkerControl.mockResolvedValueOnce({
       enabled: true,
@@ -143,6 +161,8 @@ describe('statusCommand', () => {
     );
   });
 
+  // 【補足】リモート問い合わせが失敗したら、ローカルの PID ファイルへ切り替えたりせず、
+  // エラーを標準エラーに出して終了コード 1 になることを検証する。
   it('reports remote status failures on stderr', async () => {
     mockGetChannelWorkerControl.mockRejectedValueOnce(new Error('offline'));
     vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
@@ -156,7 +176,11 @@ describe('statusCommand', () => {
     expect(process.exit).toHaveBeenCalledWith(1);
   });
 
+  // 【補足】チャネルごとのセッション数（会話ルートの件数）の集計を検証する。
+  // serve 管理ならデーモン用の ~/.qwen/channels/daemon/<ワークスペースハッシュ>/routes.json をすべて合算し、
+  // 単独起動なら共有の ~/.qwen/channels/sessions.json を読む。
   describe('session counts', () => {
+    // 【補足】期待するファイルパスの末尾部分と、ルート 1 件分のデータを作るヘルパー群。
     const daemonRoutes = (workspace: string) =>
       path.join('channels', 'daemon', workspace, 'routes.json');
     const standaloneSessions = path.join('channels', 'sessions.json');
@@ -183,6 +207,8 @@ describe('statusCommand', () => {
       };
     }
 
+    // 【補足】パス末尾 → JSON 内容 の対応表を受け取り、readFileSync がその内容を返すようにする。
+    // 想定外のパスを読もうとしたら例外にして、余計なファイルを読んでいないことも検出できるようにしている。
     function mockRouteFiles(files: Record<string, unknown>) {
       // Every candidate file exists, so the directory-entry filter is the only
       // thing keeping a stray non-directory out of the read path.
@@ -236,6 +262,8 @@ describe('statusCommand', () => {
       );
     });
 
+    // 【補足】複数ワークスペース（ws-a, ws-b）の routes.json を合算し、対象チャネル（wechat-bot）の件数だけを数えること、
+    // ディレクトリでない項目（stray.json）の下は読まないことを検証する。
     it('sums routes across daemon workspaces and skips non-directories', async () => {
       mockReadServiceInfo.mockReturnValue(serveInfo(['wechat-bot']));
       mockReaddirSync.mockReturnValue([
@@ -264,6 +292,7 @@ describe('statusCommand', () => {
       );
     });
 
+    // 【補足】デーモン用の状態ディレクトリがまだ無い（ENOENT）場合、エラーにせず 0 件と表示することを検証する。
     it('reports zero when the daemon state directory does not exist', async () => {
       mockReadServiceInfo.mockReturnValue(serveInfo(['wechat-bot']));
       mockReaddirSync.mockImplementation(() => {
@@ -278,6 +307,8 @@ describe('statusCommand', () => {
       expect(mockReadFileSync).not.toHaveBeenCalled();
     });
 
+    // 【補足】単独起動（owner: 'channel'）のサービスでは、従来どおり共有の sessions.json を読み、
+    // デーモン用ディレクトリの走査（readdirSync）はしないことを検証する。
     it('still reads the shared sessions.json for a standalone channel service', async () => {
       mockReadServiceInfo.mockReturnValue({
         owner: 'channel',

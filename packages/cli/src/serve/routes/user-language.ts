@@ -10,7 +10,8 @@
 // - POST /language: ユーザー全体の設定（~/.qwen/settings.json）に保存し、信頼済みの全ランタイムへ
 //   一斉に反映する（process-global スコープ）。任意で LLM の出力言語（output-language.md）も同期する。
 // どちらも反映後に 'language_changed' ワークスペースイベントを publish し、接続中のクライアント（Web Shell 等）の
-// 表示を更新させる。originatorClientId は「変更した本人」のクライアントを識別し、自分の変更の二重適用を避けるため。
+// 表示を更新させる。originatorClientId は「変更した本人」のクライアントを識別するためのもので、
+// クライアント側で自分の変更の二重適用を避けるのに使われる【推測】。
 // 登録元: packages/cli/src/serve/server.ts の registerUserLanguageRoutes(app, {...})。
 // 各ランタイム側の処理は packages/acp-bridge の bridge.setUserLanguage()（bridgeTypes.ts に仕様の説明あり）。
 

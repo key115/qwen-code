@@ -44,8 +44,20 @@ import {
   userText,
 } from '../../test-utils/model-fixtures.js';
 
+// 【補足】このファイルの役割: ./converter.ts の OpenAIContentConverter（Gemini 形式 ⇔ OpenAI
+// Chat Completions 形式の変換器）の単体テスト。converter は ./pipeline.ts の
+// ContentGenerationPipeline から、送信直前（convertLlmRequestToOpenAI）と受信直後
+// （convertOpenAIResponseToLlm / convertOpenAIChunkToLlm）に必ず呼ばれるため、ここの不具合は
+// そのまま「履歴が壊れる」「ツール呼び出しが欠ける」「思考テキストが本文に漏れる」といった障害になる。
+// 主な検証対象:
+// - 思考署名（thought signature）、<think> タグ形式の思考、reasoning_content の扱い
+// - ストリーミングのツール呼び出し断片の組み立て、累積型デルタの正規化、打ち切り（length）判定
+// - 画像/音声/動画/PDF/ファイル参照の変換、モダリティ無効時のプレースホルダー、ツール結果内メディアの分割
+// - ツール呼び出しと結果の対応付け（孤立した呼び出し・結果の修復）、使用量（usage）の変換
+// 先頭のヘルパー群はテストを短く書くためのもの（OpenAI 側のメッセージを読むための緩い型など）。
+
 type Message = OpenAI.Chat.ChatCompletionMessageParam;
-/** Loose view of an OpenAI content part, for reading converted messages. */
+/** Loose view of an OpenAI content part, for reading converted messages. （変換後メッセージを読むための、OpenAI の content パートの緩い型） */
 type WirePart = {
   type: string;
   text?: string;
@@ -55,12 +67,17 @@ type WirePart = {
   file?: { filename: string; file_data: string };
 };
 
+// 【補足】既定のリクエストコンテキスト。全モダリティ（画像・PDF・音声・動画）を有効にしておき、
+// 個別テストで必要に応じて上書きする。RequestContext は ./types.ts で定義され、パイプラインが
+// 1 リクエストごとに作って converter に渡す（モデル名、モダリティ、ストリーム用パーサー等を持つ）。
 const baseRequestContext = (): RequestContext => ({
   model: 'test-model',
   modalities: { image: true, pdf: true, audio: true, video: true },
   startTime: 0,
 });
 
+// 【補足】delta 1 つだけを持つ最小の ChatCompletionChunk を作る。テストに不要なフィールドは省き、
+// `as unknown as` で SDK の型へ強制キャストしている。
 function openAIStreamChunk(
   delta: Record<string, unknown>,
   finishReason: string | null = null,
@@ -73,7 +90,7 @@ function openAIStreamChunk(
 const partsOf = (response: GenerateContentResponse) =>
   response.candidates?.[0]?.content?.parts;
 
-/** Streams one delta chunk and returns the converted parts. */
+/** Streams one delta chunk and returns the converted parts. （デルタチャンクを 1 つ流し、変換後の parts を返す） */
 const streamParts = (
   ctx: RequestContext,
   delta: Record<string, unknown>,
@@ -89,6 +106,12 @@ const streamParts = (
 /**
  * Streams each step's delta through `ctx`, then expects each step's parts in
  * order; returns the parts.
+ *
+ * 日本語
+ * 各ステップのデルタを `ctx` を通して順に流し、その後各ステップの parts が期待どおりかを
+ * 順番に検証する。変換後の parts を返す。
+ * 【補足】ctx（RequestContext）にはストリーム中の状態（ツール呼び出しパーサー等）が保持されるため、
+ * 同じ ctx を使い回すことで「チャンクをまたいだ状態遷移」を検証できる。
  */
 const expectSteps = (
   ctx: RequestContext,
@@ -104,7 +127,7 @@ const expectSteps = (
 const expectThrowType = (act: () => unknown, type: string) =>
   expect(act).toThrowError(expect.objectContaining({ type }));
 
-/** One assertion each for the call's name, args and id. */
+/** One assertion each for the call's name, args and id. （関数呼び出しの name・args・id をそれぞれ 1 つずつ検証する） */
 const expectFnCall = (
   fn: FunctionCall | undefined,
   id: string,
@@ -116,7 +139,7 @@ const expectFnCall = (
   expect(fn?.id).toBe(id);
 };
 
-/** One assertion per expected item, in order. */
+/** One assertion per expected item, in order. （期待値の各要素について、順番に 1 つずつ検証する） */
 const expectEach = (actual: unknown[], expected: unknown[]) =>
   expected.forEach((value, index) => expect(actual[index]).toEqual(value));
 
@@ -146,7 +169,7 @@ const fileRef = (
   },
 });
 
-/** A `functionResponse` part that also carries nested `parts`. */
+/** A `functionResponse` part that also carries nested `parts`. （入れ子の `parts`（画像などのメディア）も持つ `functionResponse` パート） */
 const fnResult = (
   name: string,
   response: Record<string, unknown>,
@@ -156,7 +179,7 @@ const fnResult = (
   functionResponse: { id, name, response, parts: parts as Part[] },
 });
 
-/** A model turn calling `name` as `id`, then the user turn answering it. */
+/** A model turn calling `name` as `id`, then the user turn answering it. （ツール `name` を `id` で呼び出すモデルのターンと、それに応答するユーザーのターンの組） */
 const exchange = (
   id: string,
   name: string,
@@ -184,7 +207,7 @@ const findRole = (messages: Message[], role: Message['role']) =>
   messages.find((m) => m.role === role);
 const wireParts = (message: Message | undefined) =>
   message?.content as WirePart[];
-/** The tool message's parts, after checking it exists with array content. */
+/** The tool message's parts, after checking it exists with array content. （tool メッセージが存在し content が配列であることを確認してから、その parts を返す） */
 const toolPartsOf = (messages: Message[]) => {
   const toolMessage = findRole(messages, 'tool');
   expect(toolMessage).toBeDefined();
@@ -199,7 +222,7 @@ const imageUrlOf = (parts: WirePart[]) =>
 const toolReply = (tool_call_id: string) => ({ role: 'tool', tool_call_id });
 const textsOf = (parts: WirePart[]) =>
   parts.filter((p) => p.type === 'text').map((p) => p.text);
-/** Expects exactly [text containing each fragment, PNG image_url]. */
+/** Expects exactly [text containing each fragment, PNG image_url]. （ちょうど [各断片を含む text, PNG の image_url] の 2 要素であることを期待する） */
 const expectTextThenPng = (parts: WirePart[], ...fragments: string[]) => {
   expect(parts).toHaveLength(2);
   expect(parts[0].type).toBe('text');
@@ -209,11 +232,13 @@ const expectTextThenPng = (parts: WirePart[], ...fragments: string[]) => {
   expect(parts[1].type).toBe('image_url');
   expect(parts[1].image_url?.url).toContain('data:image/png');
 };
-/** Ids of an assistant message's tool calls (undefined when it has none). */
+/** Ids of an assistant message's tool calls (undefined when it has none). （assistant メッセージのツール呼び出し ID の一覧。呼び出しが無ければ undefined） */
 const callIdsOf = (message: Message | undefined) =>
   (
     message as OpenAI.Chat.ChatCompletionAssistantMessageParam | undefined
   )?.tool_calls?.map((toolCall) => toolCall.id);
+// 【補足】`(message): message is X => ...` は型ガード（type predicate）。filter の結果の型が
+// X[] に絞り込まれるので、後続で tool_call_id を型安全に読める（Java の instanceof 後キャストに近い）。
 const toolCallIdsOf = (messages: Message[]) =>
   messages
     .filter(
@@ -240,17 +265,21 @@ describe('OpenAIContentConverter', () => {
       ...overrides,
     });
 
-  /** Converts a request holding `contents`, overriding the default context. */
+  /** Converts a request holding `contents`, overriding the default context. （`contents` を持つリクエストを、既定のコンテキストを上書きして変換する） */
   const toMessagesWith = (
     overrides: Partial<RequestContext>,
     ...contents: Content[]
   ) => toOpenAI(req(...contents), overrides);
   const toMessages = (...contents: Content[]) =>
     toMessagesWith({}, ...contents);
-  /** Same, with strict OpenAI tool-result media splitting (splitToolMedia). */
+  /** Same, with strict OpenAI tool-result media splitting (splitToolMedia). （同上だが、厳格な OpenAI 向けにツール結果内のメディアを分割する（splitToolMedia）設定で変換する） */
   const toSplitMessages = (...contents: Content[]) =>
     toMessagesWith({ splitToolMedia: true }, ...contents);
 
+  // 【補足】自動メモリのカタログ（appendAutoMemoryContext で末尾に足されるテキスト）を追加しても、
+  // それより前の部分のシリアライズ結果が 1 バイトも変わらないことを確認する。プロバイダー側の
+  // プロンプトキャッシュ（prefix cache）は先頭一致で効くため、前方が変わるとキャッシュが外れて
+  // コストと遅延が増える。カタログの内容が変わっても（2 種類で確認）前方は同一であるべき。
   it.each(['user question', 'tool result'] as const)(
     'preserves the serialized prefix before the catalog after a %s',
     (tail) => {
@@ -287,6 +316,8 @@ describe('OpenAIContentConverter', () => {
     },
   );
 
+  // 【補足】非ストリーミング応答（ChatCompletion）を組み立てて Gemini 形式へ変換するヘルパー。
+  // choice() は choices[] の 1 要素（assistant メッセージと finish_reason）を作る。
   const toLlm = (
     choices: unknown[],
     extra: Record<string, unknown> = {},
@@ -313,6 +344,8 @@ describe('OpenAIContentConverter', () => {
     logprobs: null,
   });
 
+  // 【補足】自由形式（Freeform）の exec ツール呼び出しが履歴にあっても、Chat Completions では
+  // 通常の function 呼び出し（arguments は JSON 文字列）と tool メッセージとして再エンコードされることを確認する。
   it('re-encodes Freeform exec history as Chat function messages', () => {
     const source = String.raw`text("one\\ntwo");`;
     const messages = toMessages(
@@ -341,6 +374,10 @@ describe('OpenAIContentConverter', () => {
     ]);
   });
 
+  // 【補足】ストリーミング用のコンテキストを作るヘルパー群。
+  // - withStreamParser: ツール呼び出しの断片を組み立てる StreamingToolCallParser を持たせる
+  // - withTaggedThinking*: 本文中の <think>…</think> タグを思考として扱う設定
+  // - withQwen3TaggedThinkingStreamParser: reasoning_content の後に本文へ漏れたタグを除去する Qwen3 向け設定
   const withStreamParser = (
     toolCallParser = new StreamingToolCallParser(),
   ): RequestContext => ({ ...requestContext, toolCallParser });
@@ -380,6 +417,10 @@ describe('OpenAIContentConverter', () => {
       ),
     );
 
+  // 【補足】思考署名（thought signature）: Gemini 系モデルが思考の継続性のために返す不透明な文字列。
+  // OpenAI 互換経路では tool_call の thoughtSignature（直接）か extra_content.google.thought_signature
+  // （入れ子）で運ばれる。受信時に取り込み、次のリクエストで同じ関数呼び出しに付けて返送しないと
+  // プロバイダーがエラーにすることがあるため、取り込み・返送・並列呼び出し間で混ざらないことを検証する。
   describe('thought signatures', () => {
     it.each([
       ['direct', { thoughtSignature: 'sig-a' }],
@@ -392,6 +433,8 @@ describe('OpenAIContentConverter', () => {
         },
       ],
     ])(
+      // 【補足】直接・入れ子・両方同値のいずれの形でも、非ストリーミング応答の署名が
+      // Gemini の Part.thoughtSignature に取り込まれることを確認する。
       'captures %s signatures from non-streaming tool calls',
       (_name, extension) => {
         const response = toLlm([
@@ -423,6 +466,7 @@ describe('OpenAIContentConverter', () => {
       },
     );
 
+    // 【補足】直接と入れ子で値が食い違う場合は、どちらかを推測で選ばず署名なしとして扱う。
     it('does not guess when direct and nested signatures conflict', () => {
       const response = toLlm([
         choice(
@@ -450,6 +494,8 @@ describe('OpenAIContentConverter', () => {
       ]);
     });
 
+    // 【補足】履歴を送り返すときは、どちらの形式を期待するプロバイダーでも通るよう、署名を
+    // 直接（thoughtSignature）と入れ子（extra_content.google）の両方に付けることを確認する。
     it('replays a signed function call with both OpenAI wire extensions', () => {
       const messages = toMessages(
         content('model', {
@@ -473,6 +519,8 @@ describe('OpenAIContentConverter', () => {
       ]);
     });
 
+    // 【補足】ストリーミングで 2 つの並列呼び出し（index 0 と 1）の断片が交互に届いても、
+    // 署名がそれぞれ自分の呼び出しに付いたまま、終了時（finish_reason）にまとめて出力されることを確認する。
     it('keeps streaming signatures attached to their own parallel calls', () => {
       const stream = withStreamParser();
       streamParts(stream, {
@@ -519,6 +567,7 @@ describe('OpenAIContentConverter', () => {
       ]);
     });
 
+    // 【補足】署名が最後のチャンク（finish_reason と同じデルタ）で遅れて届いても取りこぼさない。
     it('captures a signature delivered on the finish delta', () => {
       const stream = withStreamParser();
       streamParts(stream, {
@@ -549,8 +598,15 @@ describe('OpenAIContentConverter', () => {
     });
   });
 
+  // 【補足】ストリームごとに RequestContext に保持されるパーサー状態（ツール呼び出しの組み立て、
+  // 思考タグ候補の保留、末尾タグフィルター等）を検証するグループ。特に「思考タグの漏れ（protocol tag
+  // leak）」: reasoning_content を持たないモデルが本文に </think> などのタグを漏らすケースで、
+  // - 本文末尾の孤立した閉じタグだけなら除去して続行（protocolTagSanitized に記録）
+  // - 曖昧なリテラル（コード例など）はそのまま残す
+  // - 思考の漏れと判断したら InvalidStreamError（PROTOCOL_TAG_LEAK）を投げ、パイプラインに再試行させる
+  // という振り分けが正しく行われることを確認する。
   describe('stream-local parser state', () => {
-    /** Sends one chunk (provider model 'test') and returns the converted response. */
+    /** Sends one chunk (provider model 'test') and returns the converted response. （チャンクを 1 つ送り（プロバイダーのモデル名は 'test'）、変換後のレスポンスを返す） */
     const send = (
       stream: RequestContext,
       delta: Record<string, unknown>,
@@ -586,6 +642,8 @@ describe('OpenAIContentConverter', () => {
       responseParsingOptions: { contentOnlyThinkingTagLeaks: true },
     });
 
+    // 【補足】'<' '/thi' 'nk>' のようにチャンクをまたいで届く末尾の孤立タグを、確定するまで出力せず
+    // 保留し、正常終了（stop）時に除去して sanitized として記録することを確認する。
     it('withholds a split trailing orphan tag until a normal finish', () => {
       const stream = contentOnlyStream();
       const responses = [
@@ -603,6 +661,8 @@ describe('OpenAIContentConverter', () => {
       });
     });
 
+    // 【補足】コードブロック内・インラインコード・インデント付き・<pre>/<textarea> 内・末尾でない
+    // タグなど、「説明として書かれた」可能性があるものは除去しない（1 文字ずつ流しても元の文字列に戻る）。
     it.each([
       'Example: `</think>`\n</think>',
       '```xml\n</think>\n```\n</think>',
@@ -623,6 +683,8 @@ describe('OpenAIContentConverter', () => {
       expect(parts.map((part) => part.text ?? '').join('')).toBe(text);
     });
 
+    // 【補足】本文末尾の孤立タグの後にツール呼び出しで終わった場合も、タグを除去し
+    // sanitized（タグ名 thinking、ツール呼び出し 1 件）として記録する。
     it('suppresses a trailing orphan tag on a tool-call finish', () => {
       const stream = contentOnlyStream();
       send(stream, {
@@ -639,6 +701,7 @@ describe('OpenAIContentConverter', () => {
       expectSanitized(stream, 'thinking', 1);
     });
 
+    // 【補足】非ストリーミング応答でも、finish_reason が無い／正常終了なら末尾の孤立タグを除去する（下の 2 件）。
     it('also filters a nonstreaming suffix with no finish reason', () => {
       const response = converter.convertOpenAIResponseToLlm(
         {
@@ -649,6 +712,8 @@ describe('OpenAIContentConverter', () => {
       expect(partsOf(response)).toEqual([{ text: 'Answer.' }]);
     });
 
+    // 【補足】出力上限（length）やコンテンツフィルターなど正常終了でない場合は、本文が途中で
+    // 切れている可能性があるので、閉じタグを「末尾」と断定せずそのまま残す。
     it.each(['length', 'content_filter', 'an_unmapped_reason'])(
       'preserves a closing tag when the provider reports %s',
       (finishReason) => {
@@ -681,6 +746,13 @@ describe('OpenAIContentConverter', () => {
       // completion never carries it. Without the conjunct the tagged
       // reasoning channel survives while the content channel is stripped,
       // laundering the leak into clean prose.
+      //
+      // 日本語
+      // `completedNormally` の reasoning 側の条件（論理積の一項）が、この経路で唯一のチャネル横断の
+      // ガードである: `hasThinkingTagInReasoning` は `convertOpenAIChunkToLlm` の中でしか代入されないので、
+      // 非ストリーミングの応答がそれを持つことは無い。この条件が無いと、タグ付きの reasoning チャネルは
+      // 残ったまま content チャネルだけが除去され、漏れが「きれいな本文」に洗浄（launder）されてしまう。
+      // 【補足】つまり reasoning にタグがある場合は、本文の閉じタグも思考の一部の可能性があるため除去しない。
       const context = contentOnlyStream();
       const response = converter.convertOpenAIResponseToLlm(
         {
@@ -700,6 +772,7 @@ describe('OpenAIContentConverter', () => {
       expect(context.protocolTagSanitized).toBeUndefined();
     });
 
+    // 【補足】改行 CRLF（\r\n）がチャンク境界で分かれても、タグ除去後に '\r' が残らないことを確認する。
     it('holds a CRLF split across chunks without leaving a carriage return', () => {
       const stream = contentOnlyStream();
       const parts = ['Answer.\r', '\n', '</think>'].flatMap(
@@ -709,6 +782,8 @@ describe('OpenAIContentConverter', () => {
       expect(parts.map((part) => part.text ?? '').join('')).toBe('Answer.');
     });
 
+    // 【補足】reasoning_content に開きタグ <think> があり、本文に閉じタグがある（チャネルをまたいだ漏れ）
+    // 場合は、同じチャンクでも別チャンクでも PROTOCOL_TAG_LEAK として拒否する。
     it.each([true, false])(
       'retains cross-channel leak rejection with reasoning in the same chunk: %s',
       (sameChunk) => {
@@ -728,13 +803,19 @@ describe('OpenAIContentConverter', () => {
 
     const emitReasoning = (stream: RequestContext, text = 'Let me check.') =>
       send(stream, { reasoning_content: text });
-    /** A plain-parser stream that has already emitted `text` as reasoning. */
+    /** A plain-parser stream that has already emitted `text` as reasoning. （`text` を reasoning として出力済みの、通常パーサーのストリーム） */
     const afterReasoning = (text?: string) => {
       const stream = withStreamParser();
       emitReasoning(stream, text);
       return stream;
     };
 
+    // 【補足】以下はこのグループ専用の小さなヘルパー:
+    // - emitToolCall: 本文とツール呼び出しを同じチャンクで送る
+    // - finishStream / finishedCall: 空デルタ + finish_reason で終了させ、完成した関数呼び出しを取り出す
+    // - expectHeld: そのチャンクでは何も出力されない（保留された）ことを確認する
+    // - expectLeakOn / expectUnsanitizedLeak: PROTOCOL_TAG_LEAK が投げられることを確認する
+    // - expectSanitized: 除去して許容した記録（タグ名・ツール呼び出し数）を確認する
     const emitToolCall = (
       stream: RequestContext,
       content: string,
@@ -787,7 +868,7 @@ describe('OpenAIContentConverter', () => {
       expect(stream.protocolTagSanitized).toBeUndefined();
     };
 
-    /** Sends each content chunk, finishing with 'stop' on the last one. */
+    /** Sends each content chunk, finishing with 'stop' on the last one. （各 content チャンクを送り、最後のチャンクで 'stop' として終了させる） */
     const sendAll = (stream: RequestContext, chunks: string[]) =>
       chunks.flatMap(
         (content, index) =>
@@ -800,7 +881,7 @@ describe('OpenAIContentConverter', () => {
           ) ?? [],
       );
 
-    /** Holds each content chunk and the tool-call chunk carrying `tag`, then recovers the call. */
+    /** Holds each content chunk and the tool-call chunk carrying `tag`, then recovers the call. （各 content チャンクと `tag` を含むツール呼び出しチャンクが保留され、最後に呼び出しが回復されることを確認する） */
     const expectRecovered = (held: string[], tag: string) => {
       const stream = afterReasoning();
       const responses = held.map((content) => send(stream, { content }));
@@ -831,6 +912,10 @@ describe('OpenAIContentConverter', () => {
       // Regression for issue #3516: the parser used to be a Converter instance
       // field, so two concurrent streams sharing one Config.contentGenerator
       // overwrote each other's tool-call buffers.
+      // issue #3516 の回帰テスト: 以前はパーサーが Converter のインスタンスフィールドだったため、
+      // 1 つの Config.contentGenerator を共有する 2 本の並行ストリームが互いのツール呼び出し
+      // バッファを上書きしていた。
+      // 【補足】現在はパーサーを RequestContext（ストリームごと）に持たせることで分離している。
       const ctx1 = new StreamingToolCallParser();
       const ctx2 = new StreamingToolCallParser();
 
@@ -847,6 +932,8 @@ describe('OpenAIContentConverter', () => {
       { id, name: 'shell', args: { cmd: 'echo hi' }, index: 0 },
     ];
 
+    // 【補足】一部のプロバイダーは完成済みの引数を同じ id で再送してくる。完成した JSON の後の
+    // 再送は無視し（'{..}{..}' のように連結しない）、通常の断片化された JSON は連結を続けることを確認する。
     it('ignores replay chunks after an id already has complete JSON args', () => {
       const parser = new StreamingToolCallParser();
       parser.addChunk(0, '{"cmd":"echo hi"}', 'dup_id_0001', 'shell');
@@ -870,6 +957,9 @@ describe('OpenAIContentConverter', () => {
       // Two subagents share one Config (hence one Converter) and their streams
       // interleave. Pre-fix every chunk fed one shared parser and both calls
       // were corrupted; per-stream contexts keep each stream's chunks apart.
+      // 2 つのサブエージェントが 1 つの Config（したがって 1 つの Converter）を共有し、それぞれの
+      // ストリームが交互に届く。修正前は全チャンクが共有の 1 パーサーに流れ込み両方の呼び出しが
+      // 壊れていたが、ストリームごとのコンテキストで各ストリームのチャンクを分離している。
       const streamA = withStreamParser();
       const streamB = withStreamParser();
       const args = (argsText: string) => ({
@@ -893,12 +983,16 @@ describe('OpenAIContentConverter', () => {
       // Providers (e.g. llama.cpp-style servers) may finish a no-argument call
       // with `arguments: ""` and no follow-up fragment. Dropping it would make
       // the turn look empty and trigger retries.
+      // プロバイダー（llama.cpp 系のサーバーなど）は、引数なしの呼び出しを `arguments: ""` のまま
+      // 後続の断片なしで終えることがある。これを捨てるとターンが空に見えて再試行を誘発してしまう。
       const stream = withStreamParser();
       send(stream, openCall('call_noargs', 'list_sessions', ''));
 
       expectFnCall(finishedCall(stream), 'call_noargs', 'list_sessions', {});
     });
 
+    // 【補足】id も名前も無い空のスロット（phantom slot）が有効な呼び出しと並んで届いても無視し、
+    // 有効な呼び出しだけを出力する。
     it('ignores a phantom slot beside a valid tool call', () => {
       const stream = withStreamParser();
       send(stream, {
@@ -916,6 +1010,9 @@ describe('OpenAIContentConverter', () => {
       expect(result.candidates?.[0]?.finishReason).toBe(FinishReason.STOP);
     });
 
+    // 【補足】壊れたツール呼び出し（完成した名前付き呼び出しが無いのに tool_calls で終了、
+    // 安全な整数範囲を超える index など）は InvalidStreamError（MALFORMED_TOOL_CALL）で拒否し、
+    // パイプラインに再試行させることを確認する。
     it.each([
       [
         'rejects a tool-call finish without a completed named call',
@@ -965,6 +1062,8 @@ describe('OpenAIContentConverter', () => {
       );
     });
 
+    // 【補足】閉じタグの除去による回復は「完全で正常なツール呼び出しで終わった」ときだけ許される。
+    // 関数名が空白だけなど不完全なら回復せず漏れとして扱う。
     it('rejects a protocol-tag recovery with a whitespace-only function name', () => {
       const stream = afterReasoning();
       send(stream, {
@@ -983,6 +1082,8 @@ describe('OpenAIContentConverter', () => {
       expectLeakOn(stream, { content: 'the result\n</think>\n' });
     });
 
+    // 【補足】本文だけで思考を漏らすパターン（入れ子の開きタグ、閉じられない <thinking>、空白だけの
+    // ブロック、長い疑わしい接頭辞）は、終了まで出力を保留したうえで PROTOCOL_TAG_LEAK として拒否する。
     it.each([
       [
         'rejects the recorded content-only nested thinking-tag leak',
@@ -993,6 +1094,9 @@ describe('OpenAIContentConverter', () => {
         // Sanitized production capture: a hybrid-thinking model skipped the
         // reasoning channel and streamed its thinking as literal <thinking>
         // content (no reasoning_content, no tool calls), never closing the tag.
+        // 本番環境で採取したもの（機微情報は除去済み）: ハイブリッド思考モデルが reasoning チャネルを
+        // 使わず、思考をリテラルの <thinking> として本文に流した（reasoning_content もツール呼び出しも
+        // 無く）うえ、タグを閉じなかった。
         'rejects the recorded production unclosed <thinking> content leak (issue #6666)',
         [
           '<thi',
@@ -1039,6 +1143,9 @@ describe('OpenAIContentConverter', () => {
         // Control for the #6666 leak: without contentOnlyThinkingTagLeaks the
         // stream passes through verbatim; the defense is provider-gated, so
         // endpoints whose provider does not opt in remain exposed.
+        // #6666 の漏れに対する対照実験: contentOnlyThinkingTagLeaks が無いとストリームはそのまま
+        // 素通りする。防御はプロバイダー単位で有効化される（provider-gated）ので、有効化していない
+        // プロバイダーのエンドポイントは無防備なままになる。
         'leaks the production <thinking> shape without provider provenance',
         withStreamParser,
         '<thinking>\nThe user wants to query the compute resources.',
@@ -1062,6 +1169,8 @@ describe('OpenAIContentConverter', () => {
       expect(partsOf(response)).toEqual([{ text }]);
     });
 
+    // 【補足】正しく閉じられたブロックや、釣り合いの取れた入れ子のリテラルは「説明用の文字列」と
+    // みなし、思考（thought）に変換せず本文として元どおり出力する（この it.each と次の it.each）。
     it.each([
       ['split literal block', ['<thi', 'nk>literal</think>']],
       ['empty block with a separate finish chunk', ['<think>\n\n</think>', '']],
@@ -1117,6 +1226,9 @@ describe('OpenAIContentConverter', () => {
       expectUnsanitizedLeak(stream);
     });
 
+    // 【補足】reasoning_content を正しく使ったモデルが、本文に閉じタグ 1 つだけを漏らしてから
+    // 完全なツール呼び出しで終わった場合は、タグを除去してツール呼び出しを回復する（sanitized）。
+    // 以降のいくつかのテストは、この回復が許される条件・許されない条件の境界を確認している。
     it.each([
       ['think', '\n</think>\n\n'],
       ['thinking', ' </thinking> '],
@@ -1163,6 +1275,8 @@ describe('OpenAIContentConverter', () => {
       expectSanitized(stream, 'think', 2);
     });
 
+    // 【補足】同じ index で名前の無い引数が先に届き、後から別の id が名前付きで同じスロットを
+    // 上書き（relabel）する場合は、呼び出しの同一性が矛盾しているので回復を拒否する。
     it.each([
       ['complete', '{"path":"old.txt"}', ''],
       ['incomplete', '{"path":"old.txt"', '}'],
@@ -1204,6 +1318,8 @@ describe('OpenAIContentConverter', () => {
       expect(stream.pendingThinkingTagCandidate).toBeUndefined();
     });
 
+    // 【補足】累積型デルタ（毎回それまでの全文を送るプロバイダー）で、保留中の閉じタグが
+    // そのまま再送されても二重に数えない。タグ名の大文字小文字も区別しない（</THINK> → 'think'）。
     it('ignores an exact cumulative replay of a deferred closing tag', () => {
       const stream = afterReasoning();
       send(stream, { content: '</THINK>' });
@@ -1224,6 +1340,8 @@ describe('OpenAIContentConverter', () => {
       expectRecovered(['</thi', '</thi'], '</think>');
     });
 
+    // 【補足】'</thi' のようにタグに見える接頭辞は一旦保留するが、続きが 'ng ...' でタグでないと
+    // 分かった時点でまとめて本文として放出する（保留しすぎて文字が消えない）。
     it('releases a split tag-like prefix when it becomes ordinary text', () => {
       const stream = afterReasoning('Explain the syntax.');
       const prefix = send(stream, { content: '</thi' });
@@ -1234,6 +1352,8 @@ describe('OpenAIContentConverter', () => {
       expect(stream.protocolTagSanitized).toBeUndefined();
     });
 
+    // 【補足】閉じタグ候補の後に空白チャンクが大量に続いても、候補テキストに積み増さない
+    // （メモリの無制限な増加を防ぐ）。
     it('does not accumulate whitespace after a complete closing tag candidate', () => {
       const stream = afterReasoning();
       emitToolCall(stream, '</think>');
@@ -1250,6 +1370,8 @@ describe('OpenAIContentConverter', () => {
       expectSanitized(stream, 'think', 1);
     });
 
+    // 【補足】以下の拒否ケース: ツール呼び出しが無い、tool_calls 以外で終わった、閉じタグの後に
+    // 本文が続いた、ツール引数が JSON オブジェクトとして不正、いずれも回復せず PROTOCOL_TAG_LEAK とする。
     it('rejects a standalone closing thinking tag without a complete tool call', () => {
       const stream = afterReasoning();
       const leakedTag = send(stream, { content: '</think>' });
@@ -1295,6 +1417,8 @@ describe('OpenAIContentConverter', () => {
       expectLeakOn(stream, { content: '</think>\n' });
     });
 
+    // 【補足】既に本文が出力された後の文中のタグ（'Use </think> to close the tag.'）は説明文として
+    // そのまま残す。reasoning 側・本文側の両方にタグへの言及があっても、正常終了ならそのまま放出する。
     it('preserves a split literal closing tag after ordinary reasoning', () => {
       const stream = withStreamParser();
       const reasoning = emitReasoning(stream, 'Explain the syntax.');
@@ -1329,8 +1453,11 @@ describe('OpenAIContentConverter', () => {
     });
   });
 
+  // 【補足】リクエスト変換（Gemini の Content[] → OpenAI の messages[]）のテスト群。ツール名の正規化、
+  // 画像の再添付領域、ツール結果の文字列化、ツール結果内メディアの埋め込み／分割（splitToolMedia）、
+  // 並列ツール呼び出しでの tool メッセージの連続性などを検証する。
   describe('convertLlmRequestToOpenAI', () => {
-    /** Converts one `call_1` exchange and checks the tool message leads with the output text. */
+    /** Converts one `call_1` exchange and checks the tool message leads with the output text. （`call_1` のやり取りを 1 つ変換し、tool メッセージが出力テキストで始まることを確認する） */
     const expectToolMessageParts = (
       name: string,
       output: string,
@@ -1346,6 +1473,8 @@ describe('OpenAIContentConverter', () => {
       return { messages, media: contentArray[1] };
     };
 
+    // 【補足】古い形式の MCP ツール名（'.' を含む）が履歴に残っていても、OpenAI の関数名規則
+    // （英字始まり・英数字と _ - のみ）に合う名前へ正規化してから送ることを確認する。
     it('normalizes legacy dotted MCP names before sending history', () => {
       const messages = toMessages(
         ...exchange(
@@ -1366,6 +1495,12 @@ describe('OpenAIContentConverter', () => {
     // DashScope places its cache breakpoint `trailingReattachPartCount`
     // blocks before the end of the last message (#11627), so every part of
     // the reattach region, labels included, must stay exactly one block.
+    // DashScope はキャッシュのブレークポイントを、最後のメッセージの末尾から
+    // `trailingReattachPartCount` ブロック手前に置く（#11627）。そのため再添付領域の各パートは
+    // ラベルも含めて、ワイヤ上でちょうど 1 ブロックずつのままでなければならない。
+    // 【補足】画像の再添付（reattach）: 過去の画像本体を参照に置き換えて履歴を軽くし、必要な画像だけを
+    // 最後のユーザーメッセージ末尾に付け直す仕組み（../../services/image-payload-references.ts）。
+    // パートを結合・分割すると数がずれ、キャッシュ位置がずれてキャッシュヒットしなくなる。
     it('emits one wire block per reattach region part', () => {
       const store = new InMemoryImagePayloadStore();
       const history: Content[] = ['a', 'b'].map((data) =>
@@ -1398,6 +1533,8 @@ describe('OpenAIContentConverter', () => {
       expect(blocks.length - regionCount).toBe(2);
     });
 
+    // 【補足】起動時の <system-reminder> のように複数テキストパートからなるユーザー内容は、
+    // 1 つの文字列に結合せず順序どおりの text パート配列として送る。
     it('preserves ordered multi-part startup reminder user content', () => {
       const messages = toSplitMessages(
         content(
@@ -1418,6 +1555,9 @@ describe('OpenAIContentConverter', () => {
       ]);
     });
 
+    // 【補足】ツール結果（functionResponse.response）からテキストを取り出す規則: output があれば
+    // その生文字列、error があればそれを優先、それ以外のオブジェクトは JSON 文字列化する。
+    // `it.each<[...]>` のジェネリクス指定は、テーブルの各行の型（タプル型）を明示するためのもの。
     it.each<[string, Record<string, unknown>, string, Partial<RequestContext>]>(
       [
         [
@@ -1448,7 +1588,7 @@ describe('OpenAIContentConverter', () => {
       expect(parts[0].text).toBe(text);
     });
 
-    /** Media stays embedded next to the output text when splitToolMedia is off. */
+    /** Media stays embedded next to the output text when splitToolMedia is off. （splitToolMedia が無効のときは、メディアは出力テキストの隣に埋め込まれたままになる） */
     const expectEmbeddedMedia = (
       name: string,
       output: string,
@@ -1464,6 +1604,9 @@ describe('OpenAIContentConverter', () => {
 
     // These also check the tool call id and that no separate user message is
     // created.
+    // これらはツール呼び出し ID と、別のユーザーメッセージが作られないことも確認する。
+    // 【補足】Gemini の inlineData（base64）/ fileData（URL）を、MIME タイプに応じて OpenAI の
+    // image_url / file / input_audio / video_url パートへ変換する対応表を網羅している。
     it.each<[string, string, string, Part, Record<string, string>]>([
       [
         'should convert function responses with inlineData to tool message with embedded image_url',
@@ -1566,7 +1709,7 @@ describe('OpenAIContentConverter', () => {
       expect(findRole(messages, 'user')).toBeUndefined();
     });
 
-    /** Parallel `shot_a` / `shot_b` calls, and each one's result with a PNG. */
+    /** Parallel `shot_a` / `shot_b` calls, and each one's result with a PNG. （並列の `shot_a` / `shot_b` 呼び出しと、それぞれの PNG 付きの結果） */
     const shotCalls = () =>
       content(
         'model',
@@ -1582,7 +1725,7 @@ describe('OpenAIContentConverter', () => {
         inline('image/png', 'bbb'),
       ]);
 
-    /** Converts one split `call_1` Read result; returns the tool and user messages. */
+    /** Converts one split `call_1` Read result; returns the tool and user messages. （分割モードで `call_1` の Read 結果を 1 つ変換し、tool メッセージと user メッセージを返す） */
     const splitRead = (output: string, parts: Part[]) => {
       const messages = toSplitMessages(
         ...exchange('call_1', 'Read', { output }, parts),
@@ -1597,6 +1740,9 @@ describe('OpenAIContentConverter', () => {
       // Same shape as the embedded-image case but with the strict
       // OpenAI-compat opt-in: the tool message stays spec-compliant (string /
       // text-part content only) and the image moves to a follow-up user message.
+      // 埋め込み画像のケースと同じ形だが、厳格な OpenAI 互換のオプトインを有効にしている:
+      // tool メッセージは仕様準拠のまま（文字列か text パートのみ）で、画像は後続の user メッセージへ移る。
+      // 【補足】本家 OpenAI API は tool メッセージに画像パートを許さないため、このモードが必要になる。
       const { toolMessage, userMessage } = splitRead('Image content', [
         inline('image/png', 'base64encodedimagedata'),
       ]);
@@ -1617,6 +1763,10 @@ describe('OpenAIContentConverter', () => {
       // lossy derivative's media Part. When splitToolMedia relocates the media,
       // the disclosure must move WITH it: stranded in the text-only tool
       // message, the model could not attribute it. Ordinary text stays behind.
+      // omni パイプラインは、劣化（非可逆変換）させた派生メディアの各パートの「直前」に開示用の
+      // テキストパート（【媒体降质】= メディア品質低下の通知）を出す。splitToolMedia がメディアを移動する
+      // ときは、その開示もメディアと一緒に移動しなければならない: テキストだけの tool メッセージに
+      // 取り残されると、モデルはそれがどのメディアの話か結び付けられない。通常のテキストは元の場所に残る。
       const { toolMessage, userMessage } = splitRead('Image content', [
         { text: 'ordinary tool text' },
         { text: '【媒体降质】photo.png：downsampled to 1568px' },
@@ -1641,6 +1791,8 @@ describe('OpenAIContentConverter', () => {
       // Per-frame markers (`<MM:SS>`) carry no 【媒体降质】 prefix (the notice
       // rode once on the first frame's header) but must still migrate WITH
       // their image so each frame keeps its label.
+      // フレームごとのマーカー（`<MM:SS>`）には【媒体降质】の接頭辞が付かない（通知は最初のフレームの
+      // 見出しに 1 度だけ付く）が、各フレームがラベルを保つよう、やはり画像と一緒に移動しなければならない。
       const { toolMessage, userMessage } = splitRead('frames', [
         { text: '<00:34>' },
         inline('image/jpeg', 'framebytes'),
@@ -1656,6 +1808,8 @@ describe('OpenAIContentConverter', () => {
       // Two media parts after one disclosure: only the adjacent one owns it;
       // the second must not pull the disclosure past the first
       // (prev-tracking, not "last disclosure seen").
+      // 1 つの開示の後にメディアパートが 2 つある場合: 開示を持つのは隣接する 1 つ目だけで、2 つ目が
+      // 1 つ目を飛び越えて開示を引き寄せてはならない（「最後に見た開示」ではなく直前パートの追跡で判定）。
       const userContent = wireParts(
         splitRead('two images', [
           { text: '【媒体降质】a.png：lossy' },
@@ -1679,6 +1833,9 @@ describe('OpenAIContentConverter', () => {
       // an image, the second text only. Chat Completions requires every `tool`
       // message to be contiguous before any non-tool message, so the
       // synthesised media user message MUST follow BOTH tool messages.
+      // 1 つのユーザー内容で応答された 2 つの並列ツール呼び出し: 1 つ目は画像を、2 つ目はテキストだけを
+      // 返す。Chat Completions はすべての `tool` メッセージが tool 以外のメッセージより前に連続して
+      // 並ぶことを要求するので、合成したメディア用 user メッセージは「両方の」tool メッセージの後に置かなければならない。
       const messages = toSplitMessages(
         content(
           'model',
@@ -1709,6 +1866,8 @@ describe('OpenAIContentConverter', () => {
 
       // Tool content must be a string or text-typed parts only: OpenAI allows
       // no image_url / input_audio / video_url / file parts on tool messages.
+      // tool の content は文字列か text 型パートのみでなければならない: OpenAI は tool メッセージに
+      // image_url / input_audio / video_url / file パートを許可しない。
       for (const offset of [1, 2]) {
         const toolContent = messages[assistantIdx + offset].content;
         expect(
@@ -1732,6 +1891,7 @@ describe('OpenAIContentConverter', () => {
     it('should merge media from multiple media-bearing parallel tool responses into one follow-up user message (issue #3616)', () => {
       // Two separate user messages would still break the contiguity rule:
       // the first would split the tool messages apart.
+      // user メッセージを 2 つに分けても連続性の規則に反する: 1 つ目が tool メッセージ同士を引き離してしまう。
       const messages = toSplitMessages(
         shotCalls(),
         content('user', shotA(), shotB()),
@@ -1750,6 +1910,8 @@ describe('OpenAIContentConverter', () => {
     it('should not synthesise a follow-up user message when splitToolMedia is enabled but the response has no media (issue #3616)', () => {
       // Regression guard: a future refactor that always emits the follow-up
       // user message would otherwise regress silently.
+      // 回帰防止: 将来のリファクタリングで後続 user メッセージを常に出すようになっても、
+      // このテストが無ければ気づかれずに退行してしまう。
       const messages = toSplitMessages(
         ...exchange('c', 'echo', { output: 'plain text result' }),
       );
@@ -1762,6 +1924,8 @@ describe('OpenAIContentConverter', () => {
       // A null response makes extractFunctionResponseContent return "" (the
       // empty-text branch); with media-only parts the tool message must get the
       // placeholder string rather than an invalid empty array.
+      // response が null だと extractFunctionResponseContent は ""（空テキストの分岐）を返す。メディアだけの
+      // パートの場合、tool メッセージには不正な空配列ではなくプレースホルダー文字列を入れなければならない。
       const messages = toSplitMessages(
         ...exchange('c', 'shot', null as unknown as Record<string, unknown>, [
           inline('image/png', 'xxx'),
@@ -1781,6 +1945,8 @@ describe('OpenAIContentConverter', () => {
     it('should preserve embedded-media behavior when splitToolMedia is explicitly false (opt-out) on parallel tool calls (issue #3616, #4876)', () => {
       // Since #4876 the default is true (spec-compliant); this covers the
       // opt-out: media stays embedded and no follow-up user message appears.
+      // #4876 以降は既定値が true（仕様準拠）なので、ここではオプトアウトを確認する: メディアは
+      // 埋め込まれたままで、後続の user メッセージは現れない。
       const messages = toMessagesWith(
         { splitToolMedia: false },
         content('model', fnCall('s1', {}, 'c1'), fnCall('s2', {}, 'c2')),
@@ -1799,6 +1965,8 @@ describe('OpenAIContentConverter', () => {
       );
     });
 
+    // 【補足】tool の content を文字列にする設定（toolResultContentFormat: 'string'）でも、メディアを
+    // 分割しない場合は文字列化するとメディアが失われるので、パート配列のまま送る。
     it('should keep embedded media as content parts when string tool content is requested but splitToolMedia is false', () => {
       const messages = toMessagesWith(
         { splitToolMedia: false, toolResultContentFormat: 'string' },
@@ -1814,6 +1982,8 @@ describe('OpenAIContentConverter', () => {
       expect(imageUrlOf(toolContent)).toBe('data:image/png;base64,aaa');
     });
 
+    // 【補足】oss:// は DashScope（Alibaba Cloud）の一時アップロード先 URL。omni モデル向けに
+    // 事前アップロードしたメディアは、base64 にせず URL のまま渡す（下の音声も同様）。
     it('should pass oss:// video fileData in a user message through to video_url unchanged (omni upload delivery)', () => {
       const url =
         'oss://dashscope-instant/uploads/model/abc/12345678-video.mp4';
@@ -1847,6 +2017,7 @@ describe('OpenAIContentConverter', () => {
         'input_audio',
       );
       // Bare oss URL — no data: prefix (unlike the inline branch).
+      // 素の oss URL — inline の分岐と違い data: 接頭辞は付かない。
       expect(audioPart?.input_audio?.data).toBe(url);
       expect(audioPart?.input_audio?.format).toBe('mp3');
     });
@@ -1859,6 +2030,8 @@ describe('OpenAIContentConverter', () => {
     const userParts = (part: Part) =>
       wireParts(findRole(toMessages(content('user', part)), 'user'));
 
+    // 【補足】flac/ogg/m4a も対応形式として input_audio に変換し、「未対応」テキストに
+    // 置き換えない（textify しない）ことを確認する。
     it('should convert flac/ogg/m4a audio fileData instead of textifying', () => {
       for (const [mime, format] of audioFormats) {
         const contentArray = userParts(
@@ -1878,6 +2051,8 @@ describe('OpenAIContentConverter', () => {
       // Mirrors the fileData case: the inline branch shares getAudioFormat,
       // and a regression that re-textifies inline flac/ogg/m4a must not ship
       // green.
+      // fileData のケースの鏡写し: inline の分岐も getAudioFormat を共有しており、inline の
+      // flac/ogg/m4a を再びテキスト化してしまう退行が、テストが通ったまま出荷されてはならない。
       for (const [mime, format] of audioFormats) {
         const contentArray = userParts(inline(mime, 'YXVkaW8=', 'clip'));
         const audioPart = partOf(contentArray, 'input_audio');
@@ -1893,6 +2068,8 @@ describe('OpenAIContentConverter', () => {
       }
     });
 
+    // 【補足】音声 MIME の正規化（audio/x-wav → audio/wav）と、data URI 形式で送るか（既定）、
+    // 素の base64 で送るか（useAudioDataUri: false。本家 OpenAI / SGLang 向け）の切り替えを確認する。
     it('normalizes audio/x-wav and supports audio/aac with Data URI encoding by default', () => {
       const messages = toMessagesWith(
         {},
@@ -1947,6 +2124,7 @@ describe('OpenAIContentConverter', () => {
       ]);
     });
 
+    // 【補足】大文字や '; charset=...' 等のパラメータ付き MIME も小文字・パラメータなしに正規化する。
     it('normalizes uppercase and parameterized image, video, and audio MIME types consistently', () => {
       const messages = toMessagesWith(
         {},
@@ -1967,6 +2145,8 @@ describe('OpenAIContentConverter', () => {
       ]);
     });
 
+    // 【補足】zip など送れない MIME タイプは捨てずに「未対応」である旨（MIME とファイル名入り）の
+    // テキストブロックに置き換える。モデルが添付の存在自体は把握できるようにするため。
     it.each([
       [
         'should render unsupported inlineData file types as a text block',
@@ -2031,6 +2211,8 @@ describe('OpenAIContentConverter', () => {
 
       // OpenAI expects every tool call to have a matching response, so an
       // empty result still yields a tool message (after the assistant one).
+      // OpenAI はすべてのツール呼び出しに対応する応答を要求するので、結果が空でも
+      // （assistant メッセージの後に）tool メッセージを作る。
       expect(messages.length).toBeGreaterThanOrEqual(2);
       const toolMessage = findRole(messages, 'tool');
       expect(toolMessage).toBeDefined();
@@ -2040,6 +2222,10 @@ describe('OpenAIContentConverter', () => {
       });
     });
 
+    // 【補足】ここから「孤立（orphan）したツール呼び出し／結果の掃除」のテスト群。OpenAI は
+    // 「assistant の tool_calls の直後に、その全 ID に対応する tool メッセージが並ぶ」ことを厳格に
+    // 要求し、崩れていると 400 になる。履歴の圧縮や中断で対応が崩れることがあるため、converter は
+    // 隣接していない結果・応答の無い呼び出し・重複 ID を落とし、空になった assistant を除去・結合する。
     it('should drop tool responses that are not adjacent to their assistant tool call', () => {
       const messages = toMessages(
         content(
@@ -2218,6 +2404,8 @@ describe('OpenAIContentConverter', () => {
       expect(messages[1]).toMatchObject(toolReply('call_a'));
     });
 
+    // 【補足】掃除の結果 assistant メッセージが連続してしまった場合は 1 つに結合する
+    // （assistant が 2 つ並ぶ履歴を拒否するプロバイダーがあるため）。
     it('should merge assistant turns created by orphan cleanup', () => {
       const messages = toMessages(
         ...exchange('call_a', 'read_file', { output: 'A' }),
@@ -2243,6 +2431,9 @@ describe('OpenAIContentConverter', () => {
       // reasoning but an empty text body, the assistant message must use
       // content: "" instead of null; some OpenAI-compatible providers reject
       // content: null with HTTP 400 when reasoning_content is also present.
+      // #3421 の回帰テスト: モデル（例: Ollama の qwen3.5:9b）が推論（reasoning）だけを返し本文が
+      // 空のとき、assistant メッセージは content: null ではなく content: "" を使わなければならない。
+      // 一部の OpenAI 互換プロバイダーは、reasoning_content があるのに content: null だと HTTP 400 で拒否する。
       const assistantOf = (...contents: Content[]) => {
         const assistantMsg = findRole(toMessages(...contents), 'assistant');
         expect(assistantMsg).toBeDefined();
@@ -2256,11 +2447,13 @@ describe('OpenAIContentConverter', () => {
         const assistantMsg = assistantOf(
           userText('Think about this.'),
           // Assistant turn that only produced a thought, no visible text
+          // 思考だけを生成し、目に見える本文が無い assistant のターン
           content('model', thoughtPart('I reasoned about it.')),
           userText('What did you conclude?'),
         );
 
         // Must NOT be null (see the describe comment); reasoning is preserved.
+        // null であってはならない（describe のコメント参照）。推論内容は保持される。
         expect(assistantMsg.content).toBe('');
         expect(assistantMsg.reasoning_content).toBe('I reasoned about it.');
       });
@@ -2287,6 +2480,7 @@ describe('OpenAIContentConverter', () => {
         );
 
         // Tool-call-only messages follow the OpenAI spec: content should be null
+        // ツール呼び出しだけのメッセージは OpenAI の仕様どおり content を null にする
         expect(assistantMsg.content).toBeNull();
       });
 
@@ -2311,6 +2505,11 @@ describe('OpenAIContentConverter', () => {
     // NOT in a separate user message. Inputs mimic the fixed
     // convertToFunctionResponse(): text joined into `response.output`,
     // media placed in `response.parts`.
+    // https://github.com/QwenLM/qwen-code/issues/1520 の回帰テスト: MCP ツールが複数のコンテンツブロック
+    // （テキスト + 画像、または複数のテキスト節）を返したとき、内容はすべて別の user メッセージではなく
+    // tool メッセージに入らなければならない。入力は修正後の convertToFunctionResponse()
+    // （../coreToolScheduler.ts）の出力を模している: テキストは `response.output` に結合され、
+    // メディアは `response.parts` に置かれる。
     const toolMessageOf = (messages: Message[], id: string) => {
       expect(findRole(messages, 'tool')).toMatchObject(toolReply(id));
       return toolPartsOf(messages);
@@ -2340,6 +2539,8 @@ describe('OpenAIContentConverter', () => {
     it('should include text and image in tool message when function response has media parts', () => {
       // convertToFunctionResponse puts media into FunctionResponse.parts,
       // which createToolMessage() picks up.
+      // convertToFunctionResponse はメディアを FunctionResponse.parts に入れ、それを
+      // createToolMessage() が拾う。
       const messages = toMessages(
         ...exchange(
           'call_mcp_2',
@@ -2367,6 +2568,10 @@ describe('OpenAIContentConverter', () => {
       // with `{ text: '[image: image/png]' }` before the side-query.
       // createToolMessage must surface the placeholder, otherwise the summary
       // model gets an empty tool response with no sign an image existed.
+      // 履歴圧縮（compaction）の軽量化処理は、要約用の副問い合わせ（side-query）の前に
+      // functionResponse.parts 内の inlineData を `{ text: '[image: image/png]' }` に置き換える。
+      // createToolMessage はそのプレースホルダーを表に出さなければならない。さもないと要約モデルは、
+      // 画像があった形跡すら無い空のツール応答を受け取ることになる。
       const messages = toMessages(
         ...exchange(
           'call_strip',
@@ -2382,16 +2587,22 @@ describe('OpenAIContentConverter', () => {
       const toolContent = toolMessage?.content;
       // String or array depending on single-part shaping; either way the
       // placeholder must be visible verbatim.
+      // 単一パートの整形次第で文字列にも配列にもなるが、どちらでもプレースホルダーがそのまま見えなければならない。
       const flattened =
         typeof toolContent === 'string'
           ? toolContent
           : JSON.stringify(toolContent);
       expect(flattened).toContain('[image: image/png]');
       // Crucially, NO base64 image bytes leaked through.
+      // 決定的に重要なのは、base64 の画像バイト列が一切漏れていないこと。
       expect(flattened).not.toContain('data:image/');
     });
   });
 
+  // 【補足】レスポンス変換（主に非ストリーミング）と、使用量（usage）→ Gemini の usageMetadata の
+  // 変換を検証する。usage はトークン数の表示・コンテキスト管理・テレメトリに使われるため、
+  // 「報告されなかった」と「0 と報告された」を区別する（provenance）ことや、reasoning トークン数を
+  // プロバイダーが報告しない場合の推定・上限クランプが重要になる。
   describe('convertOpenAIResponseToLlm', () => {
     const usage = (
       prompt_tokens: number,
@@ -2414,7 +2625,7 @@ describe('OpenAIContentConverter', () => {
         } as unknown as OpenAI.Chat.ChatCompletionChunk,
         context,
       );
-    /** Streams each reasoning_content delta, then a usage-only chunk. */
+    /** Streams each reasoning_content delta, then a usage-only chunk. （各 reasoning_content デルタを流した後、usage だけのチャンクを流す） */
     const streamReasoningUsage = (
       deltas: string[],
       chunkUsage: Record<string, unknown>,
@@ -2433,6 +2644,8 @@ describe('OpenAIContentConverter', () => {
       expect(response.modelVersion).toBe('test-model');
     });
 
+    // 【補足】finish_reason は大文字小文字を区別せずに Gemini の FinishReason へ対応付け、
+    // 文字列でない不正値でも例外にせず FINISH_REASON_UNSPECIFIED にする（次のテスト）。
     it('maps uppercase finish_reason values case-insensitively', () => {
       const stop = toLlm([choice({ content: 'done' }, 'STOP')]);
       const truncated = toLlm([choice({ content: 'cut off' }, 'MAX_TOKENS')]);
@@ -2512,6 +2725,8 @@ describe('OpenAIContentConverter', () => {
 
         // The provider's prompt_tokens already includes cache reads and
         // writes, so the aggregate must not be reduced again.
+        // プロバイダーの prompt_tokens には既にキャッシュの読み取り・書き込み分が含まれているので、
+        // 合計値をさらに差し引いてはならない。
         expect(usageMetadata?.promptTokenCount).toBe(373);
         expect(
           getGenAiUsageProvenance(usageMetadata)?.cacheCreationInputTokens,
@@ -2546,6 +2761,9 @@ describe('OpenAIContentConverter', () => {
       },
     );
 
+    // 【補足】プロバイダーが reasoning_tokens を報告しない場合は思考テキストから推定し、
+    // completion_tokens を上限としてクランプする。報告がある場合（0 を含む）はその値を優先する。
+    // ストリーミングでも同様（累積型デルタは正規化した後の長さで推定する）。
     it.each([
       [
         'estimates missing reasoning tokens from non-streaming content',
@@ -2639,15 +2857,20 @@ describe('OpenAIContentConverter', () => {
     );
   });
 
+  // 【補足】reasoning_content / reasoning を Gemini の思考パート（thought: true）に変換する処理と、
+  // 累積型デルタ（cumulative delta）の正規化を検証する。累積型とは、一部のプロバイダーが各チャンクで
+  // 「差分」ではなく「それまでの全文」を送ってくる方式。そのまま連結すると文章が重複するので、
+  // 前回までの蓄積の接頭辞に一致すれば差分（suffix）だけを出力する。誤検出で正当な繰り返しを
+  // 消さないよう、短い繰り返しは通常の増分として扱い、一致しなくなったら累積モードを抜ける。
   describe('OpenAI -> Gemini reasoning content', () => {
-    /** Streams content deltas through one context; returns each chunk's first-part text ('' when none). */
+    /** Streams content deltas through one context; returns each chunk's first-part text ('' when none). （content デルタを 1 つのコンテキストに流し、各チャンクの最初のパートのテキストを返す（無ければ ''）） */
     const streamContent = (chunks: string[]) => {
       const ctx = withStreamParser();
       return chunks.map(
         (content) => streamParts(ctx, { content })?.[0]?.text ?? '',
       );
     };
-    /** Same for reasoning_content, returning `{ text, thought }` of each chunk's first part. */
+    /** Same for reasoning_content, returning `{ text, thought }` of each chunk's first part. （reasoning_content について同様に行い、各チャンクの最初のパートの `{ text, thought }` を返す） */
     const streamReasoning = (chunks: string[]) => {
       const ctx = withStreamParser();
       return chunks.map((reasoning_content) => {
@@ -2716,6 +2939,7 @@ describe('OpenAIContentConverter', () => {
 
     it('should not throw when streaming chunk has no delta', () => {
       // Some OpenAI-compatible providers may omit delta entirely.
+      // 一部の OpenAI 互換プロバイダーは delta 自体を省略することがある。
       const parts = streamParts(
         withStreamParser(),
         undefined as unknown as Record<string, unknown>,
@@ -2745,6 +2969,8 @@ describe('OpenAIContentConverter', () => {
     it('should ignore repeated cumulative chunks with no new suffix', () => {
       // ≥ CUMULATIVE_DELTA_EXACT_REPEAT_MIN_LENGTH (64) so the exact repeat
       // enters cumulative mode instead of passing as a short legit repeat.
+      // CUMULATIVE_DELTA_EXACT_REPEAT_MIN_LENGTH（64）以上の長さなので、完全な繰り返しは短い正当な
+      // 繰り返しとして素通りせず、累積モードに入る。
       const content =
         'The following section starts with more than enough text for cumulative-mode detection.';
 
@@ -2776,6 +3002,8 @@ describe('OpenAIContentConverter', () => {
     it('should exit cumulative mode when a chunk does not match prior accumulated text', () => {
       // Chunk 2 enters cumulative mode; chunk 3 is not a prefix extension, so
       // the mode exits and it is appended verbatim (no silent loss).
+      // チャンク 2 で累積モードに入る。チャンク 3 は接頭辞の延長ではないので、モードを抜けて
+      // そのまま追加される（黙って失われることは無い）。
       expectEach(
         streamContent([
           'Step one is to gather inputs.',
@@ -2793,6 +3021,8 @@ describe('OpenAIContentConverter', () => {
     it('should resume prefix detection cleanly after exiting cumulative mode', () => {
       // After the exit (chunk 3 becomes the fresh baseline), chunk 4
       // prefix-extends it and re-enters cumulative mode: suffix only.
+      // モードを抜けた後（チャンク 3 が新しい基準になる）、チャンク 4 はそれを接頭辞として延長するので
+      // 再び累積モードに入る: 差分だけが出力される。
       expectEach(
         streamContent([
           'Step one is to gather inputs.',
@@ -2811,6 +3041,7 @@ describe('OpenAIContentConverter', () => {
 
     it('should not poison the baseline when short chunks repeat before threshold', () => {
       // The short repeat must not corrupt emittedText (baseline stays 'Hi').
+      // 短い繰り返しで emittedText（出力済みテキスト）を壊してはならない（基準は 'Hi' のまま）。
       expectEach(streamContent(['Hi', 'Hi', 'Hi there, how are you today?']), [
         'Hi',
         'Hi',
@@ -2820,6 +3051,7 @@ describe('OpenAIContentConverter', () => {
 
     it('should normalize cumulative reasoning_content deltas across multi-line growth (newline-prefixed suffixes)', () => {
       // Suffixes start with '\n', exercising the slice arithmetic there.
+      // 差分が '\n' で始まるので、その位置での slice の計算を検証できる。
       expectEach(
         streamReasoning([
           'Let me reason step by step.',
@@ -2837,6 +3069,8 @@ describe('OpenAIContentConverter', () => {
     it('should ignore repeated cumulative reasoning_content chunks with no new suffix', () => {
       // The reasoning channel has its own state, so its exact-repeat entry
       // (≥ 64 chars) is exercised separately; the repeat yields no part.
+      // reasoning チャネルは独自の状態を持つので、その完全一致の繰り返しによる累積モード突入
+      // （64 文字以上）を別途検証する。繰り返しからはパートが生成されない。
       const reasoning =
         'The reasoning section also starts with more than enough text to pass detection.';
 
@@ -2848,6 +3082,7 @@ describe('OpenAIContentConverter', () => {
 
     it('should exit cumulative mode on reasoning_content channel when chunk does not match prior accumulated text', () => {
       // Content-channel exit case, against the reasoning channel's own state.
+      // content チャネルの「累積モードを抜ける」ケースを、reasoning チャネル自身の状態に対して行う。
       expectEach(
         streamReasoning([
           'Step one of my reasoning is to gather inputs.',
@@ -2864,6 +3099,7 @@ describe('OpenAIContentConverter', () => {
 
     it('should resume prefix detection on reasoning_content channel after exiting cumulative mode', () => {
       // Content-channel re-entry case, against the reasoning channel's state.
+      // content チャネルの「累積モードに再突入する」ケースを、reasoning チャネルの状態に対して行う。
       expectEach(
         streamReasoning([
           'Step one of my reasoning is to gather inputs.',
@@ -2882,6 +3118,7 @@ describe('OpenAIContentConverter', () => {
 
     it('should deduplicate interleaved reasoning_content and content channels independently', () => {
       // Cumulative detection in one channel must not bleed into the other.
+      // 一方のチャネルでの累積検出が、もう一方のチャネルに影響してはならない。
       expectSteps(withStreamParser(), [
         [
           { reasoning_content: 'Let me think about this carefully.' },
@@ -2902,6 +3139,8 @@ describe('OpenAIContentConverter', () => {
       // Exactly the 64-char threshold: the repeat is suppressed and chunk 3
       // emits its suffix. The threshold sits well above realistic legit
       // repeats (a duplicate import line is ~31 chars).
+      // ちょうど 64 文字の閾値: 繰り返しは抑制され、チャンク 3 は差分を出力する。閾値は現実的な
+      // 正当な繰り返し（重複した import 行は 31 文字程度）よりも十分に大きく設定されている。
       const atThreshold = 'A'.repeat(64);
 
       expectEach(
@@ -2912,6 +3151,7 @@ describe('OpenAIContentConverter', () => {
 
     it('should pass through 63-char exact repeat without entering cumulative mode (below threshold)', () => {
       // One short: the repeat passes through; chunk 3 enters cumulative mode.
+      // 1 文字足りない: 繰り返しは素通りし、チャンク 3 で累積モードに入る。
       const belowThreshold = 'A'.repeat(63);
 
       expectEach(
@@ -2928,7 +3168,9 @@ describe('OpenAIContentConverter', () => {
       // Regression for PR #3896 review (wenshao, 2026-05-13, finding #1):
       // incremental streams emit duplicate import/boilerplate lines, which the
       // exact-repeat threshold must not silently suppress.
-      const importLine = "import { foo } from './module';"; // 31 chars
+      // PR #3896 のレビュー（wenshao, 2026-05-13, 指摘 #1）に対する回帰テスト: 増分型のストリームは
+      // 重複した import 行や定型行を出力することがあり、完全一致の繰り返し閾値がそれを黙って抑制してはならない。
+      const importLine = "import { foo } from './module';"; // 31 chars （31 文字）
       const emitted = streamContent([importLine, importLine, '\nconst x = 1;']);
 
       expectEach(emitted, [importLine, importLine, '\nconst x = 1;']);
@@ -2942,6 +3184,14 @@ describe('OpenAIContentConverter', () => {
       // later chunk starting with the frozen baseline would still match it,
       // but that needs ≥1024 bytes of exact-prefix coincidence.
       // 100 distinct 20-char chunks = 2000 chars, well past the cap.
+      //
+      // 日本語
+      // CUMULATIVE_DETECTION_WINDOW_BYTES（1024）を超えると基準テキストはそれ以上伸びなくなる。重なりの
+      // 無いチャンクは、上限に達したからといって処理を打ち切らず、引き続きそのまま素通りしなければならない。
+      // 未対応の点: 凍結された基準テキストで始まる後続チャンクはそれと一致してしまうが、それには
+      // 1024 バイト以上の完全な接頭辞の偶然の一致が必要になる。
+      // 互いに異なる 20 文字のチャンク 100 個 = 2000 文字で、上限を十分に超える。
+      // 【補足】検出窓の上限は、長い応答で比較コストやメモリが際限なく増えるのを防ぐためのもの。
       const incrementalChunks = Array.from(
         { length: 100 },
         (_, i) => `chunk${String(i).padStart(3, '0')}-payload__`,
@@ -2953,7 +3203,9 @@ describe('OpenAIContentConverter', () => {
     it('should detect cumulative mode even when the first chunk exceeds the detection window cap', () => {
       // Regression for PR #3896 review: a large (>1024 char) first chunk must
       // not short-circuit prefix detection, or the whole chunk is duplicated.
-      const firstChunk = 'A'.repeat(1500); // past CUMULATIVE_DETECTION_WINDOW_BYTES (1024)
+      // PR #3896 のレビューに対する回帰テスト: 大きな（1024 文字超の）最初のチャンクで接頭辞検出を
+      // 打ち切ってはならない。さもないとチャンク全体が重複して出力される。
+      const firstChunk = 'A'.repeat(1500); // past CUMULATIVE_DETECTION_WINDOW_BYTES (1024) （上限 1024 を超える）
       const secondChunk = firstChunk + 'B'.repeat(200);
       const thirdChunk = secondChunk + 'C'.repeat(50);
 
@@ -2971,12 +3223,19 @@ describe('OpenAIContentConverter', () => {
       // without the separately tracked emittedLength bytes 1024..1600 would be
       // shown twice. Chunks must be distinct, or the short-repeat branch pins
       // emittedText and the cap is never reached.
+      //
+      // 日本語
+      // PR #3896 のレビュー（wenshao, 2026-05-13, 指摘 #2）に対する回帰テスト: 互いに異なる 8 バイトの
+      // チャンクを 200 個（1024 バイトの上限を超える）流した後、累積型の再送 + 新しい内容を 1 つ流す。
+      // 基準テキストは 1024 で凍結されているので、別途追跡している emittedLength が無ければ
+      // 1024〜1600 バイト目が 2 回表示されてしまう。チャンクは互いに異なっていなければならない。
+      // さもないと短い繰り返しの分岐が emittedText を固定してしまい、上限に到達しない。
       const incremental = Array.from(
         { length: 200 },
-        (_, i) => `c${String(i).padStart(3, '0')}=AB_`, // 8 bytes, distinct per chunk
+        (_, i) => `c${String(i).padStart(3, '0')}=AB_`, // 8 bytes, distinct per chunk （8 バイト、チャンクごとに異なる）
       );
-      const tail = '|CONTINUATION|'; // 14 bytes
-      const cumulativeChunk = incremental.join('') + tail; // 1614 bytes
+      const tail = '|CONTINUATION|'; // 14 bytes （14 バイト）
+      const cumulativeChunk = incremental.join('') + tail; // 1614 bytes （1614 バイト）
 
       const emitted = streamContent([...incremental, cumulativeChunk]);
       const incrementalEmitted = emitted.slice(0, -1);
@@ -2984,6 +3243,7 @@ describe('OpenAIContentConverter', () => {
 
       expect(incrementalEmitted).toEqual(incremental);
       // Only the new 14-byte tail, not the ~576 bytes between cap and total.
+      // 新しい 14 バイトの末尾だけが出力され、上限から合計までの約 576 バイトは出力されない。
       expect(cumulativeEmitted).toBe(tail);
       const userVisible = incrementalEmitted.join('') + cumulativeEmitted;
       expect(userVisible).toBe(cumulativeChunk);
@@ -2992,6 +3252,7 @@ describe('OpenAIContentConverter', () => {
 
     it('should suppress cumulative rewind (provider re-sends shorter accumulated string)', () => {
       // 'Hello' after 'Hello World' is a rewind (strict prefix): suppressed.
+      // 'Hello World' の後の 'Hello' は巻き戻し（真の接頭辞）なので抑制される。
       expectEach(
         streamContent(['Hello', 'Hello World', 'Hello', 'Hello World!']),
         ['Hello', ' World', '', '!'],
@@ -3004,6 +3265,12 @@ describe('OpenAIContentConverter', () => {
       // the prefix-extension pair) but must still reach the text conversion
       // for finish-time effects such as flushing buffered tagged thinking. The
       // other cumulative cases all use `finish_reason: null`.
+      //
+      // 日本語
+      // `normalizedContent || choice.finish_reason` のガードを狙ったテスト: 累積モード（接頭辞を延長する
+      // 2 チャンクで設定）では、完全一致を繰り返す最後のチャンクは '' に正規化されるが、それでも
+      // バッファ済みのタグ付き思考を吐き出す（flush）などの終了時の処理のために、テキスト変換まで
+      // 到達しなければならない。他の累積ケースはすべて `finish_reason: null` を使っている。
       const ctx = withStreamParser();
       streamParts(ctx, { content: 'Answer: forty-two' });
       streamParts(ctx, { content: 'Answer: forty-two and more.' });
@@ -3014,6 +3281,7 @@ describe('OpenAIContentConverter', () => {
 
       // Clean state (no buffered tag): no exception, finishReason propagates,
       // no duplicate text.
+      // クリーンな状態（バッファ中のタグが無い）: 例外は無く、finishReason は伝わり、テキストの重複も無い。
       expect(finalChunk.candidates?.[0]?.finishReason).toBe('STOP');
       expect(
         partsOf(finalChunk)
@@ -3038,6 +3306,10 @@ describe('OpenAIContentConverter', () => {
     });
   });
 
+  // 【補足】本文中の <think>/<thinking> タグで思考を返すモデル（MiniMax など）向けの解析を検証する。
+  // taggedThinkingTags が有効なときだけタグを思考パートに変換し、無効なら文字列として残す。
+  // ストリーミングではチャンクをまたぐタグの分割、reasoning_content との二重出力の抑制、
+  // 未閉じブロックの終了時の扱い、Qwen3 向けの「reasoning の後に本文へ出たタグ」の扱いを確認する。
   describe('OpenAI -> Gemini tagged thinking content', () => {
     const responseParts = (
       content: string,
@@ -3086,6 +3358,9 @@ describe('OpenAIContentConverter', () => {
       ]);
     });
 
+    // 【補足】reasoning_content とタグ付き本文の両方に同じ思考が来るプロバイダーがあるため、
+    // タグ付き思考が現れたら reasoning_content 側は捨てて二重表示を防ぐ。タグが現れるまでは
+    // reasoning_content と本文をバッファし、タグが来なければ終了時にまとめて吐き出す（以下数件）。
     it('should suppress reasoning_content when the same streaming chunk has tagged thinking content', () => {
       const parts = streamParts(
         withTaggedThinkingStreamParser(),
@@ -3197,7 +3472,7 @@ describe('OpenAIContentConverter', () => {
       ]);
     });
 
-    /** A Qwen3 tagged-thinking stream that has already emitted reasoning 'step 1'. */
+    /** A Qwen3 tagged-thinking stream that has already emitted reasoning 'step 1'. （reasoning 'step 1' を出力済みの、Qwen3 タグ付き思考のストリーム） */
     const qwen3AfterReasoning = () => {
       const context = withQwen3TaggedThinkingStreamParser();
       streamParts(context, { reasoning_content: 'step 1' });
@@ -3231,6 +3506,8 @@ describe('OpenAIContentConverter', () => {
       );
     });
 
+    // 【補足】Qwen3 向け設定では累積型の再送（同じブロックやスナップショットの再送）を抑制する。
+    // 一方、通常のタグ付き解析（eager）では短いブロックの繰り返しは正当なものとして残す（最後のテスト）。
     it('should suppress a replayed short Qwen3 thinking block', () => {
       expectSteps(qwen3AfterReasoning(), [
         [{ content: '<think>x</think>' }, [thoughtPart('x')]],
@@ -3274,6 +3551,10 @@ describe('OpenAIContentConverter', () => {
     });
   });
 
+  // 【補足】ツール定義（Gemini の functionDeclarations / MCP の parametersJsonSchema）を OpenAI の
+  // tools 配列へ変換する処理のテスト。送信用（wire）スキーマはゲートウェイ互換のために緩めることが
+  // あるが、その安全性はクライアント側での厳密な引数検証（SchemaValidator.compileStrict が通るか）に
+  // 依存する。そのため「ローカル検証できるときだけ緩める」「元スキーマは書き換えない」ことを重点的に確認する。
   describe('convertLlmToolsToOpenAI', () => {
     const toolsOf = (...functionDeclarations: unknown[]) =>
       [{ functionDeclarations }] as Tool[];
@@ -3301,13 +3582,15 @@ describe('OpenAIContentConverter', () => {
       properties: {},
       additionalProperties: false,
     });
-    /** An expected wire declaration: empty description, `parameters` only when given. */
+    /** An expected wire declaration: empty description, `parameters` only when given. （期待される送信用の宣言: description は空、`parameters` は指定されたときだけ含む） */
     const decl = (name: string, parameters?: unknown) => ({
       name,
       description: '',
       ...(parameters === undefined ? {} : { parameters }),
     });
 
+    // 【補足】スキーマの厳密コンパイル結果はキャッシュされ、同じツール定義を何度変換しても
+    // compileStrict は 1 回しか呼ばれない（リクエストのたびに Ajv コンパイルするコストを避ける）。
     it('compiles a stable tool schema only once', async () => {
       const tools = toolsOf(
         schemaTool('stable', {
@@ -3326,6 +3609,8 @@ describe('OpenAIContentConverter', () => {
       }
     });
 
+    // 【補足】uniqueItems は一部のプロバイダーが関数呼び出しスキーマで受け付けないため送信用から除く。
+    // ただし元のスキーマオブジェクトは変更しない（最後の expect）。
     it('removes uniqueItems from function-calling wire schemas', async () => {
       const parametersJsonSchema = {
         type: 'object',
@@ -3364,6 +3649,9 @@ describe('OpenAIContentConverter', () => {
       expect(parametersJsonSchema.properties.blockedBy.uniqueItems).toBe(true);
     });
 
+    // 【補足】「引数を取らない」と宣言したスキーマで、かつローカル検証できるものだけ parameters を
+    // 省略する（最初の 5 件）。制約付き・null 許容・引数について何も言っていない・任意の引数を許す・
+    // 未対応のドラフト（2019-09）や語彙（prefixItems）・ローカルスキーマ無しは parameters を残す。
     it('only relaxes grammar constraints backed by local validation', async () => {
       const supportedSchema = closedEmpty();
       const unsupportedSchema = {
@@ -3396,8 +3684,10 @@ describe('OpenAIContentConverter', () => {
         schemaTool('nullable', { type: ['object', 'null'], properties: {} }),
         // Says nothing about its arguments -- not the same claim as an empty
         // argument list, so it keeps `parameters`.
+        // 引数について何も述べていない — 空の引数リストとは主張が異なるので、`parameters` を残す。
         schemaTool('unspecified', { type: 'object' }),
         // Explicitly accepts arguments it does not name; also keeps them.
+        // 名前の無い引数を明示的に受け付ける。これも parameters を残す。
         schemaTool('permissive', {
           type: 'object',
           properties: {},
@@ -3438,6 +3728,8 @@ describe('OpenAIContentConverter', () => {
       ).toBe(false);
     });
 
+    // 【補足】OpenAPI 3.0 形式へ変換する際に patternProperties や dependencies の制約は失われる。
+    // その場合は「引数なし」と誤認して parameters を省略してはならない。
     it('does not omit constraints lost during OpenAPI 3.0 conversion', async () => {
       const declarations = await declarationsOf(
         [
@@ -3464,6 +3756,9 @@ describe('OpenAIContentConverter', () => {
       ]);
     });
 
+    // 【補足】トップレベルに $id を持つスキーマは converter.ts で canValidateLocally=false 扱いになり、
+    // 送信用スキーマの制約（maxLength 等）を緩めずに残す。同じ $id のスキーマが 2 つあっても両方とも
+    // 正しく変換されることも確認している（Ajv では同じ $id の重複登録が問題になり得るため【推測】）。
     it('keeps grammar constraints for schemas with a top-level $id', async () => {
       const properties = () => ({ value: { type: 'string', maxLength: 1999 } });
       const makeSchema = () => ({
@@ -3508,6 +3803,7 @@ describe('OpenAIContentConverter', () => {
       ],
       [
         // MCP tools carry plain JSON schema (not Gemini types).
+        // MCP ツールは（Gemini の Type ではなく）素の JSON Schema を持つ。
         'should convert MCP tools with parametersJsonSchema field',
         {
           name: 'read_file',
@@ -3540,6 +3836,9 @@ describe('OpenAIContentConverter', () => {
     // OpenAI-compatible gateways promote every property to required, forcing
     // mutually exclusive optional fields (Agent working_dir vs isolation)
     // into every call.
+    // #7315 の回帰テスト: 任意プロパティを含む階層の送信用スキーマに additionalProperties:false を
+    // 付けてはならない。OpenAI 互換ゲートウェイはすべてのプロパティを必須に格上げするので、
+    // 互いに排他的な任意フィールド（Agent の working_dir と isolation）が毎回の呼び出しに強制されてしまう。
     it('relaxes additionalProperties:false for schemas with optional fields', async () => {
       const params = await paramsOf({
         name: 'agent',
@@ -3561,9 +3860,12 @@ describe('OpenAIContentConverter', () => {
       expect(params['additionalProperties']).toBeUndefined();
       expect(params['$schema']).toBeUndefined();
       // Required stays exactly as authored — optional fields remain optional.
+      // required は定義どおりのまま — 任意フィールドは任意のまま残る。
       expect(params['required']).toEqual(['description', 'prompt']);
     });
 
+    // 【補足】第 3 引数 openUndeclaredObjects=true のときは、additionalProperties が省略された
+    // オブジェクト（入れ子の items も含む）に additionalProperties: true を明示する。
     it('makes omitted additionalProperties explicit when asked to open undeclared objects', async () => {
       const [mcp, gemini] = await converter.convertLlmToolsToOpenAI(
         toolsOf(
@@ -3619,6 +3921,7 @@ describe('OpenAIContentConverter', () => {
       expect(params['additionalProperties']).toBe(false);
     });
 
+    // 【補足】CallableTool（tool() を呼んで定義を非同期に取得するツール）も await して変換する。
     it('should handle CallableTool by resolving tool function', async () => {
       const callableTools = [
         {
@@ -3687,6 +3990,8 @@ describe('OpenAIContentConverter', () => {
     });
   });
 
+  // 【補足】Gemini 形式のパラメータスキーマ（型名が 'OBJECT' などの大文字、数値制約が文字列のことがある）を
+  // OpenAI 向けの JSON Schema（小文字の型名、数値の制約）へ変換する関数のテスト。
   describe('convertLlmToolParametersToOpenAI', () => {
     const convertedProperties = (
       properties: Record<string, unknown>,
@@ -3720,6 +4025,8 @@ describe('OpenAIContentConverter', () => {
       // A tool can declare a parameter literally called `maximum` or
       // `minItems`. Those are property NAMES, not constraints, so their
       // subschemas must still be converted like any other property.
+      // ツールは `maximum` や `minItems` という名前のパラメータを宣言することがある。それらは制約ではなく
+      // プロパティの「名前」なので、そのサブスキーマも他のプロパティと同様に変換しなければならない。
       const properties = convertedProperties(
         {
           maximum: {
@@ -3742,6 +4049,8 @@ describe('OpenAIContentConverter', () => {
       expect(properties?.['normalProp']).toEqual({ type: 'string' });
     });
 
+    // 【補足】文字列で書かれた数値制約を数値に、長さ制約を整数に変換する。整数として解釈できない
+    // 値（'1.5' や空白、'10px'）は切り捨てて誤った制約にしないよう、元の値のまま残す。
     it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
       [
         'should convert string numeric constraints to numbers',
@@ -3836,6 +4145,13 @@ describe('OpenAIContentConverter', () => {
     });
   });
 
+  // 【補足】Responses API 形式の履歴（思考 → 説明テキスト → 関数呼び出し、を 2 回繰り返す
+  // 「インターリーブ」な assistant ターン）を Chat Completions 形式で再送する場合の変換を検証する。
+  // - 思考ごとに assistant メッセージを分け、ツール呼び出しは最後の assistant にまとめて付ける
+  //   （tool メッセージが tool_calls を持つ assistant の直後に連続して並ぶ必要があるため）
+  // - Responses API 専用の暗号化された思考（encrypted_content）を Chat 側に漏らさない
+  // - 入力の request を書き換えず、後で Responses 形式に変換したときの結果も変わらない
+  // describe.each で、孤立呼び出しの掃除（cleanOrphanToolCalls）の有効・無効の両方で同じ結果になることを確認する。
   describe.each([true, false])(
     'interleaved assistant replay (clean orphan calls: %s)',
     (cleanOrphanToolCalls) => {
@@ -3950,8 +4266,11 @@ describe('OpenAIContentConverter', () => {
     },
   );
 
+  // 【補足】連続する assistant メッセージの正規化（結合）を検証する。思考（reasoning）を持つターン同士は
+  // 思考と本文の対応を保つため結合しないが、本文だけの連続ターンは 1 つに結合する。
+  // ツール呼び出しを挟む場合や、user メッセージで区切られている場合は結合しない。
   describe('normalizeAssistantMessages', () => {
-    /** Converts `contents` and expects them merged into a single message. */
+    /** Converts `contents` and expects them merged into a single message. （`contents` を変換し、1 つのメッセージに結合されることを期待する） */
     const mergeAll = (...contents: Content[]) => {
       const messages = toMessages(...contents);
       expect(messages).toHaveLength(1);
@@ -4000,6 +4319,7 @@ describe('OpenAIContentConverter', () => {
       ],
       [
         // Empty messages should be filtered out
+        // 空のメッセージは除外されるべき
         'should merge empty content correctly',
         [modelText('First'), content('model'), modelText('Second')],
         'FirstSecond',
@@ -4043,6 +4363,8 @@ describe('OpenAIContentConverter', () => {
   });
 });
 
+// 【補足】画像パートの detail（OpenAI の画像解像度ヒント 'low' / 'high'）を、RequestContext の
+// imageDetail が設定されたときだけ付け、未設定ならサーバー任せ（detail を付けない）にすることを確認する。
 describe('image detail', () => {
   const imagePart = (ctx: RequestContext) => {
     const messages = OpenAIContentConverter.convertLlmRequestToOpenAI(
@@ -4075,10 +4397,21 @@ describe('MCP tool result end-to-end through OpenAI converter (issue #1520)', ()
   // Simulates transformMcpContentToParts → convertToFunctionResponse → OpenAI
   // converter and verifies multi-part MCP results land in the OpenAI tool
   // message, with no content leaking into user messages.
+  //
+  // 日本語
+  // https://github.com/QwenLM/qwen-code/issues/1520 のエンドツーエンド回帰テスト。
+  // transformMcpContentToParts → convertToFunctionResponse → OpenAI converter の流れを模擬し、
+  // 複数パートからなる MCP の結果が OpenAI の tool メッセージに入り、user メッセージへ内容が漏れないことを確認する。
+  // 【補足】上の 'MCP multi-part tool results' は converter 単体の入力を手書きしているのに対し、
+  // こちらは本物の convertToFunctionResponse（../coreToolScheduler.ts）を通している点が異なる。
   /**
    * Wraps what transformMcpContentToParts returned via convertToFunctionResponse,
    * converts the call + result history, and checks there is exactly one tool
    * message (array content) and no user message.
+   *
+   * 日本語
+   * transformMcpContentToParts が返したものを convertToFunctionResponse で包み、呼び出しと結果の
+   * 履歴を変換して、tool メッセージがちょうど 1 つ（content は配列）で user メッセージが無いことを確認する。
    */
   const convertMcpResult = (
     toolName: string,
@@ -4110,6 +4443,7 @@ describe('MCP tool result end-to-end through OpenAI converter (issue #1520)', ()
 
   it('should preserve MCP multi-text content in tool message (not leak to user message)', () => {
     // A Figma tool returning code + instructions as two text blocks.
+    // コードと指示を 2 つのテキストブロックとして返す Figma ツール。
     const { messages, toolMsg, contentArray } = convertMcpResult(
       'figma_get_code',
       'call_figma_1',
@@ -4132,6 +4466,7 @@ describe('MCP tool result end-to-end through OpenAI converter (issue #1520)', ()
 
   it('should preserve MCP text+image content in tool message', () => {
     // MCP tool returning a text description + image (e.g. get_screenshot).
+    // テキストの説明と画像を返す MCP ツール（例: get_screenshot）。
     const { contentArray } = convertMcpResult(
       'figma_get_screenshot',
       'call_figma_2',
@@ -4149,6 +4484,7 @@ describe('MCP tool result end-to-end through OpenAI converter (issue #1520)', ()
 
   it('should work correctly when MCP tool returns a single text part', () => {
     // Single text part — the control case that has always worked
+    // 単一のテキストパート — 以前から問題なく動いていた対照ケース
     const { contentArray } = convertMcpResult(
       'mcp_tool',
       'call_mcp_single',
@@ -4178,6 +4514,7 @@ describe('MCP tool result end-to-end through OpenAI converter (issue #1520)', ()
 
     expect(toolMsg).toMatchObject(toolReply('call_pencil_1'));
     // All text joined into one part, then the image.
+    // テキストはすべて 1 つのパートに結合され、その後に画像が続く。
     expectTextThenPng(
       contentArray,
       'design mockup',
@@ -4187,6 +4524,14 @@ describe('MCP tool result end-to-end through OpenAI converter (issue #1520)', ()
   });
 });
 
+// 【補足】ストリーミング中のツール呼び出しに関する 2 つの機能を検証する:
+// 1. ツール準備メタデータ（tool preparation）: 関数名と ID が判明した最初のチャンクで「これから
+//    この呼び出しが来る」ことを通知する（../tool-call-preparation.ts の getToolCallPreparations で取り出し、
+//    ../turn.ts が ToolCallPreparation イベントにして UI の「ツール準備中」表示などに使う）
+// 2. 打ち切り検出: 引数 JSON が閉じていないまま終わった場合、プロバイダーが 'stop' と言っても
+//    出力上限による打ち切り（MAX_TOKENS）とみなす。ただし usage（completion_tokens が出力上限の
+//    50% 未満）が打ち切りを否定する場合は上書きしない（#12970）。打ち切り判定は下流の
+//    スケジューラーが「途中まで修復したファイル書き込みを拒否する」ガードに使う重要な情報。
 describe('Truncated tool call detection in streaming', () => {
   const converter = OpenAIContentConverter;
 
@@ -4199,7 +4544,7 @@ describe('Truncated tool call detection in streaming', () => {
     };
   }
 
-  /** Sends one chunk carrying a single index-0 tool-call delta. */
+  /** Sends one chunk carrying a single index-0 tool-call delta. （index 0 のツール呼び出しデルタを 1 つだけ含むチャンクを送る） */
   const sendToolDelta = (
     ctx: RequestContext,
     toolCall: Record<string, unknown>,
@@ -4212,6 +4557,10 @@ describe('Truncated tool call detection in streaming', () => {
   /**
    * Helper: feed streaming chunks then a final chunk with finish_reason,
    * and return the Gemini response for the final chunk.
+   *
+   * 日本語
+   * ヘルパー: ストリーミングのチャンクを流した後、finish_reason 付きの最後のチャンクを流し、
+   * 最後のチャンクに対する Gemini 形式のレスポンスを返す。
    */
   function feedToolCallChunks(
     conv: typeof OpenAIContentConverter,
@@ -4228,11 +4577,16 @@ describe('Truncated tool call detection in streaming', () => {
       /**
        * Receives the live stream context so a test can inspect state the
        * converter parks on it for the pipeline to settle later.
+       *
+       * 日本語
+       * 生きているストリームのコンテキストを受け取る。converter がパイプラインに後で決着させるために
+       * コンテキストへ置いておく状態を、テストが調べられるようにするため。
        */
       captureContext?: (ctx: RequestContext) => void;
     },
   ) {
     // One stream-local context covers every chunk of this simulated stream.
+    // この模擬ストリームの全チャンクを、ストリームごとの 1 つのコンテキストで扱う。
     const ctx = createStreamingRequestContext();
     if (options?.maxOutputTokens !== undefined) {
       ctx.maxOutputTokens = options.maxOutputTokens;
@@ -4240,6 +4594,7 @@ describe('Truncated tool call detection in streaming', () => {
     options?.captureContext?.(ctx);
 
     // Feed argument chunks (no finish_reason yet)
+    // 引数のチャンクを流す（まだ finish_reason は無い）
     for (const tc of toolCallChunks) {
       conv.convertOpenAIChunkToLlm(
         {
@@ -4273,6 +4628,7 @@ describe('Truncated tool call detection in streaming', () => {
     }
 
     // Final chunk with finish_reason
+    // finish_reason 付きの最後のチャンク
     return conv.convertOpenAIChunkToLlm(
       {
         object: 'chat.completion.chunk',
@@ -4299,6 +4655,10 @@ describe('Truncated tool call detection in streaming', () => {
   /**
    * Streams one write_file call (call_1) with `args`, then a final chunk with
    * `finishReason`; returns the Gemini response for the final chunk.
+   *
+   * 日本語
+   * `args` を引数とする write_file 呼び出し（call_1）を 1 つ流し、続いて `finishReason` 付きの
+   * 最後のチャンクを流す。最後のチャンクに対する Gemini 形式のレスポンスを返す。
    */
   function feedWriteFileCall(args: string, finishReason: string) {
     const ctx = createStreamingRequestContext();
@@ -4309,6 +4669,8 @@ describe('Truncated tool call detection in streaming', () => {
     return finish(ctx, finishReason);
   }
 
+  // 【補足】準備メタデータは名前と ID が揃った最初のチャンクで 1 回だけ出し、関数呼び出し本体
+  // （functionCalls）は終了チャンクでまとめて出す。再送された開始チャンクでは重複して出さない。
   it('emits tool preparation metadata before the complete function call', () => {
     const context = createStreamingRequestContext();
     const opener = sendToolDelta(context, {
@@ -4347,6 +4709,9 @@ describe('Truncated tool call detection in streaming', () => {
     expect(getToolCallPreparations(replay)).toEqual([]);
   });
 
+  // 【補足】すべて index 0 で届くが、ID と名前が別々のチャンクに分かれて届くケース。パーサーは
+  // 新しい ID や名前の到来で別の呼び出しとみなして内部 index を振り直し（remap）、ID と名前の両方が
+  // 揃った時点でその呼び出しの準備メタデータを出す。
   it('emits preparation after split identity deltas using the remapped parser index', () => {
     const context = createStreamingRequestContext();
     const responses = [
@@ -4364,6 +4729,7 @@ describe('Truncated tool call detection in streaming', () => {
 
     // [firstCall, secondCallId, secondCallName, thirdCallName,
     //  thirdCallArguments, thirdCallId]
+    // [1 つ目の呼び出し, 2 つ目の ID, 2 つ目の名前, 3 つ目の名前, 3 つ目の引数, 3 つ目の ID] の順
     expectEach(responses.map(getToolCallPreparations), [
       [{ callId: 'call-1', toolName: 'read_file' }],
       [],
@@ -4409,6 +4775,7 @@ describe('Truncated tool call detection in streaming', () => {
   it.each([
     [
       // write_file truncated mid-JSON (no closing brace or content field).
+      // JSON の途中で切れた write_file（閉じ括弧も content フィールドも無い）。
       'should override finishReason to MAX_TOKENS when tool call JSON is truncated and provider reports "stop"',
       '{"file_path": "/tmp/test.cpp"',
       'stop',
@@ -4416,6 +4783,7 @@ describe('Truncated tool call detection in streaming', () => {
     ],
     [
       // Truncated mid-string.
+      // 文字列の途中で切れている。
       'should override finishReason to MAX_TOKENS when provider reports "tool_calls" but JSON is truncated',
       '{"file_path": "/tmp/test.cpp", "content": "partial content',
       'tool_calls',
@@ -4439,6 +4807,7 @@ describe('Truncated tool call detection in streaming', () => {
     expect(result.candidates?.[0]?.finishReason).toBe(expected);
   });
 
+  // 【補足】打ち切られていても、閉じ括弧を補うなどで修復した関数呼び出しは出力する（捨てない）。
   it('should still emit the (repaired) function call even when truncated', () => {
     const result = feedWriteFileCall('{"file_path": "/tmp/test.cpp"', 'stop');
 
@@ -4451,6 +4820,8 @@ describe('Truncated tool call detection in streaming', () => {
   it('should detect truncation with multi-chunk streaming arguments', () => {
     // Arguments arrive in several small chunks like real streaming; the final
     // chunk says "stop" while the JSON is still incomplete.
+    // 実際のストリーミングと同様に引数が小さなチャンクに分かれて届き、JSON がまだ不完全なのに
+    // 最後のチャンクは "stop" と言っている。
     const ctx = createStreamingRequestContext();
     sendToolDelta(ctx, {
       id: 'call_1',
@@ -4474,6 +4845,14 @@ describe('Truncated tool call detection in streaming', () => {
     // provider's finish_reason to "length" — downstream that misdiagnosis
     // appends the truncation guidance to the schema-validation error and
     // sends the model into futile identical retries.
+    //
+    // 日本語
+    // Issue #12970: プロバイダーが本来 2 回の read_file 呼び出しのつもりだったものを 1 つの引数の束に
+    // 融合し、ストリームされた JSON は最後の閉じ括弧を欠いていたので、パーサーは呼び出しを不完全と判定する。
+    // usage（出力予算 8192 に対して completion_tokens は 185）が、応答は max_tokens で切られたのでは「ない」
+    // ことを証明しているので、括弧の深さによるヒューリスティックでプロバイダーの finish_reason を "length" に
+    // 書き換えてはならない — 下流ではこの誤診断が、スキーマ検証エラーに打ち切り時の案内を付け足し、
+    // モデルを同じ内容の無駄な再試行に追い込んでしまう。
     const result = feedToolCallChunks(
       converter,
       [
@@ -4484,6 +4863,7 @@ describe('Truncated tool call detection in streaming', () => {
           arguments:
             '{"file_path": "/tmp/ad01.yml", "limit": {"file_path": "/tmp/node01.yml", "limit": null}',
           // Fused second call's argument bag; missing the final closing brace.
+          // 2 つ目の呼び出しの引数の束が融合しており、最後の閉じ括弧が欠けている。
         },
       ],
       'stop',
@@ -4499,6 +4879,7 @@ describe('Truncated tool call detection in streaming', () => {
 
     // The repaired call is still emitted so downstream schema validation can
     // report the real parameter error...
+    // 修復した呼び出しは引き続き出力されるので、下流のスキーマ検証が本当のパラメータエラーを報告できる…
     const parts = result.candidates?.[0]?.content?.parts ?? [];
     const fnCall = parts.find((p: Part) => p.functionCall);
     expect(fnCall?.functionCall?.name).toBe('read_file');
@@ -4509,11 +4890,16 @@ describe('Truncated tool call detection in streaming', () => {
     // ...but without the truncation misdiagnosis: turn.ts only flags
     // wasOutputTruncated on MAX_TOKENS, so STOP here is what keeps the
     // scheduler from appending the max_tokens note to the validation error.
+    // …ただし打ち切りの誤診断は無しで: turn.ts は MAX_TOKENS のときだけ wasOutputTruncated を立てるので、
+    // ここで STOP のままにすることが、スケジューラーが検証エラーに max_tokens の注記を付け足すのを防ぐ。
     expect(result.candidates?.[0]?.finishReason).toBe(FinishReason.STOP);
     // Withdrawing the diagnosis must not withdraw the data-loss guard: the
     // arguments really did arrive unterminated, so the call is still marked
     // and the scheduler still refuses to let a repaired partial file write
     // through (it just words the refusal by the real cause).
+    // 診断を取り下げても、データ損失のガードまで取り下げてはならない: 引数は実際に閉じられないまま
+    // 届いたので、呼び出しには引き続き印が付き、スケジューラーは修復された不完全なファイル書き込みを
+    // 通さない（拒否の文言を本当の原因に合わせるだけ）。
     expect(toolCallArgumentsWereIncomplete(fnCall!.functionCall!)).toBe(true);
   });
 
@@ -4521,6 +4907,8 @@ describe('Truncated tool call detection in streaming', () => {
     // Genuine truncation (#4964 must not regress): completion_tokens reached
     // the output budget, so the incomplete JSON really was cut by the limit
     // even though the provider reported "stop".
+    // 本物の打ち切り（#4964 を退行させてはならない）: completion_tokens が出力予算に達しているので、
+    // プロバイダーが "stop" と報告していても、不完全な JSON は実際に上限で切られたものである。
     const result = feedToolCallChunks(
       converter,
       [
@@ -4548,6 +4936,8 @@ describe('Truncated tool call detection in streaming', () => {
   it('should keep the legacy override when the output ceiling is unknown', () => {
     // Without a known output budget the usage check is inconclusive; keep
     // inferring truncation from brace depth as before.
+    // 出力予算が分からなければ usage による確認は決め手にならないので、従来どおり括弧の深さから
+    // 打ち切りを推定し続ける。
     const result = feedToolCallChunks(
       converter,
       [
@@ -4574,6 +4964,8 @@ describe('Truncated tool call detection in streaming', () => {
   it('should trust a provider-reported "length" even when usage is below the ceiling', () => {
     // The usage guard only restrains the client-side inference; an explicit
     // finish_reason from the provider is taken at face value.
+    // usage によるガードはクライアント側の推定を抑えるだけで、プロバイダーが明示した
+    // finish_reason はそのまま受け入れる。
     const result = feedToolCallChunks(
       converter,
       [
@@ -4607,6 +4999,14 @@ describe('Truncated tool call detection in streaming', () => {
     // reject-file-writes-while-truncated guard — on a response whose tool-call
     // JSON really was cut. Zero means "not counted", not "nothing generated":
     // this branch is only reached when the parser found incomplete JSON.
+    //
+    // 日本語
+    // ModelScope は終了チャンクの usage を 0 で埋め、本当の合計値を後続の `choices: []` のチャンクで送る
+    // （pipeline.test.ts の "should handle providers that send zero usage in finish chunk (like
+    // modelscope)" を参照）。completion_tokens: 0 を打ち切りの反証と読むと、#4964 の上書きと、それに伴う
+    // スケジューラーの「打ち切り中はファイル書き込みを拒否する」ガードが抑止されてしまう — ツール呼び出しの
+    // JSON が実際に切れている応答なのに。0 は「何も生成されなかった」ではなく「数えられていない」を意味する:
+    // この分岐に到達するのは、パーサーが不完全な JSON を見つけたときだけである。
     const result = feedToolCallChunks(
       converter,
       [
@@ -4631,6 +5031,9 @@ describe('Truncated tool call detection in streaming', () => {
     // `null >= 8192 * 0.5` coerces null to 0 and reads as a disproof, which is
     // the same failure mode as the zero-filled case above. Some OpenAI-compatible
     // gateways type this field as `number | null` (see omni usage-log.ts).
+    // `null >= 8192 * 0.5` は null を 0 に型変換して反証と読んでしまい、上の 0 埋めのケースと同じ
+    // 失敗モードになる。一部の OpenAI 互換ゲートウェイはこのフィールドを `number | null` 型にしている
+    // （omni の usage-log.ts を参照）。
     const result = feedToolCallChunks(
       converter,
       [
@@ -4659,6 +5062,9 @@ describe('Truncated tool call detection in streaming', () => {
     // Boundary pin for TRUNCATION_COMPLETION_TOKEN_RATIO_THRESHOLD: the
     // comparison is `>=`, so exactly half the budget is still consistent with
     // a real cut. Goes red if the ratio is raised (0.95) or `>=` becomes `>`.
+    // TRUNCATION_COMPLETION_TOKEN_RATIO_THRESHOLD の境界値を固定するテスト: 比較は `>=` なので、
+    // ちょうど予算の半分でも本物の打ち切りと矛盾しない。比率を上げたり（0.95）、`>=` を `>` に
+    // 変えたりすると失敗する。
     const result = feedToolCallChunks(
       converter,
       [
@@ -4688,6 +5094,9 @@ describe('Truncated tool call detection in streaming', () => {
     // decisively not a token-limit cut. Goes red if the ratio is lowered
     // (0.25), which would silently re-admit the #12970 misdiagnosis for
     // responses that ended well below the ceiling.
+    // 同じ境界の反対側: 予算の半分より 1 トークン少なければ、決定的にトークン上限による切断ではない。
+    // 比率を下げる（0.25）と失敗する。下げると、上限より十分手前で終わった応答に対して #12970 の
+    // 誤診断が黙って再び起きてしまうからである。
     const result = feedToolCallChunks(
       converter,
       [
@@ -4720,6 +5129,15 @@ describe('Truncated tool call detection in streaming', () => {
     // that handleChunkMerging folds into the parked finish response. The
     // converter must keep the conservative override *and* hand over the
     // provider's own reason, or the delayed evidence has nothing to undo.
+    //
+    // 日本語
+    // パイプラインが実際に生み出す形: パイプラインは stream_options.include_usage を要求しており、その下では
+    // finish_reason のチャンクは usage を報告せず、合計値は後続の `choices: []` のチャンクで届く。
+    // handleChunkMerging（./pipeline.ts）がそれを保留中の終了レスポンスに畳み込む。converter は保守的な
+    // 上書き（MAX_TOKENS）を維持し、「かつ」プロバイダー自身の理由を引き渡さなければならない。さもないと
+    // 遅れて届いた証拠で取り消す対象が何も無くなる。
+    // 【補足】この「保留（park）」は RequestContext.pendingTruncationOverride に置かれ、./pipeline.ts の
+    // settleParkedTruncationOverride() が後続の usage を見て、打ち切りが否定されれば元の finishReason（STOP）に戻す。
     let ctx: RequestContext | undefined;
     const result = feedToolCallChunks(
       converter,
@@ -4750,6 +5168,8 @@ describe('Truncated tool call detection in streaming', () => {
   it('should not park an override that this chunk already decided', () => {
     // Conclusive evidence — in either direction — settles the rewrite here, so
     // nothing may be left for the pipeline to second-guess on a later chunk.
+    // 決定的な証拠があれば — 裏付け・反証のどちらの方向でも — 書き換えはここで確定するので、
+    // パイプラインが後のチャンクで再判断する余地を何も残してはならない。
     const corroborating: RequestContext[] = [];
     feedToolCallChunks(
       converter,
@@ -4801,6 +5221,8 @@ describe('Truncated tool call detection in streaming', () => {
   });
 });
 
+// 【補足】逆変換（Gemini → OpenAI、ログ記録用の convertLlmResponseToOpenAI）での finish_reason の
+// 対応表を確認する。安全性関連の各種理由はすべて content_filter に、未指定は stop にまとめられる。
 describe('mapLlmFinishReasonToOpenAI', () => {
   it.each([
     [FinishReason.STOP, 'stop'],
@@ -4827,8 +5249,12 @@ describe('mapLlmFinishReasonToOpenAI', () => {
   });
 });
 
+// 【補足】モデルが対応していない入力モダリティ（画像・PDF・動画・音声）のメディアを、送信前に
+// 「このモデルは〇〇入力に対応していない」旨のテキストのプレースホルダーへ置き換える処理を検証する。
+// modalities が空なら全メディアを置き換える（テキストのみ扱い）。対応しているメディアと通常の
+// テキストはそのまま残す。http400-media-wedge.test.ts の劣化再試行もこの経路を再利用している。
 describe('modality filtering', () => {
-  /** Converts one user turn holding `parts` and returns its content parts. */
+  /** Converts one user turn holding `parts` and returns its content parts. （`parts` を持つ user ターンを 1 つ変換し、その content パートを返す） */
   function userContentParts(
     model: string,
     modalities: RequestContext['modalities'],

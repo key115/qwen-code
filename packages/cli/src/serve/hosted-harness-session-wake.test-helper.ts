@@ -499,6 +499,8 @@ async function prewriteAutomationParkedWakeSession(
 // 【補足】戻り値 repair の使い方: script に返したい状態を積み、latched（閉鎖中）の間は status が 503 相当の
 // TypeError で失敗し続ける。unlatch() で開放すると script を先頭から返し、尽きたら settled を返す。
 // order で呼び出し順を検証できる。
+// 【注意: 実装との差異】英語コメントの「TypeError の項目」は script の要素ではなく、latched フラグで表現されている
+// （script に積めるのは running / settled のみ）。
 function mockRepairBroker() {
   mockBrokerBroker();
   const repair = {

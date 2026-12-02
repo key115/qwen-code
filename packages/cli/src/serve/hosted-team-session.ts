@@ -232,7 +232,8 @@ export function teamPlanInstruction(
 }
 
 /** The largest feedback a decision may carry, escaped at its worst. （決定が持てる最大のフィードバックを、エスケープ後に最も大きくなる形で表したもの。） */
-// 【補足】`"` は XML エスケープで `&quot;` になり、さらに JSON でも膨らむため、最悪ケースの見積もりに使う。
+// 【補足】`"` は XML エスケープで 1 バイトから 6 バイトの `&quot;` に膨らむ（膨張率が最大の文字の一つ）。
+// それを上限 4096 バイト分並べ、却下時フィードバックの最悪ケースのサイズ見積もりに使う。
 const PLAN_FEEDBACK_RESERVE = '"'.repeat(4096);
 
 /**
@@ -714,7 +715,7 @@ export class HostedTeamSession {
    * キー付きの証拠は、後で一度も開始しなかった継続があっても残る。
    *
    * 【補足】ツールごとに、その呼び出しのコマンド ID（callKey から導出）で記録されたコミットが
-   * あるかを committed() で調べる。呼び出し元は中断 Turn の回復処理（【推測】hosted-runtime-recovery.ts 等）。
+   * あるかを committed() で調べる。呼び出し元は中断 Turn の回復処理（hosted-runtime-recovery.ts）。
    */
   committedBy(toolName: string, callKey: string): boolean {
     if (toolName === 'team_plan_approval')
@@ -1454,7 +1455,8 @@ export class HostedTeamSession {
    * 日本語
    * 開いたチームを通して読む、H4e-b3 の決定 9 の構成規則: このメンバーの継続を plan モードで
    * 組み立てるかどうか。
-   * 【補足】呼び出し元: hosted-workspace-tool-turn.ts（send_message でメンバーを継続させるとき）。
+   * 【補足】呼び出し元: hosted-workspace-tool-turn.ts（名前付き agent 起動が既に名簿に載っている
+   * メンバーの再実行・リプレイのとき、起動プロンプトの前文に plan モードを反映するため）。
    */
   memberPlanMode(member: HostedTeamMembership): boolean {
     const team = this.team(member.teamId);
@@ -2494,8 +2496,8 @@ export class HostedTeamSession {
     }
   }
 
-  // 【補足】メンバー版の更新後リビジョンを作る。owner は自分の名前か null（"" 指定時）だけになり、
-  // 所有者なしのタスクを in_progress にした場合は自動的に自分が所有者になる。
+  // 【補足】メンバー版の更新後リビジョンを作る。owner を指定した場合は自分の名前か null（"" 指定時）
+  // にしかならず、未指定なら現状維持。所有者なしのタスクを in_progress にした場合は自動的に自分が所有者になる。
   private async memberUpdatedTask(
     task: TeamTask,
     memberName: string,

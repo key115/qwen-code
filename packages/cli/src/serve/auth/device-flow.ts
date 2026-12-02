@@ -686,7 +686,7 @@ export type DeviceFlowEventEmission =
 
 // 【補足】レジストリからイベントを外へ流すための出口。実装は
 // packages/cli/src/serve/server/device-flow-registry.ts で、ワークスペースの
-// イベントバス（SSE）に `auth_device_flow_*` イベントとして配信する【推測】。
+// イベントバス（SSE）に `auth_device_flow_*` イベントとして配信する。
 export interface DeviceFlowEventSink {
   /** Best-effort fan-out. The sink swallows its own internal errors so a
    *  misbehaving subscriber can't poison the registry's state machine.

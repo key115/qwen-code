@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: `/context` コマンドの結果（コンテキストウィンドウの使用状況）を
+// パネルとして表示するコンポーネントと、そのデータをメッセージに載せる/取り出すための関数群。
+// - LLM に送るコンテキスト（システムプロンプト・ツール定義・メモリファイル・スキル・会話履歴など）が
+//   モデルのコンテキストウィンドウ（最大トークン数）のどれだけを占めるかを、内訳つきで可視化する。
+// - データの流れ: ../ChatPane.tsx / ../../App.tsx が daemon の getContextUsage() 結果を
+//   createContextUsageMessageData() で包んで status メッセージに載せる → ./SystemMessage.tsx が
+//   parseContextUsageMessage() で判別して <ContextUsageMessage> を描画する。
+// - ../artifacts/ContextUsagePanel.tsx からはサイドパネル用（compact 表示）としても使われる。
+// - 警告/エラーの閾値は ../../utils/contextUsage.ts の getContextUsageLevel()（入力欄のリングと共通）。
+// 【補足】`type ReactNode` は値 import の中に混ぜた型のみの import（インライン type 修飾子）。
 import { useState, type ReactNode } from 'react';
 import { ChevronDownIcon, ChevronUpIcon } from 'lucide-react';
 import type {
@@ -12,7 +22,13 @@ import { getContextUsageLevel } from '../../utils/contextUsage';
 import { formatContextTokens as formatTokens } from '../../utils/formatTokenCount';
 import styles from './ContextUsageMessage.module.css';
 
+// 【補足】SENTINEL（番兵文字列）: このメッセージが「コンテキスト使用状況」であることを示す目印。
+// 構造化データの type 値、または旧形式（文字列 content の先頭に付けた JSON）の接頭辞として使う。
+// 末尾の v1 はフォーマットのバージョン。
 const SENTINEL = 'web-shell:context-usage:v1:';
+
+// 【補足】新形式: メッセージの data フィールドに載せる構造化オブジェクトを作る。
+// ChatPane.tsx / App.tsx の /context 処理から呼ばれる。
 
 export function createContextUsageMessageData(
   status: DaemonSessionContextUsageStatus,
@@ -20,12 +36,20 @@ export function createContextUsageMessageData(
   return { type: SENTINEL, status };
 }
 
+// 【補足】旧形式: SENTINEL + JSON 文字列として content に埋め込む。本番コードからは現在呼ばれておらず、
+// テスト（ContextUsageMessage.test.tsx / SystemMessage.test.tsx）で旧形式の互換性確認に使われている。
 export function serializeContextUsageMessage(
   status: DaemonSessionContextUsageStatus,
 ): string {
   return `${SENTINEL}${JSON.stringify(status)}`;
 }
 
+// 【補足】メッセージがコンテキスト使用状況かを判定し、そうなら status を返す（違えば null）。
+// 1. data が新形式（type === SENTINEL かつ usage.totalTokens が数値）ならそれを返す。
+// 2. そうでなければ content が SENTINEL で始まるか確認し、後ろの JSON をパースする（旧形式との互換）。
+// 3. JSON が壊れている・必須フィールドが無い場合は例外を握りつぶして null（通常メッセージとして表示される）。
+// `data as ...` は unknown を型アサーションで絞っているだけなので、実行時の安全は typeof チェックで担保している。
+// ReturnType<typeof f> は「関数 f の戻り値の型」を取り出す TypeScript のユーティリティ型。
 export function parseContextUsageMessage(
   content: string,
   data?: unknown,
@@ -51,6 +75,7 @@ export function parseContextUsageMessage(
   }
 }
 
+// 【補足】使用率を小数 1 桁の文字列にする。ウィンドウサイズ不明（0 以下）なら 0.0、100% 超は '>100'。
 function formatPercentage(tokens: number, contextWindowSize: number): string {
   if (contextWindowSize <= 0) return '0.0';
   const percentage = (tokens / contextWindowSize) * 100;
@@ -58,10 +83,17 @@ function formatPercentage(tokens: number, contextWindowSize: number): string {
   return percentage.toFixed(1);
 }
 
+// 【補足】トークン数の降順に並べ替えた新しい配列を返す（元配列は readonly なのでコピーしてから sort）。
+// `<T extends { tokens: number }>` は「tokens プロパティを持つ任意の型」を受け取るジェネリクス
+// （Java の <T extends Foo> に相当するが、TypeScript は構造的型付けなのでインターフェース実装は不要）。
 function sortByTokens<T extends { tokens: number }>(items: readonly T[]): T[] {
   return [...items].sort((a, b) => b.tokens - a.tokens);
 }
 
+// 【補足】使用量バー。左から「使用済み（使用率に応じて青/警告色/エラー色）」「空き」
+// 「自動圧縮（auto-compact）用バッファ」の 3 区間を幅 % で並べる。
+// 自動圧縮バッファ: 使用量がこの領域に達すると会話履歴の要約（圧縮）が走るための予約分。
+// 合計が 100% を超えないよう、バッファは残り幅で、空きは残りで頭打ちにする。
 function ProgressBar({
   usedPercentage,
   bufferPercentage,
@@ -108,6 +140,8 @@ function ProgressBar({
   );
 }
 
+// 【補足】内訳の 1 行（ラベル・トークン数・使用率）。children（詳細リスト）があれば
+// <details> で折りたたみ可能にし、compact 表示では初期状態を閉じる。
 function CategoryRow({
   label,
   tokens,
@@ -152,6 +186,8 @@ function CategoryRow({
   );
 }
 
+// 【補足】詳細（ツール別・ファイル別の内訳）が未取得のときの案内。onShowDetail があれば
+// 「詳細を表示」ボタン（/context detail を実行）、無ければヒント文を表示する。
 function DetailHint({
   hint,
   onShowDetail,
@@ -175,6 +211,8 @@ function DetailHint({
   );
 }
 
+// 【補足】詳細リストの 1 項目（└ 名前 トークン数）。onOpen があれば名前をボタンにして
+// メモリファイルのプレビューを開けるようにする。
 function DetailRow({
   name,
   tokens,
@@ -210,6 +248,8 @@ function DetailRow({
   );
 }
 
+// 【補足】ツールやメモリファイルの詳細一覧をトークン降順で描画する。
+// items はツール詳細とメモリ詳細のユニオン型の配列なので、名前の取り出し方は呼び出し側が getName で渡す。
 function DetailSection({
   items,
   getName,
@@ -230,6 +270,10 @@ function DetailSection({
       {sorted.map((item) => {
         // Only real files (those carrying an absolute path) are openable;
         // synthetic aggregates such as the auto-memory prompt are not.
+        // 実ファイル（絶対パスを持つもの）だけが開ける。自動メモリ（auto-memory）のプロンプトの
+        // ような合成された集計項目は開けない。
+        // 【補足】`'absolutePath' in item` は in 演算子による型ガードで、ユニオン型のうち
+        // absolutePath を持つメモリ詳細型に絞り込む（Java の instanceof に近い使い方）。
         const handleOpen =
           onOpen && 'absolutePath' in item && item.absolutePath
             ? () => onOpen(item)
@@ -248,6 +292,10 @@ function DetailSection({
   );
 }
 
+// 【補足】スキル一覧。並び順は「本文ロード済み（loaded）のスキルが先」→「説明分 + 本文分の
+// 合計トークンの降順」。スキルは通常、名前と説明だけがコンテキストに入り、使用時に本文（bodyTokens）が
+// 追加ロードされるため、ロード済みのものには「+本文トークン」の副行を出す。
+// `!a.loaded !== !b.loaded` は boolean へ正規化してから比較するイディオム（undefined 対策）。
 function SkillsSection({
   skills,
   labels,
@@ -292,6 +340,11 @@ function SkillsSection({
   );
 }
 
+// 【補足】パネル本体。主な props:
+// - status: daemon から取得した使用状況（usage に合計・内訳・各種詳細リスト）
+// - onShowDetail: 「/context detail」を実行するコールバック（詳細リストを取得し直す）
+// - compact: サイドパネル用の簡易表示（ヘッダー・折りたたみボタン無し、詳細は閉じた状態）
+// - onOpenMemoryFile: メモリファイル行をクリックしたときに読み取り専用プレビューを開く
 export function ContextUsageMessage({
   status,
   onShowDetail,
@@ -299,16 +352,19 @@ export function ContextUsageMessage({
   onOpenMemoryFile,
 }: {
   status: DaemonSessionContextUsageStatus;
-  /** Run /context detail, exactly like typing it. */
+  /** Run /context detail, exactly like typing it. （/context detail を、手で入力したときとまったく同じように実行する） */
   onShowDetail?: () => void;
   compact?: boolean;
-  /** Open a memory file row in a read-only preview. */
+  /** Open a memory file row in a read-only preview. （メモリファイルの行を読み取り専用プレビューで開く） */
   onOpenMemoryFile?: (file: DaemonContextMemoryDetail) => void;
 }) {
   const { t } = useI18n();
   const [collapsed, setCollapsed] = useState(false);
   const { usage } = status;
   const { breakdown, contextWindowSize } = usage;
+  // 【補足】hasTokenCount: 実際のトークン数が取れているか。まだプロバイダーから使用量が返っていない
+  // （会話開始前など）場合は 0 になり、合計の代わりに「推定オーバーヘッド」表示に切り替える。
+  // percentage / bufferPercentage はウィンドウサイズ 0 のときのゼロ除算を避けている。
   const hasTokenCount = usage.totalTokens > 0;
   const percentage =
     contextWindowSize > 0 ? (usage.totalTokens / contextWindowSize) * 100 : 0;
@@ -323,8 +379,27 @@ export function ContextUsageMessage({
     compact,
     symbolClassName: styles.accent,
   };
+  // 【補足】categoryProps は全 CategoryRow に共通の props。JSX 側で {...categoryProps} と
+  // スプレッド構文で展開し、個別の値（symbolClassName など）は後ろに書いて上書きする。
+  // hasDetails: /context detail で詳細リスト付きの結果を取得済みかどうか。
   const hasDetails = usage.showDetails;
 
+  // 【補足】JSX の構成:
+  // 1. ヘッダー（compact でないときのみ）: タイトル・「スナップショット」表記・折りたたみボタン
+  // 2. モデル名
+  // 3. トークン数が無い場合: 推定値である旨の説明とウィンドウサイズのみ。
+  //    トークン数がある場合: 合計 / ウィンドウ・使用率・残り、推定値の注記、上限超過警告、
+  //    使用量バー、使用済み・キャッシュ済みプレフィックス・空き・自動圧縮バッファの各行。
+  // 4. 「詳細」<details>: システムプロンプト・組み込みツール・MCP ツール・指示ファイル・メモリ・
+  //    スキル・起動時コンテキスト・会話メッセージの内訳（詳細取得済みなら項目別リスト付き）。
+  //    instructionFiles が undefined の旧 daemon では、メモリ行のラベルを「メモリファイル」にする
+  //    （新しい daemon では指示ファイルと自動メモリが分かれているため「自動メモリ」と表示）。
+  // 5. 末尾: 詳細未取得なら「詳細を表示」、取得済みなら「現在の状態を表示」で再取得するボタン。
+  // 中の JSX コメントの訳:
+  // - 「/model・/restore・セッション再開の後は推定値に会話分も含まれるため、基本オーバーヘッドの
+  //   説明文は正しくなくなる。」→ breakdown.messages > 0 のときは文言を切り替えている。
+  // - 「これはカテゴリではなく注記: キャッシュ済みプレフィックスは複数のカテゴリにまたがる。」
+  //   （プロンプトキャッシュの対象部分は内訳の合計に加算されない別枠の情報という意味）
   return (
     <section
       className={`${styles.panel}${compact ? ` ${styles.compact}` : ''}`}

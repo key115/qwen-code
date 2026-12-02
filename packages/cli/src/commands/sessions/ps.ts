@@ -33,6 +33,15 @@ import {
   writeStdoutLine,
 } from '../../utils/stdioHelpers.js';
 
+// 【補足】このファイルの役割: `qwen sessions ps` の実装（Unix の ps コマンドのセッション版）。
+// packages/cli/src/commands/sessions.ts で `qwen sessions` のサブコマンドとして登録される。
+// 2 種類のデータを並行に集めて表示する:
+//   1. listLiveSessions()（packages/core/src/services/session-registry.ts）… 稼働中プロセスが
+//      書いたレジストリ記録。死んだプロセスの記録はそこで除外・掃除される。
+//   2. listAgentViewSessionStates()（packages/cli/src/agent-view/supervisor-store.ts）… Agent View の
+//      状態ファイルのうち ownership が 'managed' のもの。
+// 表示は表形式（既定）か JSON Lines（--json）。
+
 /** Fixed column widths for the human-readable table (exported for tests). */
 // 利用者向けの表の固定列幅。
 // テストで使えるようにエクスポートする。
@@ -47,6 +56,7 @@ interface PsArgs {
   json?: boolean;
 }
 
+// 【補足】Agent View の管理対象セッションから表示に必要な 2 項目だけを抜き出した形。
 interface ManagedSession {
   sessionId: string;
   cwd: string;
@@ -96,6 +106,9 @@ export function formatAge(ms: number): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
+// 【補足】表形式の出力。管理対象（managed）の行を先に、稼働中レジストリの行を後に出す。
+// managed は永続記録で PID や起動時刻を持たないため、PID と AGE は '-' と表示する。
+// now を引数で受け取るのは、テストで時刻を固定できるようにするため【推測】。
 function outputHuman(
   records: SessionRegistryRecord[],
   managed: ManagedSession[],
@@ -145,6 +158,9 @@ function outputHuman(
   }
 }
 
+// 【補足】Agent View の状態を読み、managed のものだけを返す。読めなくてもコマンド全体は
+// 失敗させず、警告を stderr に出して空配列を返す（稼働中セッションの一覧は表示できるように）。
+// エラーメッセージにもファイル由来の文字列が含まれ得るので sanitize() する。
 async function readManagedSessions(): Promise<ManagedSession[]> {
   try {
     return (await listAgentViewSessionStates())
@@ -159,6 +175,9 @@ async function readManagedSessions(): Promise<ManagedSession[]> {
   }
 }
 
+// 【補足】コマンド本体。ignoreBrokenPipe() は `qwen sessions ps | head` のように出力先が先に
+// 閉じても EPIPE エラーで異常終了しないようにする。2 つの取得処理は Promise.all で並行実行する
+// （分割代入 `const [a, b] = ...` で結果を順に受け取る）。
 async function handlePs(argv: PsArgs): Promise<void> {
   ignoreBrokenPipe();
   // listLiveSessions reports "cannot look" as "no peers" rather than
@@ -170,6 +189,9 @@ async function handlePs(argv: PsArgs): Promise<void> {
   ]);
 
   if (argv.json) {
+    // 【補足】`{ ...record, ipcToken: undefined }` はスプレッドでコピーしたうえで ipcToken を
+    // undefined に上書きする。JSON.stringify は値が undefined のキーを出力しないので、
+    // 結果としてトークンだけが JSON から消える。
     for (const session of managed) {
       writeStdoutLine(JSON.stringify({ ...session, managed: true }));
     }

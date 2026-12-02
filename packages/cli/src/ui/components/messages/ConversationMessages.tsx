@@ -10,7 +10,8 @@
 //     *Content の方は、長い応答が複数の履歴アイテムに分割されたときの「続き」部分（行頭記号なしで字下げのみ）
 //   - ThinkMessage / ThinkMessageContent: モデルの思考（reasoning / thinking）の折りたたみ表示
 // 主な呼び出し元: packages/cli/src/ui/components/HistoryItemDisplay.tsx（type が user / user_shell /
-// gemini / gemini_content / 思考系の履歴アイテム）、packages/cli/src/ui/components/messages/ToolMessage.tsx。
+// gemini / gemini_content / 思考系の履歴アイテム）。packages/cli/src/ui/components/messages/ToolMessage.tsx は
+// toggleKeyHint だけを import している。
 // 【補足】Markdown の描画は ../../utils/MarkdownDisplay.js、ターミナル内の画像表示は ../TerminalImage.js に委譲する。
 import type React from 'react';
 import { Box, Text } from 'ink';

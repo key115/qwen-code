@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: マネージドエージェントの「成果物ライブラリ（artifact library）」ダイアログ。
+// ワークスペース内の全セッションが生成した成果物（ツール出力等）を一覧し、選択したものを
+// ManagedToolResultPanel.tsx の ManagedArtifactContent でプレビュー/ダウンロードできるようにする。
+// ManagedSessionsPage.tsx から開かれる。一覧取得は library.listArtifacts()（カーソルページング、50 件ずつ）。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../i18n';
 import { Button } from '../ui/button';
@@ -20,6 +24,10 @@ import type {
 /**
  * Workspace-wide artifact library: one cursor page across the workspace's
  * sessions, with the session-scoped reader reused for preview and download.
+ *
+ * 日本語
+ * ワークスペース全体の成果物ライブラリ: ワークスペースの全セッションをまたいだ 1 本のカーソル
+ * ページングで一覧し、プレビューとダウンロードにはセッション単位のリーダーを再利用する。
  */
 export function ManagedArtifactLibraryPage({
   library,
@@ -46,12 +54,17 @@ export function ManagedArtifactLibraryPage({
   const [error, setError] = useState<unknown>();
   const [revision, setRevision] = useState(0);
   const pageAbort = useRef<AbortController | undefined>(undefined);
+  // 【補足】pageAbort は「もっと見る」で発行した追加読み込みの AbortController。初回読み込みの effect の
+  // cleanup でこれも中断し、ワークスペース切り替え後に古い追加ページが混ざらないようにする。
+  // titles は sessionId → セッションタイトルの対応表（一覧の各行にセッション名を表示するため）。
   const titles = useMemo(
     () =>
       new Map(sessions.map((session) => [session.sessionId, session.title])),
     [sessions],
   );
 
+  // 【補足】初回（およびワークスペース変更・「更新」ボタンで revision が増えたとき）の読み込み。
+  // 一覧と選択をリセットし、1 ページ目を取得して先頭の成果物を選択状態にする。
   useEffect(() => {
     const abort = new AbortController();
     setLoading(true);
@@ -83,6 +96,7 @@ export function ManagedArtifactLibraryPage({
     };
   }, [library, workspaceId, clientId, revision]);
 
+  // 【補足】次ページの追加読み込み。id をキーに Map で重複除去しながら既存の行に追記する。
   const loadMore = async () => {
     if (!nextCursor || loading) return;
     const abort = new AbortController();
@@ -116,6 +130,8 @@ export function ManagedArtifactLibraryPage({
     titles.get(sessionId) ||
     `${t('managed.artifactLibrary.sessionFallback')} ${sessionId.slice(0, 8)}`;
   const selected = rows.find((artifact) => artifact.id === selectedId);
+  // 【補足】プレビュー部分の key に revision 等を含めることで、成果物や「更新」操作が変わったときに
+  // ManagedArtifactContent を作り直し（再マウント）、内部状態を確実にリセットする。
   return (
     <Dialog
       open
@@ -203,11 +219,15 @@ export function ManagedArtifactLibraryPage({
   );
 }
 
+// 【補足】読み込みエラーの表示。404 はコードで区別する: workspace_not_found はワークスペースへのアクセス権が
+// 失効した場合、それ以外の 404 はこの機能がデプロイで無効（未提供）な場合として扱う。
 function LibraryError({ error }: { error: unknown }) {
   const { t } = useI18n();
   if (error instanceof JavaManagedAgentHttpError && error.status === 404) {
     // A revoked workspace grant answers workspace_not_found; only the
     // deployment gate's artifact_not_found means the feature is absent.
+    // ワークスペースへの権限付与が取り消されると workspace_not_found が返る。機能自体が無いことを
+    // 意味するのは、デプロイのゲートが返す artifact_not_found だけである。
     if (error.code === 'workspace_not_found') {
       return <p role="alert">{t('managed.artifactLibrary.workspaceGone')}</p>;
     }

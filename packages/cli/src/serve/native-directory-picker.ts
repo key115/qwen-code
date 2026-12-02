@@ -22,8 +22,8 @@ const execFileAsync = promisify(execFile);
 // Matches the SDK client's 5-minute ceiling so a dismissed dialog cannot leave
 // an orphaned native picker (and its visible GUI) running after the request
 // that spawned it is gone.
-// SDK クライアント側の 5 分の上限に合わせている。ダイアログが閉じられた後も、それを起動した要求が
-// 消えたまま、孤立したネイティブピッカー（とその GUI）が動き続けることがないようにするため。
+// SDK クライアント側の 5 分の上限に合わせている。（クライアント側の）ダイアログが閉じられ、ピッカーを
+// 起動した要求が既に無くなった後も、孤立したネイティブピッカー（と表示中の GUI）が動き続けることがないようにするため。
 const PICKER_TIMEOUT_MS = 300_000;
 
 // Zenity's wording for an unreachable display is version-specific: zenity 3
@@ -61,8 +61,8 @@ interface MacOsSessionUids {
 // 起動時のプローブ。ヘッドレスなホストでは `/capabilities` からピッカー機能を省き、クライアントが
 // 確実に `cannot open display` で失敗するエラーを出す代わりに Browse 操作を隠せるようにする。
 // 【補足】OS ごとの判定:
-// - macOS: プロセスの uid がコンソール（/dev/console）の所有者と一致し（＝ログイン中ユーザーの GUI セッション）、
-//   SSH 経由でないこと。
+// - macOS: プロセスの uid が 0（root）でなく、コンソール（/dev/console）の所有者と一致し
+//   （＝ログイン中ユーザーの GUI セッション）、SSH 経由でないこと。
 // - Windows: SESSIONNAME があり 'services'（サービスセッション＝デスクトップなし）でないこと。
 // - Linux: DISPLAY か WAYLAND_DISPLAY があり、ローカル X11 ならソケットが存在し、PATH に実行可能な zenity があること。
 // 引数はテスト用に差し替え可能（既定値は実環境の値）。

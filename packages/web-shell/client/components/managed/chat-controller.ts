@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Agent（Java 製 managed-agent-server 経由で動くエージェント）用の
+// チャットコントローラー（SessionChatController）を生成する。UI からの「意図（intent）」
+// ＝プロンプト送信・ターン取消・権限承認・質問回答を transport（HTTP 呼び出し）に流し、
+// サーバーからの「確定（settlement）」イベントで操作（ChatOperation）の状態を
+// pending → running → established/failed/unsettled と遷移させる。
+// 主な呼び出し元: packages/web-shell/client/components/managed/use-managed-chat-controller.ts の
+// useManagedChatController 内で createManagedChatController() が呼ばれる。
+// 契約（型）は packages/web-shell/client/chat-core/contract.ts、フェーズ導出は chat-core/intent.ts。
+// 重要な設計: transport の「受理（admission）」は効果が確定した証拠ではなく、確定は settlement イベントのみが決める。
 import type { Message, PermissionRequest } from '../../adapters/types.js';
 import type {
   Admission,
@@ -43,14 +52,20 @@ import {
 
 export { MAX_MANAGED_QUESTION_TEXT_LENGTH };
 
+// 【補足】インデックスアクセス型（indexed access type）。ChatOperation の state プロパティの型
+// （'pending' | 'running' | 'established' | ... のユニオン型）を取り出して別名にしている。
 type OperationState = ChatOperation['state'];
 
+// 【補足】transport（HTTP 送信）の応答。admission は accepted/rejected/unknown のいずれかで、
+// accepted の場合はサーバー側の operationId / turnId が付き、後で settlement イベントと照合する鍵になる。
 export interface ManagedTransportAdmission {
   readonly admission: Admission;
   readonly operationId?: string;
   readonly turnId?: string;
 }
 
+// 【補足】以下 3 つはサーバーから届く「確定（settlement）」イベントの形。
+// それぞれ operationId / turnId / actionId をキーに、追跡中の操作の最終状態を決める。
 export interface ManagedOperationSettlement {
   readonly operationId: string;
   readonly status: 'completed' | 'failed' | 'cancelled' | 'recovery_blocked';
@@ -66,6 +81,9 @@ export interface ManagedActionSettlement {
   readonly outcome: 'resolved' | 'expired' | 'superseded' | 'failed';
 }
 
+// 【補足】コントローラーの依存（deps）。Java の DI でコンストラクタに渡す依存オブジェクトに相当する。
+// フック側（use-managed-chat-controller.ts）が毎レンダーの最新値を詰めて渡し、
+// コントローラーは getter 経由でそれをそのまま公開する（pass-through）。
 export interface ManagedChatControllerDeps {
   readonly sessionId: string;
   readonly storageKey: string;
@@ -73,6 +91,7 @@ export interface ManagedChatControllerDeps {
   readonly sessionPhase: ManagedAgentSessionPhase;
 
   // Pass-through transcript facts.
+  // トランスクリプト（会話履歴）に関する事実をそのまま受け渡す。
   readonly messages: readonly Message[];
   readonly transcriptState: 'loading' | 'ready' | 'error';
   readonly hasOlderHistory?: boolean;
@@ -82,21 +101,30 @@ export interface ManagedChatControllerDeps {
   loadOlder?(options?: { force?: boolean }): Promise<void>;
 
   // Live pending actions (permissions and questions) for this session.
+  // このセッションで現在保留中のアクション（権限確認と質問）。
   readonly pendingActions: readonly ManagedAgentPendingAction[];
 
   // Optional clock used to filter expired actions (defaults to Date.now).
+  // 期限切れアクションの除外に使う時計（省略時は Date.now）。テストで時刻を固定するために差し替え可能。
   readonly now?: () => number;
 
   // Keep expired actions visible in pendingApprovals / pendingQuestions so a
   // host can show a disabled expired state; respondApproval / respondQuestion
   // still reject expired submissions fail-closed.
+  //
+  // 日本語
+  // 期限切れのアクションも pendingApprovals / pendingQuestions に残し、ホスト側で
+  // 「期限切れ（無効化）」状態を表示できるようにする。ただし respondApproval / respondQuestion は
+  // 期限切れの送信を引き続きフェイルクローズド（fail-closed、安全側に倒して拒否）で弾く。
   readonly retainExpiredActions?: boolean;
 
   // Pass-through status and capability facts.
+  // ステータスと機能（capability）に関する事実をそのまま受け渡す。
   readonly statusFacts: ChatStatusFacts;
   readonly capabilities: ChatCapabilities;
 
   // Optional capability-gated sub-controllers.
+  // 機能の有無によって提供される任意のサブコントローラー（モデル選択・承認モード選択など）。
   readonly modelSelection?: ModelSelectionController;
   readonly approvalSelection?: ApprovalSelectionController;
   readonly contextUsage?: ContextUsageController;
@@ -104,6 +132,10 @@ export interface ManagedChatControllerDeps {
 
   // Intent transports. Each resolves to an admission only; admission is never
   // evidence that the effect is established.
+  //
+  // 日本語
+  // 意図（intent）を送る transport 群。どれも「受理（admission）」だけを返し、
+  // 受理されたことは効果が確定した証拠には決してならない。
   submitPrompt(input: ComposerSubmit): Promise<ManagedTransportAdmission>;
   cancelTurn(turnId: string): Promise<ManagedTransportAdmission>;
   submitApproval(
@@ -116,6 +148,7 @@ export interface ManagedChatControllerDeps {
   ): Promise<ManagedTransportAdmission>;
 
   // Authoritative settlement subscriptions.
+  // 権威ある（正となる）確定イベントの購読。戻り値は購読解除関数。
   subscribeOperationSettlement?(
     listener: (event: ManagedOperationSettlement) => void,
   ): () => void;
@@ -127,11 +160,16 @@ export interface ManagedChatControllerDeps {
   ): () => void;
 
   // When aborted, all settlement subscriptions are released.
+  // 中断（abort）されると、すべての確定イベント購読が解除される。
+  // 【補足】フック側でセッション切替・アンマウント時に AbortController.abort() を呼び、リスナーのリークを防ぐ。
   readonly signal?: AbortSignal;
 }
 
+// 【補足】質問アクションを PermissionRequest に見せかけて UI に出す際の、唯一の「送信」選択肢 ID。
 export const MANAGED_QUESTION_SUBMIT_OPTION_ID = 'submit';
 
+// 【補足】サーバー側の細かいセッションフェーズを、UI が扱う 4 状態（idle/running/cancelling/failed）に
+// 畳み込む。switch がユニオン型を網羅しているため、TypeScript はフェーズ追加時に戻り値不足をコンパイルエラーにできる。
 export function mapManagedPhase(
   phase: ManagedAgentSessionPhase,
 ): 'idle' | 'running' | 'cancelling' | 'failed' {
@@ -153,6 +191,9 @@ export function mapManagedPhase(
   }
 }
 
+// 【補足】operation の確定ステータスを ChatOperation の状態に変換する。
+// cancelled は「意図した効果が成立しなかった」ので failed 扱い、recovery_blocked は結果不明として unsettled。
+// Exclude<OperationState, 'pending'> は「pending を除いたユニオン型」を表すユーティリティ型。
 export function mapManagedOperationStatus(
   status: ManagedOperationSettlement['status'],
 ): Exclude<OperationState, 'pending'> {
@@ -167,6 +208,9 @@ export function mapManagedOperationStatus(
   }
 }
 
+// 【補足】Managed の質問アクション（エージェントがユーザーに質問するツール呼び出し）を、
+// 既存 UI が描画できる PermissionRequest 形式（rawInput.questions を持つ ask-user-question 互換）に変換する。
+// toolCallId は「turnId:functionCallId」とし、別ターンで同じ functionCallId が再利用されても衝突しないようにしている。
 export function toManagedQuestionPermissionRequest(
   action: ManagedAgentPendingQuestionAction,
 ): PermissionRequest {
@@ -200,6 +244,10 @@ export function toManagedQuestionPermissionRequest(
     // Managed question actions carry no dismiss wire variant (sending a string
     // option id to a question action is rejected by the provider), so project
     // only the allow_once submit option.
+    //
+    // 日本語
+    // Managed の質問アクションには「却下（dismiss）」を表すワイヤー形式が無い（質問アクションに
+    // 文字列の option id を送るとプロバイダーに拒否される）ため、allow_once の送信オプションだけを公開する。
     options: [
       {
         id: MANAGED_QUESTION_SUBMIT_OPTION_ID,
@@ -210,13 +258,18 @@ export function toManagedQuestionPermissionRequest(
   };
 }
 
+// 【補足】先頭ゼロ無しの 10 進整数（"0", "1", "12" など）。questionId が ID でなく配列添字で来た場合の判定に使う。
 const DECIMAL_INDEX_RE = /^(0|[1-9]\d*)$/;
 
+// 【補足】判別可能ユニオン（discriminated union）。kind フィールドで分岐すると、
+// TypeScript が各分岐内で optionIds の有無を自動で絞り込む（Java の sealed interface + パターンマッチに近い）。
 type MultiSelectMatch =
   | { readonly kind: 'unique'; readonly optionIds: string[] }
   | { readonly kind: 'ambiguous' }
   | { readonly kind: 'none' };
 
+// 【補足】"A ,  B,,C" → "A, B, C" のように、カンマ区切りの各要素をトリムして空要素を除き ", " で連結し直す。
+// UI が複数選択を「ラベルをカンマ連結した文字列」で返すため、比較前に表記ゆれを吸収する。
 function normalizeRenderedOption(value: string): string {
   return value
     .split(',')
@@ -234,6 +287,18 @@ function matchUniqueMultiSelectOptions(
   // (e.g. two options labelled "Same, label") and join collisions (e.g.
   // "Alpha" + "Beta" vs "Alpha, Beta") fail closed instead of silently
   // recording a different option than the user clicked.
+  //
+  // 日本語
+  // カンマ区切りセグメントの境界上で行う、計算量が有界な動的計画法（DP、O(k * |options|)）。
+  // 描画値を「ちょうど一通り」で完全被覆できることを要求するので、ラベル重複
+  // （例: 2 つの選択肢がどちらも "Same, label"）や連結の衝突（例: "Alpha" + "Beta" と "Alpha, Beta"）
+  // があると、ユーザーがクリックしたのと別の選択肢を黙って記録するのではなく、フェイルクローズドで失敗する。
+  //
+  // 【補足】処理手順:
+  //   1. raw をカンマで分割し、前後空白を除いた非空セグメントの開始/終了位置を segStarts/segEnds に集める（k 個）。
+  //   2. 各選択肢の label と id を正規化したトークンを候補にし、トークンが何セグメント分か（spanLen）を数える。
+  //   3. count[i]（先頭 i セグメントを被覆する方法の数、2 で頭打ち）を前から埋める。
+  //   4. count[k] が 0 なら一致なし、2 なら曖昧、1 なら cover[k] が一意な選択肢 ID 列。
   const segStarts: number[] = [];
   const segEnds: number[] = [];
   let cursor = 0;
@@ -269,6 +334,7 @@ function matchUniqueMultiSelectOptions(
   }
 
   // count[i] is capped at 2: 0 = unreachable, 1 = unique cover, 2 = ambiguous.
+  // count[i] は 2 で頭打ち: 0 = 到達不能、1 = 一意な被覆、2 = 曖昧（複数通りの被覆あり）。
   const count = new Uint8Array(k + 1);
   const cover: Array<string[] | undefined> = new Array(k + 1);
   count[0] = 1;
@@ -306,6 +372,14 @@ function matchUniqueMultiSelectOptions(
   return { kind: 'unique', optionIds: cover[k]! };
 }
 
+// 【補足】UI から届いた回答（QuestionAnswer[]）を検証し、サーバーへ送るワイヤー形式
+// （ManagedAgentQuestionAnswer[]）に正規化する。少しでも不正・曖昧なら null を返し、呼び出し元
+// （respondQuestion）は送信せず rejected にする（フェイルクローズド）。
+// 回答の形は 2 系統ある:
+//   A. 構造化回答（optionIds / text を直接指定）→ 選択肢 ID の妥当性・単一選択制約・自由記述可否・文字数上限を検査。
+//   B. 旧来の文字列回答（value）→ 空なら任意質問のみ許可、複数選択は DP マッチ、単一選択は ID/ラベル一致、
+//      どれにも一致しなければ allowText の場合だけ自由記述として扱う。
+// 最後に必須質問の未回答を検査し、canonicalQuestionAnswers（managed-question-response.ts）で正規順序に整える。
 export function normalizeManagedQuestionAnswers(
   action: ManagedAgentPendingQuestionAction,
   answers: readonly QuestionAnswer[],
@@ -322,8 +396,10 @@ export function normalizeManagedQuestionAnswers(
       }
     }
     if (!question) return null;
+    // 【補足】同じ質問への回答が 2 回（ID 指定と添字指定の混在など）来たら曖昧なので拒否する。
     if (byQuestionId.has(question.id)) return null;
 
+    // 【補足】系統 A: 構造化回答。optionIdSet.size の比較は、選択肢 ID 自体に重複がある不正な質問定義も弾いている。
     if (entry.optionIds !== undefined || entry.text !== undefined) {
       const optionIds = entry.optionIds ?? [];
       const optionIdSet = new Set(question.options.map((option) => option.id));
@@ -348,6 +424,7 @@ export function normalizeManagedQuestionAnswers(
       continue;
     }
 
+    // 【補足】系統 B: 文字列 value による回答。
     const trimmed = entry.value.trim();
     if (trimmed === '') {
       if (question.required) return null;
@@ -375,6 +452,7 @@ export function normalizeManagedQuestionAnswers(
         return null;
       }
     } else {
+      // 【補足】単一選択: ID 一致とラベル一致の和集合が 1 件だけなら確定、2 件以上なら曖昧として拒否。
       const byId = question.options.filter(
         (option) => option.id === entry.value || option.id === trimmed,
       );
@@ -410,6 +488,7 @@ export function normalizeManagedQuestionAnswers(
     }
   }
 
+  // 【補足】必須質問に、選択肢も非空テキストも無い回答しかない（または回答自体が無い）場合は拒否。
   for (const question of action.questions) {
     if (!question.required) continue;
     const answer = byQuestionId.get(question.id);
@@ -427,6 +506,8 @@ export function normalizeManagedQuestionAnswers(
     .filter(
       (answer): answer is ManagedAgentQuestionAnswer => answer !== undefined,
     );
+  // 【補足】上の `answer is ...` は型ガード（type predicate）。filter 後の配列型から undefined を取り除く。
+  // canonicalQuestionAnswers は不整合時に例外を投げるため、ここで捕まえて null（拒否）に変換する。
   try {
     return canonicalQuestionAnswers(action, collected);
   } catch {
@@ -434,6 +515,9 @@ export function normalizeManagedQuestionAnswers(
   }
 }
 
+// 【補足】コントローラー内部で追跡する 1 操作分の記録（UI に出す ChatOperation の可変な内部版）。
+// sequence はディスパッチ順の連番で、settlement の先着バッファと照合するときに
+// 「自分より前に発生したイベントだけを消費する」判定に使う。
 interface TrackedOperation {
   readonly id: string;
   readonly sequence: number;
@@ -444,14 +528,21 @@ interface TrackedOperation {
   boundTurnId?: string;
   // Action settlement events carry bare `actionId`; `boundActionKey` adds
   // `sessionId` for live/in-flight isolation across child sessions.
+  //
+  // 日本語
+  // アクションの確定イベントは素の `actionId` しか持たない。`boundActionKey` は `sessionId` を加えたキーで、
+  // 子セッションをまたいで「処理中/送信中」かどうかを分離して判定するために使う。
   boundActionId?: string;
   boundActionKey?: string;
 }
 
+// 【補足】(sessionId, actionId) の組を JSON 配列文字列にして Map/Set のキーにする（区切り文字の衝突を避けられる）。
 function pendingActionKey(action: ManagedAgentPendingAction): string {
   return JSON.stringify([action.sessionId, action.actionId]);
 }
 
+// 【補足】ターンの結果を操作種別ごとに解釈する。取消（cancel）操作は「ターンが cancelled で終わった」ときだけ成功、
+// それ以外の操作（submit）は failed 以外（completed/cancelled）なら成立したとみなす。
 function projectTurnOutcomeForKind(
   kind: IntentKind,
   outcome: ManagedTurnSettlement['outcome'],
@@ -469,6 +560,9 @@ function isActionExpired(
   return action.expiresAt <= nowMs;
 }
 
+// 【補足】保留アクションを UI 用（approvals/questions）に射影した結果のスナップショット。
+// signature（内容の JSON 文字列）が前回と同じなら同じ配列インスタンスを返し、React の再描画や
+// 入力途中の回答状態のリセットを防ぐ（メモ化）。
 interface ManagedPendingProjectionSnapshot {
   readonly signature: string;
   readonly requests: ReadonlyMap<
@@ -479,6 +573,13 @@ interface ManagedPendingProjectionSnapshot {
   readonly questions: readonly PendingQuestion[];
 }
 
+// 【補足】Managed セッション用 SessionChatController を生成するファクトリ関数。
+// クラスではなくクロージャ（関数内のローカル変数）で状態を保持し、返すオブジェクトの getter で公開する。
+// 主な内部状態:
+//   - tracked: 追跡中の操作一覧（pending → running → established/failed/unsettled）
+//   - inFlightDispatches / inFlightActionIds / inFlightActionKeys: transport 応答待ちの数・アクション
+//   - buffered*: transport 応答（operationId/turnId）が返る前に先に届いた settlement を一時保存するバッファ
+//     （HTTP 応答より SSE のイベントが先に届く競合に対処するため）
 export function createManagedChatController(
   deps: ManagedChatControllerDeps,
 ): SessionChatController {
@@ -513,6 +614,7 @@ export function createManagedChatController(
 
   const getNow = (): number => (deps.now ? deps.now() : Date.now());
 
+  // 【補足】送信中のディスパッチが 1 つも無くなったら、先着バッファはもう誰にも消費されないので破棄する。
   const pruneBuffers = (): void => {
     if (inFlightDispatches === 0) {
       bufferedOperationSettlement.clear();
@@ -521,6 +623,7 @@ export function createManagedChatController(
     }
   };
 
+  // 【補足】同じアクションに対する未確定の承認/回答操作が既にあるか。あれば二重送信を拒否する。
   const hasLiveAction = (actionKey: string): boolean =>
     tracked.some(
       (entry) =>
@@ -532,6 +635,8 @@ export function createManagedChatController(
   const target = (extra?: Omit<IntentTarget, 'sessionId'>): IntentTarget =>
     Object.freeze({ sessionId: deps.sessionId, ...extra });
 
+  // 【補足】dirty フラグが立っているときだけ ChatOperation 配列を作り直す（参照安定性のためのキャッシュ）。
+  // Object.freeze で UI 側からの書き換えを防ぐ。
   const rebuildOperations = (): readonly ChatOperation[] => {
     if (!dirty) return cachedOperations;
     const projected: ChatOperation[] = tracked.map((entry) =>
@@ -544,6 +649,7 @@ export function createManagedChatController(
     );
     const retained = retainOperations(projected);
     // Keep the internal log under the same retention policy as the surface.
+    // 内部ログも、UI に見せる一覧と同じ保持ポリシー（retainOperations）で間引く。
     const keptIds = new Set(retained.map((operation) => operation.id));
     tracked = tracked.filter((entry) => keptIds.has(entry.id));
     cachedOperations = Object.freeze(retained);
@@ -559,6 +665,7 @@ export function createManagedChatController(
     }
   };
 
+  // 【補足】状態遷移。終端状態（established/failed 等）に入った操作は二度と変更しない（後着イベントで巻き戻らない）。
   const applyState = (
     entry: TrackedOperation,
     next: Exclude<OperationState, 'pending'>,
@@ -570,6 +677,8 @@ export function createManagedChatController(
     }
   };
 
+  // 【補足】operation 確定イベントの処理。対応する操作が未登録（transport 応答待ち）なら、
+  // 「現時点の最新ディスパッチ番号 seq」と一緒にバッファへ保存し、応答到着時に dispatchIntent が照合する。
   const settleByOperationId = (event: ManagedOperationSettlement): void => {
     const next = mapManagedOperationStatus(event.status);
     let matched = false;
@@ -594,6 +703,10 @@ export function createManagedChatController(
     // A turn id is unknown until submit's transport response arrives, so tag
     // the event with the newest dispatch already started. A later attempt
     // cannot consume settlement evidence that predates its own dispatch.
+    //
+    // 日本語
+    // turn id は submit の transport 応答が届くまで分からないので、イベントには「既に開始済みの最新
+    // ディスパッチ番号」を付けておく。後から始まった試行は、自分のディスパッチより前の確定証拠を消費できない。
     if (inFlightDispatches > 0) {
       bufferedTurnOutcome.set(event.turnId, {
         outcome: event.outcome,
@@ -611,6 +724,11 @@ export function createManagedChatController(
     }
     // Only keep an early buffer entry while this action itself is in flight;
     // cross-attempt isolation is independently enforced by dispatchSequence.
+    //
+    // 日本語
+    // 先着バッファへの保存は、このアクション自体が送信中の間だけ行う。試行をまたいだ分離は
+    // dispatchSequence によって別途保証されている。
+    // 【補足】resolved 以外（expired/superseded/failed）はすべて failed 扱い。
     if ((inFlightActionIds.get(event.actionId) ?? 0) > 0) {
       bufferedActionOutcome.set(event.actionId, {
         outcome: event.outcome,
@@ -619,6 +737,8 @@ export function createManagedChatController(
     }
   };
 
+  // 【補足】生成時に settlement イベントを購読し、signal の abort で一括解除する。
+  // 既に abort 済みの signal が渡された場合は購読自体を行わない。
   const unsubscribers: Array<() => void> = [];
   if (!deps.signal?.aborted) {
     if (deps.subscribeOperationSettlement) {
@@ -643,6 +763,14 @@ export function createManagedChatController(
     );
   }
 
+  // 【補足】すべての意図（submit/cancel/approval/question）共通の送信処理。
+  //   1. 連番 sequence を採番し、pending 状態の TrackedOperation を登録する。
+  //   2. transport を await する（例外 → unknown/unsettled、rejected → rejected、unknown → unknown/unsettled。
+  //      いずれも追跡から外す）。
+  //   3. accepted なら operationId を記録し、先着バッファに該当があれば即座に状態を適用する。
+  //   4. bindExtra で種別ごとの紐付け（turnId / actionId）と先着バッファ照合を行う。
+  //   5. submit がまだ pending なら running に進める（確定はあくまで settlement で行う）。
+  //   6. 現時点の状態を IntentResult として返す（未確定なら outcome: 'unsettled'）。
   const dispatchIntent = async (
     kind: IntentKind,
     opTarget: IntentTarget,
@@ -713,6 +841,10 @@ export function createManagedChatController(
     bindExtra?.(entry, response);
     // Transport admission starts a pending submit; settlement alone establishes
     // it, and recovery_blocked/unsettled must not be promoted back to running.
+    //
+    // 日本語
+    // transport の受理は submit を「保留中」として始めるだけで、成立させるのは settlement のみ。
+    // また recovery_blocked/unsettled になったものを running に戻してはならない（pending の時だけ昇格する）。
     if (kind === 'submit' && entry.state === 'pending') {
       applyState(entry, 'running');
     }
@@ -728,6 +860,9 @@ export function createManagedChatController(
     };
   };
 
+  // 【補足】保留アクションを PendingApproval / PendingQuestion に射影する。getter が呼ばれるたびに実行されるが、
+  // アクション単位（requests）と全体（signature）の 2 段階で前回結果を再利用し、内容が同じなら同一参照を返す。
+  // 権限アクションは同一セッションのメッセージだけを渡して、対応するツール呼び出し情報を補完させる。
   let pendingProjection: ManagedPendingProjectionSnapshot | undefined;
   const projectPendingRequests = (): ManagedPendingProjectionSnapshot => {
     const nowMs = getNow();
@@ -781,6 +916,10 @@ export function createManagedChatController(
     const signature = JSON.stringify(signatures);
     // Pending actions can be rebuilt around every session delta. Content-keyed
     // reuse keeps in-progress answers alive; expiry still filters every read.
+    //
+    // 日本語
+    // 保留アクションはセッションの差分（delta）が届くたびに作り直され得る。内容をキーにした再利用で
+    // 入力途中の回答を保持し続ける。一方、期限切れの除外は毎回の読み出しで必ず行う。
     if (pendingProjection?.signature === signature) {
       return { ...pendingProjection, requests };
     }
@@ -788,6 +927,8 @@ export function createManagedChatController(
     return pendingProjection;
   };
 
+  // 【補足】返すオブジェクトはほとんどが getter。deps は呼び出し側で差し替わり得るため、
+  // 値をコピーせず読み出し時点の deps を参照する（Java の「ライブビュー」に近い）。
   return {
     kind: 'managed',
     get sessionId() {
@@ -821,6 +962,8 @@ export function createManagedChatController(
       return deps.historyPaginationError;
     },
     loadOlder: deps.loadOlder?.bind(deps),
+    // 【補足】UI のフェーズ。サーバーのフェーズを優先し、running 中に未確定の cancel 操作があれば
+    // 'cancelling' を先回りで表示する。idle/failed の場合は操作一覧から deriveChatPhase で導出する。
     get phase(): ChatPhase {
       const ops = rebuildOperations();
       const base = mapManagedPhase(deps.sessionPhase);
@@ -855,6 +998,7 @@ export function createManagedChatController(
         },
       );
     },
+    // 【補足】実行中ターン（activeTurnId）が無ければ取消対象が無いので即 rejected。
     async cancel(): Promise<IntentResult> {
       const cancelTarget = deps.activeTurnId;
       if (cancelTarget === undefined) {
@@ -898,6 +1042,8 @@ export function createManagedChatController(
         (candidate) => candidate.actionId === requestId,
       );
       const actionKey = action ? pendingActionKey(action) : undefined;
+      // 【補足】送信前の検査（どれか 1 つでも当てはまれば rejected）: アクションが無い / 質問アクション /
+      // 期限切れ / 同一アクションを送信中 / 未確定の操作が既にある / 提示されていない optionId。
       if (
         !action ||
         !actionKey ||
@@ -912,6 +1058,7 @@ export function createManagedChatController(
           target: opTarget,
         };
       }
+      // 【補足】送信中マークを付け、finally で必ず外す（例外時も含め二重送信ガードを解除するため）。
       inFlightActionKeys.add(actionKey);
       inFlightActionIds.set(
         requestId,
@@ -967,6 +1114,7 @@ export function createManagedChatController(
           target: opTarget,
         };
       }
+      // 【補足】回答の検証・正規化に失敗したら、サーバーへ送らずに rejected を返す。
       const normalized = normalizeManagedQuestionAnswers(action, answers);
       if (normalized === null) {
         return {

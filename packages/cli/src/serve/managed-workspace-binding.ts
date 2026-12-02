@@ -105,7 +105,8 @@ export function normalizeWorkspaceRelativePath(value: string): string {
   const normalized = kept.length === 0 ? WORKSPACE_ROOT : kept.join('/');
   // Checked on the normal form: dropping a leading "." segment would
   // otherwise turn ./C:x into the drive path C:x.
-  // 正規形に対して検査する。先頭の "." セグメントを取り除くと、./C:x がドライブパス C:x に化けてしまうため。
+  // 正規形に対して検査する。そうしないと（元の入力で検査すると）、先頭の "." セグメントを取り除いた結果
+  // ./C:x がドライブパス C:x に化けてしまうため。
   if (/^[A-Za-z]:/.test(normalized)) {
     throw new InvalidWorkspaceRelativePathError();
   }
@@ -180,8 +181,8 @@ export function computeManagedContextDigest(
     .digest('hex')}`;
 }
 
-/** Whether a value follows the W0a identifier rule, as tenant IDs do. （値がテナント ID と同じ W0a 識別子規則に従うか） */
 // 【補足】戻り値型 `value is string` は型ガード（type guard）。true のとき呼び出し側で value が string に絞り込まれる。
+/** Whether a value follows the W0a identifier rule, as tenant IDs do. （値がテナント ID と同じ W0a 識別子規則に従うか） */
 export function isManagedIdentifier(value: unknown): value is string {
   return matches(IDENTIFIER_PATTERN, value);
 }

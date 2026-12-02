@@ -360,6 +360,16 @@ export function SessionPicker(props: SessionPickerProps) {
     );
   }
 
+  // 【補足】以下の JSX 内にある英語コメント（{/* ... */}）の訳:
+  // - Header row: ヘッダー行（タイトル・ブランチ絞り込み・検索ヒット件数）
+  // - Search row: 検索行 — 次の 3 状態が同じ高さでこの行を共有するため、状態間で表示項目数がずれない:
+  //   - 検索中: "Search: <クエリ>▌"（入力中、キャレット表示）
+  //   - 一覧 + クエリあり: "Filter: <クエリ>"（読み取り専用でキャレットなし。入力は
+  //     終えたがフィルターは維持されている）
+  //   - 一覧 + クエリなし: "Press / to search" のヒント
+  // - Separator: 区切り線
+  // - Session list: セッション一覧（読み込み中 / 0 件 / 表示範囲の項目）
+  // - Footer: フッター（操作ヒント）
   return (
     <Box
       flexDirection="column"
@@ -375,7 +385,7 @@ export function SessionPicker(props: SessionPickerProps) {
         height={height - 1}
         overflow="hidden"
       >
-        {/* Header row （ヘッダー行: タイトル・ブランチ絞り込み・検索ヒット件数） */}
+        {/* Header row */}
         <Box paddingX={1}>
           <Text bold color={theme.text.primary}>
             {title ?? t('Resume Session')}
@@ -401,12 +411,7 @@ export function SessionPicker(props: SessionPickerProps) {
               - search: "Search: <query>▌" (live editing, caret visible)
               - list + non-empty query: "Filter: <query>" (read-only,
                 no caret — user has stopped typing but the filter sticks)
-              - list + empty query: "Press / to search" hint
-            （検索行 — 次の 3 状態が同じ高さでこの行を共有するため、状態間で表示項目数がずれない:
-              - 検索中: "Search: <クエリ>▌"（入力中、キャレット表示）
-              - 一覧 + クエリあり: "Filter: <クエリ>"（読み取り専用でキャレットなし。入力は
-                終えたがフィルターは維持されている）
-              - 一覧 + クエリなし: "Press / to search" のヒント） */}
+              - list + empty query: "Press / to search" hint */}
         <Box paddingX={1}>
           {picker.isSearchActive ? (
             <>
@@ -426,12 +431,12 @@ export function SessionPicker(props: SessionPickerProps) {
           )}
         </Box>
 
-        {/* Separator （区切り線） */}
+        {/* Separator */}
         <Box>
           <Text color={theme.border.default}>{'─'.repeat(boxWidth - 2)}</Text>
         </Box>
 
-        {/* Session list （セッション一覧: 読み込み中 / 0 件 / 表示範囲の項目） */}
+        {/* Session list */}
         <Box flexDirection="column" flexGrow={1} paddingX={1} overflow="hidden">
           {!sessionService || picker.isLoading ? (
             <Box paddingY={1} justifyContent="center">
@@ -489,12 +494,12 @@ export function SessionPicker(props: SessionPickerProps) {
           )}
         </Box>
 
-        {/* Separator （区切り線） */}
+        {/* Separator */}
         <Box>
           <Text color={theme.border.default}>{'─'.repeat(boxWidth - 2)}</Text>
         </Box>
 
-        {/* Footer （フッター: 操作ヒント） */}
+        {/* Footer */}
         <Box paddingX={1}>
           <Box flexDirection="row">
             {picker.isSearchActive ? (

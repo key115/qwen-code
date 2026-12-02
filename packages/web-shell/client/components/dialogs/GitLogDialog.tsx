@@ -33,11 +33,18 @@ import {
 import { DialogShell } from './DialogShell';
 import styles from './GitLogDialog.module.css';
 
+// 【補足】このファイルの役割: コミット履歴（git log）の表示。GitLogContent は GitDialog.tsx の
+// 「履歴」タブから使われ、GitLogDialog は単独ダイアログ版のラッパー。デーモンの workspaceGitLog() で
+// 50 件ずつページング取得し、utils/commitGraph.ts の layoutCommitGraph() で計算したレーン情報を
+// SVG でコミットグラフとして描く。行をクリックすると workspaceGitCommitDetail() でコミット本文と
+// 変更ファイル統計を遅延取得して展開表示する。検索（デバウンス付き）と全ブランチ表示の切替もある。
+
+// 【補足】1 ページの取得件数と、検索入力からリクエストまでの待ち時間（デバウンス、ミリ秒）。
 const PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 300;
 
 const LANE_WIDTH = 12;
-/** Lanes past this share the last column so a busy graph cannot crowd out the subject. */
+/** Lanes past this share the last column so a busy graph cannot crowd out the subject. （これを超えるレーンは最後の列を共有し、混み合ったグラフがコミット件名の表示領域を圧迫しないようにする） */
 const MAX_LANES = 20;
 const LANE_COLORS = [
   '#2f81f7',
@@ -50,6 +57,7 @@ const LANE_COLORS = [
   '#8b949e',
 ];
 
+// 【補足】レーン番号から SVG 上の x 座標（レーン中央）を求める。MAX_LANES 以上は最後の列に寄せる。
 function laneX(column: number): number {
   return Math.min(column, MAX_LANES - 1) * LANE_WIDTH + LANE_WIDTH / 2;
 }
@@ -58,7 +66,11 @@ function laneColor(color: number): string {
   return LANE_COLORS[color % LANE_COLORS.length];
 }
 
-/** Node and connecting curves for one commit row; stretched to the row height. */
+/** Node and connecting curves for one commit row; stretched to the row height. （1 コミット行分のノードと接続曲線。行の高さに合わせて伸縮する） */
+// 【補足】SVG の viewBox は高さ 100 固定で preserveAspectRatio="none" のため、行の実際の高さに縦方向だけ伸びる。
+// through は縦線で素通り、incoming は上端(0)からノード中心(50)へ、outgoing はノード中心から下端(100)へ
+// 3 次ベジェ曲線（C コマンド）で別レーンへ曲がる。ノード自体は SVG ではなく絶対配置の span で描き、
+// マージコミットは中抜きの丸にする。
 function CommitGraphCell({
   row,
   width,
@@ -128,7 +140,7 @@ function CommitGraphCell({
   );
 }
 
-/** Lanes that continue below a row, drawn straight through its expanded detail. */
+/** Lanes that continue below a row, drawn straight through its expanded detail. （行の下へ続くレーン。展開した詳細部分を縦にまっすぐ貫いて描く） */
 function CommitGraphTail({
   row,
   width,
@@ -160,6 +172,8 @@ function CommitGraphTail({
   );
 }
 
+// 【補足】git log の refs 文字列（例: "HEAD -> main, origin/main, tag: v1"）を最大 3 件のラベルに分解し、
+// 現在のブランチ（HEAD -> X）は isHead=true として強調表示に使う。
 function parseRefs(refs: string): { label: string; isHead: boolean }[] {
   if (!refs) return [];
   return refs
@@ -174,6 +188,7 @@ function parseRefs(refs: string): { label: string; isHead: boolean }[] {
     });
 }
 
+// 【補足】コミット 1 件の行。SHA コピー、クリックで詳細の展開/折りたたみを行う。
 function CommitRow({
   entry,
   workspaceCwd,
@@ -198,6 +213,7 @@ function CommitRow({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const [copied, flashCopied] = useCopiedFlash(1500);
+  // 【補足】アンマウント後に非同期の詳細取得結果で state を更新しないためのフラグ。
   const cancelledRef = useRef(false);
 
   const copySha = () => {
@@ -215,6 +231,7 @@ function CommitRow({
     };
   }, []);
 
+  // 【補足】展開時、まだ詳細を取得していなければ初回だけデーモンから取得する（遅延読み込み）。
   const toggle = () => {
     const next = !open;
     setOpen(next);
@@ -366,6 +383,8 @@ export function GitLogContent({
   const [allBranches, setAllBranches] = useState(false);
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
+  // 【補足】search は入力中の値、query はデバウンス後に実際に検索へ使う値。
+  // nextSkipRef は次ページ取得時に飛ばす件数（git log --skip 相当）。
   const nextSkipRef = useRef(0);
 
   useEffect(() => {
@@ -380,6 +399,8 @@ export function GitLogContent({
     return () => clearTimeout(id);
   }, [search, query]);
 
+  // 【補足】1 ページ分の取得関数。依存値（全ブランチ切替・検索語など）が変わると関数が作り直され、
+  // 下の useEffect が先頭ページから再取得する。
   const fetchPage = useCallback(
     (skip: number) =>
       client
@@ -416,6 +437,8 @@ export function GitLogContent({
     };
   }, [fetchPage]);
 
+  // 【補足】「さらに読み込む」。取得結果を既存一覧に追記し、取得間に履歴が変わって重複した
+  // SHA は除外する。
   const loadMore = useCallback(() => {
     if (!log || loadingMore) return;
     setLoadingMore(true);
@@ -452,10 +475,12 @@ export function GitLogContent({
   }, [onSubtitleChange, subtitle]);
 
   // Search results are not contiguous history, so lanes would mislead.
+  // 検索結果は連続した履歴ではないため、レーンを描くと誤解を招く（検索中はグラフを出さない）。
   const graph = useMemo(
     () => (log && !query ? layoutCommitGraph(log.entries) : undefined),
     [log, query],
   );
+  // 【補足】グラフ列の幅 = 全行で最大のレーン数（上限 MAX_LANES）× レーン幅。全行で揃えて縦線がつながるようにする。
   const graphWidth = graph
     ? Math.min(
         graph.reduce((max, row) => Math.max(max, row.width), 1),

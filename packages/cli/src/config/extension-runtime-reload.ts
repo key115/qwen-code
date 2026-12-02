@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI を再起動せずに拡張機能を読み直す 2 つの処理を提供する。
+// - reloadPluginsRuntime(): 拡張全体（ツール・MCP サーバー・フックを含む）を読み直す。
+//   呼び出し元: packages/cli/src/ui/commands/reload-plugins-command.ts（`/reload-plugins`）、
+//   packages/cli/src/ui/opentui/opentui-dialog-mount.tsx。
+// - refreshExtensionContentRuntime(): スキル・サブエージェント・コマンドなど中身だけを読み直す軽い処理。
+//   呼び出し元: packages/cli/src/ui/hooks/slashCommandProcessor.ts、packages/cli/src/ui/opentui/commands-dispatch.ts
+//   （ExtensionFileWatcher が 'auto' と分類した変更を受けて自動で実行される）。
 import {
   createDebugLogger,
   type Config,
@@ -12,6 +19,7 @@ import {
 
 const debugLogger = createDebugLogger('EXTENSION_RUNTIME_RELOAD');
 
+// 【補足】再読み込み後に有効な拡張機能と、その構成要素の件数（ユーザーへの結果表示用）。
 export interface ReloadPluginsSummary {
   extensionCount: number;
   commandCount: number;
@@ -23,6 +31,8 @@ export interface ReloadPluginsSummary {
   lspServerCount: number;
 }
 
+// 【補足】セーフモードでは拡張の再読み込みを禁止する（例外）。拡張マネージャーのキャッシュ → ツール登録 →
+// スラッシュコマンド一覧の順に読み直す。途中で失敗したら例外がそのまま呼び出し元へ伝わる。
 export async function reloadPluginsRuntime(options: {
   config: Config;
   reloadCommands?: () => void | Promise<void>;
@@ -37,6 +47,10 @@ export async function reloadPluginsRuntime(options: {
   return summarizeExtensions(options.config.getActiveExtensions());
 }
 
+// 【補足】中身だけを読み直す。セーフモードでは黙って何もしない。
+// Promise.allSettled() は、一部が失敗しても全部の完了を待ち、各結果（fulfilled / rejected）を返す。
+// 1 つの失敗で他の読み直しが止まらないようにし、失敗はまとめて 1 つのエラーとして最後に投げる。
+// `getSkillManager()?.refreshCache()` はマネージャーが無い場合 undefined になり、allSettled では成功扱い。
 export async function refreshExtensionContentRuntime(options: {
   config: Config;
   reloadCommands?: () => void | Promise<void>;
@@ -82,6 +96,7 @@ export async function refreshExtensionContentRuntime(options: {
   }
 }
 
+// 【補足】reduce で全拡張の件数を合計する（Java の Stream.reduce に相当）。
 function summarizeExtensions(extensions: Extension[]): ReloadPluginsSummary {
   return extensions.reduce<ReloadPluginsSummary>(
     (summary, extension) => {
@@ -108,6 +123,7 @@ function summarizeExtensions(extensions: Extension[]): ReloadPluginsSummary {
   );
 }
 
+// 【補足】フックはイベント名 → 定義の配列 → 各定義の hooks 配列という入れ子なので、2 段の reduce で数える。
 function countHooks(extension: Extension): number {
   return Object.values(extension.hooks ?? {}).reduce(
     (sum, definitions) =>
@@ -120,6 +136,7 @@ function countHooks(extension: Extension): number {
   );
 }
 
+// 【補足】lspServers はファイルパス（文字列）なら 1 件、オブジェクトならキーの数を件数とする。
 function countLspServers(extension: Extension): number {
   const lspServers = extension.config.lspServers;
   if (!lspServers) return 0;

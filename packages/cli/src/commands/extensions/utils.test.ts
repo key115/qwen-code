@@ -8,12 +8,23 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { getExtensionManager, extensionToOutputString } from './utils.js';
 import type { Extension, ExtensionManager } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: utils.ts の 2 つの共通関数のテスト。
+// - getExtensionManager(): enable / disable / link / list / update / sources などの CLI コマンドが共通で使う
+//   ExtensionManager を生成し、refreshCache() でインストール済み拡張機能を読み込んでから返す。
+//   作業ディレクトリや、利用統計の送信可否・プロキシ設定（環境変数との優先順位を含む）が正しく渡るかを確認する。
+// - extensionToOutputString(): `qwen extensions list` で使う拡張機能 1 件分の表示文字列を作る。
+//   説明文の ANSI エスケープ除去、URL に埋め込まれた認証情報の伏せ字化、取得元（Origin）の表示などを確認する。
+
+// 【補足】これらは vi.hoisted() を使わない普通の const だが、下の vi.mock ファクトリ内では
+// mockImplementation のアロー関数の中（＝ new されたとき）でしか参照しないため、初期化前参照にならない。
 const mockRefreshCache = vi.fn();
 const mockExtensionManagerInstance = {
   refreshCache: mockRefreshCache,
 };
 const mockLoadSettings = vi.hoisted(() => vi.fn());
 
+// 【補足】core の部分モック。ExtensionManager だけを「new されると常に同じ偽インスタンスを返す」モックに置き換え、
+// resolveUsageStatisticsEnabled などの他の関数は本物を使う。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -39,6 +50,7 @@ vi.mock('../../config/trustedFolders.js', () => ({
   isWorkspaceTrusted: vi.fn().mockReturnValue({ isTrusted: true }),
 }));
 
+// 【補足】同意確認関数はモック化し、ExtensionManager に渡されるだけで実際には呼ばれない。
 vi.mock('./consent.js', () => ({
   requestConsentOrFail: vi.fn(),
   requestConsentNonInteractive: vi.fn(),
@@ -65,6 +77,8 @@ describe('getExtensionManager', () => {
     expect(mockRefreshCache).toHaveBeenCalled();
   });
 
+  // 【補足】モック化された ExtensionManager コンストラクタの呼び出し引数を調べ、workspaceDir が process.cwd() であることを確認。
+  // 動的 import で取得した ExtensionManager は vi.mock で置き換えたモック関数そのもの。
   it('should use current working directory as workspace', async () => {
     const { ExtensionManager } = await import('@qwen-code/qwen-code-core');
 
@@ -164,6 +178,10 @@ describe('getExtensionManager', () => {
   });
 });
 
+// 【補足】表示用文字列の生成テスト。ExtensionManager は isEnabled（有効かどうか）だけを持つ偽オブジェクトで、
+// `as unknown as ExtensionManager` で型を合わせている（必要なメソッドだけを持つスタブ）。
+// createMockExtension() は既定値に overrides をスプレッドで上書きして Extension オブジェクトを作るヘルパー。
+// 第 4 引数 inline が true なら先頭の状態アイコン（✓/✗）を省く。
 describe('extensionToOutputString', () => {
   const mockIsEnabled = vi.fn();
   const mockExtensionManager = {
@@ -268,6 +286,7 @@ describe('extensionToOutputString', () => {
     expect(result).not.toContain('\x1b[31m');
   });
 
+  // 【補足】設定ファイル由来の説明が文字列でない場合は、例外にせず Description 行ごと出力しない。
   it('should handle non-string description gracefully', () => {
     const extension = createMockExtension({
       config: {
@@ -296,6 +315,8 @@ describe('extensionToOutputString', () => {
     expect(result).not.toContain('Description:');
   });
 
+  // 【補足】https://user:token@... のように URL にユーザー名・トークンが含まれていると、
+  // 一覧表示やログから資格情報が漏れるため、***REDACTED*** に置き換えて表示することを確認（セキュリティ対策）。
   it('should redact URL credentials in install source output', () => {
     const extension = createMockExtension({
       installMetadata: {
@@ -318,6 +339,7 @@ describe('extensionToOutputString', () => {
     expect(result).not.toContain('token');
   });
 
+  // 【補足】installMetadata.originSource（どの形式の拡張機能として取り込んだか）が Origin 行に表示されることを確認。
   it('should display the native Agent Plugins origin', () => {
     const extension = createMockExtension({
       installMetadata: {

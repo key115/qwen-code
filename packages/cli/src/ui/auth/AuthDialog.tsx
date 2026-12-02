@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /auth コマンドや初回起動時に表示される「プロバイダーへの接続」ダイアログ（Ink UI）。
+// 階層型メニューで接続先を選ばせ、選んだ方式に応じて次の画面へ進む:
+// - Qwen 購読 → ./SubscriptionDialog.tsx（OAuth デバイス認可でサインイン）
+// - QwenCloud / Alibaba ModelStudio / サードパーティ → プロバイダー一覧 → ./ProviderSetupSteps.tsx のウィザード
+// - カスタムプロバイダー → 直接ウィザードへ
+// ウィザードの状態は ./useProviderSetupFlow.ts、最終的な設定保存は ./useAuth.ts の handleProviderSubmit /
+// handleSubscriptionSubmit（UIActionsContext 経由で受け取る）が担う。
+// 描画元: packages/cli/src/ui/components/DialogManager.tsx（認証ダイアログを開いている間）。
 import type React from 'react';
 import { AuthType } from '@qwen-code/qwen-code-core/utils/auth-type.js';
 import { subscriptionModelUnavailable } from '@qwen-code/qwen-code-core/qwen/subscription-models.js';
@@ -35,7 +43,9 @@ import { SubscriptionDialog } from './SubscriptionDialog.js';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+// 型定義（タイプ）
 
+// 【補足】現在表示中の画面（ビュー）。文字列リテラルのユニオン型で画面の種類を列挙している。
 type ViewLevel =
   | 'subscription'
   | 'main'
@@ -44,6 +54,7 @@ type ViewLevel =
   | 'thirdparty-select'
   | 'provider-setup';
 
+// 【補足】トップメニューの選択肢の値。
 type MainOption =
   | 'QWEN_SUBSCRIPTION'
   | 'QWENCLOUD'
@@ -54,7 +65,11 @@ type MainOption =
 // ---------------------------------------------------------------------------
 // Static data
 // ---------------------------------------------------------------------------
+// 静的なデータ
 
+// 【補足】トップメニューのうち、固定の 4 項目。Qwen 購読の項目はコンポーネント内で先頭に追加される（mainItems）。
+// 【注意】t() はモジュール読み込み時に 1 度だけ評価されるため、ここでの翻訳文字列は読み込み時点の言語で固定される。
+// 【推測】実行中に言語を切り替えても、この 4 項目の表示は即座には変わらない可能性がある。
 const MAIN_ITEMS = [
   {
     key: 'QWENCLOUD',
@@ -92,6 +107,7 @@ const MAIN_ITEMS = [
   },
 ];
 
+// 【補足】プロバイダー定義（ProviderConfig）をメニュー項目の形に変換する。value にはプロバイダー ID が入る。
 function providerToItem(config: ProviderConfig) {
   return {
     key: config.id,
@@ -105,7 +121,11 @@ function providerToItem(config: ProviderConfig) {
 // ---------------------------------------------------------------------------
 // Step label for provider-setup title bar
 // ---------------------------------------------------------------------------
+// プロバイダー設定ウィザードのタイトルバーに表示するステップ名
 
+// 【補足】ウィザードの現在ステップ（useProviderSetupFlow.ts の state.step）を表示名に変換する。
+// baseUrl ステップは、プロバイダー固有の表示名（uiLabels.baseUrlStepTitle）を優先し、
+// 候補が複数ある（baseUrl が配列）場合は「Endpoint」、単一入力なら「Base URL」とする。
 function getStepLabel(step: string | null, p: ProviderConfig): string {
   if (step === 'protocol') return t('Protocol');
   if (step === 'wireApi') return t('API');
@@ -123,7 +143,10 @@ function getStepLabel(step: string | null, p: ProviderConfig): string {
 // ---------------------------------------------------------------------------
 // View titles
 // ---------------------------------------------------------------------------
+// 各ビューのタイトル
 
+// 【補足】値を関数にしているのは、t() を表示のたびに評価して現在の言語を反映させるため（MAIN_ITEMS と対照的）。
+// Record<string, () => string> は「キーが文字列、値が文字列を返す関数」のマップ型（Java の Map<String, Supplier<String>> 相当）。
 const VIEW_TITLES: Record<string, () => string> = {
   main: () => t('Connect a Provider'),
   'qwencloud-select': () => t('QwenCloud · Access Method'),
@@ -134,10 +157,16 @@ const VIEW_TITLES: Record<string, () => string> = {
 // ---------------------------------------------------------------------------
 // AuthDialog
 // ---------------------------------------------------------------------------
+// AuthDialog コンポーネント本体
 
 const TERMS_URL =
   'https://qwenlm.github.io/qwen-code-docs/en/users/support/tos-privacy/';
 
+// 【補足】タイトル・説明付きラジオボタン一覧を枠付きで表示する汎用メニュー。<T> は選択値の型パラメータ（ジェネリクス）。
+// - isNew が true の項目はタイトルの後ろに「New」を強調表示する。
+// - error があれば一覧の下に赤字で表示する。
+// - showTerms が true（トップメニュー）なら操作ヒントの代わりに利用規約・プライバシー通知へのリンクを表示する。
+// onHighlight はカーソル移動時に呼ばれ、呼び出し側が「最後に選んでいた位置」を記憶するのに使う。
 function ProviderMenu<T>({
   title,
   items,
@@ -163,6 +192,7 @@ function ProviderMenu<T>({
   error: string | null;
   showTerms?: boolean;
 }): React.JSX.Element {
+  // 【補足】枠線と左右パディング分（4 文字）を引いた内容幅。区切り線の長さに使う。最小 1。
   const contentWidth = Math.max(1, width - 4);
   const hint = t('Enter to select, ↑↓ to navigate, Esc to go back');
   const termsLabel = `${t('Terms of Services and Privacy Notice')}:`;
@@ -224,6 +254,8 @@ function ProviderMenu<T>({
   );
 }
 
+// 【補足】props は持たず、必要な状態と操作は React Context（UIState / UIActions / Config / Settings）から取得する。
+// Context は依存性注入（DI）に近い仕組みで、上位の AppContainer.tsx が提供している。
 export function AuthDialog(): React.JSX.Element {
   const {
     auth: { authError, isAuthDialogDismissible },
@@ -253,6 +285,10 @@ export function AuthDialog(): React.JSX.Element {
     ...MAIN_ITEMS,
   ];
 
+  // 【補足】画面遷移の状態:
+  // - viewLevel: 現在のビュー。_viewStack: 戻る操作のための履歴スタック（値自体は描画に使わないため _ 付き）。
+  // - mainIndex / subMenuIndex: 各メニューでのカーソル位置を記憶し、戻ってきたときに復元する。
+  // errorMessage はこのダイアログ内のローカルエラー、authError は useAuth.ts 側から渡される認証エラー。
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [viewLevel, setViewLevel] = useState<ViewLevel>('main');
   const [_viewStack, setViewStack] = useState<ViewLevel[]>([]);
@@ -260,6 +296,9 @@ export function AuthDialog(): React.JSX.Element {
   const [mainIndex, setMainIndex] = useState(0);
   const [subMenuIndex, setSubMenuIndex] = useState<Record<string, number>>({});
 
+  // 【補足】プロバイダー設定ウィザードの状態機械。引数は、完了時の保存処理、保存済みのプロバイダー設定、
+  // プロトコル対応表、現在選択中のモデル（認証方式・モデル ID・ベース URL）、settings.json 上の生のプロバイダー設定。
+  // これらを使って既存設定を初期値として復元したり、上書きの影響を判定したりする。
   const setupFlow = useProviderSetupFlow(
     handleProviderSubmit,
     settings.merged.modelProviders,
@@ -273,17 +312,23 @@ export function AuthDialog(): React.JSX.Element {
   );
 
   // -- Navigation -----------------------------------------------------------
+  // -- 画面遷移（ナビゲーション） --
 
   const clearErrors = () => {
     setErrorMessage(null);
     onAuthError(null);
   };
 
+  // 【補足】現在のビューを履歴に積んでから新しいビューへ遷移する。
   const pushView = (view: ViewLevel) => {
     setViewStack((prev) => [...prev, viewLevel]);
     setViewLevel(view);
   };
 
+  // 【補足】1 つ前に戻る。ウィザード表示中は、まずウィザード内のステップを 1 つ戻す（setupFlow.goBack() が true なら完了）。
+  // ウィザードの先頭ステップならビュー履歴から 1 つ取り出して戻る。履歴が空なら 'main'。
+  // 【注意】setViewStack の更新関数（updater）の中で setViewLevel を呼んでいる。React の updater は本来副作用を
+  // 持たない想定（StrictMode では 2 回呼ばれ得る）だが、同じ値を 2 回設定するだけなので実害は小さい。
   const goBack = () => {
     clearErrors();
 
@@ -300,6 +345,8 @@ export function AuthDialog(): React.JSX.Element {
   };
 
   // -- Sub-menu definitions (data-driven) -----------------------------------
+  // -- サブメニューの定義（データ駆動） --
+  // 【補足】useMemo(..., []) は初回レンダー時に 1 度だけ計算し、以後は同じ配列を再利用する（メモ化）。
 
   const qwencloudItems = useMemo(
     () => QWENCLOUD_PROVIDERS.map(providerToItem),
@@ -311,11 +358,19 @@ export function AuthDialog(): React.JSX.Element {
     [],
   );
 
+  // 【補足】settings.json の env セクション（環境変数として扱う値）。API キーなど既存値をウィザードの初期値に使う。
   const existingEnv = (settings.merged.env ?? {}) as Record<string, string>;
 
   // The saved route and ids the wizard reopens with. Both must come from the
   // same lookup: seeding the ids of a Responses install while the API step
   // defaults to Chat Completions would restamp them onto the other wire.
+  //
+  // 日本語
+  // ウィザードを再度開くときに使う、保存済みのルート（プロトコル）とモデル ID。両者は必ず同じ検索結果から取ること。
+  // Responses API で導入したモデル ID を初期値にしつつ API ステップの既定が Chat Completions のままだと、
+  // それらの ID を別の通信方式（wire）の設定として書き直してしまう。
+  // 【補足】findExistingProviderModels()（packages/core/src/providers/provider-config.ts）は、保存済みモデルを持つ
+  // 最初のプロトコルとそのモデル一覧を返す。該当がなければ undefined。
   const findSavedModels = (providerConfig: ProviderConfig) =>
     findExistingProviderModels(
       providerConfig,
@@ -334,6 +389,8 @@ export function AuthDialog(): React.JSX.Element {
     return saved.models.map((m) => m.id);
   };
 
+  // 【補足】サブメニューでプロバイダーを選んだときの処理。プロバイダー定義を ID で引き、
+  // 保存済みのプロトコル・環境変数・モデル ID を初期値としてウィザードを開始し、ウィザード画面へ遷移する。
   const handleProviderSelect = (providerId: string) => {
     clearErrors();
     const providerConfig = findProviderById(providerId);
@@ -368,9 +425,11 @@ export function AuthDialog(): React.JSX.Element {
     },
   };
 
+  // 【補足】現在のビューがサブメニューなら定義を取得。それ以外（main / subscription / provider-setup）は undefined。
   const activeSubMenu = subMenus[viewLevel];
 
   // -- Handlers -------------------------------------------------------------
+  // -- イベントハンドラー --
 
   const handleMainSelect = (value: MainOption) => {
     clearErrors();
@@ -402,6 +461,14 @@ export function AuthDialog(): React.JSX.Element {
   };
 
   // -- Keyboard handling ----------------------------------------------------
+  // -- キーボード操作 --
+  // 【補足】Esc キーの処理（購読画面以外。購読画面は SubscriptionDialog 側が自前で処理する）:
+  // 1. トップメニュー以外なら 1 つ戻る。
+  // 2. ダイアログが閉じてよい状態か、購読モデルが利用不可というエラーで開かれた場合は閉じる
+  //    （後者は閉じてモデル選択などで復旧できるようにするため）。
+  // 3. すでにエラー表示中なら何もしない（もう一度 Ctrl+C を押せば終了できる旨を表示済み）。
+  // 4. 認証方式が未設定ならプロバイダー接続が必須である旨を表示して閉じない。
+  // 5. それ以外（設定済み）なら閉じる。
 
   useKeypress(
     (key) => {
@@ -439,6 +506,8 @@ export function AuthDialog(): React.JSX.Element {
   );
 
   // -- View title -----------------------------------------------------------
+  // -- ビューのタイトル --
+  // 【補足】ウィザード表示中は「プロバイダー名 · Step 2/5 · API Key」のようにステップ番号付きのタイトルにする。
 
   const viewTitle = useMemo(() => {
     if (viewLevel !== 'provider-setup') {
@@ -457,6 +526,10 @@ export function AuthDialog(): React.JSX.Element {
   }, [viewLevel, setupFlow.state]);
 
   // -- Render ---------------------------------------------------------------
+  // -- 描画（レンダー） --
+  // 【補足】viewLevel に応じて描画を分岐する。購読画面 → トップメニュー → サブメニュー → ウィザード（最後の return）。
+  // 購読画面の onSwitchProvider は履歴を消してトップメニューに戻す。onConnect には useAuth.ts の
+  // handleSubscriptionSubmit（activateSubscription() を実行）を渡す。
 
   if (viewLevel === 'subscription') {
     return (

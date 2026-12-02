@@ -55,7 +55,7 @@ const CLIENT = /^[A-Za-z0-9._:-]{1,128}$/u;
  * 停止した writer（writes stopped）もここでは無分類として扱う。`blockRecovery` はすでに持っている名前を保つ。
  *
  * 【補足】戻り値が 'managed_session_store_unavailable' のとき、呼び出し側（./turn.ts、./takeover-routes.ts、
- * ./session-open.ts、./runtime-ownership.ts など）はそれをターン終了理由や拒否理由として使う。
+ * ./session-open.ts、./turn-cancellation.ts）はそれをターン終了理由や拒否理由として使う。
  * undefined は「ストア障害とは判定しない」の意味。
  */
 export function namedStoreFailure(cause: unknown): string | undefined {
@@ -132,8 +132,8 @@ export function object(value: unknown): Record<string, unknown> | null {
 // 形は { operationId, claimGeneration } のちょうど 2 キーのみ（キーを sort して結合した文字列で
 // 余計なキーが無いことを確認）。operationId は 1〜128 文字の安全な文字種、claimGeneration は 1 以上の
 // 安全な整数でなければ例外を投げる。値が undefined（未指定）なら undefined を返す（権限なしの通常要求）。
-// 呼び出し元: ./lifecycle-routes.ts、./session-open.ts、./configuration-routes.ts、./runtime-ownership.ts など。
-// 呼び出し側は例外を 400 応答に変換する。
+// 呼び出し元: ./lifecycle-routes.ts（authority フィールド）、./session-open.ts（lifecycleAuthority フィールド）。
+// 呼び出し側は例外を 400 応答（invalid_hosted_lifecycle_authority 等）に変換する。
 export function lifecycleAuthority(
   value: unknown,
 ): ManagedSessionLifecycleAuthority | undefined {

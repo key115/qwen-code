@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: ワークスペース（エージェントが作業するディレクトリ）を追加するダイアログ。
+// 2 つの追加方法（source）を持つ:
+//   - 'directory': 既存ディレクトリの絶対パス（または ssh://user@host/path）を入力・補完・参照（Browse）して登録
+//   - 'git': Git リポジトリの URL とクローン先を指定し、デーモンにクローンさせてから登録
+//     （gitClone プロップがある＝デーモンが `git_workspace_clone` 機能を公開しているときだけ表示）
+// 呼び出し元: App.tsx、components/workspaces/WorkspaceDirectoriesSection.tsx、
+// components/managed/WorkspaceBindingCreator.tsx。実際の登録は親から渡される onAdd() が行う。
+// 複雑な点は「非同期処理の後始末」: パス補完の連番管理、Browse（ディレクトリ選択）の中断、
+// クローンジョブのポーリングとキャンセルの競合などを、多数の ref で管理している。
 import {
   useState,
   useCallback,
@@ -39,11 +48,14 @@ import {
   ServerIcon,
 } from 'lucide-react';
 
+// 【補足】パス補完の候補 1 件（表示名と絶対パス）。
 export interface WorkspacePathSuggestion {
   name: string;
   path: string;
 }
 
+// 【補足】onSuggest の戻り値。dir は検索したディレクトリ、sep はホスト OS のパス区切り（'/' か '\\'）、
+// truncated は候補が上限で打ち切られたかどうか。
 export interface WorkspacePathSuggestions {
   dir: string;
   sep: string;
@@ -51,6 +63,7 @@ export interface WorkspacePathSuggestions {
   truncated: boolean;
 }
 
+// 【補足】ワークスペースを置く場所（接続先デーモン）の選択肢。remote はリモートホストかどうか。
 export interface WorkspaceLocationOption {
   origin: string;
   label: string;
@@ -59,6 +72,8 @@ export interface WorkspaceLocationOption {
 
 export type WorkspaceSource = 'directory' | 'git';
 
+// 【補足】デーモン側で非同期に実行されるクローンジョブの状態。percent/message は進捗表示用、
+// 成功時は cwd にクローン先ディレクトリが入る。
 export interface GitWorkspaceCloneJob {
   jobId: string;
   status: 'running' | 'succeeded' | 'failed' | 'cancelled';
@@ -68,6 +83,8 @@ export interface GitWorkspaceCloneJob {
   error?: { code: string; message: string };
 }
 
+// 【補足】クローン操作の抽象インターフェース（開始・状態取得・キャンセル）。
+// ダイアログは HTTP の詳細を知らず、親がデーモン API に繋いだ実装を渡す。状態はポーリング（poll）で取りに行く。
 export interface GitWorkspaceCloneControls {
   start(input: { url: string; target: string }): Promise<{ jobId: string }>;
   poll(jobId: string): Promise<GitWorkspaceCloneJob>;
@@ -75,9 +92,9 @@ export interface GitWorkspaceCloneControls {
 }
 
 interface AddWorkspaceDialogProps {
-  /** Overrides the default "Add workspace" heading. */
+  /** Overrides the default "Add workspace" heading. （既定の「ワークスペースを追加」見出しを上書きする） */
   title?: string;
-  /** Overrides the default submit label; the in-flight label is unchanged. */
+  /** Overrides the default submit label; the in-flight label is unchanged. （既定の送信ボタンのラベルを上書きする。処理中のラベルは変わらない） */
   submitLabel?: string;
   executionMode?: WorkspaceExecutionMode;
   onExecutionModeChange?: (mode: WorkspaceExecutionMode) => void;
@@ -95,16 +112,24 @@ interface AddWorkspaceDialogProps {
   /**
    * Directory autocomplete backend. When provided, typing an absolute path
    * surfaces matching subdirectories in a listbox under the input.
+   *
+   * 日本語
+   * ディレクトリ補完のバックエンド。指定されている場合、絶対パスを入力すると
+   * 一致するサブディレクトリが入力欄の下のリストボックスに表示される。
    */
   onSuggest?: (prefix: string) => Promise<WorkspacePathSuggestions>;
   onPick?: WebShellWorkspaceDirectoryPicker;
-  /** Stable identity for the current connection/target; replace it to cancel a pick. */
+  /** Stable identity for the current connection/target; replace it to cancel a pick. （現在の接続/対象を表す安定した識別値。値を差し替えると進行中のディレクトリ選択がキャンセルされる） */
   pickerTarget?: unknown;
   pickerUsesHostUi?: boolean;
   persistenceSupported?: boolean;
   /**
    * Git clone controls. Presence means the connected daemon advertises
    * `git_workspace_clone`; the source selector is hidden otherwise.
+   *
+   * 日本語
+   * Git クローン操作。これが渡されていることは、接続先デーモンが `git_workspace_clone` 機能を
+   * 公開していることを意味する。無い場合は追加方法（source）の選択欄自体が表示されない。
    */
   gitClone?: GitWorkspaceCloneControls;
 }
@@ -116,6 +141,7 @@ const LISTBOX_ID = 'add-workspace-suggestions';
 const GIT_LISTBOX_ID = 'add-workspace-git-suggestions';
 const SUGGEST_DEBOUNCE_MS = 150;
 
+// 【補足】登録パスとして受け付ける形かを判定する: POSIX 絶対パス、Windows のドライブ付きパス（C:\ や C:/）、ssh:// URL。
 function isAbsoluteLike(value: string): boolean {
   return (
     value.startsWith('/') ||
@@ -124,6 +150,7 @@ function isAbsoluteLike(value: string): boolean {
   );
 }
 
+// 【補足】クローン先として受け付ける形か。ssh:// は不可、代わりに ~（ホームディレクトリ）始まりを許可する。
 function isAbsoluteTarget(value: string): boolean {
   return (
     value.startsWith('/') ||
@@ -132,12 +159,15 @@ function isAbsoluteTarget(value: string): boolean {
   );
 }
 
+// 【補足】リポジトリ URL からディレクトリ名を推定する。
+// 例: `https://github.com/foo/bar.git` → `bar`、`git@github.com:foo/bar` → `bar`。安全な文字以外は除去し、空なら 'repo'。
 function repoNameFromUrl(url: string): string {
   const trimmed = url.trim().replace(/[\\/]+$/, '');
   const last = trimmed.split(/[\\/:]/).pop() ?? '';
   return last.replace(/\.git$/, '').replace(/[^A-Za-z0-9._-]/g, '') || 'repo';
 }
 
+// 【補足】パスの最後の要素（ベース名）を返す。`/a/b/` → `b`。
 function targetBasename(value: string): string {
   const parts = value.split(/[\\/]+/).filter(Boolean);
   return parts.at(-1) ?? '';
@@ -167,6 +197,14 @@ export function AddWorkspaceDialog({
   gitClone,
 }: AddWorkspaceDialogProps) {
   const { t } = useI18n();
+  // 【補足】状態の分類（多いので整理）:
+  // - 入力値: path / displayName / persist（再起動後も保持するか）/ source / gitUrl / gitTarget
+  // - クローン: cloneJob（最新のジョブ状態）、clonedCwd（クローン完了先。登録失敗時の再試行に使う）、
+  //   cloneUnknown（ポーリング失敗で状態が不明）、cancelling、および各種 ref
+  //   （cloneJobIdRef=追跡中のジョブ、cloneRegisteredJobRef=登録済みジョブ、cloneCancelRequestedRef=キャンセル要求済みジョブ）
+  // - パス補完: suggestions / listOpen / highlight / hostSep と、git クローン先用の gitSuggest* 一式
+  // - Browse（ディレクトリ選択 UI）: browsing と pickerRequestRef（中断用 AbortController）
+  // 【補足】*SeqRef は「最新リクエストの連番」。非同期応答が返ったとき連番が変わっていれば古い応答として捨てる。
   const [path, setPath] = useState(initialPath);
   const [displayName, setDisplayName] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -216,6 +254,8 @@ export function AddWorkspaceDialog({
       }
     | undefined
   >(undefined);
+  // 【補足】コールバック ref（要素の生成/破棄時に呼ばれる関数形式の ref）。Browse 中にリストが一旦消えて
+  // 再表示されたとき、候補が同じならスクロール位置を復元する（pickerListSnapshotRef にスナップショットを保存してある）。
   const setSuggestionListRef = useCallback(
     (node: HTMLUListElement | null) => {
       suggestionListRef.current = node;
@@ -234,6 +274,11 @@ export function AddWorkspaceDialog({
   // Set while Browse is in flight, so the path-change effect keeps the
   // pick-triggered lookup closed until the first edit; blur dismissal
   // invalidates in-flight lookups via suggestSeqRef instead.
+  //
+  // 日本語
+  // Browse の処理中にセットされるフラグ。これにより、パス変更 effect は（選択によって起きた）補完検索の結果で
+  // リストを開かず、最初の編集まで閉じたままにする。フォーカス喪失（blur）によるリストの閉じ処理は、
+  // このフラグではなく suggestSeqRef で進行中の検索を無効化する。
   const suppressNextFetchOpenRef = useRef(false);
   const blurTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
@@ -248,6 +293,10 @@ export function AddWorkspaceDialog({
 
   // Callback identity may change on ordinary host renders. Only the target,
   // connection, or picker source invalidates an in-flight selection.
+  // （訳）コールバックの参照（identity）は、ホスト側の通常の再レンダーでも変わることがある。
+  // 進行中の選択を無効にするのは、対象・接続・ピッカーの提供元が変わったときだけ。
+  // 【補足】useLayoutEffect は描画直後・画面反映前に同期実行される effect。クリーンアップで cancelPicker を返すので、
+  // 依存値が変わるかアンマウントされると進行中の Browse が中断される。
   useLayoutEffect(() => {
     setBrowsing(false);
     suppressNextFetchOpenRef.current = false;
@@ -284,6 +333,8 @@ export function AddWorkspaceDialog({
   useEffect(() => {
     // StrictMode replays setup/cleanup/setup in development; resetting here
     // keeps the cleanup reversible, or every later poll would be discarded.
+    // （訳）開発時の StrictMode は setup → cleanup → setup を再実行する。ここでフラグを戻すことで
+    // cleanup を可逆にしている。そうしないと、以降のポーリング結果がすべて捨てられてしまう。
     cloneUnmountedRef.current = false;
     return () => {
       cloneUnmountedRef.current = true;
@@ -298,6 +349,11 @@ export function AddWorkspaceDialog({
     // Withdrawing the capability mid-clone (a daemon reconnect or host
     // switch) leaves the poll's controls dead, so the clone state must go
     // with it; otherwise the dialog stays submitting and undismissible.
+    //
+    // 日本語
+    // クローン途中で機能（capability）が取り下げられると（デーモンの再接続やホストの切り替え）、ポーリングが使う
+    // 操作オブジェクトは使えなくなるので、クローンの状態も一緒に破棄しなければならない。そうしないとダイアログが
+    // 「送信中」のまま閉じられなくなる。
     setSource('directory');
     if (clonePollTimerRef.current !== undefined) {
       clearTimeout(clonePollTimerRef.current);
@@ -319,6 +375,8 @@ export function AddWorkspaceDialog({
 
   // Reset the path when the location changes, since each daemon has its own
   // filesystem. The effect below re-fetches suggestions for the new root.
+  // （訳）場所（接続先デーモン）が変わったらパスをリセットする。デーモンごとにファイルシステムが別だから。
+  // 新しいルートの候補は下の effect が取り直す。
   const prevLocationRef = useRef(selectedLocation);
   useEffect(() => {
     if (prevLocationRef.current === selectedLocation) return;
@@ -333,6 +391,10 @@ export function AddWorkspaceDialog({
 
   // Debounced suggestion fetch, keyed off the current path value. A stale
   // response (older sequence number) never overwrites a newer one.
+  // （訳）現在のパス値をキーにした、デバウンス付きの候補取得。古い応答（小さい連番）が新しい応答を上書きすることはない。
+  // 【補足】相対パスや ssh:// の場合は補完しない（リモートの ssh 先はこのダイアログでは閲覧できないため）。
+  // リストを開くのは「browseDirectories モード」か「入力欄にフォーカスがあり、開いてよい状態」のときだけ。
+  // getShadowAwareActiveElement は Shadow DOM 内に埋め込まれていても実際のフォーカス要素を返すヘルパー。
   useEffect(() => {
     if (!onSuggest) return undefined;
     if (!isAbsoluteLike(path) || path.trim().startsWith('ssh://')) {
@@ -347,6 +409,8 @@ export function AddWorkspaceDialog({
     // Browse mode drives the list from the typed path, so results for the
     // previous directory must not linger. The typed-path autocomplete keeps its
     // previous list visible until the next answer instead of blanking here.
+    // （訳）Browse モードは入力したパスからリストを作るので、前のディレクトリの結果を残してはいけない。
+    // 入力パスの補完モードでは、ここで空にせず、次の応答が来るまで前のリストを表示し続ける。
     if (browseDirectories) setSuggestions([]);
     setSuggestionsLoaded(false);
     setSuggestionsError(false);
@@ -386,6 +450,8 @@ export function AddWorkspaceDialog({
   // Debounced directory suggestions for the clone target. A suggestion is an
   // existing directory, so accepting one uses it as the parent and appends the
   // repository name; the target itself must remain a new path.
+  // （訳）クローン先についての、デバウンス付きディレクトリ候補。候補は既存ディレクトリなので、
+  // 選ぶとそれを親ディレクトリとしてリポジトリ名を付け足す。クローン先そのものは新しいパスでなければならない。
   useEffect(() => {
     if (!onSuggest || source !== 'git' || clonedCwd !== undefined) {
       ++gitSuggestSeqRef.current;
@@ -421,10 +487,19 @@ export function AddWorkspaceDialog({
   // Radix listens for Escape on document capture; intercept one step earlier
   // (window capture) so an open suggestion list consumes the Escape instead
   // of closing the whole dialog (DialogShell skips `defaultPrevented`).
+  //
+  // 日本語
+  // Radix は document のキャプチャフェーズで Escape を監視している。その 1 段手前（window のキャプチャフェーズ）で
+  // 横取りし、候補リストが開いているときは Escape をリストを閉じるのに使い、ダイアログ全体は閉じないようにする
+  // （DialogShell は `defaultPrevented` 済みのイベントを無視する）。
+  // 【補足】キャプチャフェーズは「外側 → 内側」の順にイベントが伝わる段階。window は document より外側なので先に受け取れる。
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       // Browse mode keeps the list open by design, so there is nothing for
       // Escape to dismiss there — leave it to close the dialog instead.
+      // （訳）Browse モードはリストを常に開いておく設計なので、Escape で閉じるものが無い。その場合は
+      // ダイアログを閉じる処理に任せる。
+      // 【補足】isComposing / keyCode 229 は IME 変換中。変換キャンセルの Escape を横取りしない。
       if (browseDirectories) return;
       if (event.key !== 'Escape' || !listOpenRef.current) return;
       if (event.isComposing || event.keyCode === 229) return;
@@ -440,6 +515,7 @@ export function AddWorkspaceDialog({
     (suggestion: WorkspacePathSuggestion) => {
       // Append the host separator so the next keystroke (or the immediate
       // refetch below) descends into the accepted directory.
+      // （訳）ホストのパス区切りを末尾に付けて、次の打鍵（またはこの直後の再取得）が選んだディレクトリの中へ進むようにする。
       suppressNextFetchOpenRef.current = false;
       setPath(suggestion.path + hostSep);
       setError(null);
@@ -449,6 +525,9 @@ export function AddWorkspaceDialog({
     [hostSep, closeList],
   );
 
+  // 【補足】Browse ボタン: ホスト（OS のフォルダ選択ダイアログ等）の onPick でディレクトリを選ばせる。
+  // 手順: 前の選択を中断 → 新しい AbortController を作る → リストの表示状態を退避・閉じる → onPick を await →
+  // 結果がまだ最新の要求なら、source に応じて path またはクローン先（親 + リポジトリ名）に反映する。
   const pickDirectory = useCallback(async () => {
     if (!onPick) return;
     cancelPicker();
@@ -461,6 +540,8 @@ export function AddWorkspaceDialog({
     inputRef.current?.blur();
     // The blur above scheduled the delayed dismiss; cancel it and apply the
     // close + suppress now so the timer cannot fire after the outcome below.
+    // （訳）上の blur で遅延付きの閉じ処理が予約されたので、それをキャンセルし、閉じる処理と抑止フラグを今すぐ適用する。
+    // こうしておけば、下の結果が出た後にタイマーが発火することはない。
     cancelBlurDismiss();
     closeList();
     setGitSuggestOpen(false);
@@ -483,6 +564,8 @@ export function AddWorkspaceDialog({
       } else if (pickedPath && pickedPath !== path) {
         // Leave the suppress flag set: the path-change effect consumes it,
         // keeping the pick-triggered lookup closed until the first edit.
+        // （訳）抑止フラグはセットしたままにする。パス変更 effect がそれを消費し、選択によって起きた検索は
+        // 最初の編集までリストを閉じたままにする。
         ++suggestSeqRef.current;
         setPath(pickedPath);
         setSuggestions([]);
@@ -490,6 +573,8 @@ export function AddWorkspaceDialog({
         // Cancelled, failed, or same-value pick: the first edit must open.
         // A same-value pick keeps the typed path, so invalidate any lookup
         // already in flight from before Browse was clicked.
+        // （訳）キャンセル・失敗・同じ値の選択の場合: 最初の編集でリストが開くようにする。
+        // 同じ値を選んだときは入力済みのパスがそのまま残るので、Browse を押す前から進行中だった検索を無効化する。
         if (pickedPath) ++suggestSeqRef.current;
         suppressNextFetchOpenRef.current = false;
       }
@@ -525,6 +610,7 @@ export function AddWorkspaceDialog({
     t,
   ]);
 
+  // 【補足】クローン完了後のワークスペース登録。永続化非対応なら persist は常に false、表示名は空なら渡さない。
   const registerClonedWorkspace = useCallback(
     async (cwd: string) => {
       const effectivePersist = persistenceSupported ? persist : false;
@@ -538,6 +624,13 @@ export function AddWorkspaceDialog({
     [displayName, displayNameEnabled, onAdd, persist, persistenceSupported],
   );
 
+  // 【補足】クローンジョブのポーリング（1 秒間隔で gitClone.poll を呼ぶ）。
+  //   - running: setTimeout で自分自身を再予約
+  //   - succeeded: キャンセル要求済みでなければ自動でワークスペース登録してダイアログを閉じる
+  //     （同じジョブを二重登録しないよう cloneRegisteredJobRef で防ぐ）
+  //   - failed / cancelled: エラーメッセージを表示
+  //   - poll 自体の失敗: 404 + clone_job_not_found なら「ジョブが消えた」として失敗扱い、それ以外は「状態不明」にして再確認ボタンを出す
+  // 結果を反映する前に、アンマウント済みでないか・追跡中のジョブが変わっていないかを必ず確認する。
   const pollCloneJob = useCallback(
     async (jobId: string) => {
       if (!gitClone) return;
@@ -560,6 +653,8 @@ export function AddWorkspaceDialog({
           // A cancel that lost the race with a finished clone must not
           // register the repository the user asked to abort; fall through to
           // the completed-clone form so Register stays an explicit action.
+          // （訳）完了したクローンとの競争に負けたキャンセルが、ユーザーが中止を求めたリポジトリを登録してはならない。
+          // クローン完了後のフォームに戻し、登録はユーザーの明示的な操作にする。
           if (cloneCancelRequestedRef.current === jobId) {
             setClonedCwd(job.cwd);
             setSubmitting(false);
@@ -596,6 +691,8 @@ export function AddWorkspaceDialog({
         // A pruned or forgotten job answers 404 forever: retrying cannot
         // resolve it, so report that the job is gone instead of leaving the
         // user in an endless "Check again" loop.
+        // （訳）削除済み・忘れられたジョブは永遠に 404 を返す。再試行しても解決しないので、
+        // ユーザーを「再確認」の無限ループに置かず、ジョブが無くなったことを伝える。
         if (
           err instanceof Error &&
           (err as { status?: unknown }).status === 404 &&
@@ -616,6 +713,8 @@ export function AddWorkspaceDialog({
     [gitClone, handleClose, registerClonedWorkspace, t],
   );
 
+  // 【補足】クローンのキャンセル。キャンセル要求を記録してからポーリングを止め、cancel 後に 1 回 poll して最終状態を反映する。
+  // recheckClone は「状態不明」から再ポーリング、backToForm はクローン結果画面から入力フォームへ戻る。
   const cancelClone = useCallback(async () => {
     const jobId = cloneJob?.jobId ?? cloneJobIdRef.current;
     if (!gitClone || !jobId) return;
@@ -657,6 +756,12 @@ export function AddWorkspaceDialog({
    * Reuses the directory path as the clone parent. It only writes while the
    * target is empty or still the value this helper produced, so a target the
    * user edited (or picked with Browse) survives URL changes.
+   *
+   * 日本語
+   * ディレクトリのパス入力をクローン先の親として再利用する。クローン先が空か、このヘルパー自身が
+   * 生成した値のままのときだけ書き込むので、ユーザーが編集した（または Browse で選んだ）クローン先は
+   * URL を変えても保たれる。
+   * 【補足】autoGitTargetRef に「自動生成した値」を覚えておき、現在値と比較して手編集かどうかを判定している。
    */
   const seedGitTargetFromDirectoryPath = useCallback(
     (url: string) => {
@@ -727,6 +832,8 @@ export function AddWorkspaceDialog({
     [gitSuggestSep, gitUrl],
   );
 
+  // 【補足】クローン先入力欄のキーボード操作（↓↑でハイライト移動、Tab/Enter で候補確定）。
+  // 下の handleInputKeyDown（ディレクトリパス入力欄用）と同じ考え方。`%` を使ってリストの端で循環させる。
   const handleGitTargetKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLInputElement>) => {
       if (event.nativeEvent.isComposing) return;
@@ -818,6 +925,10 @@ export function AddWorkspaceDialog({
         // Enter opens the typed directory rather than submitting: registering a
         // workspace stays a deliberate button press. Give it a visible outcome
         // in every case, or the key reads as broken.
+        // （訳）Enter は送信ではなく、入力したディレクトリを開く。ワークスペースの登録はあくまでボタンを押すという
+        // 意図的な操作にする。どの場合でも目に見える結果を出す。そうしないとキーが壊れているように見える。
+        // 【補足】具体的には: 絶対パスでなければエラー、末尾が区切り文字でなければ区切りを足して中へ、
+        // それ以外は候補の先頭をハイライトする。
         event.preventDefault();
         const trimmed = path.trim();
         if (!isAbsoluteLike(trimmed)) {
@@ -843,12 +954,18 @@ export function AddWorkspaceDialog({
     ],
   );
 
+  // 【補足】送信処理。
+  //   - git かつクローン済み（clonedCwd あり）: 登録だけを再試行
+  //   - git かつ未クローン: 入力検証 → gitClone.start() → ジョブ ID を記録してポーリング開始
+  //   - directory: 絶対パス検証 → onAdd() で登録 → 成功したらダイアログを閉じる
   const handleSubmit = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
       if (pickerRequestRef.current) return;
       // A double Enter can fire before the disabled state renders; clone is
       // not idempotent, so the second submission must not start another job.
+      // （訳）Enter の二度押しは、無効化状態が描画される前に発火しうる。クローンは冪等（idempotent）ではないので、
+      // 2 回目の送信で別のジョブを開始してはならない。
       if (submitting) return;
       if (source === 'git' && gitClone) {
         if (clonedCwd) {
@@ -947,6 +1064,9 @@ export function AddWorkspaceDialog({
     ],
   );
 
+  // 【補足】描画の大きな分岐: クローンジョブがある（または状態不明）間は進捗/結果画面、
+  // それ以外は入力フォーム（実行モード、追加方法、場所、パスまたは URL/クローン先、表示名、永続化スイッチ）。
+  // DialogShell の modal は、ホスト UI でディレクトリ選択中だけ非モーダルにする（ホスト側のダイアログを操作できるように）。
   const showList =
     !browsing && (browseDirectories || listOpen) && suggestions.length > 0;
   const showGitSuggestions =
@@ -1159,16 +1279,21 @@ export function AddWorkspaceDialog({
                         onBlur={() => {
                           if (browseDirectories) return;
                           // Delay so a mousedown on a suggestion wins over blur.
+                          // （訳）遅延させることで、候補上の mousedown が blur より先に処理されるようにする。
                           cancelBlurDismiss();
                           blurTimeoutRef.current = setTimeout(() => {
                             blurTimeoutRef.current = undefined;
                             // Invalidate in-flight lookups via the sequence counter
                             // rather than suppressing the next fetch, which would
                             // leak into the first edit after the user refocuses.
+                            // （訳）次の取得を抑止するのではなく、連番で進行中の検索を無効化する。抑止すると、
+                            // ユーザーが再びフォーカスした後の最初の編集にまで影響が漏れてしまう。
                             ++suggestSeqRef.current;
                             // Drop the stale entries too: the invalidated lookup
                             // never refreshes them, and ArrowDown would reopen
                             // whatever is left against the current input.
+                            // （訳）古い候補も捨てる。無効化した検索はそれを更新しないので、残しておくと
+                            // ↓キーで現在の入力と合わない候補リストが再表示されてしまう。
                             setSuggestions([]);
                             closeList();
                           }, 100);
@@ -1241,6 +1366,8 @@ export function AddWorkspaceDialog({
                       // Above the list, because it points at it. A plain paragraph
                       // rather than FieldDescription, whose last-child margin rules
                       // are written for the end of a Field.
+                      // （訳）リストを指し示す説明なので、リストの上に置く。FieldDescription ではなく普通の段落にしているのは、
+                      // FieldDescription の last-child 用マージン規則が Field の末尾に置く前提で書かれているため。
                       <p
                         id={HINT_ID}
                         className="mt-2 text-sm leading-normal text-muted-foreground"
@@ -1270,6 +1397,7 @@ export function AddWorkspaceDialog({
                             onMouseDown={(event) => {
                               // Keep focus in the input; blur would close the list
                               // before click lands.
+                              // （訳）フォーカスを入力欄に留める。blur が起きるとクリックが届く前にリストが閉じてしまう。
                               event.preventDefault();
                               acceptSuggestion(suggestion);
                             }}
@@ -1293,6 +1421,7 @@ export function AddWorkspaceDialog({
                       browsing &&
                       pickerListSnapshotRef.current && (
                         // Keep the body from shrinking and clamping its scroll offset.
+                        // （訳）本体が縮んでスクロール位置が切り詰められないよう、リストと同じ高さの空要素を置く。
                         <div
                           aria-hidden="true"
                           className="mt-1"

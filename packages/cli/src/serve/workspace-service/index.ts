@@ -1081,7 +1081,7 @@ export function createDaemonWorkspaceService(
     },
 
     // -- Mutations --
-    // （日本語: 変更操作）
+    // （日本語: ワークスペースへの変更操作）
 
     // 【補足】信頼状態の変更は自分では行わず、'trust_change_requested' イベントを発行して
     // オペレーター（ローカルの利用者）に判断を委ねるだけ。そのため accepted は常に false。

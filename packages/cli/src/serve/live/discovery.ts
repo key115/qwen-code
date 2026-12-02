@@ -544,9 +544,13 @@ export async function assertLiveDiscoveryPublisher(
 // 1. ディレクトリが無ければ commitOwner() を呼んで終わり（回収不要）。
 // 2. ロックを取り、既存レコードを読む。別所有者のレコードがあり、その PID が生きていれば OwnerActiveError。
 // 3. 死んでいれば commitOwner()（呼び出し側の所有確定処理）を実行し、レコードが変わっていないことを再確認してから
-//    ファイルを削除する（reclaimed: true）。
-// 4. ロック解放後、回収した場合は handoffGraceMs だけ待つ（旧 Host アプリの接続が落ち着くのを待つ）【推測】。
-// 【補足】`current.pid === owner.pid` で nonce が違う場合も「生存」扱いにするのは、自 PID なら確実に生きているため。
+//    ファイルを削除する（reclaimed: true）。レコードが無いか自分のものなら commitOwner() だけ行う（reclaimed: false）。
+// 4. ロック解放後、回収した場合は（waitForHandoffGrace が false でなければ）handoffGraceMs だけ待つ
+//    （旧 Host アプリの接続が落ち着くのを待つ）【推測】。
+// 【補足】`current.pid === owner.pid` で nonce が違う場合も「生存」扱いにするのは、その PID は自プロセスとして
+// 確実に生きており、processIsAlive() と同じくフェイルクローズで扱うため【推測】。
+// 主な呼び出し元: run-qwen-serve.ts の discovery 公開処理（commitOwner は何もしない関数）と、
+// conversations/conversation-runtime-ownership.ts（会話ランタイム所有権の確定を commitOwner で行う）。
 export async function handoffLiveDiscoveryOwner(
   runtimeBaseDir: string,
   owner: LiveDiscoveryOwner,

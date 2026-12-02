@@ -17,6 +17,16 @@ import type {
 } from '@qwen-code/qwen-code-core';
 import prompts from 'prompts';
 
+// 【補足】このファイルの役割: consent.ts（拡張機能のインストール・更新時に利用者へ同意を求める処理）のテスト。
+// - extensionConsentString(): 同意画面に出す文面に、名前・説明・MCP サーバー・コマンド・コンテキストファイル・
+//   スキル・サブエージェント・ワークフローが正しく（かつ ANSI エスケープを除去して）含まれるか。
+// - requestConsentOrFail(): 前回インストール時から文面やワークフローのスクリプトが変わったときだけ同意を求め、
+//   拒否されたら例外でインストールを中断するか。
+// - requestChoicePluginNonInteractive(): マーケットプレイスのプラグイン一覧から prompts ライブラリで 1 つ選ばせるか。
+// 呼び出し元は ./install.ts、./link.ts、./uninstall.ts、./utils.ts の getExtensionManager() など。
+
+// 【補足】i18n の t() を「{{key}} をパラメータで置換するだけ」の簡易実装に差し替え、翻訳ファイルに依存せず
+// 英語の原文で文字列比較できるようにしている。
 vi.mock('../../i18n/index.js', () => ({
   t: vi.fn((str: string, params?: Record<string, string>) => {
     if (params) {
@@ -29,8 +39,10 @@ vi.mock('../../i18n/index.js', () => ({
   }),
 }));
 
+// 【補足】対話入力ライブラリ prompts を自動モック化（全関数が vi.fn() になる）。端末入力を待たずに戻り値を指定できる。
 vi.mock('prompts');
 
+// 【補足】同意文の生成テスト。拡張機能の設定（ExtensionConfig）から、利用者が判断するための情報を文章にまとめる。
 describe('extensionConsentString', () => {
   it('should include extension name', () => {
     const config: ExtensionConfig = {
@@ -56,6 +68,7 @@ describe('extensionConsentString', () => {
     expect(result).toContain('A helpful test extension');
   });
 
+  // 【補足】説明文に色指定などの ANSI エスケープを埋め込まれると、警告を隠すなど画面を偽装されるおそれがあるため除去する。
   it('should strip ANSI escape codes from description', () => {
     const config: ExtensionConfig = {
       name: 'test-extension',
@@ -69,6 +82,8 @@ describe('extensionConsentString', () => {
     expect(result).not.toContain('\x1b[31m');
   });
 
+  // 【補足】設定ファイルは外部由来なので型どおりとは限らない。`as unknown as ExtensionConfig` で型検査を
+  // 意図的に回避して数値の説明を渡し、例外にならず無視されることを確認する。
   it('should handle non-string description gracefully', () => {
     const config = {
       name: 'test-extension',
@@ -105,6 +120,8 @@ describe('extensionConsentString', () => {
     expect(result).toContain('Extensions may introduce unexpected behavior');
   });
 
+  // 【補足】第 5 引数 originSource が 'AgentPlugins' の場合は、他形式（Claude 等）からの変換時に出す
+  // 「一部機能が動かない可能性」の注意は出さないが、一般的な警告や MCP サーバー・スキルの一覧は表示する。
   it('treats Agent Plugins as a native format while keeping safety details', () => {
     const result = extensionConsentString(
       {
@@ -268,6 +285,8 @@ describe('extensionConsentString', () => {
     expect(result).toContain('Agent 1 description');
   });
 
+  // 【補足】ワークフロー（サブエージェントを起動できる JavaScript スクリプト）の説明は、改行と ANSI エスケープを除いて
+  // 1 行の平文として表示される。stripAnsi で色指定を除いた結果と比較している。
   it('should include workflows with their descriptions flattened to plain text', () => {
     const config: ExtensionConfig = {
       name: 'gcp',
@@ -292,6 +311,9 @@ describe('extensionConsentString', () => {
   });
 });
 
+// 【補足】requestConsentOrFail(requestConsent, options) のテスト。第 1 引数は実際に利用者へ尋ねる関数で、
+// ここではモック（mockRequestConsent）を渡し、呼ばれたか・何の文面で呼ばれたかを確認する。
+// previousExtensionConfig などの previous* は更新前の状態で、新旧の同意文が同じなら尋ねない。
 describe('requestConsentOrFail', () => {
   let mockRequestConsent: ReturnType<typeof vi.fn>;
 
@@ -357,6 +379,7 @@ describe('requestConsentOrFail', () => {
     expect(mockRequestConsent).toHaveBeenCalled();
   });
 
+  // 【補足】ワークフロースクリプトは文面だけでは変更を検出できないため、contentDigest（内容のハッシュ値）も比較する。
   describe('workflows', () => {
     const extensionConfig: ExtensionConfig = { name: 'gcp', version: '1.0.0' };
     const audit = {
@@ -424,6 +447,8 @@ describe('requestConsentOrFail', () => {
   });
 });
 
+// 【補足】マーケットプレイス（複数プラグインをまとめた配布元）からプラグインを選ぶ非対話コマンド用の UI。
+// prompts の select 型の質問を出し、選ばれた値（plugin 名）を返す。空一覧・キャンセル時は例外。
 describe('requestChoicePluginNonInteractive', () => {
   beforeEach(() => {
     vi.clearAllMocks();

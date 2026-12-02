@@ -180,8 +180,9 @@ export class ManagedRuntimeFileHistory {
     } catch (error) {
       // Restore prompt bookkeeping too, so the refused prompt can be retried.
       // プロンプトの管理情報（開始済みプロンプトの記録など）も元に戻し、拒否されたプロンプトを再試行できるようにする。
-      // 【補足】ManagedToolFileHistory は一度 checkpoint したプロンプトを「再オープン不可」として記録するため、
-      // 差し戻さないと同じ promptId での再 prepare が永久に失敗してしまう。
+      // 【補足】差し戻さないと、失敗したプロンプトのスナップショット（バックアップ失敗のエントリを含み得る）や
+      // 開始済みプロンプトの記録（startedPrompts）が残る。【推測】その場合 ready() が例外を投げ続けたり、
+      // 再試行が「同じプロンプトの続き」として扱われたりして、正しく再試行できなくなる。
       this.history = previous;
       throw error;
     }

@@ -10,6 +10,15 @@ import { useListboxKeyboard } from '../../hooks/useListboxKeyboard';
 import { dp } from './dialogStyles';
 import styles from './ModelDialog.module.css';
 
+// 【補足】このファイルの役割: /model 相当のモデル選択ダイアログの中身。
+// 左側にモデル一覧（listbox）、右側にハイライト中モデルの詳細（対応モダリティ、コンテキストウィンドウ、
+// Base URL、API キーの環境変数名）を表示し、クリックまたは Enter で onSelect(modelId) を呼ぶ。
+// App.tsx で DialogShell の子として描画され、mode ごとに App.tsx 側の modelHandlers[mode] が
+// 選択結果を処理する（メインモデル切替、fast/voice/vision/advisor/image 用モデルの設定など）。
+// models を渡さない場合は useConnection() の connection.models（デーモンが報告するモデル一覧）を使う。
+
+// 【補足】ダイアログの用途。main = 会話に使うメインモデル、fast = 軽量処理用、voice = 音声、
+// vision = 画像理解、advisor = 助言役モデル、image = 画像生成【推測】。ユニオン型なので他の値は渡せない。
 export type ModelDialogMode =
   | 'main'
   | 'fast'
@@ -29,6 +38,9 @@ interface ModelDialogProps {
   filterModel?: (model: ModelDialogModel) => boolean;
 }
 
+// 【補足】一覧の 1 行分のモデル情報。id は選択時に onSelect へ渡す識別子で、末尾に "(authType)" が
+// 付いた形式のこともある（getAuthType/getModelName がそれを解析する）。isRuntime は「ランタイム」バッジの
+// 表示に使う（実行時に追加された、設定ファイル由来でないモデルを示す【推測】）。
 export interface ModelDialogModel {
   id: string;
   baseModelId?: string;
@@ -46,14 +58,20 @@ export interface ModelDialogModel {
   isRuntime?: boolean;
 }
 
+// 【補足】i18n の翻訳関数 t の型エイリアス（関数型）。ヘルパー関数の引数として受け渡すために定義している。
 type T = (key: string, vars?: Record<string, string | number>) => string;
 
+// 【補足】コンテキストウィンドウ（1 回のリクエストで扱える最大トークン数）を "131,072 tokens" のように
+// ロケールに合わせた桁区切りで表示する。不明（undefined/0）なら「不明」表示。
 function formatContextWindow(size: number | undefined, t: T): string {
   return size
     ? `${size.toLocaleString()} ${t('contextUsage.tokens')}`
     : t('model.contextWindow.unknown');
 }
 
+// 【補足】入力モダリティ（テキスト以外に画像/PDF/音声/動画を扱えるか）を "テキスト · 画像 · PDF" の
+// ように連結した表示文字列を作る。情報が無い、またはどれも false なら「テキストのみ」。
+// `ModelDialogModel['modalities']` はインデックスアクセス型で、そのプロパティの型を取り出す書き方。
 function formatModalities(
   modalities: ModelDialogModel['modalities'],
   t: T,
@@ -68,18 +86,22 @@ function formatModalities(
   return `${t('model.modality.text')} · ${parts.join(' · ')}`;
 }
 
+// 【補足】認証種別を返す。authType が無ければ id 末尾の括弧内を取り出す（例: "qwen3-coder(openai)" → "openai"）。
 function getAuthType(model: ModelDialogModel): string | undefined {
   if (model.authType) return model.authType;
   const match = model.id.match(/\(([^()]+)\)$/);
   return match?.[1];
 }
 
+// 【補足】表示名を返す。label → baseModelId → id から末尾の "(authType)" を除いたもの、の優先順。
 function getModelName(model: ModelDialogModel): string {
   if (model.label) return model.label;
   if (model.baseModelId) return model.baseModelId;
   return model.id.replace(/\([^()]+\)$/, '');
 }
 
+// 【補足】React の key 用の一意キー。同じ id でもプロバイダー（authType/baseUrl/envKey）が違えば別行なので、
+// それらを NUL 文字（'\0'）区切りで連結して衝突を避ける。
 function getModelKey(model: ModelDialogModel): string {
   return [
     model.authType ?? '',
@@ -109,6 +131,8 @@ export function ModelDialog({
   filterModel,
 }: ModelDialogProps) {
   const connection = useConnection();
+  // 【補足】現在のモデル: 呼び出し側が明示した currentModelId を優先し、無ければ接続中セッションのモデル。
+  // `??`（Null 合体演算子）は左辺が null/undefined のときだけ右辺を使う。
   const currentModel = currentModelId ?? connection.currentModel ?? '';
   const availableModels = useMemo(() => {
     const candidates =
@@ -121,6 +145,9 @@ export function ModelDialog({
   const isVoiceMode = mode === 'voice';
   const isVisionMode = mode === 'vision';
   const currentIdx = availableModels.findIndex((m) => m.id === currentModel);
+  // 【補足】初期ハイライト位置: 現在のモデルが一覧にあればその位置。無い場合、fast/advisor/image モードで
+  // 何らかのモデルが設定済みなら -1（ハイライトなし。一覧外のモデルが設定されているため先頭を誤って
+  // 選ばせない）、それ以外は先頭（0）。
   const initialIndex =
     currentIdx >= 0
       ? currentIdx
@@ -133,12 +160,20 @@ export function ModelDialog({
   // is open (e.g. another client sharing the session switches models) — the
   // highlight, detail panel and Enter must track it. Once the user has moved
   // the highlight themselves, it is theirs and must not be stolen.
+  //
+  // 日本語
+  // ユーザーが最初に操作するまでは現在のモデルに追従する: モデル一覧は非同期で届き、ダイアログを
+  // 開いている間に現在のモデル自体が変わることもある（例: 同じセッションを共有する別クライアントが
+  // モデルを切り替える）。ハイライト・詳細パネル・Enter はそれに追従しなければならない。
+  // ユーザーが自分でハイライトを動かしたら、それはユーザーのものなので奪ってはいけない。
+  // 【補足】useRef は再描画をまたいで値を保持するが、変更しても再描画を起こさない（フラグ向き）。
   const userNavigatedRef = useRef(false);
   useEffect(() => {
     if (userNavigatedRef.current || availableModels.length === 0) return;
     setActiveIndex(initialIndex);
   }, [availableModels.length, initialIndex]);
 
+  // 【補足】ユーザー操作（キーボード/マウス移動）によるハイライト移動。以後は現在モデルへの追従をやめる。
   const moveHighlight = (index: number) => {
     userNavigatedRef.current = true;
     setActiveIndex(index);
@@ -146,6 +181,8 @@ export function ModelDialog({
 
   // Keep the highlight in bounds if the model list refreshes/shrinks while open,
   // so aria-activedescendant, the detail panel and Enter all stay in sync.
+  // 開いている間にモデル一覧が更新/縮小してもハイライトを範囲内に保ち、aria-activedescendant・
+  // 詳細パネル・Enter の対象がすべて一致し続けるようにする。
   useEffect(() => {
     if (activeIndex >= availableModels.length && availableModels.length > 0) {
       setActiveIndex(availableModels.length - 1);
@@ -154,6 +191,7 @@ export function ModelDialog({
 
   const selectedModel = availableModels[activeIndex];
 
+  // 【補足】確定処理。読み込み中やエラー時は選択を受け付けない（古い/不完全な一覧から選ばせないため）。
   const confirm = (index: number) => {
     const model = availableModels[index];
     if (model && !loading && !error) onSelect(model.id);
@@ -166,6 +204,7 @@ export function ModelDialog({
     onConfirm: confirm,
   });
 
+  // 【補足】ハイライト行が見えるようスクロールする。
   useEffect(() => {
     const el = listRef.current?.children[activeIndex] as
       | HTMLElement
@@ -173,6 +212,9 @@ export function ModelDialog({
     el?.scrollIntoView({ block: 'nearest' });
   }, [activeIndex]);
 
+  // 【補足】描画内容: モデル一覧（空なら読み込み中/エラー/モデルなしのメッセージ）、ハイライト中モデルの詳細、
+  // （main モードのみ）モデル一覧の再取得ボタン。qwen-oauth 認証のモデルでは Base URL / API キー行を出さない
+  // （OAuth で認証するため、利用者が設定する値ではないから【推測】）。
   return (
     <div className={styles.layout}>
       <div
@@ -212,6 +254,9 @@ export function ModelDialog({
           // an id string, so when two providers expose the same model id we
           // cannot tell them apart here — mark one, consistent with the initial
           // highlight (which also lands on `currentIdx`, the first match).
+          // 「現在のモデル」とみなすのは id が最初に一致した行だけ。`currentModel` は単なる id 文字列なので、
+          // 2 つのプロバイダーが同じモデル id を公開している場合ここでは区別できない。初期ハイライト
+          // （これも最初の一致である `currentIdx` に置かれる）と一貫するよう、1 つだけに印を付ける。
           const isCurrent = index === currentIdx;
           const authType = getAuthType(model);
           return (
@@ -222,6 +267,8 @@ export function ModelDialog({
               // aria-selected marks the actual current model; the roving
               // keyboard highlight is conveyed by aria-activedescendant + the
               // visual `.selected` class, not by aria-selected.
+              // aria-selected は実際の現在のモデルを示す。キーボードで動くハイライトは
+              // aria-activedescendant と見た目の `.selected` クラスで伝え、aria-selected では表さない。
               aria-selected={isCurrent}
               className={`${styles.row} ${selected ? styles.selected : ''} ${
                 isCurrent ? dp('dialog-current') : ''

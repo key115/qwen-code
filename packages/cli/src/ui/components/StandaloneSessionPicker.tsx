@@ -139,7 +139,7 @@ function clearScreen(): void {
  * 対話型のセッションピッカーを表示し、選ばれたセッション ID を返す。
  * ユーザーがキャンセルした場合や、セッションが 1 つも無い場合は undefined を返す。
  * 【補足】処理の流れ:
- * 1. SessionService を作り、エージェント由来（サブエージェント等）を除いたセッションが
+ * 1. SessionService を作り、エージェント由来のセッション（sourceType が AGENT_HOST_SESSION_SOURCE_TYPE / AGENT_SESSION_SOURCE_TYPE のもの）を除いたセッションが
  *    1 つでもあるかを loadLastSession() で確認。無ければメッセージを出して終了
  * 2. 画面をクリアし、標準入力を raw モード（1 キーずつ受け取るモード）にする
  * 3. Ink で画面を描画し、waitUntilExit() でユーザーの選択/キャンセルを待つ

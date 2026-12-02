@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: 拡張機能パッケージ（skill / extension / mcp）をセッションへ
+// インストールする多段階処理を、途中で中断・再読み込みされても再開できる形で実装する。
+// 呼び出し元は ManagedExtensionInstaller.tsx。インストールは次の 3 段階（stage）で進む:
+//   1. publish  : パッケージ（またはランタイム上のスキルのスナップショット）をワークスペースに公開
+//   2. settings : 必要なら拡張機能の設定値を保存して settingsRevision を得る
+//   3. apply    : セッションの拡張機能構成に新しいピン（pin = id + revision + digest）を適用
+// 各段階は冪等キー（publishKey / settingsKey / applyKey）付きで送るため、同じコマンドを
+// 再実行しても二重実行されず、lookup* API で「前回の送信結果」を回収して続きから進められる。
+// 進行状況（ManagedExtensionInstallCommand）は呼び出し側がストレージに保存し、
+// parseManagedExtensionInstall() で厳格に検証して復元する。
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import type {
@@ -15,8 +25,13 @@ import { isManagedExtensionPins } from './managed-extension-types';
 import { JavaManagedAgentHttpError } from './java-managed-agent-client';
 import { managedRequestId } from './managed-session-storage';
 
+// 【補足】NonNullable<T> は T から null/undefined を除く組み込み型。provider.extensions が
+// 存在する前提の型として使う。
 type Management = NonNullable<ManagedAgentProvider['extensions']>;
 
+// 【補足】保存・再開可能なインストールコマンド。expected*Revision は楽観的排他制御用、
+// pin は publish 完了後に確定するパッケージ固定情報、applySubmitted は apply を送信済みかどうか
+// （送信済みなのに結果が見つからない場合は「結果不明」として回復処理が必要になる）。
 export interface ManagedExtensionInstallCommand {
   version: 1;
   workspaceId: string;
@@ -37,18 +52,24 @@ export interface ManagedExtensionInstallCommand {
   applySubmitted?: boolean;
 }
 
+// 【補足】再開時に元の入力（パッケージファイル本体や設定値）が必要なことを示す例外。
+// ファイル（Blob）や秘密を含みうる設定値は保存しないため、UI はこの例外を受けてユーザーに再入力を求める。
 export class ManagedExtensionInstallInputRequired extends Error {
   constructor(readonly input: 'source' | 'settings') {
     super(`The original ${input} input is required.`);
   }
 }
 
+// 【補足】パッケージの SHA-256 ダイジェスト（16 進文字列）を計算する。100 MiB 超は拒否。
+// 再開時に「同じファイルが再選択されたか」を確認する用途にも使われる。
 export async function managedExtensionSourceDigest(source: Blob) {
   if (source.size > 100 * 1024 * 1024)
     throw new Error('Managed package exceeds 100 MiB');
   return bytesToHex(sha256(new Uint8Array(await source.arrayBuffer())));
 }
 
+// 【補足】新しいインストールコマンドを作る。現在の構成スナップショットの revision と拡張機能一覧を
+// 記録し、共通のリクエスト ID から段階ごとの冪等キーを派生させる。structuredClone は深いコピー。
 export function createManagedExtensionInstall(
   input: Pick<
     ManagedExtensionInstallCommand,
@@ -84,6 +105,10 @@ function safeInteger(value: unknown, minimum = 0): value is number {
   return Number.isSafeInteger(value) && Number(value) >= minimum;
 }
 
+// 【補足】保存済み JSON 文字列をコマンドとして復元する。未知のキー、型・範囲・形式（正規表現）の
+// 不一致、対象ワークスペース/セッションの不一致があれば undefined を返して破棄する。
+// 保存領域の値は改ざん・旧形式の可能性があるため、外部入力と同等に厳しく検証している。
+// 旧形式で applySubmitted が無い apply 段階のコマンドは、安全側に倒して「送信済み」とみなす。
 export function parseManagedExtensionInstall(
   raw: string,
   workspaceId: string,
@@ -215,6 +240,8 @@ export function parseManagedExtensionInstall(
   }
 }
 
+// 【補足】lookup 系 API 呼び出しのラッパー。404（該当操作なし＝未送信）は undefined に変換し、
+// それ以外のエラーはそのまま再送出する。
 async function lookup<T>(request: () => Promise<T>): Promise<T | undefined> {
   try {
     return await request();
@@ -225,6 +252,8 @@ async function lookup<T>(request: () => Promise<T>): Promise<T | undefined> {
   }
 }
 
+// 【補足】構成変更操作がまだ確定していない（回復待ちを含む）か。active は完了、
+// apply モードでの failed は「失敗で確定」とみなし、それ以外の状態を保留中とする。
 export function isManagedExtensionConfigurationPending(
   snapshot: ManagedExtensionSnapshot,
 ) {
@@ -236,6 +265,8 @@ export function isManagedExtensionConfigurationPending(
   );
 }
 
+// 【補足】apply がサーバーに確実に拒否された（＝実行されていない）エラーかどうか。
+// 400 invalid_request または 409 の構成リビジョン競合。この場合は applySubmitted を戻してよい。
 export function isManagedExtensionApplyRejected(cause: unknown) {
   return (
     cause instanceof JavaManagedAgentHttpError &&
@@ -245,6 +276,9 @@ export function isManagedExtensionApplyRejected(cause: unknown) {
   );
 }
 
+// 【補足】前回の apply の結果を確認したうえで現在の構成を取得する。前回送信済みなのに操作が
+// 見つからない、または前回操作が保留中なら例外（回復が先）。現在の構成が保留中でも例外。
+// `!`（非 null アサーション）は lookupApplyOperation が存在することを開発者が保証する記法。
 export async function queryManagedExtensionApplyReview(
   management: Management,
   sessionId: string,
@@ -273,6 +307,8 @@ export async function queryManagedExtensionApplyReview(
   return current;
 }
 
+// 【補足】apply が競合等で失敗した後の「見直し」。既に目的の構成が有効なら undefined、
+// そうでなければ最新の構成 revision・一覧と新しい applyKey で apply をやり直すコマンドを返す。
 export async function reviewManagedExtensionInstall(
   management: Management,
   command: ManagedExtensionInstallCommand,
@@ -295,6 +331,7 @@ export async function reviewManagedExtensionInstall(
   };
 }
 
+// 【補足】確定（settled）した公開操作の結果からピンを作る。未確定なら例外。
 function packagePin(operation: ManagedExtensionPackageOperation) {
   const pin = {
     extensionId: operation.extensionId,
@@ -306,6 +343,8 @@ function packagePin(operation: ManagedExtensionPackageOperation) {
   return pin as ManagedExtensionPin;
 }
 
+// 【補足】セッションの現在の構成が、このコマンドで意図した構成（既存ピン＋新ピン）と
+// 完全一致し、かつ apply 操作が active かどうか。インストール済みかの判定に使う。
 export function isManagedExtensionInstallActive(
   command: ManagedExtensionInstallCommand,
   snapshot: ManagedExtensionSnapshot,
@@ -338,6 +377,15 @@ export function isManagedExtensionInstallActive(
   return true;
 }
 
+// 【補足】インストールを現在の段階から最後まで進めるメイン関数。progress はコマンドが
+// 更新されるたびに呼ばれ、呼び出し側がそれを保存して中断・再開に備える。
+// 手順:
+//   1. pin が未確定なら、publish の前回結果を lookup。未確定ならランタイムスキル取込か
+//      パッケージ取込を（同じ publishKey で）実行し、pin を確定して settings 段階へ。
+//   2. settings 段階: 設定キーがあれば保存（前回結果を lookup してから）、既存設定を維持する
+//      指定なら keepSettingsRevision を pin に入れ、apply 段階へ。
+//   3. apply: 前回の apply 操作があればその結果を返す（未完了なら resume）。無ければ
+//      新しいピン一覧（同一拡張の旧ピンは置き換え、最大 32 件）で apply を送信する。
 export async function continueManagedExtensionInstall(
   management: Management,
   input: ManagedExtensionInstallCommand,
@@ -353,6 +401,7 @@ export async function continueManagedExtensionInstall(
   )
     throw new Error('Managed installation is unavailable.');
   let command = structuredClone(input);
+  // 【補足】中断チェック → コマンド更新 → progress 通知 をまとめた内部ヘルパー。
   const save = (change: Partial<ManagedExtensionInstallCommand>) => {
     options.signal?.throwIfAborted();
     command = { ...command, ...change };
@@ -477,6 +526,8 @@ export async function continueManagedExtensionInstall(
     expectedConfigRevision: command.expectedConfigRevision,
     extensions,
   };
+  // 【補足】送信前に applySubmitted=true を保存しておく。応答を受け取る前にタブが閉じても、
+  // 再開時に「結果不明の送信あり」と判断できるようにするため。
   save({ applySubmitted: true });
   try {
     const result = await management.apply(command.sessionId, selection, {

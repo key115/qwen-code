@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Runtime で、拡張機能が定義したコマンド型フック（hooks の
+// type: command）を実行する。通常の CLI では core の HookRunner が子プロセスを直接起動するが、ここでは
+// HookRunner からコマンドライン・環境変数の組み立て（commandInvocation）と結果の解釈（commandResult）
+// だけを借り、プロセスの起動と停止は ManagedExtensionProcessOwners（managed-extension-process.ts）に任せる。
+// これにより、フックのプロセスもセッション単位の所有者管理・プロセスツリーの確実な停止の対象になる。
+// 呼び出し元: managed-hook-runtime.ts（コマンドフックかつ拡張機能プロセス管理がある場合）。
 import type { HookRunner } from '@qwen-code/qwen-code-core/hooks/hookRunner.js';
 import { resolveCommandHookTimeoutMs } from '@qwen-code/qwen-code-core/hooks/hook-timeout.js';
 import type {
@@ -14,6 +20,17 @@ import type {
 } from '@qwen-code/qwen-code-core/hooks/types.js';
 import type { ManagedExtensionProcessOwners } from './managed-extension-process.js';
 
+// 【補足】処理の流れ:
+//   1. 中断済みなら即例外。HookRunner でシェル・コマンド・環境変数を組み立て、owners.start() で起動
+//   2. stdout / stderr を蓄積（どちらか 1MiB 超で overflow とし、切り詰めてプロセスを停止）
+//   3. フック入力（HookInput）を JSON にして stdin に書き込み、閉じる
+//   4. 「終了」「中断（AbortSignal）」「タイムアウト」の 3 つの Promise を Promise.race で競わせる
+//   5. どの結果でも owners.stop() でプロセス（ツリー）を止め、停止の受領証（receipt）を得る
+//   6. 正常終了なら HookRunner.commandResult() で結果を解釈、そうでなければ outcome に
+//      'cancelled' / 'timeout' を入れた失敗結果を作る。overflow なら非ブロッキングエラーに上書き
+//   7. 受領証を添えて返す。プロセスツリー単位で管理されていれば、ツリーが停止し切ったかも返す
+// finally でタイマーとイベントリスナーを必ず解除する（リーク防止）。
+// `satisfies HookExecutionResult` は「型に適合するか検査するが、推論された型は保つ」TypeScript の演算子。
 export async function executeManagedExtensionCommandHook(
   runner: HookRunner,
   owners: ManagedExtensionProcessOwners,

@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: 単独モード（デーモンを使わない `qwen channel start`）のチャネル用ブリッジ。
+// `qwen --acp` を子プロセスとして spawn し、標準入出力上の NDJSON で ACP（Agent Client Protocol）クライアントとして話す。
+// 主な責務:
+//   1. 子プロセスの起動・監視（イベントループ停止時の強制終了、終了時の状態クリア）
+//   2. セッションの作成/再開、プロンプト送信と返信テキストの組み立て（prompt()）
+//   3. session/update 通知をチャネル向けイベント（textChunk / toolCall / backgroundResponse 等）に変換
+//   4. ツール実行の権限要求の中継とタイムアウト
+//   5. ターン途中メッセージ（mid-turn message）のキュー管理と子からの drain 要求への応答
+//   6. channel_loop MCP サーバー（チャネル側ツール）をセッション単位で子にバインドし、子からの MCP フレームを処理
+// 生成元: packages/cli/src/commands/channel/start.ts（`new AcpBridge(bridgeOpts)`）。
+// 契約（インターフェース）は ./ChannelAgentBridge.ts、デーモン版の実装は ./DaemonChannelBridge.ts。
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -58,6 +69,11 @@ import {
 import { sanitizeLogText } from './sanitize.js';
 export type { AvailableCommand, ToolCallEvent } from './ChannelAgentBridge.js';
 
+// 【補足】子プロセス（ACP エージェント）から親（このブリッジ）へ呼ばれる拡張メソッド名。handleExtMethod() で処理する。
+// - drainMidTurnQueue: 子がツール実行バッチの合間に「ユーザーの追加メッセージはあるか」を取りに来る。
+// - claimTodoStopGuardContinuation: 子の TODO 停止ガード（packages/cli/src/acp-integration/session/Session.ts の
+//   #claimTodoStopGuardContinuation）が、継続処理を進めてよいかを親に確認する。【推測】このブリッジは親側に
+//   「キュー済みの次プロンプト」を持たないため、既知セッションなら claimed=true、hasQueuedPrompt=false を返すだけでよい。
 const MID_TURN_QUEUE_DRAIN_METHOD = 'craft/drainMidTurnQueue';
 const TODO_STOP_GUARD_CONTINUATION_CLAIM_METHOD =
   'craft/claimTodoStopGuardContinuation';
@@ -66,15 +82,26 @@ const TODO_STOP_GUARD_CONTINUATION_CLAIM_METHOD =
  * depends on. An unresolvable session silently narrows `tools/list` to no
  * tools, which is invisible in the model transcript, so operators need a
  * switch that costs nothing when unset.
+ *
+ * 日本語
+ * チャネルツールの公開範囲が依存している「セッション→所有チャネル」解決を、任意で（opt-in）トレースするための環境変数。
+ * 解決できないセッションでは `tools/list` が黙ってツール 0 件に絞られ、それはモデルのトランスクリプトからは見えないため、
+ * 運用者には未設定時コストゼロで切り替えられるスイッチが必要になる。
  */
 const CHANNEL_TOOL_DIAG_ENV = 'QWEN_CHANNEL_TOOL_DIAG';
 
+// 【補足】コンストラクタ引数。cliEntryPath は子として起動する CLI のエントリースクリプト、
+// cwd は子プロセスの作業ディレクトリ、model は `--model` で渡すモデル名（任意）。
 export interface AcpBridgeOptions {
   cliEntryPath: string;
   cwd: string;
   model?: string;
 }
 
+// 【補足】各種タイムアウト定数（ミリ秒）。
+// - ACP_EVENT_LOOP_STALL_RESTART_MS: 子のイベントループが 5 分以上止まったと報告されたら子を SIGKILL して再起動させる閾値。
+// - ACP_START_TIMEOUT_MS: ACP initialize の応答待ち上限。
+// - ACP_PERMISSION_RESPONSE_TIMEOUT_MS: ユーザーが権限要求に答えない場合、5 分で自動的に cancelled 扱いにする。
 export const ACP_EVENT_LOOP_STALL_RESTART_MS = 5 * 60 * 1000;
 export const ACP_START_TIMEOUT_MS = 30 * 1000;
 /**
@@ -83,9 +110,17 @@ export const ACP_START_TIMEOUT_MS = 30 * 1000;
  * `initialize`/`tools/list` back into this bridge, so a stalled child would
  * otherwise hang session creation (and with it every later message for that
  * chat) with no stderr line.
+ *
+ * 日本語
+ * セッション単位の channel_loop MCP の runtime-add / runtime-remove にかける時間上限。add はローカルな書き込みではない:
+ * 子はその呼び出しの中でサーバーを発見し、`initialize` / `tools/list` をこのブリッジへ逆方向に送ってくる。
+ * そのため子が詰まると、上限が無ければセッション作成（ひいてはそのチャットの以後の全メッセージ）が
+ * stderr に何も出さないまま止まってしまう。
  */
 export const CHANNEL_TOOL_BIND_TIMEOUT_MS = 30 * 1000;
 export const ACP_PERMISSION_RESPONSE_TIMEOUT_MS = 5 * 60 * 1000;
+// 【補足】子の stderr に出る性能ログ（packages/cli/src/acp-integration/acpAgent.ts が出力する
+// "[perf] acp agent event loop stall: max=XXXms"）から停止時間を取り出す正規表現。`m` フラグで行頭 ^ を各行に適用する。
 const ACP_EVENT_LOOP_STALL_RE =
   /^\[perf\] acp agent event loop stall: max=(\d+(?:\.\d+)?)ms/m;
 
@@ -94,6 +129,13 @@ const ACP_EVENT_LOOP_STALL_RE =
  * carries them in `_meta` (its only extension point); a top-level `altNames` is
  * also accepted for forward-compat. Returns undefined when absent so the field
  * stays optional and entries without aliases are left byte-identical.
+ *
+ * 日本語
+ * ワイヤー上の生の `available_commands_update` エントリーから、コマンドの別名を読み取る。ACP では別名は
+ * `_meta`（ACP 唯一の拡張ポイント）に入っているが、前方互換のためトップレベルの `altNames` も受け付ける。
+ * 無い場合は undefined を返すので、フィールドは省略可能のままとなり、別名の無いエントリーはバイト単位で元のまま残る。
+ * 【補足】優先順位はトップレベル `altNames` → `_meta.altNames`。文字列以外の要素は除外し、空なら undefined。
+ * `(n): n is string => ...` は型ガード（type predicate）で、filter 後の配列型を string[] に絞り込む。
  */
 export function readAvailableCommandAltNames(
   raw: unknown,
@@ -115,18 +157,28 @@ export function readAvailableCommandAltNames(
   return names.length > 0 ? names : undefined;
 }
 
+// 【補足】EventEmitter を継承し（Node の標準イベント機構。Java の Observer パターン相当）、
+// ChannelAgentBridge インターフェースを実装する。チャネル（ChannelBase）は on('textChunk' 等) でイベントを購読する。
+// 状態はほぼすべて sessionId をキーにした Map / Set で持ち、子プロセス終了時と stop() で一括クリアする。
 export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
   private child: ChildProcess | null = null;
   private connection: ClientSideConnection | null = null;
   private options: AcpBridgeOptions;
   private _availableCommands: AvailableCommand[] = [];
+  // 【補足】channel_loop MCP サーバー本体（ChannelLoopTools.ts）。最初のツール/ハンドラー登録時に遅延生成される。
   private channelLoopMcpServer: ChannelLoopMcpServer | undefined;
   private readonly channelLoopToolHandlers: ChannelLoopToolHandler[] = [];
   private readonly channelTools: ChannelToolDefinition[] = [];
-  /** Channel instance that owns each session, for adapter-tool scoping. */
+  /** Channel instance that owns each session, for adapter-tool scoping. （アダプターツールの公開範囲を決めるための、各セッションを所有するチャネルインスタンス） */
   private readonly sessionOwners = new Map<string, string>();
+  // 【補足】このブリッジが newSession / loadSession で作成・再開したセッション ID の集合。
+  // 未知のセッションへの操作（btw、ターン途中メッセージ、drain 等）を拒否するための台帳。
   private readonly knownSessionIds = new Set<string>();
+  // 【補足】セッションごとのバインディングトークン（呼び出し側が渡す任意のオブジェクト）。discardSession() で
+  // 期待トークンと一致したときだけ破棄することで、同じ ID で再作成された新しい紐付けを古い破棄要求が消さないようにする。
   private readonly sessionBindingTokens = new Map<string, object | undefined>();
+  // 【補足】セッション → (toolCallId → ツール種別 kind)。tool_call_update には kind が省略されることがあるため、
+  // 最初の tool_call で見た kind を覚えておき、後続の更新イベントにも補完する。完了/失敗で削除する。
   private readonly toolCallKindsBySession = new Map<
     string,
     Map<string, string>
@@ -138,6 +190,13 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
    * owning turn never drained is taken back by the channel at the turn boundary
    * (`takeUndrainedMidTurnMessages`) and replayed as a new turn. Session
    * teardown (discard, process exit, stop) clears it.
+   *
+   * 日本語
+   * `queueMidTurnMessage` でキューに入れられ、子がツール実行バッチの合間に問い合わせてくる次の
+   * `craft/drainMidTurnQueue` で ACP 子プロセスに渡されるテキスト。1 回の drain 応答で渡すのは最大
+   * `MID_TURN_DRAIN_BATCH` 件。所有ターンが最後まで取り出さなかった分は、ターン境界でチャネルが
+   * （`takeUndrainedMidTurnMessages` で）回収し、新しいターンとして再実行する。
+   * セッションの後片付け（discard・プロセス終了・stop）でクリアされる。
    */
   private readonly midTurnMessageQueues = new Map<string, string[]>();
   /**
@@ -145,22 +204,40 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
    * NOT to whatever turn runs next: the channel takes them back at the turn
    * boundary and replays them as a new turn. Held here so a drain request can
    * never leak them into the next turn in the window before that happens.
+   *
+   * 日本語
+   * 所有ターンが取り出さないまま終了したメッセージ。これらはそのターンに属し、次に走るターンのものでは「ない」。
+   * チャネルがターン境界で回収して新しいターンとして再実行する。それまでの隙間に drain 要求が来ても
+   * 次のターンへ漏れないよう、通常のキューとは別にここで保持する。
    */
   private readonly undrainedMidTurnMessages = new Map<string, string[]>();
   /**
    * Sessions this bridge bound the channel_loop MCP server to. The binding is
    * the session's channel-tool identity: a `client_mcp/message` frame is served
    * only for a session in this ledger, never because the frame names one.
+   *
+   * 日本語
+   * このブリッジが channel_loop MCP サーバーをバインドしたセッションの集合。バインドがそのセッションの
+   * チャネルツール上の身元（identity）となる: `client_mcp/message` フレームはこの台帳にあるセッションに対してのみ
+   * 処理され、フレームがセッション名を名乗っているという理由だけでは決して処理されない。
    */
   private readonly channelLoopMcpBoundSessions = new Set<string>();
   /**
    * Ownership token of the bind attempt that added each session to the bound
    * ledger. A bind can outlive a discard/reload of its session, so a failed
    * attempt must only release a claim it still owns.
+   *
+   * 日本語
+   * 各セッションをバインド台帳に追加したバインド試行の所有トークン。バインド処理はそのセッションの
+   * discard / reload より長生きしうるため、失敗した試行は自分がまだ所有している占有（claim）だけを解放しなければならない。
+   * 【補足】トークンには空オブジェクト `{}` を使い、参照の同一性（===）だけで「どの試行のものか」を判定する。
    */
   private readonly channelLoopMcpBindClaims = new Map<string, object>();
-  /** In-flight per-session bindings, so one session binds once. */
+  /** In-flight per-session bindings, so one session binds once. （進行中のセッション単位のバインド処理。1 セッションが 1 回だけバインドされるようにする） */
   private readonly channelLoopMcpBindings = new Map<string, Promise<boolean>>();
+  // 【補足】ユーザーの応答待ちの権限要求。キーは requestId。resolve は requestPermission() が返した Promise を
+  // 解決する関数で、respondToPermission() / タイムアウト / キャンセルのいずれかで呼ばれる。
+  // backgroundWorkflowToolCallId はバックグラウンドワークフロー由来の要求のときだけ入る。
   private readonly pendingPermissions = new Map<
     string,
     {
@@ -180,13 +257,24 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     return this._availableCommands;
   }
 
+  // 【補足】子プロセスを起動して ACP 接続を確立する。手順:
+  //   1. プライベート親ケイパビリティ用のランダムトークンを生成
+  //   2. 現在の Node 実行ファイルで `<cliEntryPath> --acp [--model X]` を spawn（トークンは環境変数で渡す）
+  //   3. stderr の転送と、子の終了時の状態クリア＋'disconnected' イベントを設定
+  //   4. 1 秒待って起動失敗していないか確認
+  //   5. stdin/stdout を Web Streams に変換し NDJSON の ACP 接続（ClientSideConnection）を作る
+  //   6. initialize を送り（トークンを `_meta` にも載せる）、30 秒以内に応答が無ければ stop() して例外
   async start(): Promise<void> {
     const { cliEntryPath, cwd } = this.options;
     // Private-parent capability: marks this bridge as a trusted ACP parent of
     // the spawned child so trusted prompt metadata (e.g. the classifier's
     // display projection) survives the child's untrusted-caller strip.
+    // プライベート親ケイパビリティ: このブリッジを spawn した子の「信頼された ACP 親」として示し、
+    // 信頼された prompt メタデータ（例: 分類器の表示用射影）が、子による信頼されない呼び出し元向けの除去処理を通り抜けられるようにする。
     const privateParentCapability = randomBytes(32).toString('base64url');
 
+    // 【補足】親プロセスの Node オプション（execArgv）を引き継ぐが、`--inspect` / `--inspect-brk` だけは除く
+    // （子がデバッグポートを奪い合って起動に失敗するのを防ぐため【推測】）。
     const args = [
       ...process.execArgv.filter((a) => !/^--inspect(-brk)?($|=)/.test(a)),
       cliEntryPath,
@@ -196,6 +284,8 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
       args.push('--model', this.options.model);
     }
 
+    // 【補足】QWEN_CODE_DISABLE_CRON=1 で子側の cron（定期実行）を無効化する。チャネルの定期実行は
+    // channel_loop ツール経由で親（チャネル側スケジューラー）が管理するため【推測】。shell: false でシェルを介さず直接起動する。
     this.child = spawn(process.execPath, args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -207,6 +297,8 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
       shell: false,
     });
 
+    // 【補足】子の stderr は制御文字を除去・4096 文字に切り詰めて親の stderr に転送し、
+    // 同時にイベントループ停止ログを監視する（maybeKillOnEventLoopStall）。
     this.child.stderr?.on('data', (data: Buffer) => {
       const msg = data.toString().trim();
       if (msg) {
@@ -221,6 +313,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
       );
       // Do not emit sessionDied here: a full ACP process exit is handled by
       // channel start crash recovery, which reloads the persisted sessions.
+      // ここでは sessionDied を emit しない: ACP プロセス全体の終了は、チャネル起動処理のクラッシュ復旧
+      // （永続化済みセッションを再読み込みする）が扱うため。
+      // 【補足】待機中の権限要求はすべて cancelled で解決し、セッション単位の状態を全消去してから 'disconnected' を通知する。
       this.resolvePendingPermissions();
       this.knownSessionIds.clear();
       this.sessionBindingTokens.clear();
@@ -237,18 +332,27 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     });
 
     // Give the process a moment to start
+    // プロセスが起動するまで少し（1 秒）待つ
     await new Promise((resolve) => setTimeout(resolve, 1000));
 
     if (!this.child || this.child.killed) {
       throw new Error('ACP process failed to start');
     }
 
+    // 【補足】ACP SDK は Web Streams API を前提とするため、Node のストリームを Readable.toWeb / Writable.toWeb で変換する。
+    // `!` は非 null アサーション（stdio: 'pipe' なので stdout/stdin は必ず存在する）。
+    // ndJsonStream は 1 行 1 JSON（NDJSON）で JSON-RPC メッセージを読み書きするストリームを作る。
     const stdout = Readable.toWeb(
       this.child.stdout!,
     ) as ReadableStream<Uint8Array>;
     const stdin = Writable.toWeb(this.child.stdin!) as WritableStream;
     const stream = ndJsonStream(stdin, stdout);
 
+    // 【補足】ClientSideConnection の第 1 引数は「エージェント（子）から呼ばれる側」のハンドラー群を返すファクトリー。
+    // - sessionUpdate: ストリーミング中のテキスト・ツール呼び出し等の通知 → handleSessionUpdate()
+    // - requestPermission: ツール実行の許可要求 → チャネルのユーザーに問い合わせる
+    // - extMethod: ACP 標準外の拡張メソッド（client_mcp/message、drain 等）→ handleExtMethod()
+    // - extNotification: 拡張通知は無視する
     this.connection = new ClientSideConnection(
       (): Client => ({
         sessionUpdate: (params: SessionNotification): Promise<void> => {
@@ -289,6 +393,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     }
   }
 
+  // 【補足】channel_loop ツール（ループ作成/一覧/キャンセル）のハンドラーを登録する。同一ハンドラーの二重登録は無視。
+  // 登録後に MCP サーバーを用意し、既に存在する全セッションにもサーバーをバインドする（後から登録されても既存セッションで使えるように）。
+  // registerChannelTool() も同じ流れで、アダプター固有ツール（例: QQChannel.ts のプラットフォーム操作）を追加する。
   registerChannelLoopToolHandler(handler: ChannelLoopToolHandler): void {
     if (!this.channelLoopToolHandlers.includes(handler)) {
       this.channelLoopToolHandlers.push(handler);
@@ -308,6 +415,12 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
    * a name the built-in channel_loop_* tools already own. Two instances of the
    * same channel type register the same names, so the owner scopes the entry
    * instead of the second registration being dropped.
+   *
+   * 日本語
+   * 登録時の共通ガード: 所有チャネルごとに同名ツールは 1 つまで、かつ組み込みの channel_loop_* ツールが
+   * 既に使っている名前は決して使わせない。同じ種類のチャネルのインスタンスが 2 つあると同じ名前を登録するため、
+   * 2 件目の登録を捨てるのではなく owner でエントリーを区別する。
+   * 【補足】戻り値 true = 追加した、false = 拒否した（理由は stderr に出力）。
    */
   private addChannelTool(tool: ChannelToolDefinition): boolean {
     if (
@@ -337,6 +450,12 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
    * Adapter tools one bound session may see. Visibility follows the session's
    * channel: a session this bridge bound the server to sees its owner's tools
    * plus the ownerless ones; a session that never bound it sees nothing.
+   *
+   * 日本語
+   * あるバインド済みセッションに見せてよいアダプターツールの一覧。可視性はセッションのチャネルに従う:
+   * このブリッジがサーバーをバインドしたセッションには、所有チャネルのツールと owner 無しのツールが見え、
+   * 一度もバインドしていないセッションには何も見えない。
+   * 【補足】ChannelLoopMcpServer の extraTools コールバック（ensureChannelToolServer 参照）として tools/list 時に呼ばれる。
    */
   private channelToolsForSession(sessionId: string): ChannelToolDefinition[] {
     if (
@@ -362,6 +481,19 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
    * be treated as that one. The child injects the id into its own reverse
    * frames and the model cannot set it, which is what makes the ledger — not
    * the frame — the authority on which chat a call may touch.
+   *
+   * 日本語
+   * `client_mcp/message` フレーム 1 つに対するチャネルツール上の身元を決める。フレームの `sessionId` は
+   * 単なる運び手（carrier）であって資格情報（credential）ではない: このブリッジ自身が channel_loop サーバーを
+   * そのセッションにバインドした場合にのみ解決されるので、ブリッジが一度もバインドしていない ID は何にも解決されず、
+   * どのチャネルツールも実行できない。
+   *
+   * これはメンバーシップの確認であって、トランスポートの確認ではない: バインド台帳にある ID はすべて解決されるので、
+   * あるバインド済みセッションが別のバインド済みセッションの ID を名乗れば、そちらとして扱われてしまう。
+   * ID は子プロセスが自分の逆方向フレームに注入するもので、モデルが設定することはできない。だからこそ、
+   * 呼び出しがどのチャットに触れてよいかの権威はフレームではなく台帳になる。
+   * 【補足】セキュリティ上の要点: LLM（モデル）がツール引数で別チャットの ID を指定しても、それはフレームの sessionId には
+   * 反映されないため、他チャットへの操作（なりすまし）はできない設計になっている。
    */
   private boundSessionId(params: Record<string, unknown>): string | undefined {
     const sessionId = params['sessionId'];
@@ -371,7 +503,8 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
       : undefined;
   }
 
-  /** Bind the channel_loop server to every session this bridge already knows. */
+  /** Bind the channel_loop server to every session this bridge already knows. （このブリッジが既に知っている全セッションに channel_loop サーバーをバインドする） */
+  // 【補足】`void promise` は「結果を待たない（fire-and-forget）」ことを明示する書き方。失敗は registerChannelLoopMcpServer 内でログ済み。
   private bindKnownSessions(): void {
     for (const sessionId of this.knownSessionIds) {
       if (!this.channelLoopMcpBoundSessions.has(sessionId)) {
@@ -380,6 +513,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     }
   }
 
+  // 【補足】channel_loop MCP サーバーを必要時に 1 度だけ生成する（`??=` は左辺が null/undefined のときだけ代入する演算子）。
+  // 第 1 引数: ループツール（create/list/cancel）の実処理。セッションに応じたハンドラーへ委譲する。
+  // 第 2 引数: extraTools = そのセッションに見せるアダプターツール、loopToolsEnabled = ループハンドラーが 1 つ以上あるときだけループツールを公開。
   private ensureChannelToolServer(): ChannelLoopMcpServer {
     return (this.channelLoopMcpServer ??= new ChannelLoopMcpServer(
       {
@@ -400,6 +536,8 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     ));
   }
 
+  // 【補足】セッションの承認モード（ツール実行時の確認の厳しさ）を ACP の setSessionMode で適用する。
+  // 失敗した場合は中途半端なセッションを残さないよう子側でセッションを閉じてから（閉じる失敗はログのみ）、元のエラーを再送出する。
   private async applySessionApprovalMode(
     conn: ClientSideConnection,
     sessionId: string,
@@ -420,6 +558,11 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     }
   }
 
+  // 【補足】新規セッションを作成する（packages/channels/base/src/SessionRouter.ts がチャットごとのセッションを用意するときに呼ぶ）。
+  // 手順: ACP newSession → 承認モード適用 → 既知セッション・バインディングトークン・所有チャネルを記録 →
+  // channel_loop MCP サーバーをバインド（完了まで待つ）→ セッション ID を返す。
+  // mcpServers: [] … チャネル用の MCP はこの後 runtime-add でセッション単位に追加するため、作成時は空。
+  // loadSession() は ACP の unstable_resumeSession で既存セッションを再開する以外は同じ流れ。
   async newSession(
     cwd: string,
     options?: ChannelAgentBridgeSessionOptions,
@@ -463,6 +606,15 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     return sessionId;
   }
 
+  // 【補足】ユーザーのメッセージを 1 ターン分送信し、エージェントの最終返信テキストを返す（ChannelBase から呼ばれる）。
+  // 流れ:
+  //   1. 前ターンの取り残しメッセージを破棄、未バインドなら channel_loop MCP のバインドを再試行（待たない）
+  //   2. textChunk / slashCommandOutput / turnNotice / responseBoundary のリスナーを一時的に登録して本文を収集
+  //      （responseBoundary が来ると、それまでの本文を捨てる = ツール呼び出し前の途中発話ではなく最後の応答だけを返す）
+  //   3. 画像 + テキストのプロンプトを `_meta` 付きで conn.prompt() に送り、ターン終了まで await
+  //   4. 返信本文を決める: per_task モードなら `_meta` のタスク結果、そうでなければ収集したチャンク（無ければスラッシュコマンド出力）
+  //   5. turnNotice があれば本文の先頭に付ける
+  //   6. finally でリスナーを外し、取り出されなかったターン途中メッセージを「回収待ち」に移す
   async prompt(
     sessionId: string,
     text: string,
@@ -472,12 +624,19 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     // A new turn must never inherit text the previous turn left queued: the
     // channel takes undrained messages at the turn boundary, so anything still
     // here was abandoned and is dropped rather than read as this turn's input.
+    // 新しいターンが前ターンの残したキュー済みテキストを引き継いではならない: チャネルはターン境界で
+    // 取り出されなかったメッセージを回収するので、ここにまだ残っているものは放棄されたものとみなし、
+    // このターンの入力として読まずに破棄する。
     this.dropStaleUndrainedMidTurnMessages(sessionId);
     // A binding skipped at session creation (MCP budget, one transient
     // runtime-add failure) must not cost the session every channel tool for its
     // lifetime. Retry it on the next turn, fire-and-forget so a slow or skipped
     // bind never delays the prompt; registerChannelLoopMcpServer is idempotent
     // and deduplicates concurrent attempts.
+    // セッション作成時にスキップされたバインド（MCP の予算超過や一時的な runtime-add 失敗）のせいで、
+    // そのセッションが生涯すべてのチャネルツールを失ってはならない。次のターンで再試行するが、遅い・スキップされた
+    // バインドがプロンプトを遅らせないよう結果は待たない（fire-and-forget）。registerChannelLoopMcpServer は
+    // 冪等（idempotent）で、同時の試行も重複排除する。
     if (
       this.knownSessionIds.has(sessionId) &&
       !this.channelLoopMcpBoundSessions.has(sessionId)
@@ -489,7 +648,10 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     let slashCommandOutput = '';
     // A turn notice rides the reply, so it keeps its own buffer that response
     // boundaries never clear.
+    // ターン通知は返信に添えて届けるものなので、レスポンス境界でクリアされない専用バッファに保持する。
     let turnNotice = '';
+    // 【補足】以下のリスナーは他セッションのイベントも受け取るため、sid === sessionId で自セッション分だけを拾う。
+    // スラッシュコマンド出力は「最後の 1 件」で上書きする（連結しない）。
     const onChunk = (sid: string, chunk: string) => {
       if (sid === sessionId) chunks.push(chunk);
     };
@@ -510,6 +672,7 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     this.on('turnNotice', onTurnNotice);
     this.on('responseBoundary', clearChunks);
 
+    // 【補足】ACP のプロンプトはコンテンツブロックの配列。画像ブロック（base64）を先に並べ、最後にテキストを置く。
     const prompt: Array<Record<string, unknown>> = [];
     for (const image of resolvePromptImages(options)) {
       prompt.push({
@@ -520,6 +683,10 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     }
     prompt.push({ type: 'text', text });
 
+    // 【補足】`_meta` に載せる内容:
+    // - CHANNEL_PROMPT_META_KEY: チャネル経由のターンであることの印（子はプライベート親ケイパビリティで信頼を確認する）
+    // - workflowOrigin / outputMode / displayText: 指定されたときだけ条件付きスプレッドで追加する
+    // `prompt as Array<{ type: 'text'; ... }>` は SDK の型に合わせるための型アサーション（実際には画像ブロックも含む）。
     try {
       const result = await conn.prompt({
         sessionId,
@@ -539,6 +706,7 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
             : {}),
         },
       });
+      // 【補足】per_task モードでキャンセルされたターンは、部分的な本文を返さず専用エラーで呼び出し側に知らせる。
       if (
         options?.outputMode === 'per_task' &&
         result?.stopReason === 'cancelled'
@@ -570,10 +738,16 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
       // not be read by the next one. Hand it back through the settled slot so
       // the channel can replay it as its own turn (the drain response can no
       // longer return it).
+      // ターン境界: まだキューに残っているものはすべて「このターン」に属し、次のターンに読まれてはならない。
+      // 確定済み（settled）スロットに移して渡し、チャネルが独立したターンとして再実行できるようにする
+      // （drain 応答ではもう返せないため）。
       this.settleUndrainedMidTurnQueue(sessionId);
     }
   }
 
+  // 【補足】実行中ターンを止めずに横道の質問（BTW）を子へ投げる。未知セッションは即エラー。
+  // AbortSignal で呼び出し側から中断でき（withAbortSignal）、応答の sessionId 不一致や answer の型不正は
+  // 不正応答として例外にする（別セッションの回答を誤って返さないための検証）。
   async btw(
     sessionId: string,
     question: string,
@@ -604,6 +778,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     };
   }
 
+  // 【補足】実行中ターンをキャンセルする。成否にかかわらず finally で、そのセッションの待機中権限要求のうち
+  // バックグラウンドワークフロー由来でないもの（toolCallId が無いもの）だけを cancelled で解決する。
+  // バックグラウンドワークフローの承認は前景ターンのキャンセルとは独立して生き続けるため残す【推測】。
   async cancelSession(sessionId: string): Promise<void> {
     const conn = this.ensureConnection();
     try {
@@ -613,9 +790,13 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     }
   }
 
+  // 【補足】実行中ターンへの追加メッセージをキューに入れる（ChannelBase から呼ばれる）。
+  // 判定順: 空白のみ → 未知セッション → 件数/合計文字数の上限超過。いずれかに該当すれば accepted: false を返し、
+  // 代替配送は呼び出し側に任せる。受け付けた場合は子の次の drain 要求（handleExtMethod）で渡される。
   queueMidTurnMessage(sessionId: string, text: string): MidTurnQueueReceipt {
     // A blank entry would make the child treat the whole drain as malformed
     // (it rejects whitespace-only messages), so it never enters the queue.
+    // 空のエントリーがあると、子は drain 全体を不正とみなす（空白のみのメッセージを拒否する）ため、キューには決して入れない。
     if (!text.trim()) return { accepted: false, reason: 'blank' };
     if (!this.knownSessionIds.has(sessionId)) {
       return { accepted: false, reason: 'unknown-session' };
@@ -632,6 +813,10 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
       // turn), so only report the refusal here; the CALLER's log states the
       // outcome. Never log the message bytes: the queue carries private chat
       // text, and the sanitizer only strips controls — it does not redact.
+      // 切り詰めずに拒否する: 半端な指示は実行中のターンを誤った方向へ導きかねない。ブリッジは呼び出し側が
+      // まだそのテキストを届けられるか（呼び出し側は上限付きのフォールバックを持ち、次のターンで再実行するかもしれない）を
+      // 知らないので、ここでは拒否したことだけを報告し、結果は「呼び出し側」のログが述べる。メッセージ本文は決してログに出さない:
+      // キューには非公開のチャット本文が入っており、サニタイザーは制御文字を除くだけで秘匿化（redact）はしないため。
       process.stderr.write(
         `[AcpBridge] Mid-turn queue at capacity for session ${sanitizeLogText(sessionId, 128)} (reason=capacity, queue=${queue.length}/${MID_TURN_QUEUE_MAX_MESSAGES} messages, ${queuedChars}/${MID_TURN_QUEUE_MAX_CHARS} chars); caller owns fallback (${text.length} chars)\n`,
       );
@@ -642,11 +827,16 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     return { accepted: true };
   }
 
+  // 【補足】ターン終了後にチャネル（ChannelBase）が呼び、取り出されなかったメッセージを回収する。
+  // 回収済みスロット（settled）＋まだキューにある分（queued）の順で連結して返し、両方を空にする。
+  // dropMidTurnMessages() はターンがキャンセルされたときに両方を単に捨てる版。
   takeUndrainedMidTurnMessages(sessionId: string): string[] {
     const settled = this.undrainedMidTurnMessages.get(sessionId) ?? [];
     // A message accepted in the window between the turn settling and the
     // channel taking back ownership still belongs to that turn, so it is
     // included rather than left for the next drain.
+    // ターンの確定からチャネルが所有権を取り戻すまでの隙間に受け付けたメッセージも、そのターンに属するので、
+    // 次の drain に残さずここに含める。
     const queued = this.midTurnMessageQueues.get(sessionId) ?? [];
     if (settled.length === 0 && queued.length === 0) return [];
     this.undrainedMidTurnMessages.delete(sessionId);
@@ -659,6 +849,8 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     this.midTurnMessageQueues.delete(sessionId);
   }
 
+  // 【補足】prompt() の finally から呼ばれる。キューに残った分を「回収待ち」（undrainedMidTurnMessages）へ移す。
+  // これ以降、子の drain 要求ではこれらは返らない（次ターンへの漏れ防止）。
   private settleUndrainedMidTurnQueue(sessionId: string): void {
     const queued = this.midTurnMessageQueues.get(sessionId);
     if (!queued || queued.length === 0) return;
@@ -670,6 +862,7 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     );
   }
 
+  // 【補足】prompt() の冒頭で呼ばれる。チャネルが回収しなかった「回収待ち」メッセージは放棄されたとみなして捨て、件数だけログに残す。
   private dropStaleUndrainedMidTurnMessages(sessionId: string): void {
     const settled = this.undrainedMidTurnMessages.get(sessionId);
     if (!settled || settled.length === 0) return;
@@ -679,6 +872,11 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     );
   }
 
+  // 【補足】ブリッジが持つセッションを破棄する。
+  //   1. expectedBindingToken が指定され、現在のトークンと一致しなければ何もしない（別の紐付けで再作成済みの場合を守る）
+  //   2. 未知セッションなら何もしない（knownSessionIds.delete の戻り値で判定）
+  //   3. セッション単位の状態を全部消し、待機中の権限要求を cancelled で解決
+  //   4. 接続中なら、バインド済みだった channel_loop MCP を子から外し、子側のセッションを閉じる
   async discardSession(
     sessionId: string,
     expectedBindingToken?: object,
@@ -708,6 +906,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     await conn.extMethod('qwen/control/session/close', { sessionId });
   }
 
+  // 【補足】チャネルのユーザーが権限要求に回答したときに呼ばれる。待機中の要求があればタイマーを止め、
+  // requestPermission() の Promise を解決して（＝子へ ACP 応答が返る）'permissionResolved' を通知する。
+  // 既にタイムアウト・キャンセル済みなら false。
   async respondToPermission(
     requestId: string,
     response: RequestPermissionResponse,
@@ -726,6 +927,8 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     return true;
   }
 
+  // 【補足】ブリッジを停止する。全状態をクリアして子プロセスを kill（既定は SIGTERM）する。
+  // 子の 'exit' ハンドラーでも同様のクリアが走るが、二重に行っても害は無い。
   stop(): void {
     this.resolvePendingPermissions();
     this.knownSessionIds.clear();
@@ -744,12 +947,23 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     this.connection = null;
   }
 
+  // 【補足】子プロセスが存在し、kill されておらず、まだ終了コードを持たない（生きている）ときだけ接続中とみなす。
   get isConnected(): boolean {
     return (
       this.child !== null && !this.child.killed && this.child.exitCode === null
     );
   }
 
+  // 【補足】子からの session/update 通知を種類（update.sessionUpdate）ごとにチャネル向けイベントへ変換する。
+  // - agent_message_chunk: アシスタント本文。サブエージェント由来（parentToolCallId あり）は無視。
+  //   qwenDiscreteMessage（独立メッセージ）なら、バックグラウンド完了通知 → 'backgroundResponse'、
+  //   画像認識ブリッジの通知 → 'textChunk'。通常本文は turnNotice / slashCommandOutput / textChunk に振り分ける。
+  // - tool_call / tool_call_update: 'toolCall' イベント。新しいツール呼び出し開始時は responseBoundary も出す。
+  // - plan: 計画更新もレスポンス境界として扱う。
+  // - available_commands_update: スラッシュコマンド一覧を更新（別名 altNames を補完）。
+  // 最後に、種類を問わず生の通知を 'sessionUpdate' として再送出する。
+  // 【補足】params を `as unknown as Record<...>` と二段キャストしているのは、SDK の厳密な型を一旦捨てて
+  // 未知のフィールド（_meta 等）を自由に読むため（TypeScript では無関係な型への直接キャストはエラーになる）。
   private handleSessionUpdate(params: SessionNotification): void {
     const { sessionId } = params;
     const update = (params as unknown as Record<string, unknown>)['update'] as
@@ -769,6 +983,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
           | { type?: string; text?: string }
           | undefined;
         if (meta?.['qwenDiscreteMessage'] === true) {
+          // 【補足】バックグラウンドタスク完了時にエージェントが自発的に返す応答。書き換え済み（rewritten）や
+          // per_task のタスク出力（CHANNEL_TASK_OUTPUT_META_KEY）は別経路で届くため除外する。
+          // 本文が空でも turnComplete（ターン完了）の合図なら、チャネルが後処理できるよう emit する。
           if (
             meta['source'] === 'background_notification_response' &&
             meta['rewritten'] !== true &&
@@ -800,6 +1017,7 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
         if (content?.type === 'text' && content.text) {
           if (meta?.[CHANNEL_TURN_NOTICE_META_KEY] === true) {
             // Keep notices outside the text buffer cleared by tool boundaries.
+            // 通知は、ツール境界でクリアされる本文バッファとは別に保持する。
             this.emit('turnNotice', sessionId, content.text);
             break;
           }
@@ -820,6 +1038,11 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
         const explicitKind =
           typeof update['kind'] === 'string' ? update['kind'] : '';
         const meta = update['_meta'] as Record<string, unknown> | undefined;
+        // 【補足】以下のガードで 'toolCall' を出さずに抜けるケース:
+        //   (a) バックグラウンドワークフローの承認対象ツールが完了/失敗 → 対応する待機中の権限要求を自動キャンセル
+        //   (b) ライフサイクル情報だけで status も content も無い更新
+        //   (c) kind 無しの in_progress でシェル/サブエージェントの進捗だけを運ぶハートビート
+        //   (d) kind が明示されず、過去に記録した kind も無い（どのツールか不明）
         if (
           type === 'tool_call_update' &&
           meta?.[BACKGROUND_WORKFLOW_APPROVAL_META_KEY] === true &&
@@ -844,8 +1067,13 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
           // Matches the DaemonChannelBridge guard: kindless in_progress frames
           // carrying only shell or subagent progress are heartbeats, not phase
           // changes, and must not restore the slot kind onto the reaction/card.
+          // DaemonChannelBridge のガードと同じ: kind を持たず、シェルまたはサブエージェントの進捗だけを運ぶ
+          // in_progress フレームはハートビートであってフェーズ変化ではないので、リアクション/カードに
+          // 記録済みの kind を復元してはならない。
           break;
         }
+        // 【補足】kind の補完: 明示された kind を優先し、無ければ同じ toolCallId で以前記録した kind を使う。
+        // 新規 tool_call または kind が明示されたときは記録を更新し、completed/failed になったら記録を消す（メモリリーク防止）。
         let sessionKinds = this.toolCallKindsBySession.get(sessionId);
         const kind = explicitKind || sessionKinds?.get(toolCallId);
         if (!kind) break;
@@ -895,6 +1123,7 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
       }
       default:
         // Ignore other session update types
+        // その他のセッション更新種別は無視する
         break;
     }
 
@@ -908,6 +1137,12 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     return this.connection;
   }
 
+  // 【補足】子からのツール実行許可要求を受け、チャネルのユーザーの回答を待つ Promise を返す（ACP の応答はこの Promise の解決値）。
+  //   1. 一意な requestId を採番し、sessionId が無い場合は toolCallId で代用する
+  //   2. バックグラウンドワークフロー由来なら toolCallId を控えておく（完了/失敗通知で自動キャンセルするため）
+  //   3. 5 分のタイムアウトを設定（期限切れなら cancelled で解決）。timeout.unref() でこのタイマーがプロセス終了を妨げないようにする
+  //   4. 前景の要求ならレスポンス境界を出し（それまでの本文を確定）、'permissionRequest' でチャネルに問い合わせる
+  // 解決は respondToPermission() / タイムアウト / resolvePendingPermissions() のいずれか。
   private requestPermission(
     request: RequestPermissionRequest,
   ): Promise<RequestPermissionResponse> {
@@ -960,6 +1195,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     this.emit('responseBoundary', sessionId);
   }
 
+  // 【補足】待機中の権限要求を一括で cancelled として解決する。
+  // sessionId 省略時は全セッションが対象。matches は backgroundWorkflowToolCallId を受け取る絞り込み条件（既定は全件）。
+  // Map を for...of で回しながら delete しているが、JavaScript の Map は反復中の削除を安全に扱える。
   private resolvePendingPermissions(
     sessionId?: string,
     matches: (
@@ -986,6 +1224,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     }
   }
 
+  // 【補足】子の stderr にイベントループ停止ログがあり、停止時間が閾値（5 分）以上なら子を SIGKILL する。
+  // 子が終了すると 'exit' → 'disconnected' が発火し、packages/cli/src/commands/channel/start.ts のクラッシュ復旧で
+  // 新しいブリッジが作られる（= 実質的な再起動）。
   private maybeKillOnEventLoopStall(stderr: string): void {
     const match = ACP_EVENT_LOOP_STALL_RE.exec(stderr);
     if (!match) return;
@@ -1011,6 +1252,14 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
    * session-scoped runtime-add. The child then drives that server through the
    * session's own `sendSdkMcpMessage`, so its reverse frames carry the session
    * id, and the binding here is what makes that id trustworthy.
+   *
+   * 日本語
+   * channel_loop SDK MCP サーバーを、子のセッション単位 runtime-add を通じて「1 つの」セッションにバインドする。
+   * 子はその後、そのセッション自身の `sendSdkMcpMessage` でサーバーを駆動するので、逆方向フレームには
+   * セッション ID が載る。そしてここでのバインドこそが、その ID を信頼できるものにする。
+   * 【補足】重複排除の仕組み: 進行中のバインドがあればその Promise を返し、バインド済みなら true を即返す。
+   * 新規なら bindChannelLoopMcpServer() の Promise を channelLoopMcpBindings に登録し、完了時（finally）に
+   * 自分自身がまだ登録されている場合だけ取り除く。戻り値は「バインドできたか」。
    */
   private async registerChannelLoopMcpServer(
     sessionId: string,
@@ -1032,12 +1281,19 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     // Claim the binding before the runtime-add can answer: the child discovers
     // the newly added server inside that call, so its `tools/list` frame can
     // arrive before the add resolves, and it must already resolve here.
+    // runtime-add が応答する前にバインドを占有（claim）しておく: 子はその呼び出しの中で新しく追加された
+    // サーバーを発見するので、`tools/list` フレームが add の完了より先に届くことがあり、その時点でここで解決できなければならない。
     this.channelLoopMcpBoundSessions.add(sessionId);
     // The claim is ownership-checked: a discard can drop it and a reload can
     // bind the same session again while this attempt is still in flight, so a
     // late failure must not erase the newer attempt's claim.
+    // 占有は所有権チェック付き: この試行が進行中の間に、discard が占有を外し、reload が同じセッションを
+    // 再バインドすることがありうるので、遅れて届いた失敗が新しい試行の占有を消してはならない。
     const claim: object = {};
     this.channelLoopMcpBindClaims.set(sessionId, claim);
+    // 【補足】子へ runtime-add を送る。config.type 'sdk' + CLIENT_MCP_OVER_WS_CONFIG_FLAG は
+    // 「MCP サーバーの実体はクライアント（このブリッジ）側にあり、メッセージは client_mcp/message で中継する」という指定。
+    // 子が予算超過などで登録をスキップした場合（{ skipped: true, reason }）や失敗・タイムアウト時は占有を解放して false を返す。
     try {
       const result = await withTimeout(
         this.connection!.extMethod(SESSION_MCP_RUNTIME_ADD_METHOD, {
@@ -1072,6 +1328,10 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
   /**
    * Release a failed bind's optimistic claim, but only while this attempt
    * still owns it: a newer bind for the same session may have claimed it.
+   *
+   * 日本語
+   * 失敗したバインドが楽観的に取った占有を解放する。ただし、この試行がまだ所有している場合に限る:
+   * 同じセッションに対するより新しいバインドが占有を取っているかもしれないため。
    */
   private releaseChannelLoopMcpBindClaim(
     sessionId: string,
@@ -1082,6 +1342,7 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     this.channelLoopMcpBoundSessions.delete(sessionId);
   }
 
+  // 【補足】discardSession() から呼ばれ、子側のセッションから channel_loop MCP サーバーを外す。失敗はログのみで例外にしない。
   private async removeChannelLoopMcpServer(
     conn: ClientSideConnection,
     sessionId: string,
@@ -1103,6 +1364,11 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     }
   }
 
+  // 【補足】子から呼ばれる拡張メソッドのディスパッチャー。
+  // - client_mcp/message: channel_loop MCP サーバー宛ての JSON-RPC フレーム → handleClientMcpMessage()
+  // - craft/drainMidTurnQueue: ターン途中メッセージを最大 MID_TURN_DRAIN_BATCH 件返し、残りはキューに残す
+  // - craft/claimTodoStopGuardContinuation: 既知セッションなら claimed=true
+  // それ以外は JSON-RPC の methodNotFound エラーを投げる。
   private async handleExtMethod(
     method: string,
     params: Record<string, unknown>,
@@ -1121,6 +1387,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
       // (MAX_MID_TURN_DRAIN_ITEMS in the child); it DROPS the overflow rather
       // than deferring it, so anything past the batch stays queued for the
       // child's next drain request.
+      // 1 応答に載せられるのは、ACP 子プロセスが消費する件数（子側の MAX_MID_TURN_DRAIN_ITEMS）まで。
+      // 子は超過分を後回しにせず「捨てる」ので、バッチを超えた分は子の次の drain 要求までキューに残しておく。
+      // 【補足】hasQueuedPrompt: false … このブリッジは「次のターン用にキュー済みのプロンプト」を子に知らせる仕組みを持たない。
       const batch = queued?.slice(0, MID_TURN_DRAIN_BATCH) ?? [];
       if (queued) {
         const rest = queued.slice(MID_TURN_DRAIN_BATCH);
@@ -1143,6 +1412,12 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     throw RequestError.methodNotFound(method);
   }
 
+  // 【補足】子から中継されてきた channel_loop MCP サーバー宛ての JSON-RPC メッセージを処理する。
+  //   1. サーバー未生成・サーバー名不一致・payload 不正ならエラー
+  //   2. フレームの sessionId をバインド台帳で検証（boundSessionId）。台帳に無い ID は carriedSessionId として
+  //      別枠で渡す（ChannelLoopMcpServer 側で「ID 無し」と「バインド無し」のエラー文言を区別するためだけに使い、権限は与えない）
+  //   3. ChannelLoopMcpServer.handleMessage() で処理し、診断ログ（任意）を出す
+  //   4. 通知（応答不要）だった場合は空の result を返す（ACP の拡張メソッドは何らかの応答を返す必要があるため）
   private async handleClientMcpMessage(
     params: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -1181,6 +1456,12 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
    * method it is, which session id the frame carried, whether this bridge had
    * bound that session, and what the reply contained. Off by default because
    * the read runs per frame on a hot path.
+   *
+   * 日本語
+   * `QWEN_CHANNEL_TOOL_DIAG=1` のときの、`client_mcp/message` フレーム 1 つ分のトレース: どのメソッドか、
+   * フレームがどのセッション ID を運んでいたか、このブリッジがそのセッションをバインドしていたか、返信に何が入っていたか。
+   * 読み取りがホットパス上でフレームごとに走るため、既定では無効。
+   * 【補足】出力対象は tools/list と tools/call のみ。チャット本文ではなくツール名・件数・エラー概要だけを記録する。
    */
   private logChannelToolDiagnostic(
     params: Record<string, unknown>,
@@ -1206,6 +1487,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     // A known-but-unbound session is exactly the state this switch exists to
     // explain, so resolve the owner from the id the frame carried too. An id
     // in neither ledger acquires nothing (fail closed).
+    // 既知だが未バインドのセッションこそ、このスイッチが説明するために存在する状態なので、フレームが運んできた ID からも
+    // 所有チャネルを解決する。どちらの台帳にも無い ID は何も得られない（安全側に倒す = fail closed）。
+    // 【補足】ここでの解決は診断ログ表示のためだけで、ツール実行の権限判定には使われない。
     const ownerId =
       sessionId ??
       (carried !== undefined && this.knownSessionIds.has(carried)
@@ -1227,6 +1511,8 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
       // The tool name is what separates a loop-handler failure from a platform
       // failure; the JSON-RPC error arm never carries a result, so read it
       // alongside the result arm or a failed call looks like a success.
+      // ツール名は、ループハンドラーの失敗とプラットフォーム側の失敗を見分ける手掛かりになる。JSON-RPC の
+      // error 側の応答には result が無いので、result 側と並べて error も読まないと、失敗した呼び出しが成功に見えてしまう。
       const toolName = readToolCallName(message);
       detail =
         `tool=${toolName === undefined ? '<none>' : sanitizeLogText(toolName, 64)}` +
@@ -1242,6 +1528,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
     );
   }
 
+  // 【補足】ループツール呼び出しを処理するハンドラーを選ぶ。
+  // ハンドラーが 1 つだけで canHandle を持たなければそれを無条件に使う（単一チャネルの単純な構成）。
+  // それ以外は canHandle(sessionId) が true を返す最初のハンドラーを使い、無ければエラー（MCP 側でツールエラーとして返る）。
   private resolveChannelLoopToolHandler(
     sessionId: string,
   ): ChannelLoopToolHandler {
@@ -1263,6 +1552,9 @@ export class AcpBridge extends EventEmitter implements ChannelAgentBridge {
   }
 }
 
+// 【補足】Promise にタイムアウトを付けるヘルパー。Promise.race で「本処理」と「指定時間後に reject する Promise」を競わせる。
+// 元の処理自体はキャンセルされない（結果が無視されるだけ）点に注意。finally でタイマーを必ず解除し、
+// unref() でタイマーがプロセスの終了を引き止めないようにする。<T> はジェネリクスで、本処理の結果型をそのまま返す。
 async function withTimeout<T>(
   operation: Promise<T>,
   timeoutMs: number,
@@ -1280,6 +1572,9 @@ async function withTimeout<T>(
   }
 }
 
+// 【補足】AbortSignal（中断シグナル）で Promise の待機を打ち切れるようにするヘルパー（btw() で使用）。
+// signal が abort されると AbortError で reject する。withTimeout と同様、元の処理そのものは止まらない。
+// finally でリスナーを外し、長寿命の signal にリスナーが溜まらないようにしている。
 async function withAbortSignal<T>(
   operation: Promise<T>,
   signal?: AbortSignal,
@@ -1304,7 +1599,7 @@ function createAbortError(): Error {
   return error;
 }
 
-/** Tool name a `tools/call` payload names, for the diagnostic trace. */
+/** Tool name a `tools/call` payload names, for the diagnostic trace. （診断トレース用に、`tools/call` ペイロードが指定しているツール名を取り出す） */
 function readToolCallName(
   message: Record<string, unknown> | undefined,
 ): string | undefined {
@@ -1314,7 +1609,7 @@ function readToolCallName(
   return typeof name === 'string' && name.length > 0 ? name : undefined;
 }
 
-/** Stringify a JSON-RPC error reply for the diagnostic trace. */
+/** Stringify a JSON-RPC error reply for the diagnostic trace. （診断トレース用に、JSON-RPC のエラー応答を文字列化する。循環参照などで失敗したら String() に縮退） */
 function describeRpcError(error: unknown): string {
   try {
     return JSON.stringify(error) ?? String(error);
@@ -1323,6 +1618,8 @@ function describeRpcError(error: unknown): string {
   }
 }
 
+// 【補足】runtime-add の結果が「スキップされた」（{ skipped: true }）かを判定する。
+// formatSkippedRegistrationReason はその理由をログ用に整形する（理由が無ければ '.' だけ）。
 function isSkippedMcpRegistration(result: unknown): boolean {
   return (
     typeof result === 'object' &&

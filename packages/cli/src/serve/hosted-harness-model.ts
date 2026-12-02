@@ -91,8 +91,9 @@ import {
 //   4. モデルへ送信しストリーム（LlmEventType）を処理 → 5. ツール呼び出しがあれば HostedWorkspaceToolTurn で実行し
 //      結果を次のラウンドとして再送 → 6. ツール呼び出しが無ければ Stop フックを経て結果を返す
 // というラウンドを繰り返す。ツール実行はハーネスのホストではなく、外部ワークスペース（toolTurn）側で行われる。
-// 主な呼び出し元: packages/cli/src/serve/hosted-harness-session/turn.ts、takeover-routes.ts、
-// hosted-workflow-turn.ts、hosted-runtime-recovery.ts、hosted-context-compression.ts。
+// 主な呼び出し元: runHostedHarnessTextTurn は packages/cli/src/serve/hosted-harness-session/turn.ts、takeover-routes.ts、
+// hosted-workflow-turn.ts から。applyHostedModelPin は hosted-workflow-turn.ts・hosted-context-compression.ts、
+// hostedToolOutputBudget は turn.ts・takeover-routes.ts・hosted-runtime-recovery.ts からも使われる。
 // ほかに、ループ（定期ウェイクアップ）の発火時再審査用分類器 createHostedLoopFireClassifier と、
 // モデル API エラーの分類（HostedModelApiError）を提供する。
 
@@ -1065,7 +1066,7 @@ async function runPreparedHostedHarnessTextTurn(
     }
     let originalUserText: Promise<ReadonlyMap<string, string>> | undefined;
     const classifierActions: Content[] = [];
-    // 【補足】自動承認モード等で使うツール呼び出しの権限分類器（classifyAction）。分類器に渡す会話は、
+    // 【補足】ツール呼び出しの権限分類器（classifyAction。【推測】自動承認モード等で使われる）。分類器に渡す会話は、
     // 本物のユーザー発言（provenance が real_user で、エージェント間メッセージでないもの）の原文と、
     // モデルの functionCall だけに絞る（ツール結果などを経由したプロンプトインジェクションの影響を減らすため【推測】）。
     // ユーザー原文が取得できない場合はフェイルクローズ（shouldBlock + unavailable）。
@@ -1254,7 +1255,8 @@ async function runPreparedHostedHarnessTextTurn(
     input.hooks?.setMessagesProvider(() =>
       client.getHistory().map((message) => ({ ...message })),
     );
-    // 【補足】最初にモデルへ送る内容。再開時はツール結果（PostToolUse 系フックの再適用後）、通常時は加工済みプロンプト＋添付。
+    // 【補足】最初にモデルへ送る内容。再開時はツール結果（toolTurn.resumeHookResults() で記録済みフック結果を補完したもの。
+    // 実装は hosted-workspace-tool-turn.ts）、通常時は加工済みプロンプト＋添付。
     let request: Part[] = input.resumeFromToolResults
       ? ((await input.toolTurn?.resumeHookResults?.(
           input.resumeFromToolResults,

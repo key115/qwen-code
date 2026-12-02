@@ -425,8 +425,8 @@ export function writeDaemonDiscovery(
 // 【補足】ディスカバリーディレクトリ内の全レコードを読む。呼び出し元: commands/daemon.ts
 // （一覧表示・起動待ちのポーリング）、commands/attach.ts（接続先探索）。
 // - ディレクトリが無ければ空の結果を返す（デーモンが一度も起動していない状態）。
-// - `daemon-*.json` だけを対象にし、lstat でシンボリックリンク等の非通常ファイルを除外する
-//   （リンク経由で別ファイルを読ませる細工への対策【推測】）。
+// - `daemon-*.json` だけを対象にし、lstat でシンボリックリンク等の非通常ファイルを読まずに
+//   invalid（理由 'not a regular file'）へ回す（リンク経由で別ファイルを読ませる細工への対策【推測】）。
 // - 1 ファイルの読み込み・JSON 解析・形式検証に失敗しても全体を止めず、invalid に理由付きで積む。
 // - 結果はポート番号の昇順に並べ替える（列挙順の差によらず出力を安定させるため）。
 export function readDaemonDiscoveries(

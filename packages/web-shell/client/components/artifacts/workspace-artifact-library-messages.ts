@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークスペースの成果物（artifact）ライブラリ画面の UI 文言辞書。
+// ワークスペース内の全セッションが生成した成果物を一覧・検索する画面の文言を、英語（EN）・
+// 簡体字中国語（ZH）・ロシア語（RU）の同じキーで定義する。client/i18n.tsx・i18n-zh-cn.ts・i18n-ru.ts が
+// 全体の翻訳テーブルに取り込む。transcript 用ビルドでは
+// workspace-artifact-library-messages.transcript-stub.ts（空オブジェクト）に差し替えられる。
 export const WORKSPACE_ARTIFACT_LIBRARY_MESSAGES_EN: Record<string, string> = {
   'workspaceArtifactLibrary.title': 'Artifacts',
   'workspaceArtifactLibrary.description':
@@ -37,6 +42,7 @@ export const WORKSPACE_ARTIFACT_LIBRARY_MESSAGES_EN: Record<string, string> = {
   'workspaceArtifactLibrary.retry': 'Retry',
 };
 
+// 【補足】簡体字中国語版。キー集合は EN と一致させる。
 export const WORKSPACE_ARTIFACT_LIBRARY_MESSAGES_ZH: Record<string, string> = {
   'workspaceArtifactLibrary.title': '产物',
   'workspaceArtifactLibrary.description':
@@ -65,6 +71,7 @@ export const WORKSPACE_ARTIFACT_LIBRARY_MESSAGES_ZH: Record<string, string> = {
   'workspaceArtifactLibrary.retry': '重试',
 };
 
+// 【補足】ロシア語版。キー集合は EN と一致させる。
 export const WORKSPACE_ARTIFACT_LIBRARY_MESSAGES_RU: Record<string, string> = {
   'workspaceArtifactLibrary.title': 'Артефакты',
   'workspaceArtifactLibrary.description':

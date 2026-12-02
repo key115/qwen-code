@@ -12,7 +12,19 @@ import {
   sanitizeChannelCommandValue,
 } from './startup-failure-format.js';
 
+// 【補足】このファイルの役割: startup-failure-format.ts（デーモンから返るチャネル起動失敗の診断情報を
+// 端末表示用の 1 行メッセージに整形するヘルパー）のテスト。
+// 整形結果は set.ts / status.ts / reload.ts のコマンド出力に使われる。デーモンから届く値は信用できない入力として扱い、
+//   - 秘密情報（Bearer トークン、URL 内のユーザー名:パスワード）の伏せ字化
+//   - 端末を操作する制御文字・不可視文字の除去
+//   - 件数・長さの上限
+//   - 不正な形や例外を投げるプロパティへの耐性
+// が守られることを検証する。
+
 describe('channel startup failure formatting', () => {
+  // 【補足】ゼロ幅スペース（​）や NEL（\u0085）を "Bearer" の途中に挟んで伏せ字化をすり抜けようとする入力でも、
+  // 先に正規化（不可視文字の除去）してから伏せ字化するので、トークン・URL の認証情報・端末制御シーケンス
+  // （\u001b]0;... はウィンドウタイトル変更）が出力に残らないことを検証する。順序が逆だとすり抜けられてしまう。
   it('normalizes before redacting and truncating daemon diagnostics', () => {
     const lines = formatChannelStartupFailures({
       startupFailures: [
@@ -35,6 +47,8 @@ describe('channel startup failure formatting', () => {
     expect(lines[0]).not.toContain('\u0085');
   });
 
+  // 【補足】失敗が 65 件あっても表示は先頭 64 件（MAX_CHANNEL_STARTUP_FAILURES）までに抑え、
+  // 末尾に「省略された」旨の 1 行を追加することを検証する。大量出力で端末が埋まるのを防ぐ。
   it('caps output at 64 failures and appends one truncation line', () => {
     const startupFailures = Array.from({ length: 65 }, (_, index) => ({
       workspaceCwd: '/work',
@@ -53,6 +67,12 @@ describe('channel startup failure formatting', () => {
     expect(lines.join('\n')).not.toContain('channel-64');
   });
 
+  // 【補足】不正なエントリーを黙って読み飛ばすことを検証する:
+  //   - 読むと例外を投げる getter（Object.defineProperty で定義）を持つオブジェクト
+  //   - phase が 'connect' 以外（'create'）のもの
+  //   - channel が空文字のもの
+  // さらに、配列そのものへのアクセスが例外を投げる Proxy を渡しても、例外を外へ漏らさず空配列を返すことを確認する。
+  // 例外メッセージに秘密が入っている可能性もあるため、値を表示せずに捨てることが重要。
   it('ignores malformed entries and throwing getters without exposing values', () => {
     const throwing = {};
     Object.defineProperty(throwing, 'message', {
@@ -80,6 +100,9 @@ describe('channel startup failure formatting', () => {
     ).toEqual([]);
   });
 
+  // 【補足】channelStartupFailureBody は code が 'channel_worker_start_failed' のエラー本文だけを取り出し、
+  // 無関係なエラーや body の getter が例外を投げる場合は undefined を返すことを検証する。
+  // あわせて、エラーメッセージや任意の値の表示用整形でも Bearer トークンや URL の認証情報が伏せられることを確認する。
   it('reads only channel worker start error bodies and safely formats errors', () => {
     expect(
       channelStartupFailureBody({

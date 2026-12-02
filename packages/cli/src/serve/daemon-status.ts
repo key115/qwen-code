@@ -1842,7 +1842,8 @@ export function pushChannelRestoreIssues(
 }
 
 // 【補足】チャネルワーカー（外部チャットサービス等と接続する子プロセス【推測】）の状態から issue を作る。
-// - 終了/失敗状態: 再起動予定が無い失敗は error、それ以外（再起動待ち）は warning
+// - 終了/失敗状態（channel_worker_exited）: state='failed' かつ再起動予定（nextRestartAt）が無ければ error、
+//   それ以外（state='exited'、または再起動予定のある failed）は warning
 // - 稼働中だが要求したチャネルの一部しか接続できていない: channel_worker_partial_connect
 // `'workspaceCwd' in channelWorker` は in 演算子による型の絞り込み（グループ版スナップショットかどうか）。
 function pushChannelWorkerIssues(

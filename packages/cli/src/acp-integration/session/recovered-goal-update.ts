@@ -178,7 +178,8 @@ export function legacyGoalSupersession(
  * #7895 以前のビルドが記録したカードだけになる。そのため読めない記録は脇に置き（除外し）、
  * `legacyGoalSupersession` で読める記録を最終判断とするようには扱わない。
  *
- * 【補足】再生記録が無い場合は bootstrap（再生ページ側の Goal 状態）の goalStatus を代わりに使う。
+ * 【補足】再生記録が無い場合、または（goal_state 記録を除いた）再生記録に実行中の旧形式カードが見つからない場合は、
+ * bootstrap（再生ページ側の Goal 状態）の goalStatus を代わりに使う。どちらも無ければ undefined。
  */
 export function unrestorableGoalStatus(
   replayedRecords?: readonly ChatRecord[],

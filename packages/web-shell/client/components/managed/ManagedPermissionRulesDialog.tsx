@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: マネージドセッションの権限ルール（allow / ask / deny）を
+// テキストで編集するダイアログ。
+// - 呼び出し元: ManagedSessionsPage.tsx（承認モード変更 approvalChange の UI の一部）。
+// - 入力は 1 行 1 ルールのテキストで、core の parseManagedPermissionRules()
+//   （packages/core/src/managed-runtime/managed-permission-rules.ts）で検証する。
+//   クライアントとサーバーで同じ「移植可能な文法（portable grammar）」を使うため、保存前に
+//   不正な入力を弾ける。
+// - revision（承認設定のリビジョン）をダイアログを開いた時点で basis として記録し、
+//   開いている間にサーバー側で変わったら stale（古い）として保存を禁止する（楽観的排他制御）。
 import { useId, useState } from 'react';
 import { parseManagedPermissionRules } from '@qwen-code/qwen-code-core/managed-runtime/managed-permission-rules.js';
 import { useI18n } from '../../i18n';
@@ -15,6 +24,8 @@ import {
 import type { ManagedPermissionRules } from './managed-agent-provider';
 import { managedPermissionRulesEqual } from './managed-agent-provider';
 
+// 【補足】as const で読み取り専用タプル型 readonly ['allow','ask','deny'] になり、
+// 各要素がリテラル型として扱われる（draft[kind] の型安全なアクセスに使う）。
 const KINDS = ['allow', 'ask', 'deny'] as const;
 
 export function ManagedPermissionRulesDialog({
@@ -37,6 +48,8 @@ export function ManagedPermissionRulesDialog({
   const [open, setOpen] = useState(false);
   const [basis, setBasis] = useState(revision);
   const [draft, setDraft] = useState({ allow: '', ask: '', deny: '' });
+  // 【補足】reset: 現在のルールを改行区切りテキストに戻し、比較基準のリビジョンを更新する。
+  // ダイアログを開くときと、競合時の「再読み込み」で呼ばれる。
   const reset = () => {
     setDraft({
       allow: rules?.allow.join('\n') ?? '',
@@ -45,6 +58,8 @@ export function ManagedPermissionRulesDialog({
     });
     setBasis(revision);
   };
+  // 【補足】描画のたびに下書きを解析する。各行をトリムして空行を除き、parse に失敗すれば
+  // parsed は undefined のまま（＝不正表示・保存不可）。
   let parsed: ManagedPermissionRules | undefined;
   try {
     parsed = parseManagedPermissionRules(
@@ -60,7 +75,11 @@ export function ManagedPermissionRulesDialog({
     );
   } catch {
     // The form displays the portable grammar before any request is persisted.
+    // （訳）フォームはリクエストを永続化する前に移植可能な文法（portable grammar）を表示する
+    // （ここで例外を握りつぶし、エラーは画面上の invalid 表示で知らせる）。
   }
+  // 【補足】保存可能条件: 無効化・処理中でない、リビジョンが古くない、解析成功、かつ現在の
+  // ルールと内容が異なる（変更なしの保存を防ぐ）。onSave が true を返したときだけ閉じる。
   const stale = basis !== revision;
   const canSave =
     !disabled &&

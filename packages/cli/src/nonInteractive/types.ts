@@ -22,7 +22,8 @@ import type {
 // 1 行目の eslint-disable は、型ガードの引数に any を使うためのもの。
 
 /**
- * Annotation for attaching metadata to content blocks * コンテンツブロックにメタデータを付与するための注釈
+ * Annotation for attaching metadata to content blocks
+ * （コンテンツブロックにメタデータを付与するための注釈）
  */
 export interface Annotation {
   type: string;
@@ -30,7 +31,8 @@ export interface Annotation {
 }
 
 /**
- * Usage information types * 使用量（トークン数）情報の型
+ * Usage information types
+ * （使用量（トークン数）情報の型）
  * 【補足】LLM API のトークン使用量。cache_* はプロンプトキャッシュの作成/読み取りトークン数。
  */
 export interface Usage {
@@ -62,7 +64,8 @@ export interface ModelUsage {
 }
 
 /**
- * Permission denial information * 権限拒否の情報
+ * Permission denial information
+ * （権限拒否の情報）
  * 【補足】result メッセージの permission_denials に、ユーザー/SDK が拒否したツール呼び出しを列挙する。
  */
 export interface CLIPermissionDenial {
@@ -72,7 +75,8 @@ export interface CLIPermissionDenial {
 }
 
 /**
- * Content block types from Anthropic SDK * Anthropic SDK 由来のコンテンツブロック型
+ * Content block types from Anthropic SDK
+ * （Anthropic SDK 由来のコンテンツブロック型）
  * 【補足】メッセージ本文はブロックの配列で、text / thinking（思考過程）/ tool_use（ツール呼び出し要求）/
  * tool_result（ツール実行結果）の 4 種類。type フィールドで判別するユニオン型（判別可能なユニオン）になっている。
  */
@@ -112,7 +116,8 @@ export type ContentBlock =
   | ToolResultBlock;
 
 /**
- * Anthropic SDK Message types * Anthropic SDK のメッセージ型（API レベルの user / assistant メッセージ本体）
+ * Anthropic SDK Message types
+ * （Anthropic SDK のメッセージ型（API レベルの user / assistant メッセージ本体））
  */
 export interface APIUserMessage {
   role: 'user';
@@ -130,7 +135,8 @@ export interface APIAssistantMessage {
 }
 
 /**
- * CLI Message wrapper types * CLI メッセージのラッパー型
+ * CLI Message wrapper types
+ * （CLI メッセージのラッパー型）
  * 【補足】API メッセージを session_id・uuid・parent_tool_use_id（サブエージェント由来なら親の tool_use ID）で包んだもの。
  * 1 つのラッパーが stream-json の 1 行に対応する。
  */
@@ -218,7 +224,8 @@ export interface CLIResultMessageError {
 export type CLIResultMessage = CLIResultMessageSuccess | CLIResultMessageError;
 
 /**
- * Stream event types for real-time message updates * リアルタイムなメッセージ更新のためのストリームイベント型
+ * Stream event types for real-time message updates
+ * （リアルタイムなメッセージ更新のためのストリームイベント型）
  * 【補足】`--include-partial-messages` 指定時に stream_event として送られる差分イベント。
  * message_start → content_block_start → content_block_delta* → content_block_stop → ... → message_stop の順に流れる。
  * tool_progress と goal_state は Qwen Code 独自の拡張イベント。
@@ -315,7 +322,8 @@ export interface PermissionSuggestion {
 }
 
 /**
- * Hook callback placeholder for future implementation * 将来の実装のためのフックコールバックのプレースホルダー
+ * Hook callback placeholder for future implementation
+ * （将来の実装のためのフックコールバックのプレースホルダー）
  */
 export interface HookRegistration {
   event: string;
@@ -323,7 +331,8 @@ export interface HookRegistration {
 }
 
 /**
- * Hook callback result placeholder for future implementation * 将来の実装のためのフックコールバック結果のプレースホルダー
+ * Hook callback result placeholder for future implementation
+ * （将来の実装のためのフックコールバック結果のプレースホルダー）
  */
 export interface HookCallbackResult {
   shouldSkip?: boolean;
@@ -551,7 +560,8 @@ export interface CLIControlRequest {
 }
 
 /**
- * Permission approval result * 権限承認の結果
+ * Permission approval result
+ * （権限承認の結果）
  */
 export interface PermissionApproval {
   allowed: boolean;
@@ -588,7 +598,8 @@ export type ControlMessage =
   | ControlCancelRequest;
 
 /**
- * Union of all CLI message types * すべての CLI メッセージ型のユニオン
+ * Union of all CLI message types
+ * （すべての CLI メッセージ型のユニオン）
  */
 export type CLIMessage =
   | CLIUserMessage
@@ -598,7 +609,8 @@ export type CLIMessage =
   | CLIPartialAssistantMessage;
 
 /**
- * Type guard functions for message discrimination * メッセージを判別するための型ガード関数
+ * Type guard functions for message discrimination
+ * （メッセージを判別するための型ガード関数）
  * 【補足】`msg is T` を返す関数で、true のとき呼び出し側で msg が T 型に絞り込まれる。
  * type だけでなく必須フィールドの存在（`'uuid' in msg` など）も確認し、不完全な JSON を弾く。
  */
@@ -688,7 +700,8 @@ export function isControlCancel(msg: any): msg is ControlCancelRequest {
 }
 
 /**
- * Content block type guards * コンテンツブロックの型ガード
+ * Content block type guards
+ * （コンテンツブロックの型ガード）
  */
 
 export function isTextBlock(block: any): block is TextBlock {

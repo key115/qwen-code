@@ -10,7 +10,8 @@
 // その記録を辿って取り出す。
 // 主な呼び出し元: hosted-harness-session/lifecycle-routes.ts（リクエストの modelSelection を
 // parseHostedModelSelection() で検証）、hosted-harness-session/takeover-routes.ts
-// （readHostedTurnModelSelection() でターン再開時に選択を復元）。
+// （readHostedTurnModelSelection() でターン再開時に選択を復元）。ほかに hosted-harness-session/turn.ts と
+// interaction-routes.ts でも同じ関数が使われる。
 import type { ManagedSession } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-assembly.js';
 import { assertManagedSessionDurableRef } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-records.js';
 

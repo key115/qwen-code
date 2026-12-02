@@ -11,6 +11,21 @@ import type { WebSocket } from 'ws';
 import { describe, expect, it, vi } from 'vitest';
 import { createTerminalWsHandler } from './terminal.js';
 
+// 【補足】このファイルの役割: ./terminal.ts の createTerminalWsHandler() が作る、Web Shell のブラウザ内
+// ターミナル用 WebSocket ルート `/terminal` のハンドラ（onConnection）を検証するテスト。
+// - 端末の実体（PTY とスクロールバック）を持つ WebTerminalRegistry
+//   （packages/core/src/services/web-terminal-registry.ts）は vi.fn() の偽物に置き換え、WebSocket も
+//   EventEmitter ベースの FakeWebSocket で代用する。`ws.emit('message' | 'close' | 'pong' | 'error')` で
+//   クライアント側の動作を再現し、`ws.sent` / `ws.close` の呼び出しで送信内容と切断理由を確認する。
+// - プロトコル: 端末出力はバイナリ（Buffer）フレーム、先頭が NUL（\x00）のテキストフレームは JSON の制御
+//   メッセージ（snapshot / exit / error / resize / release）。クローズコードは 4000=端末終了、
+//   4001=失敗（再試行不可）、4002=ワークスペース/セッション利用不可、4004=解放済み、1013=一時的（再試行可）。
+// - 主な検証観点: 接続時の検証、作成待ち中の入力バッファ、スナップショット再送（replay）、終了・失敗の通知、
+//   背圧（backpressure）、リスナーの解除漏れ防止、ワークスペースをまたいだ端末乗っ取りの防止。
+
+// 【補足】ワークスペース解決の結果（端末を起動するディレクトリと環境変数）。resolveWorkspace は
+// cwd セレクタが '/workspace' のときだけこれを返し、それ以外は「利用不可」（undefined）を表す。
+// request は既定の接続 URL（terminalId と cwd、新プロトコルを示す replay=1 を含む）。
 const context = {
   workspaceCwd: '/workspace',
   env: { PATH: '/runtime/bin' },
@@ -21,6 +36,9 @@ const request = {
   url: '/terminal?terminalId=terminal%3Amanual-1&cwd=%2Fworkspace&replay=1',
 } as IncomingMessage;
 
+// 【補足】ws ライブラリの WebSocket を模した偽物。readyState は常に OPEN（1）、bufferedAmount を書き換えて
+// 送信バッファの詰まり（背圧）を再現できる。send されたデータは sent 配列に記録される。
+// terminate は本物と同様に 'close' イベントを発火させる。
 class FakeWebSocket extends EventEmitter {
   readonly OPEN = 1;
   readonly readyState = this.OPEN;
@@ -32,12 +50,17 @@ class FakeWebSocket extends EventEmitter {
   readonly terminate = vi.fn(() => this.emit('close'));
 }
 
+// 【補足】送信データのうちバイナリ（Buffer）フレーム＝端末出力だけを文字列として取り出すヘルパー。
+// `(data): data is Buffer =>` は型ガード（戻り値が true なら data を Buffer 型に絞り込む TypeScript の構文）。
 function sentOutput(ws: FakeWebSocket): string[] {
   return ws.sent
     .filter((data): data is Buffer => Buffer.isBuffer(data))
     .map((data) => data.toString());
 }
 
+// 【補足】偽の WebTerminalRegistry を作る。readSnapshot は与えたスナップショット（既存端末の出力・終了状態・
+// 所属ワークスペース・失敗状態）を返し、undefined なら「端末がまだ無い」ので create() 経路に進む。
+// add*Listener は解除関数（disposer）を返す。write は既定で 'written'（書き込み成功）を返す。
 function registryWithSnapshot(
   snapshot:
     | {
@@ -65,6 +88,8 @@ function registryWithSnapshot(
 }
 
 describe('terminal WebSocket route', () => {
+  // 【補足】ワークスペース解決が起動コマンド（SSH ワークスペースなら ssh -tt host ...）を返した場合、
+  // それが端末作成時にそのまま registry.create() へ渡されることを検証する。
   it('passes the selected SSH launch command through to the terminal registry', async () => {
     const registry = registryWithSnapshot(undefined);
     const ws = new FakeWebSocket();
@@ -86,6 +111,8 @@ describe('terminal WebSocket route', () => {
     ws.emit('close');
   });
 
+  // 【補足】replay=1 を付けない旧プロトコルのクライアントは、PTY を作る前に 4002 'Terminal protocol mismatch'
+  // で切断されることを検証する（クライアントにページ再読み込みを促す）。
   it('rejects legacy replay clients before creating a PTY', async () => {
     const registry = registryWithSnapshot(undefined);
     const ws = new FakeWebSocket();
@@ -98,6 +125,7 @@ describe('terminal WebSocket route', () => {
     expect(registry.addOutputListener).not.toHaveBeenCalled();
   });
 
+  // 【補足】未知のワークスペース（cwd）と長すぎる terminalId（257 文字）は、PTY を作る前に 4002 で拒否されることを検証する。
   it('rejects invalid workspaces and terminal ids before creating a PTY', async () => {
     const registry = registryWithSnapshot(undefined);
     const unknown = new FakeWebSocket();
@@ -126,6 +154,10 @@ describe('terminal WebSocket route', () => {
     expect(registry.create).not.toHaveBeenCalled();
   });
 
+  // 【補足】端末が無い場合は解決済みのワークスペース情報（cwd・env）で create() すること、作成待ちの間に
+  // 届いた入力（'echo ready\r'）を溜めておき作成完了後に書き込むこと、最初の送信が snapshot 制御フレーム
+  // （新規作成なので replay: false）であることを検証する。
+  // readSnapshot は 1 回目 undefined（未作成）、2 回目以降は作成済みの画面を返すよう設定している。
   it('creates with the resolved runtime context and flushes buffered input', async () => {
     let resolveCreate: ((value: { terminalId: string }) => void) | undefined;
     const registry = registryWithSnapshot(undefined);
@@ -165,6 +197,8 @@ describe('terminal WebSocket route', () => {
     );
   });
 
+  // 【補足】端末作成待ちの間にソケットエラーが起きても例外が漏れず（未処理例外でプロセスを落とさず）、
+  // 作成完了後に出力リスナーを登録しない（閉じた接続に配信しない）ことを検証する。
   it('handles socket errors while terminal creation is pending', async () => {
     let resolveCreate: ((value: { terminalId: string }) => void) | undefined;
     const registry = registryWithSnapshot(undefined);
@@ -186,6 +220,8 @@ describe('terminal WebSocket route', () => {
     expect(registry.addOutputListener).not.toHaveBeenCalled();
   });
 
+  // 【補足】ハートビート（15 秒ごとの ping）の検証。pong が返れば切断されず、次の周期で pong が無ければ
+  // terminate され、出力リスナーも解除されることを確認する（半開き接続を放置しないため）。偽タイマーで時間を進める。
   it('terminates a terminal socket that misses a heartbeat', async () => {
     vi.useFakeTimers();
     const registry = registryWithSnapshot({
@@ -213,6 +249,8 @@ describe('terminal WebSocket route', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】接続 URL に release=1 を付けると、出力を購読せずに端末を解放し、4004 'Terminal released' で
+  // 閉じることを検証する（クライアントが端末タブを閉じたときの経路）。
   it('releases an exited session from the connection handshake', async () => {
     const registry = registryWithSnapshot({
       output: 'done',
@@ -237,6 +275,9 @@ describe('terminal WebSocket route', () => {
     expect(ws.close).toHaveBeenCalledWith(4004, 'Terminal released');
   });
 
+  // 【補足】既に終了済みの端末へ接続した場合、残っている出力と exit 制御フレーム（終了コード 7）を再送し、
+  // 4000 で閉じて端末を解放することを検証する。終了済み端末への入力は書き込まない（黙って捨てるのではなく
+  // 接続を閉じてクライアントに知らせる）。失敗リスナーの解除は 1 回だけで、close 後に二重に呼ばれない。
   it('replays the exit state and closes instead of swallowing input', async () => {
     const registry = registryWithSnapshot({
       output: 'done\r\n',
@@ -266,11 +307,18 @@ describe('terminal WebSocket route', () => {
     expect(detachFailure).toHaveBeenCalledOnce();
   });
 
+  // 【補足】接続中にバックエンド（PTY 実装）がリソース上限などで失敗した場合、エラー制御フレームを送り、
+  // 再試行不可の 4001 で 1 回だけ閉じることを検証する。子プロセスはバックエンドが既に終了させているので
+  // release（再度のシグナル送信）は行わない。
   it('surfaces a backend resource failure as an error frame and a non-retryable close', async () => {
     const registry = registryWithSnapshot(undefined);
     // First read misses (the create path); the second lands on the live
     // session, so the failure below is delivered to an attached socket
     // instead of racing a 'Session unavailable' teardown.
+    //
+    // 日本語
+    // 1 回目の読み取りは空振り（作成経路）、2 回目はライブのセッションに当たる。そのため、下の失敗は
+    // 'Session unavailable' による切断処理と競合することなく、接続済みのソケットへ届けられる。
     vi.mocked(registry.readSnapshot)
       .mockReturnValueOnce(undefined)
       .mockReturnValue({
@@ -287,6 +335,10 @@ describe('terminal WebSocket route', () => {
         failure = listener;
         // The real disposer unregisters the listener, so a route that
         // detaches before delivery can no longer be driven by this test.
+        //
+        // 日本語
+        // 本物の解除関数（disposer）はリスナーの登録を解除する。したがって、配信前にリスナーを解除してしまう
+        // ルートは、このテストからはもう駆動できない（failure が undefined になり、テストが失敗する）。
         return detachFailure;
       },
     );
@@ -306,14 +358,24 @@ describe('terminal WebSocket route', () => {
     );
     // Delivery runs cleanup: the listener is detached and the socket closes
     // exactly once, with the non-retryable code.
+    //
+    // 日本語
+    // 配信時に後始末が実行される: リスナーは解除され、ソケットは再試行不可のコードでちょうど 1 回だけ閉じられる。
     expect(detachFailure).toHaveBeenCalledOnce();
     expect(ws.close).toHaveBeenCalledTimes(1);
     expect(ws.close).toHaveBeenCalledWith(4001, 'Terminal failed');
     // The backend already killed the child: the session is not released by
     // signalling it again — detach only, like the exit path.
+    //
+    // 日本語
+    // バックエンドが既に子プロセスを終了させている。そのため再度シグナルを送ってセッションを解放することはせず、
+    // 終了時の経路と同様にリスナーの解除だけを行う。
     expect(registry.release).not.toHaveBeenCalled();
   });
 
+  // 【補足】接続前に既に失敗していた端末へ接続した場合、snapshot → 保持していた出力 → error の順で送ってから
+  // 失敗リスナーを解除し（送信が解除より先であることを invocationCallOrder で確認）、端末を 1 回だけ解放して
+  // 4001 で閉じることを検証する。出力が空文字でも同じ手順になること（%j は値を JSON 表記でテスト名に埋め込む）。
   it.each(['held\r\n', ''])(
     'handshakes before replaying failed output %j and releases once',
     async (output) => {
@@ -351,6 +413,8 @@ describe('terminal WebSocket route', () => {
     },
   );
 
+  // 【補足】失敗済み端末の再送中に送信バッファが上限（8 MiB）を超えている場合、出力を送らずに端末を解放し、
+  // 1013（一時的・背圧）で閉じることを検証する。
   it('releases a failed replay when its binary output is backpressured', async () => {
     const registry = registryWithSnapshot({
       output: 'held\r\n',
@@ -378,6 +442,10 @@ describe('terminal WebSocket route', () => {
     );
   });
 
+  // 【補足】失敗済み端末の再送で、1・2・3 回目の send が例外を投げた場合でも、出力・終了・失敗の 3 種類の
+  // リスナーがすべて解除され、端末が 1 回だけ解放されることを検証する。リスナーは EventEmitter に実際に
+  // 登録して、解除後に遅れて来たイベントが送信や二重解放を起こさないことまで確認している。
+  // 例外は onConnection の reject として呼び出し元に伝わる。
   it.each([1, 2, 3])(
     'detaches and releases when failed replay send %i throws',
     async (throwAt) => {
@@ -462,6 +530,8 @@ describe('terminal WebSocket route', () => {
     },
   );
 
+  // 【補足】後始末（失敗リスナーの解除）自体が例外を投げても、端末の解放は必ず行われることを検証する
+  // （後始末の失敗で PTY が残り続けるのを防ぐため）。
   it('still releases a failed replay when cleanup throws', async () => {
     const registry = registryWithSnapshot({
       output: 'held\r\n',
@@ -491,6 +561,8 @@ describe('terminal WebSocket route', () => {
     expect(ws.close).not.toHaveBeenCalled();
   });
 
+  // 【補足】接続処理の途中（スナップショット再送の直前）で端末が消えた場合、出力リスナーを解除し、
+  // 'Session unavailable' のエラーフレームを送って 4002 で閉じることを検証する。
   it('closes cleanly when the session disappears before replay', async () => {
     const snapshot = {
       output: '',
@@ -517,6 +589,8 @@ describe('terminal WebSocket route', () => {
     expect(ws.close).toHaveBeenCalledWith(4002, 'Session unavailable');
   });
 
+  // 【補足】接続中に PTY が終了したがソケットが既に閉じている（readyState=3: CLOSED）場合、終了結果を
+  // 誰も受け取っていないので端末を解放せずに保持し、再接続時に出力と exit を再送してから解放することを検証する。
   it('preserves a live PTY exit until a reconnect replays it', async () => {
     let exit: ((event: { exitCode: number }) => void) | undefined;
     const snapshot = {
@@ -556,6 +630,8 @@ describe('terminal WebSocket route', () => {
     );
   });
 
+  // 【補足】ワークスペースごと端末が解放された（ここでは releaseWorkspace が終了コード 143 の exit を発火させる。143 は慣例的に SIGTERM による終了を表す）場合、
+  // 接続中の WebSocket に exit を通知して 4000 で閉じることを検証する。
   it('closes an active WebSocket when its workspace is released', async () => {
     let exit: ((event: { exitCode: number }) => void) | undefined;
     const registry = registryWithSnapshot({
@@ -584,6 +660,9 @@ describe('terminal WebSocket route', () => {
     expect(ws.close).toHaveBeenCalledWith(4000, 'Terminal exited');
   });
 
+  // 【補足】既存端末への 2 つの接続（再接続時に旧接続がまだ残っている重複状態）の両方に、ライブ出力が
+  // バイナリで配信されることを検証する。接続直後は snapshot（replay: true、handlesPrimaryDa を反映）と
+  // スナップショット出力が送られ、既存端末なので create() は呼ばれない。
   it('sends live PTY output as binary and allows reconnect overlap', async () => {
     const listeners: Array<(data: string) => void> = [];
     const registry = registryWithSnapshot({
@@ -621,6 +700,8 @@ describe('terminal WebSocket route', () => {
     expect(registry.create).not.toHaveBeenCalled();
   });
 
+  // 【補足】端末作成中にソケットが（単に）閉じた場合は、作成された端末を解放せずに残し、再接続で使えるように
+  // することを検証する。閉じた接続には出力リスナーを登録しない。
   it('keeps a session created after its socket closed for reconnect', async () => {
     let resolveCreate: ((value: { terminalId: string }) => void) | undefined;
     const registry = registryWithSnapshot(undefined);
@@ -643,6 +724,8 @@ describe('terminal WebSocket route', () => {
     expect(registry.addOutputListener).not.toHaveBeenCalled();
   });
 
+  // 【補足】一方、作成中にクライアントが明示的に release 制御メッセージを送ってから閉じた場合は、作成完了後に
+  // 端末を解放し 4004 で閉じることを検証する（「単なる切断」と「明示的な解放」を区別する）。
   it('releases a session explicitly closed while creation is pending', async () => {
     let resolveCreate: ((value: { terminalId: string }) => void) | undefined;
     const registry = registryWithSnapshot(undefined);
@@ -670,6 +753,8 @@ describe('terminal WebSocket route', () => {
     expect(registry.addOutputListener).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じ terminalId の端末を別の接続が作成中の場合（retryable: true のエラー）、1013 で閉じて
+  // クライアントに再試行させることを検証する。何も送信しない。
   it('retries while another connection is creating the terminal', async () => {
     const registry = registryWithSnapshot(undefined);
     vi.mocked(registry.create).mockResolvedValueOnce({
@@ -687,6 +772,8 @@ describe('terminal WebSocket route', () => {
     expect(ws.sent).toEqual([]);
   });
 
+  // 【補足】WebSocket のクローズ理由は 123 バイトまでという仕様上の制限がある（超えると RangeError）。
+  // エラーメッセージに長い terminalId が含まれていても、固定の短い理由文字列で閉じることを検証する。
   it('uses a bounded close reason for a long terminal id', async () => {
     const terminalId = 'x'.repeat(256);
     const registry = registryWithSnapshot(undefined);
@@ -711,6 +798,8 @@ describe('terminal WebSocket route', () => {
     expect(ws.close).toHaveBeenCalledWith(1013, 'Terminal is being created');
   });
 
+  // 【補足】作成待ち中に溜められる入力は 64 KiB までで、超えた場合は作成完了後に端末を解放し
+  // 1013 'Terminal input too large' で閉じることを検証する（メモリを際限なく使わせないため）。
   it('caps input buffered while PTY creation is pending', async () => {
     let resolveCreate: ((value: { terminalId: string }) => void) | undefined;
     const registry = registryWithSnapshot(undefined);
@@ -737,6 +826,7 @@ describe('terminal WebSocket route', () => {
     expect(registry.addOutputListener).not.toHaveBeenCalled();
   });
 
+  // 【補足】作成待ち中に届いた resize 制御メッセージも溜めておき、作成完了後に適用することを検証する。
   it('flushes a resize buffered while PTY creation is pending', async () => {
     let resolveCreate: ((value: { terminalId: string }) => void) | undefined;
     const registry = registryWithSnapshot(undefined);
@@ -765,6 +855,8 @@ describe('terminal WebSocket route', () => {
     expect(registry.resize).toHaveBeenCalledWith('terminal:manual-1', 120, 40);
   });
 
+  // 【補足】PTY への入力が背圧（'backpressure'）になった場合、端末は解放せずに 1013 で閉じ、クライアントに
+  // 再接続させることを検証する（大きな貼り付けなどの一時的な詰まりで端末を失わないため）。
   it('reconnects without releasing on PTY input backpressure', async () => {
     const registry = registryWithSnapshot({
       output: '',
@@ -784,6 +876,7 @@ describe('terminal WebSocket route', () => {
     expect(ws.close).toHaveBeenCalledWith(1013, 'Terminal input backpressure');
   });
 
+  // 【補足】書き込み先の端末が既に存在しない（'unavailable'）場合は、再試行不要として 4002 で閉じることを検証する。
   it('closes without retry when the terminal session is unavailable', async () => {
     const registry = registryWithSnapshot({
       output: '',
@@ -803,6 +896,8 @@ describe('terminal WebSocket route', () => {
     expect(ws.close).toHaveBeenCalledWith(4002, 'Session unavailable');
   });
 
+  // 【補足】最大サイズ（4 MiB。WebTerminalRegistry が保持する出力の上限）のスナップショットを送った直後で送信バッファに 4 MiB 溜まっていても、
+  // 上限（8 MiB）未満なのでライブ出力は背圧扱いされずに送られることを検証する。
   it('allows live output while a maximum-size replay is buffered', async () => {
     let output: ((data: string) => void) | undefined;
     const registry = registryWithSnapshot({
@@ -832,6 +927,8 @@ describe('terminal WebSocket route', () => {
     expect(sentOutput(ws)).toContain('live');
   });
 
+  // 【補足】送信バッファが上限（8 MiB）を超えて詰まった接続は、出力リスナーを解除して 1013 で閉じることを
+  // 検証する（読まないクライアントのためにメモリを消費し続けないため）。
   it('detaches and closes a stalled output connection', async () => {
     let output: ((data: string) => void) | undefined;
     const detachOutput = vi.fn();
@@ -859,6 +956,7 @@ describe('terminal WebSocket route', () => {
     expect(ws.close).toHaveBeenCalledWith(1013, 'Terminal output backpressure');
   });
 
+  // 【補足】接続済みソケットが閉じると、出力・終了のリスナーが解除されることを検証する（リスナーのリーク防止）。
   it('detaches listeners after an attached socket closes', async () => {
     const detachOutput = vi.fn();
     const detachExit = vi.fn();
@@ -881,6 +979,8 @@ describe('terminal WebSocket route', () => {
     expect(detachExit).toHaveBeenCalledOnce();
   });
 
+  // 【補足】セキュリティ検証: 同じ terminalId の端末が別ワークスペース（/other）に属している場合、
+  // 4002 'Terminal workspace mismatch' で拒否し、その出力（'secret'）を購読させないことを検証する。
   it('prevents a terminal id from being claimed by another workspace', async () => {
     const registry = registryWithSnapshot({
       output: 'secret',
@@ -898,6 +998,11 @@ describe('terminal WebSocket route', () => {
     expect(registry.addOutputListener).not.toHaveBeenCalled();
   });
 
+  // 【補足】制御メッセージの扱いを検証する:
+  // - NUL で始まるが JSON として不正なテキストは、入力としても書き込まずに破棄する。
+  // - バイナリフレームは中身が制御メッセージの形でも、端末への入力として書き込む。
+  // - 上限（1000）を超える resize は無視し、正しい resize は適用する。
+  // - テキストの release 制御で端末を解放し 4004 で閉じる。
   it('handles release and resize controls while dropping invalid text controls', async () => {
     const registry = registryWithSnapshot({
       output: '',
@@ -936,6 +1041,9 @@ describe('terminal WebSocket route', () => {
     expect(ws.close).toHaveBeenCalledWith(4004, 'Terminal released');
   });
 
+  // 【補足】入力や resize の処理時にワークスペースが利用不可になっていた場合、書き込み・resize をせずに
+  // エラーフレームを送って 4002 で閉じ、端末は解放しない（ワークスペースが戻れば再接続で使える）ことを検証する。
+  // 最後に、ワークスペースが戻った状態で再接続すると出力リスナーが再登録される（端末が残っている）ことも確認する。
   it.each([
     { name: 'input', data: Buffer.from('pwd\r'), isBinary: true },
     {
@@ -980,6 +1088,8 @@ describe('terminal WebSocket route', () => {
     },
   );
 
+  // 【補足】出力の配信時にワークスペースが利用不可になっていた場合、その出力を送らず（情報漏洩防止）、
+  // エラーフレームを送って 4002 で閉じることを検証する。
   it('stops output when the workspace becomes unavailable', async () => {
     let available = true;
     let output: ((data: string) => void) | undefined;
@@ -1012,6 +1122,7 @@ describe('terminal WebSocket route', () => {
     );
   });
 
+  // 【補足】端末作成が再試行不可のエラー（retryable なし）で失敗した場合、4001 'Terminal unavailable' で閉じることを検証する。
   it('rejects create failures with a non-retryable close code', async () => {
     const registry = registryWithSnapshot(undefined);
     vi.mocked(registry.create).mockResolvedValueOnce({

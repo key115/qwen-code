@@ -36,7 +36,8 @@ const debugLogger = createDebugLogger('ACTIVE_WORK');
  * 台帳は解放の記録を取りこぼすとセッションを永久に保持し続けてしまい、
  * 完全スナップショット方式ではそのリークを報告のたびに忠実に再送してしまうためである。
  * 【補足】hasRunningBackgroundTasks / getFinishedBackgroundTurnId はオプショナルメソッド（`?()`）。
- * Java のインターフェースと異なり、実装側が省略してよく、呼び出し側は `?.()` で存在確認して呼ぶ。
+ * Java のインターフェースと異なり、実装側が省略してよく、呼び出し側（#publish）は
+ * `?.()` や存在チェック（三項演算子）で実装の有無を確認してから呼ぶ。
  */
 export interface ActiveWorkSource {
   readonly sessionId: string;

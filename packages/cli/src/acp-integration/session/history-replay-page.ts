@@ -669,7 +669,8 @@ export async function replayTranscriptRecordPage({
       // Paged replay is where trajectory inspection reads from, and its pages
       // are bounded by records and bytes rather than by an update count.
       // 日本語: ページ再生は軌跡（trajectory）の調査が読み取る経路であり、そのページは更新件数ではなく
-      // 記録数とバイト数で制限されている（そのためタイミングフレームを含めても問題ない）。
+      // 記録数とバイト数で制限されている。
+      // 【補足】そのため更新件数を増やすタイミングフレームを含めても件数上限の問題にならない。
       includeTiming: true,
       ...(state.goalState ? { goalState: state.goalState } : {}),
       ...(state.goalCause ? { goalCause: state.goalCause } : {}),

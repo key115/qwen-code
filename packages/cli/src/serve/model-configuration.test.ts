@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: packages/cli/src/serve/model-configuration.ts（settings.json の modelProviders を
+// スコープ横断で列挙・特定・更新する関数群）の単体テスト。実際の一時ディレクトリに settings.json を書き、
+// loadSettings() で読み込んだ LoadedSettings を使ってファイル入出力まで含めて検証する。
+// 主な観点:
+//   - 一覧（listModelConfigurations）が API キー・ヘッダー・URL 内の認証情報を漏らさないこと
+//   - 同一ルート（authType + modelId + baseUrl）が複数ある曖昧なケースでは選択・編集を提供しないこと
+//   - コンテキストウィンドウ更新（updateModelContextWindow）が対象の 1 フィールドだけを正しいスコープに書くこと
+//   - System 設定 / SystemDefaults / 未信頼ワークスペースのスコープ優先順位を守ること
+// テスト対象の主な呼び出し元: packages/cli/src/serve/routes/workspace-models.ts、run-qwen-serve.ts。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -12,6 +21,9 @@ import {
   updateModelContextWindow,
 } from './model-configuration.js';
 
+// 【補足】temp はユーザー設定ディレクトリ（QWEN_HOME）兼ワークスペースのルート。
+// そのためユーザー設定は temp/settings.json、ワークスペース設定は temp/.qwen/settings.json になる。
+// models はユーザー設定に置く既定のモデル定義で、秘密値（apiKey, customHeaders）を意図的に含めている。
 let temp: string;
 let previousHome: string | undefined;
 const models = [
@@ -39,6 +51,8 @@ const models = [
     imageOnly: true,
   },
 ];
+// 【補足】設定を読み込むヘルパー。trusted=false なら未信頼ワークスペースとしてワークスペース設定を読まない。
+// skipLoadEnvironment で .env の読み込みを止め、実行環境の影響を排除する。
 function load(trusted = true) {
   return loadSettings(temp, {
     skipLoadEnvironment: true,
@@ -46,9 +60,12 @@ function load(trusted = true) {
     workspaceTrusted: trusted,
   });
 }
+// 【補足】ユーザー設定ファイルの現在内容を読み戻すヘルパー（書き込み結果の検証用）。
 function read() {
   return JSON.parse(fs.readFileSync(path.join(temp, 'settings.json'), 'utf8'));
 }
+// 【補足】テストごとに一時ディレクトリを作り、QWEN_HOME をそこへ向けて既定のユーザー設定を書き込む。
+// afterEach で QWEN_HOME を元に戻し、ディレクトリを削除する。
 beforeEach(() => {
   temp = fs.mkdtempSync(path.join(os.tmpdir(), 'model-config-'));
   previousHome = process.env['QWEN_HOME'];
@@ -67,6 +84,8 @@ afterEach(() => {
   fs.rmSync(temp, { recursive: true, force: true });
 });
 describe('persisted model configuration', () => {
+  // 【補足】同じモデル ID・baseUrl でも wireApi（chat-completions / responses）が違えば別ルートとして扱い、
+  // 異なる key を割り当て、削除対象の特定でも responses 側（openai-responses）だけを選べることを検証。
   it('edits only the requested API when both routes share a model and URL', () => {
     const chat = {
       id: 'same',
@@ -98,6 +117,8 @@ describe('persisted model configuration', () => {
     );
   });
 
+  // 【補足】保存されたコンテキストウィンドウが正の整数でない（0・負数・文字列・小数）場合、
+  // 一覧の応答（wire）に contextWindowSize を含めないことを検証。
   it.each([0, -1, '128000', 1.5])(
     'omits invalid stored context window %s from the wire',
     (size) => {
@@ -117,6 +138,10 @@ describe('persisted model configuration', () => {
     },
   );
 
+  // 【補足】画像モデルの選択肢（imageModel）を出さないケースを検証:
+  //   - openai と gateway（providerProtocol で openai に解決）に同じモデルがある → ルートが曖昧
+  //   - fastOnly / voiceOnly、envKey が無い・空白・文字列でない
+  // また数値の envKey は応答に含めず、曖昧な 'image' には advisorModel も付けないことを確認する。
   it('does not offer ambiguous routes or fast/voice-only entries as image choices', () => {
     const image = {
       id: 'image',
@@ -155,6 +180,8 @@ describe('persisted model configuration', () => {
         .every((config) => config.advisorModel === undefined),
     ).toBe(true);
   });
+  // 【補足】不正なプロバイダー定義（配列でない / null 要素）があっても、隣の正常なモデル（gemini）は
+  // 一覧・編集でき、更新時に不正な定義はそのまま書き戻される（勝手に消さない）ことを検証。
   it.each([{ openai: 'gpt-4o' }, { openai: [null] }])(
     'keeps valid models readable and editable beside malformed providers ($openai)',
     ({ openai }) => {
@@ -178,6 +205,8 @@ describe('persisted model configuration', () => {
     },
   );
 
+  // 【補足】既定のモデル 3 件を一覧化し、purpose（voice / image）とコンテキストウィンドウを正しく投影しつつ、
+  // apiKey・env の値・customHeaders などの秘密情報を応答に含めないことを検証。
   it('projects service models and explicit windows without credentials', () => {
     const configs = listModelConfigurations(load());
     expect(configs).toHaveLength(3);
@@ -194,6 +223,8 @@ describe('persisted model configuration', () => {
       /secret-one|env-secret|X-Secret|private/,
     );
   });
+  // 【補足】baseUrl にユーザー名・パスワード・クエリ・フラグメントが含まれる場合、公開用 URL からそれらを除去し、
+  // 画像モデルとしても選択可能にしない（imageModel なし）ことを検証。
   it('does not expose credential-bearing URL query or fragment values', () => {
     fs.writeFileSync(
       path.join(temp, 'settings.json'),
@@ -218,6 +249,10 @@ describe('persisted model configuration', () => {
       /password|api_key|secret|private/,
     );
   });
+  // 【補足】System 設定（QWEN_CODE_SYSTEM_SETTINGS_PATH）はユーザー設定より優先されるため、同名プロバイダー
+  // openai は読み取り専用の System 側が採用され、編集対象が 0 件になる。一方 SystemDefaults
+  // （QWEN_CODE_SYSTEM_DEFAULTS_PATH）はユーザー設定より低優先なので、ユーザー側の 3 件が編集可能のまま。
+  // vi.stubEnv() で環境変数を一時的に差し替え、finally で必ず元に戻す。
   it.each([
     ['QWEN_CODE_SYSTEM_SETTINGS_PATH', false],
     ['QWEN_CODE_SYSTEM_DEFAULTS_PATH', true],
@@ -260,6 +295,11 @@ describe('persisted model configuration', () => {
     },
   );
 
+  // 【補足】書き込み可能なユーザー設定の別名プロバイダー（gateway → openai）と、読み取り専用スコープの
+  // 同一ルートのモデルが並存する場合、それらを同一視して編集・選択させないことを検証。
+  //   - core の ModelsConfig では 1 件にまとまり、読み取り専用側の値（32768）が実効値になる
+  //   - 一覧ではルートが曖昧なため canEditContextWindow=false、advisorModel / imageModel なし
+  //   - 更新は何も書かず undefined、削除対象の特定は 'ambiguous'
   it.each([
     ['QWEN_CODE_SYSTEM_SETTINGS_PATH', 'openai'],
     ['QWEN_CODE_SYSTEM_DEFAULTS_PATH', 'managed'],
@@ -333,6 +373,8 @@ describe('persisted model configuration', () => {
     },
   );
 
+  // 【補足】ワークスペース設定に openai プロバイダーが無い場合、ユーザー設定から継承した openai のモデルを
+  // 編集すると、ユーザー設定（継承元のスコープ）に書き込まれ、ワークスペース設定ファイルは変わらないことを検証。
   it.each([{}, { gemini: [{ id: 'gem' }] }])(
     'edits inherited provider buckets in their own scope (%j)',
     (workspaceProviders) => {
@@ -363,6 +405,8 @@ describe('persisted model configuration', () => {
     },
   );
 
+  // 【補足】設定内の環境変数プレースホルダー（${VAR} / $VAR）を、更新時に展開済みの値で上書きしないことを検証。
+  // updateModelContextWindow() がマージ前の originalSettings を基に書き戻すため、秘密値がファイルに漏れない。
   it.each(['user', 'workspace'])(
     'preserves raw environment placeholders when editing %s settings',
     (scope) => {
@@ -406,6 +450,8 @@ describe('persisted model configuration', () => {
     },
   );
 
+  // 【補足】advisorModel（`authType:modelId\0baseUrl` 形式の選択値）は会話用モデルにだけ付き、
+  // vision / voice / image / fast 専用モデルには付かないことを検証。http の画像モデルは imageModel にもならない（https 必須）。
   it('offers exact advisor routes while excluding service and vision-only roles', () => {
     fs.writeFileSync(
       path.join(temp, 'settings.json'),
@@ -441,6 +487,8 @@ describe('persisted model configuration', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】更新は対象モデルの contextWindowSize だけを変え、他のモデル・他の設定（env）・
+  // 他の generationConfig フィールドを保つことを検証。null を渡すとそのフィールドだけが削除される。
   it('edits the exact endpoint and resets only the window field', () => {
     const key = listModelConfigurations(load())[0]!.key;
     expect(updateModelContextWindow(load(), key, 65536)).toBe('user');
@@ -459,6 +507,8 @@ describe('persisted model configuration', () => {
       customHeaders: { 'X-Secret': 'private' },
     });
   });
+  // 【補足】古い key（ワークスペース設定が openai を上書きした後のユーザー側の key）と、
+  // 同一内容が重複して同じ key を持つモデルは、どちらも更新を拒否し（undefined）ファイルを書き換えないことを検証。
   it('rejects stale scope and duplicate identities without writes', () => {
     const key = listModelConfigurations(load())[0]!.key;
     fs.mkdirSync(path.join(temp, '.qwen'));
@@ -474,6 +524,8 @@ describe('persisted model configuration', () => {
     expect(updateModelContextWindow(load(), duplicatedKey, 1)).toBeUndefined();
     expect(fs.readFileSync(filename, 'utf8')).toBe(before);
   });
+  // 【補足】未信頼ワークスペースの設定のモデルは一覧に出ないこと、および assertGenerationOpen コールバックが
+  // 例外を投げた（ワークスペース世代が閉じた）場合は書き込みを行わず例外を伝播することを検証。
   it('does not load untrusted workspace providers or write after generation closes', () => {
     fs.mkdirSync(path.join(temp, '.qwen'));
     fs.writeFileSync(

@@ -12,9 +12,10 @@ import type { ServeChannelSelection } from './types.js';
 // 外部メッセージングとの接続）を自動復元するかを、登録済みの全ワークスペースの設定
 // `serve.channels` から決める純粋関数（副作用なし）を提供する。
 // 主な呼び出し元: run-qwen-serve.ts（起動時の復元と、起動後にワークスペースが有効化された時の
-// startupChannelsForWorkspace()）。結果の ownerHints / tolerantNames / claimants は
+// startupChannelsForWorkspace()）。結果の ownerHints / tolerantNames は
 // channel-workspace-grouping.ts の resolveChannelWorkspaceGroups() でチャネルの所有ワークスペースを
-// 決める際のヒントとして使われる。
+// 決める際のヒント（preferredOwners / tolerant）として使われ、claimants は復元失敗を
+// 要求元ワークスペースごとに記録する（channelRestoreFailures.record）際に使われる。
 // 設定の読み込み自体は引数 loadStartupChannels として外から注入（依存性注入）されるため、
 // ファイル I/O なしで単体テストできる。
 

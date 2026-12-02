@@ -28,15 +28,31 @@ import {
   type Lowlight,
 } from './lowlightLoader.js';
 
+// 【補足】このファイルの役割: コードブロックを構文強調（シンタックスハイライト）して Ink の
+// <Text> 要素として描画する。強調には lowlight（highlight.js を HAST（HTML の抽象構文木）で
+// 返すライブラリ）を使い、HAST ノードを再帰的にたどってテーマの色を割り当てる。
+// 主な呼び出し元:
+// - packages/cli/src/ui/utils/MarkdownDisplay.tsx（Markdown 内の ``` コードブロック）
+// - packages/cli/src/ui/components/messages/DiffRenderer.tsx（差分表示の各行、colorizeLine）
+// - packages/cli/src/ui/components/ThemeDialog.tsx（テーマのプレビュー）
+// 関連: ./lowlightLoader.js（lowlight の遅延読み込みと失敗時のクールダウン）、
+// ../themes/theme-manager.js（現在のテーマ）、../components/shared/MaxSizedBox.js（高さ・幅の制限）。
 const debugLogger = createDebugLogger('CODE_COLORIZER');
 
 // Regex for structural box-drawing characters that are strong indicators of
 // ASCII art/diagrams. These characters (│ ├ └ ┌ ┐ ┘ ┬ ┴ ┼) almost never
 // appear in real code — their presence is a reliable signal of diagram content.
+//
+// 日本語
+// ASCII アートや図を強く示す、構造的な罫線文字の正規表現。これらの文字（│ ├ └ ┌ ┐ ┘ ┬ ┴ ┼）は
+// 実際のコードにはほとんど現れないため、含まれていれば図の内容だと判断してよい。
 const STRUCTURAL_BOX_RE = /[│├└┌┐┘┬┴┼]/;
 
 // Regex for detecting high ratio of CJK characters (for Chinese text blocks).
-const CJK_RE = /[\u4E00-\u9FFF\u3400-\u4DBF]/g; // CJK Unified + Extension A
+// 中国語テキストのブロックを見分けるため、CJK（漢字）文字の比率の高さを検出する正規表現。
+// 【補足】`g` フラグ付きなので String.prototype.match() で全一致を配列として得られる。
+// 範囲は漢字のみで、ひらがな・カタカナは含まない。
+const CJK_RE = /[\u4E00-\u9FFF\u3400-\u4DBF]/g; // CJK Unified + Extension A （CJK 統合漢字と拡張 A）
 
 /**
  * Heuristic: detect lines that are unlikely to be real code and would confuse
@@ -359,6 +375,9 @@ export function colorizeCode(
   maxWidth?: number,
   options: ColorizeCodeOptions = {},
 ): React.ReactNode {
+  // 【補足】分割代入でオプションを取り出し、未指定なら既定値（tabWidth=4、startLineNumber=1）を使う。
+  // 前処理として末尾の改行 1 つを取り除き、タブを空白に展開する（端末での幅計算を安定させるため）。
+  // 行番号表示は設定 ui.showLineNumbers に従い、未設定なら表示する（`??` は null/undefined のときだけ右辺）。
   const { theme, settings, tabWidth = 4, startLineNumber = 1 } = options;
   const firstLineNumber = Math.max(1, Math.trunc(startLineNumber));
   const codeToHighlight = code
@@ -370,13 +389,23 @@ export function colorizeCode(
   // lazy import on first use; subsequent renders pick up the highlighted
   // output once the chunk lands. Hoisting this out of the per-line render
   // loop also collapses duplicate failure logs to one per block.
+  //
+  // 日本語
+  // ローダーの状態は行ごとではなくブロックごとに 1 回だけ解決する。初回利用時に遅延 import を起動し、
+  // チャンクの読み込み後の描画では強調済みの出力が使われる。行ごとの描画ループの外に出すことで、
+  // 失敗ログの重複もブロックごとに 1 件にまとまる。
   const lowlight = ensureLowlightLoading();
 
   try {
     // Render the HAST tree using the adapted theme
     // Apply the theme's default foreground color to the top-level Text element
+    //
+    // 日本語
+    // 適用したテーマで HAST ツリーを描画する。
+    // 最上位の Text 要素にはテーマの既定の文字色を適用する。
     let lines = codeToHighlight.split('\n');
     // Pad to the widest gutter number, accounting for a non-1 start offset.
+    // 開始番号が 1 以外の場合も考慮し、最も桁数の多い行番号の幅に合わせて左を埋める。
     const padWidth = String(lines.length + firstLineNumber - 1).length;
 
     let hiddenLinesCount = 0;
@@ -385,6 +414,8 @@ export function colorizeCode(
     //
     // 日本語
     // 表示される可能性のない行の構文強調を省くための最適化。
+    // 【補足】高さ上限を超える場合は先頭側の行を捨て、末尾（最新）の行だけを残す。捨てた行数は
+    // hiddenLinesCount として MaxSizedBox に渡され、「… N 行省略」のような表示と行番号の補正に使われる。
     if (availableHeight !== undefined) {
       availableHeight = Math.max(availableHeight, MINIMUM_MAX_HEIGHT);
       if (lines.length > availableHeight) {
@@ -436,6 +467,9 @@ export function colorizeCode(
     //
     // 日本語
     // エラー時は既定色のプレーンテキストに切り替える。
+    // フォールバック時も行番号を表示する。
+    // 【注意: 実装との差異】下のコードでは本文の行を Gray（灰色）で、行番号を既定色で描画しており、
+    // 「既定色のプレーンテキスト」という説明とは色の割り当てが逆になっている（通常経路では行番号が Gray）。
     const lines = codeToHighlight.split('\n');
     const padWidth = String(lines.length + firstLineNumber - 1).length;
     return (

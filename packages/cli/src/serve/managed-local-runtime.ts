@@ -14,6 +14,12 @@ import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
 import { getCliVersion } from '../utils/version.js';
 import { installManagedLocalRuntime } from './managed-local-download.js';
 
+// 【補足】このファイルの役割: マネージドローカルサーブを起動するのに必要な実行物（Java 実行ファイル、
+// サーバー JAR、CLI のエントリーポイント）を探し出し、バージョン・チェックサムを検証して返す。
+// 呼び出し元: packages/cli/src/serve/managed-local-serve.ts（resolveManagedLocalRuntime() で起動前に解決）。
+// 関連: managed-local-download.ts（キャッシュが無い時にダウンロード・インストールする）。
+
+// 【補足】java: Java 21 の実行ファイル、serverJar: 検証済みサーバー JAR、cliEntry: 実体パスに解決した CLI スクリプト。
 export interface ManagedLocalRuntime {
   java: string;
   serverJar: string;
@@ -22,6 +28,10 @@ export interface ManagedLocalRuntime {
 
 const execFileAsync = promisify(execFile);
 
+// 【補足】システムの Java を探す。JAVA_HOME があれば $JAVA_HOME/bin/java だけ、無ければ PATH の各ディレクトリを
+// 順に見て、実行可能な通常ファイルの最初の 1 つを realpath で実体に解決する。
+// その後 `java -XshowSettings:properties -version` の出力で java.specification.version = 21 を確認する
+// （promisify で execFile をコールバック形式から Promise 形式に変換している）。
 async function resolveSystemJava(): Promise<string> {
   const javaHome = process.env['JAVA_HOME'];
   const candidates = javaHome
@@ -66,6 +76,15 @@ async function resolveSystemJava(): Promise<string> {
   return java;
 }
 
+// 【補足】ランタイムの解決手順（引数は省略時にデフォルト値が使われる。Java のオーバーロードの代わり）:
+// 1. macOS/Linux かつ Node.js 22 以上（Bun 不可）であることを確認。
+// 2. ランタイムディレクトリを決める: 環境変数 QWEN_MANAGED_LOCAL_RUNTIME_DIR → CLI と同じ場所の managed-runtime/
+//    （同梱配布）→ ~/.qwen/managed-runtime/<version>/<target>（キャッシュ）。キャッシュも無ければ
+//    先にシステム Java 21 を確認してからダウンロード・インストールする。
+// 3. manifest.json を検証（スキーマ 1、CLI バージョン・ターゲット一致、Java 21、javaSource、serverSha256）。
+// 4. server.jar の SHA-256 をストリームで計算して manifest と照合。
+// 5. javaSource が 'system' ならシステム Java、そうでなければ同梱 jre/bin/java を使い、jre/release の
+//    JAVA_VERSION が 21 系であることを確認する。
 export async function resolveManagedLocalRuntime(
   cliEntry = process.argv[1],
   runtimeDirectory = process.env['QWEN_MANAGED_LOCAL_RUNTIME_DIR'],

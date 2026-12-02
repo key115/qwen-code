@@ -13,6 +13,26 @@
 // detection (the gate's whoami account vs the MR author), head drift
 // (`sourceBranch` is the live head; no compare API, so `compare` stays
 // null), merge-gate classification, and the existing-comment dedup.
+//
+// 日本語
+// /review の Step 7 用の提出前チェック。決定的な gh API 問い合わせを 3 つ実行し、自分の PR か
+// どうか、CI/ビルドの状態、既存の Qwen Code コメントの分類、そして LLM がレビューイベントを
+// 組み立てる際に適用すべき格下げ判断を記した JSON レポートを 1 つ出力する。Aone の対象では
+// コマンドは代わりに `a1` CLI を使い、同じ共有ライターで「同じ」形のレポートを出力する:
+// 自分の MR の検出（ゲートの whoami アカウントと MR 作者の比較）、head のずれ（`sourceBranch` が
+// 現在の head。compare API がないので `compare` は null のまま）、マージゲートの分類、既存
+// コメントの重複排除。
+
+// 【補足】このファイルの役割:
+// - `qwen review presubmit <pr_number> <commit_sha> <owner_repo> <out_path>` の実装。
+//   packages/cli/src/commands/review.ts で yargs サブコマンドとして登録される。
+// - /review スキルの Step 7（レビュー提出直前）で呼ばれ、出力 JSON
+//   （downgradeApprove / downgradeReasons / existingComments など）は compose-review.ts と
+//   スキル本文が読み、Approve を Comment に格下げするか、重複コメントを落とすかを決める。
+// - 主な判断: classifyHeadDrift（レビュー中に PR の head が進んだか）、classifyCi /
+//   classifyAoneChecks（CI 状態）、classifyExistingComments（既存コメントとの重複・再投稿判定）。
+// - GitHub は runPresubmit()、Aone は runPresubmitAone() が担当し、どちらも
+//   writePresubmitReport() で同じ形のレポートを書く。
 
 import type { CommandModule } from 'yargs';
 import { writeFileSync, readFileSync } from 'node:fs';
@@ -48,6 +68,8 @@ import {
   type AoneMrComment,
 } from './lib/platform/aone.js';
 
+// 【補足】これから投稿する指摘 1 件のアンカー（ファイルパスと行範囲）。--new-findings の
+// JSON を parseFindingsFile() で検証して作る。
 interface FindingAnchor {
   path: string;
   line: number;
@@ -62,10 +84,20 @@ interface FindingAnchor {
    * review). Matching a carried id against an existing comment at the same
    * location is what marks that comment a re-post target instead of a
    * duplicate (#9208).
+   *
+   * 日本語
+   * 台帳 ID（`R<round>-<n>`）— 前ラウンドから繰り越された指摘「だけ」が持つ。オーケストレーターは
+   * 今回ラウンドの新規の指摘では省略する。新規 ID はこのラウンドより前に投稿されたコメントに
+   * 現れるはずがなく、ここで受け入れると、全く新しい主張が「ID なし免除」に乗って無関係な
+   * スレッドへ入り込んだり、`wantedIds` を膨らませて「繰り越し指摘が 1 件だけ」という前提を崩し、
+   * 本物の再投稿の免除を無効化してしまう（#9212 レビュー）。同じ位置の既存コメントと繰り越し ID が
+   * 一致することが、そのコメントを重複ではなく再投稿先として印づける（#9208）。
    */
   id?: string;
 }
 
+// 【補足】既存コメント 1 件の要約。classifyExistingComments() が各バケット
+// （stale / resolved / overlap / repost / noConflict）に入れ、レポート JSON にそのまま出る。
 interface CommentSummary {
   id: number;
   path: string;
@@ -78,6 +110,12 @@ interface CommentSummary {
    * report is what makes that refusal self-explanatory — without it the drop
    * line quotes a comment whose visible id matches the dropped finding, and
    * nothing in the report says authorship is why (#9212 review).
+   *
+   * 日本語
+   * コメント作者のログイン名（分かる場合）。作者ゲートは他アカウントのコメントへの再投稿免除を
+   * 拒否する。レポートに作者を書くことで、その拒否が自己説明的になる。これがないと、ドロップ行は
+   * 表示上の ID が落とされた指摘と一致するコメントを引用するのに、作者が理由だとはレポートの
+   * どこにも書かれない（#9212 レビュー）。
    */
   user?: string;
   /**
@@ -92,6 +130,15 @@ interface CommentSummary {
    * (`line: null`) or a line the finding no longer sits on — so the
    * orchestrator's exemption joins on the id, never on the entry's location
    * (#9940 review, round 29).
+   *
+   * 日本語
+   * `repost` エントリにだけ設定される: 新しい指摘がこのコメントのスレッドへ再投稿する、繰り越し
+   * 台帳 ID（#9208）。通常はこのコメント本文が持つ ID だが、ID なしフォールバック（曖昧さのない
+   * 位置にある、本当に ID を持たない自アカウントの元コメント）の場合は、その位置で求められている
+   * 唯一の ID になる（#9212 レビュー）。ルート側は指摘自身の `(path, line)` で一致させ、パイプライン
+   * 自身の繰り越し「返信」側は ID だけで一致させる。その `path`/`line` は返信自身のもの — GitHub が
+   * 対応を外したかもしれないアンカー（`line: null`）や、指摘がもう存在しない行 — なので、
+   * オーケストレーターの免除はエントリの位置ではなく常に ID で結合する（#9940 レビュー、ラウンド 29）。
    */
   matchedIds?: string[];
 }
@@ -109,6 +156,17 @@ interface CommentSummary {
  * overlap bucket and was dedup-dropped every round while the ledger kept
  * carrying R1-2 (#9940 review, round 21). The marked leg keeps the
  * `null` shape the bare-leg guard keys on.
+ *
+ * 日本語
+ * このコメントの主張行の先頭にある繰り越し ID（あれば）。繰り越し ID の他のすべての利用者が
+ * 適用するのと「同じ」射影（`ledgerClaimLine`: 偽造されたフッター部分・コメントマーカー行・
+ * 先頭の何も描画されない残骸を除去し、ID は先頭スロットのトークナイザーで読む）を通して読む。
+ * これで、台帳ビルダー・矛盾ゲート・スレッド照合器が ID を持つと扱うコメントを、こちらだけが
+ * ID なしと呼ぶことがなくなる。実際にそうなっていた: `**[Critical]** _— via Qwen Code /review_ R1-2: …`
+ * と書かれた再報告は、帰属表示オンだとその部分をそのまま残して投稿され、ここで読む素の主張行は
+ * `_` で止まった — 残存する再投稿は overlap バケットに入り、台帳が R1-2 を繰り越し続ける間、
+ * 毎ラウンド重複として落とされた（#9940 レビュー、ラウンド 21）。マーカー付き側は、素の側の
+ * ガードが頼る `null` の形を保つ。
  */
 function extractCarriedIds(body: string): string[] {
   const marked = ledgerClaimLine(body);
@@ -122,6 +180,14 @@ function extractCarriedIds(body: string): string[] {
     // the surviving id token bars the id-less fallback. The ONE bare-leg
     // read, shared with the thread matcher (`bareClaimLine`): an indented
     // code block on the first line carries no claim (#9940 review, audit).
+    //
+    // 日本語
+    // 帰属表示オフで「投稿された」形: `submit` は投稿前に重大度プレフィックスを剥がすので、
+    // マーカーを除いた本文は 1 行目に主張を、末尾の不可視マーカーに重大度を持つ。その行から ID を
+    // 読み戻さないと、繰り越し再投稿は単なる overlap になってラウンド 3 以降重複として落とされ、
+    // しかも残った ID トークンが ID なしフォールバックを阻む。素の側の読み取りは 1 か所だけで、
+    // スレッド照合器と共有する（`bareClaimLine`）: 1 行目のインデントされたコードブロックは主張を
+    // 持たない（#9940 レビュー、監査）。
     line = bareClaimLine(body);
   }
   // Through the head-slot tokeniser's own id read, the read the ledger
@@ -133,6 +199,14 @@ function extractCarriedIds(body: string): string[] {
   // the source tag at position 0 and read no id there (#9940 review,
   // round 21). The slot grammar keeps a mid-body mention ("see R3-2 for
   // context") non-carried, so the id-less fallback below stays safe.
+  //
+  // 日本語
+  // 先頭スロットのトークナイザー自身の ID 読み取り（台帳ビルダー、矛盾ゲート、closure 生成が
+  // 適用するもの。#10291）を通す: 主張行が繰り越し ID の前に軸タグやソースタグ（`[probe] R1-2: …`）を
+  // 持つ再投稿も、その ID の再投稿として読まねばならない。さもないと単なる overlap バケットに入り
+  // 毎ラウンド重複として落とされる。`.stripped` に対する先頭固定の読み取りは、ソースタグを位置 0 に
+  // 残してそこで ID を読めなかった（#9940 レビュー、ラウンド 21）。スロット文法は本文途中の言及
+  // （「see R3-2 for context」）を繰り越しにしないので、下の ID なしフォールバックは安全なまま。
   const carried = readClaimHead(line ?? '').id;
   return carried === undefined ? [] : [carried];
 }
@@ -147,27 +221,42 @@ function extractCarriedIds(body: string): string[] {
  * original, and a false positive here is the safe direction: the finding
  * stays dropped and VISIBLE in the drop log instead of riding the fallback
  * into an unrelated thread (#9212 review).
+ *
+ * 日本語
+ * 本文のどこかにある、台帳 ID の形をした任意のトークン — 意図的に境界なし。ID なしフォール
+ * バックは ID トークンを一切持たないコメントにだけ発動してよいので、どんな言及でもコメントを
+ * そこから外す: 本文途中の相互参照（「see R3-2 for context」）、ハイフンの連続（「R3-2-1」）、
+ * Markdown で強調された `_R3-2_`（`\b` アンカーは取りこぼす — `_` は単語文字）。[] を返す
+ * 先頭抽出器はこれらと本当に ID のない元コメントを区別できず、ここでの偽陽性は安全な方向:
+ * 指摘は落とされたまま、フォールバックに乗って無関係なスレッドへ入るのではなく、ドロップログで
+ * 「見える」状態に留まる（#9212 レビュー）。
  */
 const ANY_CARRIED_ID = new RegExp(LEDGER_ID_TOKEN);
 
+// 【補足】GitHub の PR レビューコメント API（pulls/{n}/comments）の応答 1 件の必要部分。
+// Aone のコメントも aoneCommentToPresubmitComment() でこの形に変換される。
+// （pr-context.ts にも同名の RawComment があるが、こちらはファイル内専用の別定義。）
 interface RawComment {
   id: number;
   body?: string;
   path?: string;
   line?: number;
   start_line?: number;
-  /** The anchor's line at posting time — what GitHub keeps when a later commit unmaps `line`. */
+  /** The anchor's line at posting time — what GitHub keeps when a later commit unmaps `line`. （投稿時点のアンカー行。後のコミットで `line` の対応が外れても GitHub が保持する値。） */
   original_line?: number;
   commit_id?: string;
   in_reply_to_id?: number;
   user?: { login?: string };
 }
 
+// 【補足】GitHub Checks API（commits/{sha}/check-runs）の check run 1 件。
+// status は進行状態（queued / in_progress / completed …）、conclusion は完了時の結果
+// （success / failure / skipped …）。
 interface CheckRun {
   name: string;
   status: string;
   conclusion: string | null;
-  /** ISO timestamps from the API — how re-runs of one name are ordered. */
+  /** ISO timestamps from the API — how re-runs of one name are ordered. （API の ISO タイムスタンプ。同名の再実行をこれで順序付ける。） */
   started_at?: string | null;
   completed_at?: string | null;
   details_url?: string;
@@ -178,11 +267,18 @@ interface CheckRun {
  * When this run's verdict was reached, for ordering re-runs of one name.
  * ISO-8601 strings compare correctly as strings; a run with no timestamp
  * sorts earliest, so it can never displace a dated verdict.
+ *
+ * 日本語
+ * 同名の再実行を順序付けるための、この実行の判定が出た時刻。ISO-8601 文字列は文字列のまま
+ * 正しく比較できる。タイムスタンプのない実行は最も古いものとして並ぶので、日時付きの判定を
+ * 押しのけることはない。
  */
 function verdictStamp(run: CheckRun): string {
   return run.completed_at ?? run.started_at ?? '';
 }
 
+// 【補足】旧来の Commit Status API（commits/{sha}/status）の 1 件。context が名前、state が
+// success / failure / error / pending。Checks API とは別系統なので両方を見る。
 interface CommitStatus {
   context: string;
   state: string;
@@ -196,12 +292,18 @@ const FAIL_CONCLUSIONS = new Set([
   // GitHub reports a workflow that could not start as `startup_failure`. It is
   // a failure, and leaving it out let it count as an execution that added no
   // failed name — an all_pass on a commit whose CI never ran.
+  // （GitHub は開始できなかったワークフローを `startup_failure` と報告する。これは失敗であり、
+  // 除外していたせいで「失敗名を追加しない実行」として数えられ、CI が一度も走っていないコミットが
+  // all_pass になっていた。）
   'startup_failure',
 ]);
 const FAIL_STATUS_STATES = new Set(['failure', 'error']);
 // GitHub check-run statuses that mean "still going". `waiting` and `requested`
 // are real active states — omitting them mislabels a commit whose only check is
 // waiting as `no_checks` with a spurious "every check was skipped" reason.
+// （「まだ進行中」を意味する GitHub の check run の status。`waiting` と `requested` も本物の
+// 進行中状態で、除外すると唯一のチェックが待機中のコミットを `no_checks` と誤分類し、
+// 「すべてのチェックがスキップされた」という誤った理由を付けてしまう。）
 const PENDING_STATES = new Set([
   'queued',
   'in_progress',
@@ -223,9 +325,23 @@ const PENDING_STATES = new Set([
  * hotkey — `Integration Tests (CLI, No Sandbox)` — was `skipped`, as were the
  * macOS and Windows `Test` jobs. The delegation returned nothing, and returned
  * it looking like a pass.
+ *
+ * 日本語
+ * ジョブが実行されなかったことを意味する conclusion。GitHub はこれらを `status: completed` で
+ * 報告するので、以前は分類器のどちらの分岐もすり抜けて `all_pass` に入っていた — 実行されて
+ * いないジョブが合格扱いされていた。
+ *
+ * 理論上の穴ではない。`/review` は緑の CI を承認の許可証として扱い（DESIGN.md の「Why downgrade
+ * APPROVE when CI is non-green」参照）、LLM パイプラインはコードを静的に読むだけなので、実行時の
+ * 真実は設計全体として CI に委ねている。PR #6486 では、新しいホットキーを実際に動かすはずの唯一の
+ * ジョブ `Integration Tests (CLI, No Sandbox)` が `skipped` で、macOS と Windows の `Test` ジョブも
+ * 同様だった。委任先は何も返さず、しかもそれが合格のように見えていた。
  */
 const NOT_RUN_CONCLUSIONS = new Set(['skipped', 'neutral', 'stale']);
 
+// 【補足】この presubmit 自体が GitHub Actions 上で動いている場合、その実行（GITHUB_RUN_ID）に
+// 属する check run を判定から除外するための判定関数。自分自身は当然まだ実行中なので、
+// 含めると常に「CI 実行中」で Approve が格下げされてしまう。
 function isCurrentActionsRunCheck(run: CheckRun): boolean {
   const runId = process.env['GITHUB_RUN_ID'];
   if (!runId) return false;
@@ -236,6 +352,7 @@ function isCurrentActionsRunCheck(run: CheckRun): boolean {
   );
 }
 
+// 【補足】yargs が解析した CLI 引数。'new-findings' はハイフンを含むのでクォート付きのキー名。
 interface PresubmitArgs {
   pr_number: string;
   commit_sha: string;
@@ -276,6 +393,36 @@ interface PresubmitArgs {
  * carry `anchor`, and resolved entries also carry metadata such as `status`
  * and `claimedLine`. Only the minimal list's keys are accepted, so a missed
  * `startLine` rename cannot silently collapse a range to a single line.
+ *
+ * 日本語
+ * `--new-findings` ファイルを検証済みのアンカー一覧として読む。信頼できなければ `null`。`null` は
+ * フェイルセーフな値: `classifyHeadDrift` は不明な指摘集合を「危険あり」として扱うので、不正な
+ * ファイルは誤った「問題なし」を証明するのではなく判定を格下げする。実際より短いリストこそ危険な
+ * 結果（落とされた指摘は「交差なし」に見える）なので、文字列の `path` を持たない、または null でも
+ * 文字列でもない/形の崩れた `id` を持つエントリが 1 つでもあれば、スキップせずにファイル「全体」を
+ * 拒否する。
+ *
+ * この入力は意図的に、Step 6 が書く正規の指摘成果物（findings artifact）では「ない」。それを
+ * 受け入れる実装は作られ、レビューされ、差し戻された（#9218）。そのフィールドのうち 2 つは、
+ * 上流での意味とここでの意味が異なり、どちらも overlap 判定に入る。採用すれば、目立つ拒否を
+ * 目立たない拒否に置き換えることになる:
+ *
+ *  - `locations[].line` はエージェントの「主張」。投稿される行は `resolve-anchors` が
+ *    `…-anchors-resolved.json` に計算したもので、成果物には書き戻されないので、主張された行や
+ *    欠けた行で overlap 判定をすると、コメントが実際には置かれていない番号で比較することになり、
+ *    重複が「交差なし」に見えてしまう。
+ *  - `id` はすべての指摘に必須（`isPostable` が絞るのは投稿されるものであって ID を持つものでは
+ *    ない）だが、`FindingAnchor.id` は「繰り越し再投稿」のシグナルそのもの。`classifyExistingComments`
+ *    の ID なしフォールバックは、曖昧さのない位置にある新規 ID をそのシグナルの 1 つとして読んでしまう。
+ *
+ * だからスキルはこのファイルを「解決済み」アンカーから書く。成果物は `findings` と
+ * `resolve-anchors` が読むもので、これが読むものではない。
+ *
+ * 生のリゾルバーファイルのどちらもこのリストではない: 入力エントリも解決済みエントリも `anchor` を
+ * 持ち、解決済みエントリはさらに `status` や `claimedLine` などのメタデータを持つ。最小リストの
+ * キーだけを受け入れるので、`startLine` の改名漏れで範囲が黙って 1 行に潰れることはない。
+ * 【補足】期待する形式: `[{ "path": "a.ts", "line": 10, "start_line": 8, "id": "R2-1" }, ...]`。
+ * onInvalid コールバックは不正理由の詳細文字列を受け取り、レポートの格下げ理由に載る。
  */
 export function parseFindingsFile(
   path: string,
@@ -309,6 +456,8 @@ export function parseFindingsFile(
     };
     // Null optional fields are absent, as with `id` below; other metadata
     // must not be silently discarded from either resolver file.
+    // （null のオプションフィールドは、下の `id` と同様に「無い」とみなす。それ以外のメタデータを
+    // どちらのリゾルバーファイルからも黙って捨ててはならない。）
     const unexpectedKey = Object.entries(entry).find(
       ([key, value]) =>
         value != null && !['path', 'line', 'start_line', 'id'].includes(key),
@@ -339,6 +488,11 @@ export function parseFindingsFile(
     // `null` means "no id" — JSON has no `undefined`, so a producer that
     // emits the key uniformly uses null for id-less findings; that is a
     // missing optional field, not a malformed file.
+    // （`path` と同じフェイルセーフ: 型や形の誤った `id` は不正なファイルで、黙って無視すると
+    // 繰り越し再投稿が、まさに属すべき位置で新規の重複として読まれてしまう（打ち間違えた ID は
+    // 抽出器と決して一致せず、免除が黙って無効になる）。`null` は「ID なし」を意味する — JSON には
+    // `undefined` がないので、キーを一律に出力する生成側は ID のない指摘に null を使う。それは
+    // 欠けたオプションフィールドであって不正なファイルではない。）
     if (
       e.id !== undefined &&
       e.id !== null &&
@@ -358,6 +512,9 @@ export function parseFindingsFile(
   return out;
 }
 
+// 【補足】不正な値をエラー文に安全に埋め込むため、JSON 文字列としてクォートし、maxLength を
+// 超えるなら「…」付きで切り詰める。`for (const point of value)` はコードポイント単位で回るので、
+// サロゲートペア（絵文字など）や JSON エスケープを途中で切らない。
 function quoteFindingValue(value: string, maxLength = 40): string {
   const quoted = JSON.stringify(value);
   if (quoted.length <= maxLength) return quoted;
@@ -369,25 +526,31 @@ function quoteFindingValue(value: string, maxLength = 40): string {
   return JSON.stringify(`${prefix}…`);
 }
 
-/** Best-effort delta between the reviewed SHA and the live head. */
+/** Best-effort delta between the reviewed SHA and the live head. （レビューした SHA と現在の head の差分（ベストエフォート）。） */
 export interface CompareSummary {
   /** GitHub compare `status`: ahead | behind | diverged | identical.
    * `diverged` means the reviewed commit is no longer an ancestor — a
-   * force-push rewrote the history the review read. */
+   * force-push rewrote the history the review read.
+   * （GitHub compare の `status`。`diverged` はレビューしたコミットがもう祖先でない、つまり
+   * force-push がレビュー時に読んだ履歴を書き換えたことを意味する。） */
   status: string;
   aheadBy: number;
-  /** Files the unreviewed commits touched (capped at FILES_TOUCHED_CAP). */
+  /** Files the unreviewed commits touched (capped at FILES_TOUCHED_CAP). （未レビューのコミットが触ったファイル（FILES_TOUCHED_CAP で上限）。） */
   filesTouched: string[];
   /** Count before the cap. When it exceeds `filesTouched.length` the list
    * was cut — and the compare endpoint itself caps at 300, so a total of
-   * 300 may also be incomplete. `anchorsAtRisk` accounts for both. */
+   * 300 may also be incomplete. `anchorsAtRisk` accounts for both.
+   * （上限適用前の件数。`filesTouched.length` を超えていればリストは切られている。compare
+   * エンドポイント自体も 300 件で打ち切るので、合計 300 も不完全かもしれない。`anchorsAtRisk` は
+   * 両方を考慮する。） */
   filesTotal: number;
 }
 
-/** GitHub's compare endpoint returns at most this many files. */
+/** GitHub's compare endpoint returns at most this many files. （GitHub の compare エンドポイントが返す最大ファイル数。） */
 const COMPARE_API_FILES_CAP = 300;
 const FILES_TOUCHED_CAP = 50;
 
+// 【補足】head のずれ判定の結果。レポート JSON の `headDrift` にそのまま出力される。
 export interface HeadDrift {
   reviewedSha: string;
   liveHeadSha: string;
@@ -404,6 +567,16 @@ export interface HeadDrift {
    * 283-file base-merge drift where the 50 surviving alphabetically-first
    * paths contained no packages/cli or packages/core file at all, i.e. the
    * gate read "safe" on exactly the largest drifts.
+   *
+   * 日本語
+   * 「提出するか、やり直すか」の判断。文章に委ねずここで計算する: 未レビューのコミットが
+   * レビューのインラインアンカーを無効にしえたか？ 答えが「いいえ」と「証明」できない限り
+   * true — compare が使えない、履歴が分岐した（force-push）、触ったファイルの一覧が切り詰め
+   * られた（ローカルで、または API 自身の 300 件上限で）、交差させる指摘一覧が渡されていない。
+   * 落とされたパスは交差しえないので、切り詰められた一覧での素朴な交差判定はフェイルオープンに
+   * なる — 実際の 283 ファイルのベースマージによるずれで計測したところ、アルファベット順で残った
+   * 先頭 50 パスには packages/cli も packages/core のファイルも 1 つもなく、つまりゲートはまさに
+   * 最大のずれで「安全」と判定していた。
    */
   anchorsAtRisk: boolean;
 }
@@ -423,6 +596,19 @@ export interface HeadDrift {
  * `findingPaths` is the file set the review's inline comments anchor to
  * (null = unknown, which is fail-safe). Kept pure for unit testing; the gh
  * calls stay in `runPresubmit`.
+ *
+ * 日本語
+ * レビュー実行中に PR は進んだか、そしてそれは判定にどう影響するか？
+ *
+ * head がずれているということは、どのエージェントも読んでいないコミットが PR 上にあるということ。
+ * それらを越えて出した Approve は、誰もレビューしていないコードを認定してしまう。1 日に 4 回
+ * head が動いた実際の PR でドッグフーディングしたところ、気づいた実行は運が良かっただけ（コンテキスト
+ * 圧縮がたまたま再取得を引き起こした）で、気づかなかったはずの実行にはゲートがなかった。だから
+ * ずれは提出ゲートであるここで検出し、格下げはモデルが覚えておくべき新ルールではなく、既存の
+ * 仕組みに乗せる。
+ *
+ * `findingPaths` はレビューのインラインコメントが固定されるファイルの集合（null = 不明で、
+ * フェイルセーフ）。単体テストのため純粋関数に保ち、gh 呼び出しは `runPresubmit` に置く。
  */
 export function classifyHeadDrift(
   reviewedSha: string,
@@ -436,6 +622,11 @@ export function classifyHeadDrift(
   // NOT proof of sameness: it means the head force-pushed BACK to an earlier
   // commit, so the reviewed SHA is ahead of the head and no longer on the
   // PR's line — its anchors may not exist in the head at all. That is drift.
+  // （レビューした SHA と現在の head が「同じ」コミットであることを証明できる status は
+  // `identical` だけ（省略形 SHA と完全形の比較など）— SHA 文字列が違うだけで判定を制限しては
+  // ならない。`behind` は同一性の証明では「ない」: head がより前のコミットへ force-push で戻された
+  // ことを意味し、レビューした SHA は head より先にあって PR の系列から外れている。そのアンカーは
+  // head に全く存在しないかもしれない。それはずれである。）
   const provedSame = compare !== null && compare.status === 'identical';
   const drifted =
     liveHeadSha !== '' && reviewedSha !== liveHeadSha && !provedSame;
@@ -459,6 +650,8 @@ export function classifyHeadDrift(
     compare.status === 'diverged' ||
     // `behind` moved the head off the reviewed commit's line — treat its
     // anchors as at risk like a force-push, regardless of the touched files.
+    // （`behind` は head をレビューしたコミットの系列から外したので、触ったファイルに関係なく
+    // force-push と同様にアンカーを危険ありとして扱う。）
     compare.status === 'behind' ||
     truncated ||
     findingPaths === null ||
@@ -466,6 +659,8 @@ export function classifyHeadDrift(
   // GitHub's compare caps `files` at 300, so a total AT the cap may be an
   // undercount — render it as a lower bound rather than a precise (and
   // possibly wrong) public number.
+  // （GitHub の compare は `files` を 300 件で打ち切るので、上限ちょうどの合計は過少かもしれない。
+  // 正確な（そして誤りかもしれない）公開数値ではなく、下限として「300+」と表示する。）
   const fileCount =
     compare !== null && compare.filesTotal >= COMPARE_API_FILES_CAP
       ? `${COMPARE_API_FILES_CAP}+`
@@ -492,6 +687,10 @@ export function classifyHeadDrift(
   };
 }
 
+// 【補足】GitHub の check run と commit status から CI 全体の状態を 4 クラスに分類する:
+// any_failure（失敗あり）> no_checks（チェックなし／全部スキップ）> all_pending（実行中あり）
+// > all_pass の優先順。戻り値は writePresubmitReport() の格下げ判断に使われる。
+// 戻り値型は明示せず推論に任せている（TypeScript は関数本体から戻り値型を推論できる）。
 export function classifyCi(checkRuns: CheckRun[], statuses: CommitStatus[]) {
   const failedCheckNames: string[] = [];
   let hasPending = false;
@@ -505,6 +704,14 @@ export function classifyCi(checkRuns: CheckRun[], statuses: CommitStatus[]) {
   // So "did it run" is a question about the NAME, not about any single run:
   // a name counts as executed if ANY of its runs reached a real conclusion.
   // Without this, every review would disclose a dozen routing jobs as unrun.
+  //
+  // 日本語
+  // 実行されたジョブとスキップされたジョブが同じ名前を共有することがある — GitHub はマトリクスの
+  // 脚ごと・再ディスパッチごとに check run を 1 つ出し、このリポジトリのルーティングワークフロー
+  // （`authorize`、`review-pr`、`precheck-pr`）は日常的に両方を生む。だから「実行されたか」は個々の
+  // 実行ではなく「名前」についての問い: 名前は、その実行のどれかが本物の conclusion に達していれば
+  // 実行済みとみなす。これがないと、すべてのレビューが十数個のルーティングジョブを未実行として
+  // 開示してしまう。
   const executedNames = new Set<string>();
   const notRunNames = new Set<string>();
   for (const run of relevantCheckRuns) {
@@ -515,6 +722,10 @@ export function classifyCi(checkRuns: CheckRun[], statuses: CommitStatus[]) {
       // invisible to both tallies made the class fall through to `no_checks`
       // while `skippedCheckNames` stayed empty — the downgrade then read
       // "every check was skipped ()", naming nothing.
+      // （conclusion の「ない」完了済み実行は、このコミットについて何の判定も出していない。それは
+      // レビューにとって `skipped` と同じ意味。どちらの集計からも見えないままにすると、クラスは
+      // `no_checks` に落ちる一方で `skippedCheckNames` は空のままになり、格下げ理由が
+      // 「every check was skipped ()」と何も名指さない文になっていた。）
       notRunNames.add(run.name);
     } else {
       executedNames.add(run.name);
@@ -536,6 +747,18 @@ export function classifyCi(checkRuns: CheckRun[], statuses: CommitStatus[]) {
   // GitHub's own PR page shows, so this judges the same evidence a human
   // reviewer sees there. Skipped/neutral/stale runs stay non-verdicts: a
   // re-dispatch that skipped must not erase a real failure beside it.
+  //
+  // 日本語
+  // 失敗は上の実行判定と同様に「名前」単位で、しかもその名前の「最新の」判定で判断する。同名の
+  // 実行は互いに置き換わるからだ: このリポジトリのルーティングワークフローはコミットごとに同じ名前を
+  // 何度も再ディスパッチして置き換えられた実行をキャンセルし、不安定なジョブを再実行して緑にすると
+  // 失敗した試行が残る。以前は失敗した実行が 1 つでもあればその名前を `failedCheckNames` に入れて
+  // いたため、最新の実行が「合格」したチェックが「CI failing」と報告された — 実際に 2 件のレビューが
+  // まさにそれで Approve から格下げされた（#7150 の `route`、#7171 の 7 つのルーティング名）。どちらも
+  // 有効なチェックはすべて緑のコミットだった。名前ごとの最新実行は GitHub 自身の PR ページが表示する
+  // ものでもあり、人間のレビュアーがそこで見るのと同じ証拠で判断することになる。
+  // skipped/neutral/stale の実行は引き続き判定扱いしない: スキップされた再ディスパッチが、隣の本物の
+  // 失敗を消してはならない。
   const latestVerdicts = new Map<string, CheckRun>();
   for (const run of relevantCheckRuns) {
     if (run.status !== 'completed') {
@@ -546,6 +769,8 @@ export function classifyCi(checkRuns: CheckRun[], statuses: CommitStatus[]) {
     const prev = latestVerdicts.get(run.name);
     // Strict `>`: on equal (or absent) stamps the first-seen run keeps the
     // name, and the API lists newest first.
+    // （厳密な `>`: タイムスタンプが等しい（または無い）場合は最初に見た実行がその名前を保持する。
+    // API は新しい順に並べて返す。）
     if (!prev || verdictStamp(run) > verdictStamp(prev)) {
       latestVerdicts.set(run.name, run);
     }
@@ -574,6 +799,8 @@ export function classifyCi(checkRuns: CheckRun[], statuses: CommitStatus[]) {
     // Every check was skipped. Nothing ran, nothing failed — and the old
     // classifier called that `all_pass`, licensing an approval on the strength
     // of a CI run that did not happen.
+    // （すべてのチェックがスキップされた。何も実行されず、何も失敗していない — 古い分類器はそれを
+    // `all_pass` と呼び、起きていない CI 実行を根拠に承認を許可していた。）
     cls = 'no_checks';
   } else {
     cls = 'all_pass';
@@ -583,12 +810,20 @@ export function classifyCi(checkRuns: CheckRun[], statuses: CommitStatus[]) {
     class: cls,
     // Dedupe: a matrix job failing on N platforms pushes its name N times,
     // and `skippedCheckNames` already dedupes — keep the message consistent.
+    // （重複除去: N 個のプラットフォームで失敗したマトリクスジョブは名前を N 回追加する。
+    // `skippedCheckNames` は既に重複除去しているので、メッセージを一貫させる。）
     failedCheckNames: [...new Set(failedCheckNames)],
     /**
      * Checks that never executed at this commit. NOT a downgrade on its own —
      * most are routing jobs, and a docs-only PR legitimately skips the test
      * matrix. It is a disclosure: Step 7 rules on whether a skipped check is
      * one that would have exercised THIS diff, which presubmit cannot know.
+     *
+     * 日本語
+     * このコミットで一度も実行されなかったチェック。これ単体では格下げしない — ほとんどは
+     * ルーティングジョブで、ドキュメントだけの PR は正当にテストマトリクスをスキップする。これは
+     * 開示であり、スキップされたチェックが「この」差分を動かしたはずのものかどうかは Step 7 が
+     * 判断する（presubmit には分からない）。
      */
     skippedCheckNames,
     totalChecks: relevantCheckRuns.length + statuses.length,
@@ -602,6 +837,13 @@ export function classifyCi(checkRuns: CheckRun[], statuses: CommitStatus[]) {
  * whatever entries arrive, tolerant on key spelling, and never lets an
  * unreadable state read as a pass — an unrecognized word lands with the
  * pending class, which caps an Approve exactly like a still-running check.
+ *
+ * 日本語
+ * Aone のマージゲート / CI の状態 → classifyCi が出すのと同じ判定クラスへの対応付け。
+ * `a1 repo mr status` は `readyToMerge` を決めるゲート（discussion、approver_number、test、
+ * ai_comment、…）を報告する。分類器は届いたエントリを何でも読み、キー名の綴りの違いに寛容で、
+ * 読めない状態を決して合格扱いしない — 認識できない語は pending クラスに入り、まだ実行中の
+ * チェックと全く同じく Approve を制限する。
  */
 const AONE_CHECK_PASS = new Set([
   'success',
@@ -633,6 +875,9 @@ const AONE_CHECK_NOT_RUN = new Set([
   'not_applicable',
 ]);
 
+// 【補足】Aone のチェック 1 件から表示名を取り出す。キー名が一定しないので候補を順に試し、
+// 何もなければ `check-<番号>` を使う。`Record<string, unknown>` は「任意キーで値の型は不明」な
+// オブジェクト型（Java の Map<String, Object> に近い）。
 function aoneCheckName(c: Record<string, unknown>, index: number): string {
   for (const key of ['name', 'context', 'check', 'title']) {
     const v = c[key];
@@ -648,6 +893,10 @@ function aoneCheckState(c: Record<string, unknown>): string {
   // would cap every Approve on that MR forever). Verdict keys lead; when no
   // value is recognized the first non-empty one is returned, and the
   // classifier's pending bucket keeps that shape fail-closed.
+  // （既知の語集合に入る値は、別キーの認識できない語より優先する: `conclusion: 'success'` の横の
+  // `status: 'completed'` は実行中ではなく合格と読まねばならない（ライフサイクル語を優先すると、
+  // その MR のすべての Approve が永久に制限される）。判定系のキーを先に見る。どの値も認識できなければ
+  // 最初の空でない値を返し、分類器の pending バケットがその形をフェイルクローズに保つ。）
   let fallback = '';
   for (const key of ['conclusion', 'result', 'state', 'status']) {
     const v = c[key];
@@ -665,6 +914,8 @@ function aoneCheckState(c: Record<string, unknown>): string {
   return fallback;
 }
 
+// 【補足】Aone 版の CI 分類。classifyCi と同じ 4 クラス・同じ優先順位で返す。
+// runPresubmitAone() から呼ばれる。
 export function classifyAoneChecks(
   checks: ReadonlyArray<Record<string, unknown>>,
 ): {
@@ -688,6 +939,7 @@ export function classifyAoneChecks(
       executed += 1;
     } else {
       // pending or unrecognized — neither is a pass.
+      // （実行中、または認識できない状態 — どちらも合格ではない。）
       hasPending = true;
     }
   });
@@ -720,6 +972,15 @@ export function classifyAoneChecks(
  * `outdated` (its code was replaced by a past amend) takes the stale bucket —
  * the same bucket GitHub's commit_id comparison hands a prior-commit anchor,
  * so a genuinely new finding at the rewritten line still posts.
+ *
+ * 日本語
+ * `a1 repo mr comment list` のエントリ 1 件を、`classifyExistingComments` が読む GitHub 形式の
+ * 入力に変換する。a1 のコメントはコミットのアンカーを持たず、Aone のスレッドは amend をまたいで
+ * 続く生きた MR の議論。だから行がまだ対応しているスレッドは `commit_id === commitSha`（現在の
+ * もの、overlap 対象: このバックエンドが存在する理由である重複排除）とし、プラットフォームが
+ * `outdated`（過去の amend でコードが置き換わった）と印したスレッドは stale バケットに入れる —
+ * GitHub の commit_id 比較が以前のコミットのアンカーを入れるのと同じバケットなので、書き換えられた
+ * 行での本当に新しい指摘は投稿される。
  */
 export function aoneCommentToPresubmitComment(
   c: AoneMrComment,
@@ -736,6 +997,12 @@ export function aoneCommentToPresubmitComment(
   };
 }
 
+// 【補足】既存の Qwen Code コメントを 5 つのバケットに分類する中心関数。
+// 優先順位: stale（古いコミットに付いた）> resolved（返信済み）> overlap（新しい指摘と位置が
+// 重なる。重複として新指摘を落とす根拠になる）> noConflict。overlap のうち、同じ台帳 ID を持つ
+// 自アカウントのコメントは repost（再投稿先）にも入り、その指摘は落とされずに済む。
+// 呼び出し元は runPresubmit() と runPresubmitAone()。結果は writePresubmitReport() で
+// レポートの existingComments と blockOnExistingComments になる。
 function classifyExistingComments(
   qwenComments: RawComment[],
   repliedToIds: Set<number>,
@@ -746,6 +1013,8 @@ function classifyExistingComments(
    * The reviewing account's own REPLIES that carry a posting signal —
    * the thread lifecycle's carry re-posts (`submit`, #9906). Re-post
    * carriers only: see the leg at the end of this function.
+   * （レビュー実行アカウント自身の、投稿シグナルを持つ「返信」— スレッドライフサイクルの
+   * 繰り越し再投稿（`submit`、#9906）。再投稿キャリアとしてのみ使う。関数末尾の処理を参照。）
    */
   ownReplies: RawComment[] = [],
 ) {
@@ -765,6 +1034,18 @@ function classifyExistingComments(
   // orchestrator exempts a finding by ITS id appearing in `matchedIds`, so
   // a match found under `R3-2` must be reported as the `R03-2` the file
   // said (and as `R3-2`, for a canonical reader) (#9940 review, audit).
+  //
+  // 日本語
+  // 位置 → そこに固定された指摘の繰り越し ID。ID を持つ指摘だけが参加し、オーケストレーターは
+  // 繰り越し指摘に「だけ」ID を書く（SKILL.md — findings ファイル）: 新規の `R<今回>-<n>` はこの
+  // ラウンドより前に投稿されたコメントに現れえないので、ここの ID はすべて本物の再投稿シグナルで、
+  // 下の `wantedIds.size === 1` はその位置にちょうど 1 件の「繰り越し」指摘があることを意味する
+  // （#9212 レビュー）。
+  // キーは読み戻し時に比較する「正規の」綴りで、値は findings ファイルが実際に書いた綴りを持つ:
+  // オーケストレーターは「その指摘自身の」ID が `matchedIds` に現れることで免除するので、`R3-2` で
+  // 見つかった一致は、ファイルに書かれた `R03-2` として（正規形を読む側のために `R3-2` としても）
+  // 報告しなければならない（#9940 レビュー、監査）。
+  // 【補足】型は Map<"path:line", Map<正規ID, Set<実際の綴り>>> の 2 段の Map。
   const carriedIdsByLocation = new Map<string, Map<string, Set<string>>>();
   for (const f of newFindings) {
     if (f.id === undefined) continue;
@@ -783,6 +1064,11 @@ function classifyExistingComments(
   // the still-standing carry was dedup-dropped as its sibling's duplicate.
   // A carry reply is posted in the thread of the id it carries, so the id
   // is the join; the ROOT legs keep their location discipline.
+  // （位置に関係なく、求められているすべての ID — 返信キャリアの結合キー（#9940 レビュー、
+  // ラウンド 28）: スレッドのルートを古くする後のコミットはアンカーの対応も外し、GitHub はルート
+  // とその返信の両方で `line: null` を報告する。そのため位置キーは返信と決して一致せず、残存する
+  // 繰り越しが兄弟の重複として落とされていた。繰り越し返信は、それが運ぶ ID のスレッドに投稿される
+  // ので ID が結合キーになる。ルート側は引き続き位置の規律を守る。）
   const wantedById = new Map<string, Set<string>>();
   for (const ids of carriedIdsByLocation.values()) {
     for (const [canonical, raws] of ids) {
@@ -791,7 +1077,7 @@ function classifyExistingComments(
       wantedById.set(canonical, all);
     }
   }
-  /** Every spelling to report for a set of matched canonical ids. */
+  /** Every spelling to report for a set of matched canonical ids. （一致した正規 ID の集合について、報告すべきすべての綴り。） */
   const spellings = (
     wanted: Map<string, Set<string>>,
     canonicals: Iterable<string>,
@@ -813,6 +1099,18 @@ function classifyExistingComments(
   // consulted. The mutant that forces this guard true is provably
   // equivalent (R6-7, #9212 review); keep the guard as defense in depth
   // against a future move of the read site out of the gate.
+  //
+  // 日本語
+  // 現在の SHA における、位置ごとの自アカウントの Qwen コメント数。ちょうど 1 件なら、ID のない
+  // 元コメントを再投稿先として曖昧さなく特定できる（#9212 レビュー）。返信済みのコメントも「数える」:
+  // 返信済みの元コメントも元コメントであり、曖昧さの件数から外すと、別の指摘に属する兄弟コメントに
+  // ID なし免除を渡してしまっていた（#9212 レビュー）。
+  //
+  // ログイン不明時のスキップは意図的な近道で、正しさの境界ではない: この件数を使うのはただ 1 か所
+  // — 再投稿ゲート内の ID なしフォールバック — で、そのゲート自体が既知のログインを要求するので、
+  // ログインが不明な間はここで作った Map が参照されることはない。このガードを強制的に true にする
+  // 変異体は等価だと証明済み（R6-7、#9212 レビュー）。読み取り箇所が将来ゲートの外へ移された場合に
+  // 備え、多層防御としてガードを残す。
   const ownOverlapCountByLocation = new Map<string, number>();
   if (currentUserLogin !== '') {
     for (const c of qwenComments) {
@@ -829,6 +1127,8 @@ function classifyExistingComments(
     }
   }
 
+  // 【補足】各コメントについて、行範囲 [start_line, line] が同じファイルのどれかの新指摘の
+  // 行範囲と重なるか（閉区間の交差判定 a.start <= b.end && b.start <= a.end）を調べる。
   for (const c of qwenComments) {
     const commentLine = c.line ?? 0;
     const commentStartLine = c.start_line ?? commentLine;
@@ -853,6 +1153,7 @@ function classifyExistingComments(
       ...(c.user?.login ? { user: c.user.login } : {}),
     };
     // Priority: Stale > Resolved > Overlap (+ Repost) > NoConflict.
+    // （分類の優先順位は Stale > Resolved > Overlap（＋Repost）> NoConflict の順。）
     if (c.commit_id !== commitSha) {
       buckets.stale.push(summary);
     } else if (repliedToIds.has(c.id)) {
@@ -864,6 +1165,10 @@ function classifyExistingComments(
       // id-based: a Step 6 ledger re-post lands on the original thread's line
       // by construction and carries the original id in its prefix, so an id
       // match marks the re-post target and exempts that finding from the drop.
+      // （Overlap は位置ベースのまま: 交差する同一ファイルの指摘は、主張が「異なって」いても落とされる
+      // （ドロップログがこのコメントを名指すので偽陽性は見える — #9208）。Repost は行の完全一致かつ
+      // ID ベース: Step 6 の台帳による再投稿は構造上、元スレッドの行に着地し、プレフィックスに元の
+      // ID を持つので、ID の一致が再投稿先を示し、その指摘をドロップから免除する。）
       buckets.overlap.push(summary);
       const wantedIds = carriedIdsByLocation.get(`${c.path}:${c.line}`);
       // Ledger ids are per-account — two reviewers of the same PR keep two
@@ -871,6 +1176,9 @@ function classifyExistingComments(
       // account's comments can carry a re-post of its own finding. A
       // different account's colliding id at the same line must stay a
       // plain location overlap (#9212 review).
+      // （台帳 ID はアカウントごと — 同じ PR の 2 人のレビュアーは独立した 2 つの台帳を持ち、それぞれに
+      // `R2-1` がある — なので、自分の指摘の再投稿を運べるのは「この」アカウントのコメントだけ。別
+      // アカウントの同じ行で衝突する ID は、単なる位置の overlap のままにする（#9212 レビュー）。）
       if (
         wantedIds &&
         currentUserLogin !== '' &&
@@ -900,6 +1208,15 @@ function classifyExistingComments(
           // strict match; ambiguous cases (several id-less comments or
           // several carried ids at one line) keep the strict body match too,
           // staying dropped and visible in the drop log (#9212 review).
+          //
+          // 日本語
+          // 初回ラウンドの元コメントは本文に ID トークンを持たないことがある（buildLedger は初回の ID を
+          // 位置で割り当てる）ので、本文の一致だけでは、このゲートが守るべき再投稿そのものを落として
+          // しまう。対象が曖昧でないとき — 本当に ID のない自コメント（繰り越し ID を一切持たないので
+          // 別の指摘に属しえない）、繰り越し指摘が 1 件、この位置の自アカウントのコメントがちょうど 1 件
+          // — は、それを再投稿先として扱う。「別の」ID を持つコメントは別の指摘のスレッドなので厳密な
+          // 一致のままにし、曖昧なケース（1 行に ID なしコメントが複数、または繰り越し ID が複数）も
+          // 厳密な本文一致のまま、落とされてドロップログに見える状態にする（#9212 レビュー）。
           buckets.repost.push({
             ...summary,
             matchedIds: spellings(wantedIds, wantedIds.keys()),
@@ -940,6 +1257,27 @@ function classifyExistingComments(
   // stays inert either way: it carries no POSTING marker (its own
   // `FIXED_RULING_MARKER` is not the comment-marker shape), and its id is
   // retired — no finding wants it.
+  //
+  // 日本語
+  // 自アカウントの「返信」を再投稿キャリアとして使う — overlap キャリアとしては決して使わない。
+  // スレッドライフサイクルは残存する繰り越しに元スレッドの「中で」答える（`submit`、#9906）ので、
+  // ルートは返信済みになり（上で `resolved` に分類され、再投稿先にはならない）、一方その返信は、
+  // その位置で ID を持つ唯一のコメントなのにトップレベルの集合から除外されている（fixed 判定の
+  // 返信を overlap のドロップキャリアにしてはならない — #9940 レビュー、ラウンド 16）。その位置に
+  // 別の自ルートが重なっていると、繰り越し指摘にはキャリアが「なく」、決定的なドロップ処理が、
+  // 台帳が繰り越し続ける間、その再投稿を毎ラウンドそのルートの重複として捨てていた（#9940 レビュー、
+  // ラウンド 24）。返信が寄与するのは、ルートの ID 一致が寄与するもの — 運ぶ ID をキーにした
+  // `repost` エントリ — だけで、それ以外は何もない: overlap バケットでも（返信はその位置の指摘では
+  // ない）、ID なしの曖昧さ件数でも（元コメントではない）、ID なしフォールバックでも（ID を持たない
+  // 返信は何も名指さない）ない。ルート側の一致から引き継ぐゲートは 2 つ — このアカウントのみ
+  // （台帳 ID はアカウントごと）と、指摘が実際に持つ ID であること（位置は問わない。`wantedById`
+  // 参照）— で、SHA ゲートは意図的に「引き継がない」: 返信はルートの commit id を継承するので、
+  // 新しいコミットの後は繰り越し返信が現在 SHA のテストに永遠に失敗し（ルートは `stale` に入る）、
+  // 残存する繰り越し指摘は、現在 SHA の自コメントがその位置に重なるたびに重複として落とされていた
+  // （#9940 レビュー、ラウンド 25）。重要な証拠は求められている ID との一致: 今回のラウンドはその
+  // 位置で指摘をまだ繰り越しており、ライフサイクルはルートがどのコミットで投稿されたかに関係なく
+  // 同じスレッドの中で答える。fixed 判定の返信はどちらにせよ無害: 投稿マーカーを持たず（それ自身の
+  // `FIXED_RULING_MARKER` はコメントマーカーの形ではない）、その ID は引退済みで、どの指摘も求めない。
   if (currentUserLogin !== '') {
     for (const c of ownReplies) {
       if (
@@ -970,6 +1308,11 @@ function classifyExistingComments(
  * the attribution-off trailing marker, or the footer). Stated once for
  * both platform paths; the account gate is what keeps a foreign reply
  * from ever carrying an exemption.
+ *
+ * 日本語
+ * レビュー実行アカウント自身の、投稿シグナルを持つ返信 — スレッドライフサイクルの繰り越し
+ * 再投稿が持つ形（重大度マーカー、帰属表示オフ時の末尾マーカー、またはフッター）。両プラット
+ * フォームの経路で 1 か所に定義する。アカウントのゲートが、他人の返信が免除を運ぶことを防ぐ。
  */
 function ownSignalReplies(comments: RawComment[], me: string): RawComment[] {
   if (me === '') return [];
@@ -991,11 +1334,25 @@ function ownSignalReplies(comments: RawComment[], me: string): RawComment[] {
  * downgrades a stranger's PR as a self-review (house-pinned on the GitHub
  * path since #9212). Stated once so the next normalization rule cannot be
  * applied to one platform's copy only and silently diverge the paths.
+ *
+ * 日本語
+ * 両プラットフォームの経路が行う自分の PR 判定: PR 作者とレビュー実行アカウントの大文字小文字を
+ * 区別しない一致。`author !== ''` のガードが要となる半分 — 作者が削除された MR も、読めない
+ * レビュアーアカウントも「両方」起こりうるので、これがないと '' === '' と計算され、他人の PR を
+ * 自己レビューとして格下げしてしまう（GitHub 経路では #9212 以来テストで固定）。次の正規化ルールが
+ * 片方のプラットフォームのコピーにだけ適用されて経路が黙って食い違わないよう、1 か所に定義する。
  */
 function isSelfReview(author: string, me: string): boolean {
   return author !== '' && author.toLowerCase() === me.toLowerCase();
 }
 
+// 【補足】GitHub 用のコマンド本体。処理の流れ:
+// 1. PR メタデータ（作者・head SHA）取得 → 自分の PR か判定。失敗はフェイルクローズ。
+// 2. head がレビューした SHA と違えば compare API で差分ファイルを取得し、classifyHeadDrift() で判定。
+// 3. check-runs と commit status を全ページ取得して classifyCi()。
+// 4. PR のレビューコメントを全ページ取得し、Qwen の投稿を識別して classifyExistingComments()。
+// 5. writePresubmitReport() で JSON レポートを書く。
+// gh(...) は同期的に gh CLI を実行して標準出力を返すヘルパー（./lib/gh.ts）。
 async function runPresubmit(args: PresubmitArgs): Promise<void> {
   const {
     pr_number: prNumber,
@@ -1022,6 +1379,14 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
   // endpoint) is fail-CLOSED: with no head to compare, self-PR and drift are
   // both undetectable, so the run must not silently proceed as if it had
   // checked. It emits a downgrade reason and caps the Approve.
+  //
+  // 日本語
+  // --- 自分の PR の検出＋現在の head（1 回の取得）---
+  // 2 種類の失敗に 2 種類の対応。`author: null`（削除されたアカウント）を含む「成功」応答は
+  // フェイルソフト — isSelfPr が false なのが正しい答えで、ここでのガードなしの参照外しはかつて
+  // presubmit 全体を落とした。呼び出しが例外を「投げた」場合（通信、認証、レート制限、この
+  // エンドポイントだけの 404）はフェイルクローズ: 比較する head がなければ自分の PR もずれも
+  // 検出できないので、確認したかのように黙って進んではならない。格下げ理由を出して Approve を制限する。
   let prMeta: { author?: string | null; headSha?: string | null } = {};
   let metaUnavailable = false;
   try {
@@ -1045,6 +1410,9 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
   // Detail is best-effort: the drift itself (and its downgrade) never
   // depends on the compare call succeeding — a force-pushed-away reviewed
   // SHA can make compare 404, and that case is precisely `drifted`.
+  // （--- head のずれ --- 詳細はベストエフォート: ずれ自体（とその格下げ）は compare 呼び出しの
+  // 成功に決して依存しない。force-push で消えたレビュー済み SHA は compare を 404 にしうるが、
+  // そのケースこそまさに `drifted` である。）
   let compare: CompareSummary | null = null;
   if (liveHeadSha && liveHeadSha !== commitSha) {
     try {
@@ -1056,6 +1424,9 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
           // that RENAMED a file a finding anchors to (under its old path)
           // would otherwise miss the intersection — the rename bypasses the
           // at-risk check and the stale anchor reads as safe.
+          // （新しいパス「と」`previous_filename` の両方: 指摘が（旧パスで）固定されたファイルを
+          // 未レビューのコミットが「リネーム」した場合、交差判定を取りこぼす — リネームが危険判定を
+          // すり抜け、古いアンカーが安全に見えてしまう。）
           '--jq',
           '{status, aheadBy: .ahead_by, files: [.files[] | .filename, .previous_filename] | map(select(. != null))}',
         ),
@@ -1068,7 +1439,7 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
         filesTotal: allFiles.length,
       };
     } catch {
-      /* detail only — drift stands without it */
+      /* detail only — drift stands without it （詳細情報にすぎない。ずれ判定はこれなしでも成立する） */
     }
   }
 
@@ -1079,6 +1450,11 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
   // will not parse, is not an array, or holds an entry without a string
   // `path` collapses to `null` (unknown → fail-safe at-risk), never to a
   // silently-shorter set that could make a real overlap read as disjoint.
+  // （ずれの分類より前に解析する: 指摘のファイル集合が anchorsAtRisk の交差対象だから（ファイル
+  // なし = 不明 = フェイルセーフ）。この一覧は「安全の証明」として使われる — 交差なしならずれを
+  // 越えて提出できる — ので、信頼せず検証する: 解析できない、配列でない、文字列の `path` のない
+  // エントリを含むファイルは `null`（不明 → フェイルセーフで危険あり）に潰し、本当の overlap が
+  // 「交差なし」に見えうる黙って短くなった集合には決してしない。）
   let invalidFindingsDetail: string | undefined;
   const newFindings = newFindingsPath
     ? parseFindingsFile(newFindingsPath, (detail) => {
@@ -1092,6 +1468,11 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
   // dedup input was garbage", and may re-post comments a prior run already
   // made. Surface it (report flag + downgrade reason) instead of degrading in
   // two directions in silence.
+  // （パスは渡されたが、使える一覧に解析できなかった。ずれの経路は既にフェイルセーフ
+  // （findingPaths=null → anchorsAtRisk true）だが、「同じ」null が下で空の指摘一覧に潰れ、
+  // 既存コメントの overlap チェックを無効にする — 実行は「overlap なし」と「重複排除の入力が
+  // ゴミだった」を区別できず、以前の実行が既に投稿したコメントを再投稿しうる。2 方向へ黙って
+  // 劣化するのではなく、表に出す（レポートのフラグ＋格下げ理由）。）
   const findingsFileInvalid =
     newFindingsPath !== undefined && newFindings === null;
 
@@ -1106,6 +1487,9 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
   // Paginate: a busy CI matrix produces more than 30 check runs on one commit,
   // and the first-page-only call could hide a failing or skipped job behind the
   // cut, letting the review approve past it.
+  // （--- CI 状態 --- ページングする: 忙しい CI マトリクスは 1 コミットで 30 を超える check run を
+  // 生み、最初のページだけの呼び出しは失敗やスキップのジョブを切れ目の向こうに隠し、レビューが
+  // それを越えて承認しかねない。）
   const checkRuns = ghApiAllNested(
     `repos/${owner}/${repo}/commits/${commitSha}/check-runs`,
     'check_runs',
@@ -1113,6 +1497,9 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
   // Paginate the legacy combined-status endpoint too (default 30 per page):
   // same first-page-only gap as check-runs — a failing or pending status on
   // page 2 would otherwise be invisible and let the review approve past it.
+  // （旧来の結合ステータスエンドポイントもページングする（既定 1 ページ 30 件）: check-runs と同じ
+  // 「最初のページだけ」の穴 — 2 ページ目の失敗や pending のステータスが見えず、レビューがそれを
+  // 越えて承認してしまう。）
   const statuses = ghApiAllNested(
     `repos/${owner}/${repo}/commits/${commitSha}/status`,
     'statuses',
@@ -1122,6 +1509,8 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
   // --- Existing Qwen Code comments --------------------------------------
   // Paginate: PRs can have >30 inline comments and the latest pages carry
   // the most recent (and most likely to overlap with new findings).
+  // （--- 既存の Qwen Code コメント --- ページングする: PR は 30 件を超えるインラインコメントを
+  // 持ちうるし、最後のページほど最近の（新しい指摘と重なりやすい）コメントを含む。）
   const allComments = ghApiAll(
     `repos/${owner}/${repo}/pulls/${prNumber}/comments`,
   ) as RawComment[];
@@ -1152,6 +1541,26 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
   // see `ownSignalReplies`). Attribution-off
   // posts from OTHER accounts still escape detection — no footer, no
   // authorship signal — and the setting's description says so.
+  //
+  // 日本語
+  // 投稿済みの指摘を、それが持つ 3 つのシグナルのどれかで、異なる信頼レベルで認識する。見える
+  // フッターは qwen 自身の来歴文字列 — 長く、モデル名とバージョンが刻まれ、手書きコメントが持つもの
+  // ではない — なので、アカウントに関係なく、ログインが不明でも一致させる（#9212 がまさにこれを
+  // 固定している）。不可視マーカーと指摘の形は短く仕込めるので、レビュー実行アカウント自身の
+  // トップレベルコメントでだけ一致させる: どちらかを無条件に一致させると、誰でもブロッカーが付き
+  // そうな行に仕込み、次のラウンドにそのブロッカーを重複として黙って保留させられる — コメント者が
+  // 偽造できない来歴は文字列ではなくアカウントである。マーカー条件は帰属表示オフの投稿を、`submit` が
+  // 投稿する形そのもの（本文末尾のマーカー）で捕まえる。`severityOf` 条件は、マーカー導入前に投稿
+  // されたこのアカウントの投稿のために残してあり、指摘の形 — `submit` が投稿に使うのと同じトリム
+  // 済みの述語（先頭に空白を持って送られた本文もここで認識されねばならない）— で絞る。同じアカウントの
+  // 手書きコメントは投稿された指摘ではない: 受け入れると、同じ行の手書きコメントが overlap ゲートを
+  // 作動させ、本当に新しい指摘を黙って落としてしまう。返信はどの条件でも除外する — フッター条件も
+  // 含めて: スレッドライフサイクルの fixed 判定「返信」は同じフッター（`R<id> fixed by …`）を持ち、
+  // スレッドの commit_id を継承するので、無条件のフッター一致はそれを `overlap` に分類し、ドロップ
+  // 規則が、fixed ノートを引用する位置での本当に新しい指摘を捨てていた（#9940 レビュー、ラウンド 16）。
+  // 自アカウントの返信は、再投稿の「免除」キャリアとしてのみ、別途分類器に届く（ラウンド 24 —
+  // `ownSignalReplies` 参照）。「他」アカウントからの帰属表示オフの投稿は依然として検出を逃れる —
+  // フッターも作者シグナルもない — ことは、設定の説明文にも明記されている。
   const qwenComments = allComments.filter(
     (c) =>
       (!c.in_reply_to_id && /via Qwen Code \/review/.test(c.body ?? '')) ||
@@ -1192,7 +1601,7 @@ async function runPresubmit(args: PresubmitArgs): Promise<void> {
   });
 }
 
-/** The CI/gate classification shape both platform classifiers emit. */
+/** The CI/gate classification shape both platform classifiers emit. （両プラットフォームの分類器が出力する CI/ゲート分類の形。） */
 interface CiClassification {
   class: 'all_pass' | 'any_failure' | 'all_pending' | 'no_checks';
   failedCheckNames: string[];
@@ -1204,6 +1613,17 @@ interface CiClassification {
  * The downgrade decisions + report write, shared by both platform runners:
  * the semantics the skill's Step 7 reads are one computation, never two
  * copies that could drift between GitHub and Aone.
+ *
+ * 日本語
+ * 格下げ判断＋レポート書き込み。両プラットフォームの実行処理が共有する: スキルの Step 7 が読む
+ * 意味論は 1 つの計算であり、GitHub と Aone の間で食い違いうる 2 つのコピーではない。
+ * 【補足】出力 JSON の主なキー:
+ * - downgradeApprove: true なら Approve してはならない（自分の PR、CI 失敗/実行中/未実行、
+ *   head のずれ、メタデータ取得不可、findings ファイル不正）。
+ * - downgradeRequestChanges: 自分の PR では Request changes も出せない（GitHub の制約）。
+ * - downgradeReasons: 人間・LLM 向けの理由文の配列。
+ * - blockOnExistingComments: 既存コメントと重なる新指摘がある（重複として落とす対象）。
+ * - existingComments: バケットごとの件数と明細。
  */
 function writePresubmitReport(input: {
   prNumber: string;
@@ -1249,6 +1669,9 @@ function writePresubmitReport(input: {
   // Checks exist at this commit and NOT ONE of them executed. There is no
   // green to approve on. (A repo with no CI at all is `no_checks` with
   // `totalChecks === 0` and is not downgraded — that is a different claim.)
+  // （このコミットにチェックは存在するのに、その「1 つも」実行されていない。承認の根拠となる緑が
+  // ない。（CI が全くないリポジトリは `totalChecks === 0` の `no_checks` で、格下げしない — それは
+  // 別の主張である。））
   if (ciStatus.class === 'no_checks' && ciStatus.totalChecks > 0) {
     downgradeReasons.push(
       `CI did not run: every check was skipped (${ciStatus.skippedCheckNames.join(', ')})`,
@@ -1263,6 +1686,9 @@ function writePresubmitReport(input: {
   if (findingsFileInvalid) {
     // Parser details bound escaped values so this remedy survives the downstream
     // 400-code-point per-reason limit without cutting a JSON escape or surrogate.
+    // （パーサーの詳細はエスケープ済みの値の長さを制限しているので、この対処方法の文は、下流の
+    // 「理由 1 件あたり 400 コードポイント」の制限を、JSON エスケープやサロゲートを切ることなく
+    // 生き延びる。）
     const detail =
       invalidFindingsDetail === undefined ? '' : ` (${invalidFindingsDetail})`;
     downgradeReasons.push(
@@ -1300,6 +1726,15 @@ function writePresubmitReport(input: {
       // id alone, at any location, and appears here ONLY — the thread
       // lifecycle's carry re-post is an exemption carrier, never an overlap
       // (#9940 review, rounds 24 and 29).
+      //
+      // 日本語
+      // 新しい指摘が再投稿する先のコメント — ドロップ規則はそれらの指摘を ID で免除する（#9208）。
+      // トップレベルコメントは、指摘の位置で、主張行の先頭にある繰り越し台帳 ID で、または対象が
+      // 曖昧でなければ、本当に ID のない自アカウントの元コメントに対する ID なしフォールバックで
+      // 一致し、`overlap` に「加えて」ここに現れる。二重計上は意図的（1 つのコメントが 2 つの役割を
+      // 持つ）。求められた ID を持つ自アカウントの「返信」は、位置に関係なく ID だけで一致し、ここに
+      // 「だけ」現れる — スレッドライフサイクルの繰り越し再投稿は免除キャリアであって、overlap では
+      // ない（#9940 レビュー、ラウンド 24 と 29）。
       repost: buckets.repost,
       stale: buckets.stale,
       resolved: buckets.resolved,
@@ -1309,18 +1744,26 @@ function writePresubmitReport(input: {
     // downgradeReasons entry above says so, and this is the boolean that makes
     // compose-review act on it. Omitting it made the whole disclosure inert:
     // the reason was written and the downgrade never fired.
+    // （チェックが存在する `no_checks` は、その 1 つも実行されなかったことを意味する — 上の
+    // downgradeReasons のエントリがそれを述べ、これが compose-review にそれを実行させる boolean。
+    // これを省くと開示全体が無効になっていた: 理由は書かれたのに格下げは発動しなかった。）
     downgradeApprove:
       isSelfPr ||
       ciStatus.class === 'any_failure' ||
       ciStatus.class === 'all_pending' ||
       (ciStatus.class === 'no_checks' && ciStatus.totalChecks > 0) ||
       // Commits nobody reviewed are on the PR — an Approve would certify them.
+      // （誰もレビューしていないコミットが PR にある — Approve はそれらを認定してしまう。）
       headDrift.drifted ||
       // Could not read the PR head at all: neither self-PR nor drift could be
       // checked, so an Approve would rest on unverified state.
+      // （PR の head を全く読めなかった: 自分の PR もずれも確認できないので、Approve は未検証の
+      // 状態に依拠することになる。）
       metaUnavailable ||
       // The findings input the anchor-risk and overlap checks both rely on was
       // unreadable — the run cannot certify against inputs it could not read.
+      // （アンカー危険判定と overlap チェックの両方が依拠する findings 入力が読めなかった — 読めない
+      // 入力に対して実行は認定できない。）
       findingsFileInvalid,
     downgradeRequestChanges: isSelfPr,
     downgradeReasons,
@@ -1328,6 +1771,8 @@ function writePresubmitReport(input: {
     // Distinguishes "no overlaps" from "the dedup input was garbage": a true
     // value means the overlap check ran on an empty set and duplicate comments
     // are possible, so the skill should regenerate the findings file.
+    // （「overlap なし」と「重複排除の入力がゴミだった」を区別する: true なら overlap チェックは
+    // 空集合で実行され重複コメントがありうるので、スキルは findings ファイルを作り直すべき。）
     findingsFileInvalid,
     headDrift,
   };
@@ -1343,6 +1788,13 @@ function writePresubmitReport(input: {
  * compare API, so a drifted head carries `compare: null` and the anchor-risk
  * ruling fails safe to at-risk (the skill restarts at the new head — under
  * AGit-Flow a moved head IS an amend that wants a re-review).
+ *
+ * 日本語
+ * Aone 用の実行処理。プラットフォームの違い: ID と head は `mr view`（作者ユーザー名＋
+ * `sourceBranch`）から、CI/ゲート状態は `mr status` から、既存コメントは `mr comment list` から
+ * 取得する。compare API がないので、ずれた head は `compare: null` を持ち、アンカー危険判定は
+ * フェイルセーフで「危険あり」になる（スキルは新しい head でやり直す — AGit-Flow では動いた head は
+ * 再レビューを求める amend そのもの）。
  */
 async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
   const {
@@ -1362,6 +1814,14 @@ async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
   // compute this MR's dedup state from a different MR than the report's
   // label carries; the id also reaches `a1 repo mr view` as a positional,
   // and a `-1` would parse as a flag if it rode through.
+  //
+  // 日本語
+  // 使い方の誤りは認証ゲートとプラットフォーム取得の try/catch より「前に」表に出す: 不正な位置
+  // 引数は決定的な呼び出しの問題であってメタデータの一時的な不調ではなく、下で捕まえると呼び出しを
+  // 失敗させる代わりに「metadata unavailable」の格下げレポートを出してしまう。ID の文法は
+  // comment-status の対になる処理（fetch-pr の数字文法）と一致させる: Number() だけでは
+  // '012'/'1e3'/' 12'/'12.0' を受け入れ、レポートのラベルとは別の MR から重複排除状態を計算して
+  // しまう。ID は `a1 repo mr view` に位置引数としても渡るので、`-1` が通るとフラグとして解析される。
   if (!/^[1-9]\d*$/.test(prNumber)) {
     throw new Error(
       'pr_number must be a positive integer (the Aone global MR id)',
@@ -1369,6 +1829,8 @@ async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
   }
   // The same shape check the Aone reader seam applies (meta/fetch-pr
   // already refused anything else before this command could run).
+  // （Aone の reader の継ぎ目が適用するのと同じ形チェック（meta/fetch-pr はこのコマンドが動く前に
+  // それ以外を既に拒否している）。）
   if (!isOwnerRepo(ownerRepo)) {
     throw new TypeError(
       `expected owner/repo, got ${JSON.stringify(ownerRepo)}`,
@@ -1381,6 +1843,9 @@ async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
   // actionable error, and no account fetch remains after the MR fetch
   // that could throw uncaught and orphan the graceful metaUnavailable
   // report below (#9629 review).
+  // （認証ゲートがアカウントの読み取りも兼ねる: 実行ごとに whoami は 1 回だけで、MR 取得の「前」に
+  // 行う — whoami の失敗はゲートの対処可能なエラーで中断し、MR 取得の後にアカウント取得が残って
+  // 未捕捉の例外を投げ、下の穏当な metaUnavailable レポートを宙に浮かせることがない（#9629 レビュー）。）
   const me = ensureAoneAuthenticated();
 
   // --- Self-MR detection + live head (one mr view) ----------------------
@@ -1388,6 +1853,9 @@ async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
   // fail-CLOSED (metaUnavailable — neither self-PR nor drift can be
   // checked, so the Approve caps); a readable view with an absent author
   // (deleted account) is fail-soft (isSelfPr false).
+  // （--- 自分の MR の検出＋現在の head（mr view 1 回）--- GitHub 経路と同じ 2 種類の失敗: 「読めない」
+  // mr view はフェイルクローズ（metaUnavailable — 自分の PR もずれも確認できないので Approve を制限）。
+  // 作者のない読める view（削除されたアカウント）はフェイルソフト（isSelfPr は false）。）
   let mrAuthor = '';
   let liveHeadSha = '';
   let metaUnavailable = false;
@@ -1406,6 +1874,10 @@ async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
   // but presubmit does not re-fetch: `compare` stays null, which rules
   // `anchorsAtRisk` true on ANY drift — the fail-safe default that sends
   // the skill back to re-review the amended head.
+  // （--- head のずれ --- Aone には compare エンドポイントがない — 差分は ref を再取得した後のローカルの
+  // `git diff <reviewed>..<live>` になる（設計 D7）が、presubmit は再取得しない: `compare` は null の
+  // ままで、「どんな」ずれでも `anchorsAtRisk` が true になる — amend された head の再レビューへ
+  // スキルを戻すフェイルセーフな既定値。）
   let invalidFindingsDetail: string | undefined;
   const newFindings = newFindingsPath
     ? parseFindingsFile(newFindingsPath, (detail) => {
@@ -1427,6 +1899,10 @@ async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
   // all-clear shape. It reads as pending instead, capping an Approve the
   // same way a still-running check does. A TRANSPORT failure rethrows, the
   // same shape the gh path gives its check-run fetch.
+  // （--- CI / マージゲート状態 --- 読めないゲート状態（a1 は応答したが認識できる checks 配列がない）を
+  // 合計 0 の `no_checks` に潰してはならない — それは「問題なし」の形だ。代わりに pending と読み、
+  // 実行中のチェックと同じく Approve を制限する。「通信」の失敗は再スローする（gh 経路の check-run
+  // 取得と同じ形）。）
   const checks = getMrStatusChecks(mrId, ownerRepo);
   const ciStatus: CiClassification =
     checks === undefined
@@ -1447,6 +1923,12 @@ async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
   // disjunct, the footer one included — the fixed-ruling reply carries the
   // footer too, #9940 review, round 16 — and reach the classifier only as
   // re-post exemption carriers, round 24).
+  // （--- 既存の Qwen Code コメント --- 1 つのフラットな a1 一覧がインラインの指摘・返信・グローバルな
+  // サマリーコメントをすべて含む。変換と認識シグナルは GitHub のものと同じ（フッターは qwen 自身の
+  // 来歴文字列でアカウントに関係なく一致。短いマーカー/重大度の形はレビュー実行アカウント自身の
+  // トップレベルコメントでだけ一致。返信はフッター条件も含めすべての条件で除外 — fixed 判定の返信も
+  // フッターを持つ、#9940 レビュー、ラウンド 16 — し、再投稿免除キャリアとしてのみ分類器に届く、
+  // ラウンド 24）。）
   const allRaw = listMrComments(mrId, ownerRepo);
   const allComments = allRaw.map((c) =>
     aoneCommentToPresubmitComment(c, commitSha),
@@ -1470,6 +1952,10 @@ async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
     // which the priority order above keeps OUT of the overlap drop: a
     // resolved thread at a location does not bar a new finding there. The
     // measured payload stamps the numeric 1; a boolean stays tolerated.
+    // （Aone の `closed` は「解決済み」の議論を示す — GitHub の「返信済み」に相当する関与済みスレッド。
+    // resolved バケットに入り、上の優先順位により overlap のドロップから「外れる」: ある位置の解決済み
+    // スレッドは、そこでの新しい指摘を妨げない。計測したペイロードは数値の 1 を刻むが、boolean も
+    // 許容する。）
     if (c.closed === 1 || c.closed === true) {
       repliedToIds.add(
         typeof c.parentNoteId === 'number' && c.parentNoteId !== 0
@@ -1505,6 +1991,9 @@ async function runPresubmitAone(args: PresubmitArgs): Promise<void> {
   });
 }
 
+// 【補足】yargs のコマンド定義。packages/cli/src/commands/review.ts で登録される。handler は
+// detectPlatformKind() で Aone かを判定し、Aone なら runPresubmitAone()、それ以外は --host を
+// setGhHost() に反映してから runPresubmit() を呼ぶ。
 export const presubmitCommand: CommandModule = {
   command: 'presubmit <pr_number> <commit_sha> <owner_repo> <out_path>',
   describe:

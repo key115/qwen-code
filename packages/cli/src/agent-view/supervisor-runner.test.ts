@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./supervisor-runner.ts（Agent View の supervisor 常駐プロセスの
+// 起動・接続・サーバー実行ループ）の単体テスト。
+// - クライアント側: connectExistingAgentViewSupervisor() / ensureAgentViewSupervisor() が
+//   既存 supervisor への接続、子プロセス起動（spawnProcess を差し替えて実プロセスは起動しない）、
+//   起動失敗時の即時 reject、各 RPC メソッドのパラメーター変換を正しく行うかを検証する。
+// - サーバー側: runAgentViewSupervisor() を同じテストプロセス内で実際に動かし、shutdown RPC や
+//   休止（hibernation）による自動終了、ストアのメタデータ（supervisor-store.ts）の扱いを検証する。
+// - 偽 supervisor は本物のソケットサーバー（./supervisor-server.ts の createAgentViewSupervisorServer）に
+//   テスト用ハンドラーを渡して作るため、IPC（Unix ドメインソケット上の JSON 行プロトコル）は実物を通る。
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs/promises';
@@ -30,6 +39,9 @@ import {
   writeAgentViewSessionState,
 } from './supervisor-store.js';
 
+// 【補足】各テストで作った一時ディレクトリ・ソケットサーバー・supervisor を記録しておき、
+// afterEach でまとめて後片付けする。supervisor を先に止めてからディレクトリを消す順序が重要
+// （止める前に消すとソケットやストアファイルが消えて終了処理が失敗するため）。
 const cleanupDirs: string[] = [];
 const cleanupServers: AgentViewSupervisorServerHandle[] = [];
 const cleanupSupervisors: Array<() => Promise<void>> = [];
@@ -47,6 +59,7 @@ afterEach(async () => {
 });
 
 describe('Agent View supervisor runner', () => {
+  // 【補足】ソケットに誰も待ち受けていない場合、connectExisting は起動を試みず undefined を返すこと。
   it('returns undefined when no existing supervisor is reachable', async () => {
     const { globalDir } = await makeSupervisorPath();
 
@@ -55,6 +68,8 @@ describe('Agent View supervisor runner', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】既に supervisor が待ち受けている場合はハンドルを返すこと。自分で起動していないので
+  // startedProcess は undefined になり、status() は IPC 経由で偽ハンドラーの値を返す。
   it('connects to an existing supervisor handle', async () => {
     const { globalDir, socketPath } = await makeSupervisorPath();
     const server = createFakeSupervisor(socketPath, {
@@ -74,6 +89,8 @@ describe('Agent View supervisor runner', () => {
     await expect(handle.status()).resolves.toEqual({ state: 'ready' });
   });
 
+  // 【補足】ensureAgentViewSupervisor の高速経路: 既存 supervisor に到達できれば spawnProcess を
+  // 一度も呼ばずに接続すること（不要な二重起動を防ぐ）。
   it('connects to an existing supervisor without spawning a process', async () => {
     const { globalDir, socketPath } = await makeSupervisorPath();
     const server = createFakeSupervisor(socketPath, {
@@ -96,6 +113,10 @@ describe('Agent View supervisor runner', () => {
     await expect(handle.status()).resolves.toEqual({ state: 'ready' });
   });
 
+  // 【補足】supervisor がいない場合の起動経路。注入した spawnProcess が内部フラグ
+  // INTERNAL_AGENT_VIEW_SUPERVISOR_ARG だけを引数に呼ばれ、unref()（親プロセスの終了を妨げない）が
+  // 呼ばれ、ソケットが応答するまで待ってから startedProcess 付きのハンドルを返すことを検証する。
+  // spawnProcess の中でサーバーの listen を始めることで「起動後しばらくして準備完了になる」状況を再現している。
   it('spawns through the injected process factory and waits for readiness', async () => {
     const { globalDir, socketPath } = await makeSupervisorPath();
     const startedProcess = createFakeProcess();
@@ -123,6 +144,8 @@ describe('Agent View supervisor runner', () => {
     await expect(handle.status()).resolves.toEqual({ state: 'spawned' });
   });
 
+  // 【補足】起動した子プロセスが 'error' イベントを出したら、準備完了待ち（最大約 30 秒）を待たずに
+  // そのエラーで即座に reject すること。setImmediate で spawn 直後の非同期発火を再現している。
   it('rejects promptly when the spawned supervisor emits an error', async () => {
     const { globalDir } = await makeSupervisorPath();
     const startedProcess = createFakeProcess();
@@ -140,6 +163,8 @@ describe('Agent View supervisor runner', () => {
     expect(startedProcess.unref).toHaveBeenCalledOnce();
   });
 
+  // 【補足】子プロセスが準備完了前に終了（exit code 1）した場合も即座に reject し、
+  // 終了コードを含むメッセージ（formatSupervisorStartupExit）になること。
   it('rejects promptly when the spawned supervisor exits before readiness', async () => {
     const { globalDir } = await makeSupervisorPath();
     const startedProcess = createFakeProcess();
@@ -158,6 +183,16 @@ describe('Agent View supervisor runner', () => {
     expect(startedProcess.unref).toHaveBeenCalledOnce();
   });
 
+  // 【補足】クライアントハンドルの全メソッドが、対応する op 名と期待どおりのパラメーター形で
+  // サーバー側ハンドラーに届くことを網羅的に検証する（createSupervisorHandle の薄いラッパーの検証）。
+  // 特に次の変換に注意:
+  // - list(cwd) → { cwd }、respawn() 引数なし → { all: true }、pin(id) → pinned を含めない
+  // - shutdown(true) → { keepWorkers: true }
+  // - subscribe はストリーミング接続で、サーバーが書いた 'changed' イベントがコールバックに届く
+  // 最後の shutdown(false) で handler.shutdown が 1 回のままなのは、サーバーのゲート
+  // （supervisor-server.ts の SupervisorOperationGate）が 2 回目以降の shutdown を最初の Promise に
+  // まとめるため。`satisfies` は「型に適合するか検査しつつ、変数の型は vi.fn の具体型のまま残す」
+  // TypeScript の構文（Java のキャストと違い型を広げない）で、handler.status.mockClear() などを使えるようにしている。
   it('routes handle status/list/dispatch/shutdown calls through IPC', async () => {
     const { globalDir, socketPath } = await makeSupervisorPath();
     const handler = {
@@ -332,6 +367,9 @@ describe('Agent View supervisor runner', () => {
     expect(handler.shutdown).toHaveBeenCalledOnce();
   });
 
+  // 【補足】runAgentViewSupervisor を実際に動かすテスト。起動時にストアへ pid・ソケットパス・
+  // 認証トークン・プロトコル版が書き出され、shutdown RPC で実行ループが終了しソケットが閉じることを検証する。
+  // 終了後もメタデータは消されずに残る（runner は終了時にメタデータを削除しない）ことも確認している。
   it('closes the supervisor server when shutdown is requested', async () => {
     const { globalDir, socketPath } = await makeSupervisorPath();
     const { supervisorPromise, authToken } = await runTestSupervisor({
@@ -364,6 +402,9 @@ describe('Agent View supervisor runner', () => {
     );
   });
 
+  // 【補足】稼働中に別の（後継の）supervisor がメタデータを上書きした場合、古い supervisor の
+  // 終了処理がその新しいメタデータを消したり書き戻したりしないことを検証する。
+  // 消してしまうとクライアントが後継の supervisor を発見できなくなる。
   it('does not remove metadata written by a replacement supervisor', async () => {
     const { globalDir, socketPath } = await makeSupervisorPath();
     const { supervisorPromise, authToken } = await runTestSupervisor({
@@ -389,6 +430,9 @@ describe('Agent View supervisor runner', () => {
     );
   });
 
+  // 【補足】定期メンテナンス（maintenanceIntervalMs ごとの tickIdleHibernation）が、
+  // 管理対象セッションが休止（hibernated）状態のものしかないと判断したら supervisor が自動終了することを検証する。
+  // autoExitGraceMs: 0 で猶予なしにし、間隔 10ms で素早く判定させている。
   it('auto-exits when maintenance sees only hibernated managed sessions', async () => {
     const { globalDir, socketPath } = await makeSupervisorPath();
     const { supervisorPromise, authToken } = await runTestSupervisor({
@@ -404,6 +448,9 @@ describe('Agent View supervisor runner', () => {
   });
 });
 
+// 【補足】テスト用に runAgentViewSupervisor をこのプロセス内で起動し、ソケットが応答するまで待つ。
+// 戻り値の supervisorPromise は実行ループの終了で解決する。後片付け関数は、まだ終わっていなければ
+// shutdown RPC を（認証トークンをストアから読み直して）送り続け、終了を確認してから戻る。
 async function runTestSupervisor(
   options: RunAgentViewSupervisorOptions & { globalDir: string },
 ): Promise<{
@@ -452,6 +499,9 @@ function createFakeSupervisor(
   return createAgentViewSupervisorServer(handler, { socketPath });
 }
 
+// 【補足】ChildProcess の代用品。EventEmitter に unref だけを足したもので、テストから
+// emit('error') / emit('exit') を発火して起動失敗を再現できる。`as unknown as` は
+// 型を無理やり変換する二段キャスト（Java の強制キャストに近いが、実行時チェックは一切ない）。
 function createFakeProcess(): ChildProcess {
   return Object.assign(new EventEmitter(), {
     unref: vi.fn(),
@@ -475,6 +525,8 @@ async function makeSupervisorPath(): Promise<{
   };
 }
 
+// 【補足】休止（processState: 'hibernated'）状態の管理対象セッションのレコードをストアに直接書く。
+// 自動終了テストで「休止中セッションしかない」状況を作るために使う。
 async function writeHibernatedSessionForTest(
   globalDir: string,
   sessionId: string,
@@ -527,6 +579,8 @@ async function waitFor(predicate: () => boolean): Promise<void> {
   throw new Error('Timed out waiting for supervisor runner test condition.');
 }
 
+// 【補足】status RPC が失敗する（＝ソケットが閉じた）まで最大 20 回（約 0.5 秒）再試行する。
+// 一度でも失敗すれば到達不能とみなして戻り、最後まで成功し続けたらテスト失敗にする。
 async function expectSupervisorUnreachable(
   socketPath: string,
   authToken: string | undefined,

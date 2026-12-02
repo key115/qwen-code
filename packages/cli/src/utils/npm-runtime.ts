@@ -21,6 +21,12 @@ import {
   TUI_RENDERER_STRICT_ENV_VAR,
 } from './tui-runtime.js';
 
+// 【補足】このファイルの役割: npm で公開されたパッケージとしてインストールされた qwen を、
+// OpenTUI レンダラー使用時に Node.js から Bun ランタイムへ引き継いで再起動（handoff）するかを判定する。
+// あわせて、Bun で動いているときでも「npm を実行すべき本来の Node.js」のパスを保持する（getNpmNodePath）。
+// 主な呼び出し元: packages/cli/src/llm.tsx（起動時の selectNpmBunHandoff）、
+// packages/cli/src/ui/utils/updateCheck.ts と packages/cli/src/ui/handleAutoUpdate.ts（getNpmNodePath）。
+// BUN_PACKAGES は「プラットフォーム-アーキテクチャ」→ 対応する Bun バイナリの npm パッケージ名の対応表。
 const BUN_PACKAGES: Readonly<Record<string, string>> = {
   'darwin-arm64': '@oven/bun-darwin-aarch64',
   'darwin-x64': '@oven/bun-darwin-x64',
@@ -28,6 +34,7 @@ const BUN_PACKAGES: Readonly<Record<string, string>> = {
   'linux-x64': '@oven/bun-linux-x64',
 };
 
+// 【補足】シンボリックリンクを解決した実体が通常ファイルかつ実行可能（X_OK）であることを確認し、実パスを返す。
 function executableFile(file: string): string {
   const realPath = realpathSync(file);
   if (!statSync(realPath).isFile())
@@ -36,6 +43,9 @@ function executableFile(file: string): string {
   return realPath;
 }
 
+// 【補足】実行中のスクリプトが「npm 公開版の @qwen-code/qwen-code（node_modules/@qwen-code/qwen-code/cli.js）」
+// であることを package.json の name/bin と配置ディレクトリで厳密に確認し、パッケージのルートを返す。
+// ソースからの実行やスタンドアロン版では例外になる。
 function npmPackageRoot(script: string): string {
   const root = dirname(realpathSync(script));
   const manifest = JSON.parse(
@@ -56,6 +66,9 @@ function npmPackageRoot(script: string): string {
   return root;
 }
 
+// 【補足】Node.js で動いていればそのまま process.execPath を返す。Bun で動いている場合は、
+// 親（Node.js 側）が環境変数 NPM_RUNTIME_CONTEXT に入れた {node, bun, cli} を検証し、
+// 一致すれば元の Node.js のパスを返す。検証に失敗したら安全側として process.execPath を返す。
 function npmNodeAtBoot(): string {
   if (!process.versions['bun']) return process.execPath;
   try {
@@ -95,11 +108,21 @@ export function getNpmNodePath(): string {
   return npmNodePath;
 }
 
+// 【補足】Bun への引き継ぎ情報。interpreter は再起動に使うインタープリター、childEnv は子プロセスに渡す環境変数
+// （元の Node.js パスなどを NPM_RUNTIME_CONTEXT として伝える）。
 export interface NpmBunHandoff {
   interpreter: JsInterpreterCommand;
   childEnv: Readonly<Record<string, string>>;
 }
 
+// 【補足】Bun へ引き継ぐべきなら NpmBunHandoff を、そうでなければ undefined を返す。判定の流れ:
+// 1. OpenTUI レンダラー指定・対話モード・非プロトコルモード・非サンドボックス・まだ Bun でない、のすべてを満たさなければ対象外
+// 2. 対応プラットフォーム（macOS / glibc Linux の arm64・x64）か、再起動禁止や NODE_OPTIONS 等の継承フラグが無いかを確認
+// 3. npm 公開版のインストールであることを確認（違えば従来どおり）
+// 4. package.json の optionalDependencies に固定バージョンで記載された Bun パッケージが、
+//    このインストール配下に実際に入っているかを検証し、bin/bun の実行ファイルを得る
+// 「利用できない」場合、TUI_RENDERER_STRICT_ENV_VAR が 1/true なら例外、そうでなければ undefined（従来の Node.js で続行）。
+// 引数は分割代入＋デフォルト値で、テストから環境・プラットフォームなどを差し替えられる。
 export function selectNpmBunHandoff({
   interactive,
   protocolMode,

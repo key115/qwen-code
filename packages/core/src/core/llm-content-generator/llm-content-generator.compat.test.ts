@@ -9,12 +9,25 @@ import type { AddressInfo } from 'node:net';
 import type { Content, Part } from '@google/genai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: llm-content-generator.ts（Google GenAI SDK を使う Gemini / Vertex AI 用の
+// ContentGenerator）の「互換性（compat）」テスト。モックの SDK ではなく本物の @google/genai SDK を通し、
+// fetch の差し替えやローカル HTTP サーバーを使って、実際に送られるヘッダー・JSON 本文・SSE の解析・
+// タイムアウト挙動を検証する。主な観点:
+//   1. サードパーティ Gemini プロキシ宛てでの `Authorization: Bearer` 補完と Vertex / 公式との区別
+//   2. ゲートウェイが送る SSE 終端マーカー `data: [DONE]` の扱い
+//   3. functionResponse.parts の送信スキーマ準拠（非対応キーの除去、動画の別メッセージへの移動など）
+//   4. 接続フェーズ / 本文読み込み / ストリーム無通信（inactivity）の各タイムアウトとソケットのクローズ
+
+// 【補足】`vi.hoisted` は vi.mock のファクトリーより先に評価される値を作る仕組み（vi.mock は import より前に
+// 巻き上げられるため、通常の変数はファクトリー内から参照できない）。テストごとに差し替える fetch を保持する。
 const { runtimeFetchState } = vi.hoisted(() => ({
   runtimeFetchState: {
     overrideFetch: undefined as typeof fetch | undefined,
   },
 }));
 
+// 【補足】ランタイム fetch オプション（プロキシ対応の undici fetch など）を組み立てる関数を部分モックし、
+// overrideFetch が設定されていればそれを返す。設定がなければ本物の実装を使う（ローカル HTTP サーバーのテスト用）。
 vi.mock('../../utils/runtimeFetchOptions.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../../utils/runtimeFetchOptions.js')>();
@@ -44,6 +57,9 @@ import { applyOssMediaReplacements } from '../../omni/reactive-degrade.js';
 const PROXY_URL = 'https://proxy.example.test';
 const OFFICIAL_URL = 'https://generativelanguage.googleapis.com';
 
+// 【補足】テスト用ジェネレーター生成オプション。customHeaders / httpHeaders はコンストラクター時点のヘッダー、
+// requestBaseUrl / requestHeaders は個々のリクエスト（generateContent の config.httpOptions）で指定する値。
+// baseUrl に null を渡すと baseUrl 未指定（環境変数などから決まる）の状態を作れる。
 type GeneratorOptions = {
   apiKey?: string;
   vertexai?: boolean;
@@ -54,6 +70,7 @@ type GeneratorOptions = {
   requestHeaders?: Record<string, string>;
 };
 
+// 【補足】fetch の差し替え・環境変数（vi.stubEnv）・グローバル（vi.stubGlobal）をテストごとに元に戻す。
 afterEach(() => {
   runtimeFetchState.overrideFetch = undefined;
   vi.unstubAllEnvs();
@@ -90,6 +107,8 @@ function requestConfig(options: GeneratorOptions) {
   };
 }
 
+// 【補足】偽の fetch で 1 回 generateContent を実行し、実際に送信されたリクエストヘッダーを取り出すヘルパー。
+// fetchMock.mock.calls[0][1] は 1 回目の fetch 呼び出しの第 2 引数（RequestInit）。
 async function captureRequestHeaders(
   options: GeneratorOptions,
 ): Promise<Headers> {
@@ -110,6 +129,10 @@ async function captureRequestHeaders(
   return new Headers(fetchMock.mock.calls[0]?.[1]?.headers);
 }
 
+// 【補足】認証ヘッダーの経路別の振る舞い。SDK は API キーを `x-goog-api-key` で送るが、サードパーティの
+// Gemini 互換プロキシは `Authorization: Bearer` を要求することが多いため、本体は条件付きで Bearer を補う。
+// 公式エンドポイント・Vertex（設定または環境変数 GOOGLE_GENAI_USE_VERTEXAI で選択）では補わない。
+// また、ユーザーが明示的に x-goog-api-key や Authorization を指定していればそれを尊重し、二重付与しない。
 describe('proxy and Vertex authentication routing', () => {
   it('adds Bearer auth from the existing credential on a Gemini proxy', async () => {
     const headers = await captureRequestHeaders({});
@@ -164,6 +187,7 @@ describe('proxy and Vertex authentication routing', () => {
     expect(headers.has('authorization')).toBe(false);
   });
 
+  // 【補足】明示指定された x-goog-api-key が資格情報と同じ値でも、「明示された」こと自体で Bearer 補完をやめる。
   it.each(['requestHeaders', 'httpHeaders'])(
     'does not add Bearer for an explicit equal-value native key in %s',
     async (source) => {
@@ -177,6 +201,8 @@ describe('proxy and Vertex authentication routing', () => {
     },
   );
 
+  // 【補足】baseUrl をコンストラクターで渡さなくても、環境変数 GOOGLE_GEMINI_BASE_URL のプロキシ宛てなら
+  // 実際の宛先 URL で判定して Bearer が付くこと。
   it('uses an ambient Gemini proxy URL for destination-aware auth', async () => {
     vi.stubEnv('GOOGLE_GEMINI_BASE_URL', PROXY_URL);
     const headers = await captureRequestHeaders({ baseUrl: null });
@@ -184,6 +210,7 @@ describe('proxy and Vertex authentication routing', () => {
     expect(headers.get('x-goog-api-key')).toBe('fallback-key');
   });
 
+  // 【補足】判定はコンストラクターの URL ではなく、リクエスト単位で上書きされた実際の宛先で行われること。
   it('classifies Bearer auth by request destination rather than constructor URL', async () => {
     const official = await captureRequestHeaders({
       requestBaseUrl: OFFICIAL_URL,
@@ -198,6 +225,7 @@ describe('proxy and Vertex authentication routing', () => {
   });
 });
 
+// 【補足】指定した文字列片を順に流す SSE（Server-Sent Events, text/event-stream）レスポンスを作るヘルパー。
 function sseResponse(chunks: readonly string[]): Response {
   const encoder = new TextEncoder();
   return new Response(
@@ -213,6 +241,7 @@ function sseResponse(chunks: readonly string[]): Response {
   );
 }
 
+// 【補足】偽 fetch でストリーミング生成を実行し、受信したテキストを連結して返すヘルパー。
 async function readStreamText(
   response: Response,
   options: GeneratorOptions = {},
@@ -245,12 +274,19 @@ const candidate = JSON.stringify({
     },
   ],
 });
+// 【補足】本文の分割方法: 'whole' は 1 塊、'bytes' は 1 文字ずつ（ネットワークで任意位置に分断されても
+// SSE パーサーが正しく復元できるかを確かめるため）。
 const chunkings: Array<['whole' | 'bytes', (body: string) => string[]]> = [
   ['whole', (body) => [body]],
   ['bytes', (body) => Array.from(body)],
 ];
 
+// 【補足】OpenAI 互換ゲートウェイが SSE の最後に送る `data: [DONE]`（終端センチネル）の互換処理を検証する。
+// 本物の SDK はこれを JSON として解析しようとして SyntaxError になるため、本体の withoutDoneSentinel() が
+// サードパーティ宛てのストリームでだけ検出して正常終了させる。
 describe('SSE sentinel compatibility', () => {
+  // 【補足】区切り文字（\n\n / \r\n\r\n / \r\r）と分割方法の全組み合わせで、本物の SDK パーサーを通しても
+  // [DONE] で正常終了し本文 'answer' が得られること。
   it.each(chunkings)(
     'uses the real SDK stream parser with %s chunks',
     async (_label, chunks) => {
@@ -263,6 +299,7 @@ describe('SSE sentinel compatibility', () => {
     },
   );
 
+  // 【補足】完全一致しないマーカー（角括弧なし・余分な文字付き）はセンチネル扱いせず、SDK の SyntaxError のまま。
   it.each(['DONE', '[DONE]x'])(
     'rejects invalid data marker %s',
     async (marker) => {
@@ -272,6 +309,8 @@ describe('SSE sentinel compatibility', () => {
     },
   );
 
+  // 【補足】センチネル処理の有効/無効は実際のリクエスト宛先で決まる。公式宛てなら処理しない（SyntaxError）、
+  // プロキシ宛てなら処理する（正常終了）。
   it('applies sentinel handling by request destination only', async () => {
     const body = `data: ${candidate}\n\ndata: [DONE]\n\n`;
     await expect(
@@ -288,6 +327,8 @@ describe('SSE sentinel compatibility', () => {
     ).resolves.toBe('answer');
   });
 
+  // 【補足】センチネル受信時に元のレスポンス本文をキャンセルし、サーバーが閉じない接続を残さないこと
+  // （ReadableStream の cancel() が呼ばれたかで確認。start() 内で close() していない点に注意）。
   it('cancels the original response body when the sentinel arrives', async () => {
     let cancelled = false;
     const encoder = new TextEncoder();
@@ -308,6 +349,8 @@ describe('SSE sentinel compatibility', () => {
     expect(cancelled).toBe(true);
   });
 
+  // 【補足】センチネル後の本文キャンセル自体が失敗（接続リセット等）しても、応答は完了済みとして成功扱いにすること。
+  // Object.defineProperty で body.cancel を失敗する関数に差し替えている。
   it.each(['terminated', 'ECONNRESET'])(
     'returns a complete answer when body cancellation after the sentinel fails: %s',
     async (message) => {
@@ -322,17 +365,20 @@ describe('SSE sentinel compatibility', () => {
     },
   );
 
+  // 【補足】本文テキスト中に '[DONE]' という文字列が含まれるだけでは終了扱いしない（ペイロード全体の一致で判定）。
   it('does not end on text that only mentions the sentinel', async () => {
     const body = `data: ${candidate.replace('answer', '[DONE]')}\n\n`;
     await expect(readStreamText(sseResponse([body]))).resolves.toBe('[DONE]');
   });
 
+  // 【補足】'[DONE] trailing' のように後続データがあるものはセンチネルではなく不正データとして SyntaxError。
   it('rejects trailing data after the sentinel', async () => {
     await expect(
       readStreamText(sseResponse(['data: [DONE] trailing\n\n'])),
     ).rejects.toThrow(SyntaxError);
   });
 
+  // 【補足】区切り（空行）なしで EOF に達した不完全なセグメントについては、SDK 本来のエラーを維持すること。
   it('preserves the SDK incomplete-segment error at EOF', async () => {
     await expect(readStreamText(sseResponse(['data: [DONE]']))).rejects.toThrow(
       'Incomplete JSON segment at the end',
@@ -340,10 +386,15 @@ describe('SSE sentinel compatibility', () => {
   });
 });
 
+// 【補足】ローカルの実 HTTP サーバー（node:http）を立てて、SDK が実際にシリアライズした JSON 本文を受信・検査する。
+// functionResponse.parts（ツール結果に添付するメディア）が Gemini API のスキーマに準拠しているかを確認する。
 describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
+  // 【補足】1x1 ピクセルの PNG 画像の base64 データ（最小の有効な画像として使う）。
   const PNG_1X1 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
+  // 【補足】ポート 0（空きポートを OS に割り当てさせる）でローカルサーバーを起動し、受信した URL と JSON 本文を
+  // capturedBodies に記録しつつ固定の成功応答を返す。run 終了後は finally で必ずサーバーを閉じる。
   async function withLocalGeminiServer<T>(
     run: (
       baseUrl: string,
@@ -387,6 +438,9 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
     }
   }
 
+  // 【補足】送信された contents 内の functionResponse.parts の各要素が、キーをちょうど 1 つ（inlineData か fileData）
+  // だけ持ち、その中身も許可されたキー（inlineData: mimeType/data、fileData: fileUri/mimeType）だけであることを検査する。
+  // displayName や partMetadata などの内部用フィールドが API に漏れると、リクエストが拒否されうるため。
   function assertFunctionResponsePartsWireSchema(
     body: Record<string, unknown>,
   ) {
@@ -429,6 +483,13 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
   it.each([false, true])(
     'serializes compliant wire JSON over real HTTP for both Developer API and Vertex (vertexai=%s)',
     async (vertexai) => {
+      // 【補足】Gemini 3 未満のモデル（'gemini-test'）で、functionResponse.parts に動画と画像が混在する場合:
+      //   - 内部メタデータ（partMetadata / displayName / extraKey）は送信時に除去される
+      //   - MIME タイプは小文字に正規化される（'VIDEO/WEBM' → 'video/webm'）
+      //   - 動画は functionResponse.parts から外され、response.output に「後続のユーザーメッセージに添付」と
+      //     書いたうえで、直後の user メッセージにインライン添付として移される
+      //   - 画像は functionResponse.parts に残る
+      // Developer API（vertexai=false）と Vertex（true）の両方で同じ結果になることを確認する。
       await withLocalGeminiServer(async (baseUrl, capturedBodies) => {
         const generator = new LlmContentGenerator(
           {
@@ -516,6 +577,8 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
   it.each([false, true])(
     'keeps nested audio/video inside functionResponse.parts over real HTTP for Gemini 3+ (vertexai=%s)',
     async (vertexai) => {
+      // 【補足】Gemini 3 以降のモデルは functionResponse.parts 内の動画・音声に対応するため、
+      // 別メッセージへの移動は行わず、MIME タイプの正規化と不要キーの除去だけが行われることを確認する。
       await withLocalGeminiServer(async (baseUrl, capturedBodies) => {
         const generator = new LlmContentGenerator(
           { apiKey: 'local-test-key', vertexai, httpOptions: { baseUrl } },
@@ -585,7 +648,11 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
         { model: 'gemini-test' },
       );
 
+      // 【補足】他モジュールが履歴を加工した結果（テキスト Part を functionResponse.parts に入れた状態など）が、
+      // 送信時にスキーマ準拠の形へ変換されることを、本物の実装を使って確認する。
       // 1. Real compactionInputSlimming replaces nested image with `{ text }`.
+      // 1. 本物の compactionInputSlimming（services/compactionInputSlimming.ts。圧縮入力の軽量化）は、
+      //    入れ子の画像を `{ text }` に置き換える。
       const { slimmedHistory } = slimCompactionInput(
         [
           {
@@ -613,6 +680,8 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
       );
 
       // 2. Real applyOssMediaReplacements inserts a disclosure `{ text }` in functionResponse.parts.
+      // 2. 本物の applyOssMediaReplacements（omni/reactive-degrade.ts。メディアの劣化版への差し替え）は、
+      //    functionResponse.parts に開示用の `{ text }` を挿入する。
       const degradedHistory: Content[] = [
         {
           role: 'user',
@@ -654,6 +723,8 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
         'wire-oss',
       );
 
+      // 【補足】どちらも parts 内のテキストは response.output の末尾へ改行区切りで移され、
+      // parts にはメディア（fileData）だけが残る（空になれば parts 自体が消える）。
       expect(capturedBodies).toHaveLength(2);
       for (const entry of capturedBodies) {
         assertFunctionResponsePartsWireSchema(entry.body);
@@ -688,6 +759,9 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
     });
   });
 
+  // 【補足】任意のハンドラーで応答を制御できるローカルサーバー（遅延応答・応答の途中停止などを再現する）。
+  // ハンドラー内で登録したタイマーは終了時に clearTimeout し、closeAllConnections() で残った接続も強制的に閉じる。
+  // `server.closeAllConnections?.()` の `?.` は、メソッドが存在しない古い Node.js でも安全に呼ぶためのオプショナル呼び出し。
   async function withRawServer<T>(
     handler: (
       req: http.IncomingMessage,
@@ -711,12 +785,16 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
     }
   }
 
+  // 【補足】ローカルサーバー宛ての LlmContentGenerator を作る。cg でタイムアウト等の ContentGeneratorConfig を上書きする。
   const localGen = (baseUrl: string, cg: Record<string, unknown> = {}) =>
     new LlmContentGenerator(
       { apiKey: 'local-test-key', vertexai: false, httpOptions: { baseUrl } },
       { model: 'gemini-test', ...cg },
     );
 
+  // 【補足】接続フェーズ（応答ヘッダー到着まで）のタイムアウト: サーバーが 1.5 秒応答しない状態で timeout=200ms を
+  // 設定すると、GeminiConnectTimeoutError（code=ETIMEDOUT）で失敗すること。さらに SDK の httpOptions.timeout を
+  // 使わないので、SDK がサーバー側タイムアウト用に付ける X-Server-Timeout ヘッダーが送られないことも確認する。
   it('enforces connect-phase timeout (ETIMEDOUT) without synthesizing X-Server-Timeout over real bundled undici', async () => {
     const seenServerTimeouts: Array<string | string[] | undefined> = [];
     await withRawServer(
@@ -748,6 +826,8 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
     );
   });
 
+  // 【補足】非ストリーミング要求で、ヘッダー到着後に本文が途中で止まった場合に GeminiRequestTimeoutError で失敗し、
+  // ソケットが閉じられる（サーバー側の 'close' イベントが 1 回発生する）こと。接続を放置するとリソースリークになる。
   it('enforces non-streaming body-phase timeout (ETIMEDOUT) and closes socket when body stalls after headers arrive', async () => {
     let closedCount = 0;
     await withRawServer(
@@ -777,6 +857,8 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
     );
   });
 
+  // 【補足】ストリーミングでは、ヘッダー到着後は接続タイムアウト（200ms）を超えて続いても中断しないこと。
+  // チャンク間隔（450ms）が無通信タイムアウト（streamIdleTimeoutMs=2000）未満なら最後まで受信できる。
   it('does not abort a healthy stream that runs longer than connect timeout once headers arrive', async () => {
     await withRawServer(
       (_req, res, timers) => {
@@ -808,6 +890,10 @@ describe('real HTTP wire compliance for Gemini functionResponse.parts', () => {
     );
   });
 
+  // 【補足】2 つの観点を確認する:
+  //   1. 1 チャンク後に無通信が続くと、共通の stream-guards.ts の StreamInactivityTimeoutError
+  //      （code=ETIMEDOUT、受信済みチャンク数 1）で失敗すること。
+  //   2. 利用側が for await を break で途中終了した場合も、ソケットが閉じられること（close が計 2 回）。
   it('enforces shared stream-guards inactivity timeout and aborts socket on early consumer break', async () => {
     let closedCount = 0;
     await withRawServer(

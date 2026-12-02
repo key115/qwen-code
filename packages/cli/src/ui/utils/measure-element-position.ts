@@ -9,17 +9,26 @@
  * and delete this file.
  */
 
+// 日本語（上のヘッダー内の説明の訳）
+// Ink の PR #968（vadimdemedes/ink#968）の代替実装（shim）: measureElement() を拡張して
+// {x, y, width, height} を返す。上流の PR がマージされ Ink を更新したら、利用箇所を 'ink' の
+// `measureElement` に置き換えて、このファイルを削除すること。
+// 【補足】このファイルの役割: Ink の要素（<Box>）の画面上の位置とサイズを yoga レイアウトから求め、
+// マウスイベントの行をレイアウト行に変換する。クリックやホイールの当たり判定に使われる。
+// 利用元: packages/cli/src/ui/components/shared/VirtualizedList.tsx、TextInputMouseController.tsx、
+// ui/components/MainContent.tsx、ui/utils/mouse-hit.ts など。
+
 import { type DOMElement } from 'ink';
 import { frameAnchor, terminalRowToLayoutRow } from './list-mouse.js';
 
 export interface ElementMetrics {
-  /** Horizontal position (0-based column) within the live layout region. */
+  /** Horizontal position (0-based column) within the live layout region. （ライブレイアウト領域内での横位置（0 始まりの列）） */
   x: number;
-  /** Vertical position (0-based row) within the live layout region. */
+  /** Vertical position (0-based row) within the live layout region. （ライブレイアウト領域内での縦位置（0 始まりの行）） */
   y: number;
-  /** Element width in columns. */
+  /** Element width in columns. （要素の幅（列数）） */
   width: number;
-  /** Element height in rows. */
+  /** Element height in rows. （要素の高さ（行数）） */
   height: number;
 }
 
@@ -34,6 +43,16 @@ export interface ElementMetrics {
  *
  * Must be called from post-render code (useEffect, useLayoutEffect,
  * input handlers, timer callbacks) — returns zeroes during render.
+ *
+ * 日本語
+ * `<Box>` 要素のレイアウト寸法を、ライブレイアウト領域内での位置も含めて計測する。
+ *
+ * 座標は yoga の親の連鎖を上へ辿り、各祖先のオフセットを積算して求める。代替画面モードではこれが
+ * そのままビューポート座標になる。インラインモードでは、呼び出し側がマウスイベントの行から
+ * ライブ領域のビューポートのアンカーを差し引く必要がある。
+ *
+ * 描画後に実行されるコード（useEffect、useLayoutEffect、入力ハンドラー、タイマーのコールバック）から
+ * 呼ぶこと — 描画中は 0 を返す（レイアウト計算がまだ済んでいないため）。
  */
 export function measureElementPosition(node: DOMElement): ElementMetrics {
   const { yogaNode } = node;
@@ -74,6 +93,16 @@ export function measureElementPosition(node: DOMElement): ElementMetrics {
  *
  * Like {@link measureElementPosition}, must be called from post-render code and
  * returns 0 during render.
+ *
+ * 日本語
+ * Ink のライブフレームの高さ（行数）— `node` が属する yoga ツリーのルートの計算済みの高さ。
+ *
+ * 代替画面モードではフレームは端末の下端に固定されるので、フレームの上端は
+ * `terminalHeight - frameHeight` に位置する（utils/list-mouse.ts の `frameAnchor` 参照）。
+ * フレームが端末より「高い」とき、この値は負になる — 上の行が上端からスクロールで消えている —
+ * これがまさに、マウスの行をレイアウトの行に戻すのに必要な補正量である。
+ *
+ * {@link measureElementPosition} と同様、描画後のコードから呼ぶこと。描画中は 0 を返す。
  */
 export function measureFrameHeight(node: DOMElement): number {
   let root: DOMElement = node;
@@ -94,6 +123,14 @@ export function measureFrameHeight(node: DOMElement): number {
  * Single-sources the anchor→layout-row mapping shared by RowMouseController and
  * TextInputMouseController, so the (previously off-by-one) correction can't
  * drift between the two. Must be called from post-render code.
+ *
+ * 日本語
+ * 1 始まりの端末マウス行を、`node` のフレームでの 0 始まりのレイアウト行 — つまり計測した要素の `y` と
+ * 直接比較できる行 — に対応付ける。フレームのアンカー補正（{@link measureFrameHeight} に対する
+ * {@link frameAnchor}）と {@link terminalRowToLayoutRow} を組み合わせたもの。
+ *
+ * RowMouseController と TextInputMouseController が共有する「アンカー→レイアウト行」の変換を 1 か所に
+ * まとめ、（以前 1 行ずれていた）補正が両者の間で食い違わないようにしている。描画後のコードから呼ぶこと。
  */
 export function layoutRowForEvent(
   node: DOMElement,

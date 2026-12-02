@@ -329,7 +329,8 @@ export function startHostedHarnessWorkPoll(options: {
       //
       // 日本語
       // 応答を返さなければ呼び出し元は「結果不明」でタイムアウトする。実行されたかもしれない呼び出しには
-      // それが正しい答えである（失敗と断定して返すと二重実行を招きうる）。
+      // それが正しい答えである。
+      // 【推測】失敗と断定して返すと、呼び出し元が再実行して二重実行を招きうるため。
       writeStderrLineSafe(
         `qwen serve: request ${request.requestId} for Session ${request.sessionId} got no local answer: ${reason(cause)}`,
       );
@@ -514,7 +515,8 @@ export function startHostedHarnessWorkPoll(options: {
   //
   // 日本語
   // 403 によるバックオフも停滞（stall）に数える。ポーリングを拒否されている Harness には要求も届かないため。
-  // 【補足】最後の成功ポーリングから stallMs 経過したら一度だけ、保持中セッションの writer 更新を止める。
+  // 【補足】最後の成功ポーリングから stallMs 経過したら（次に成功するまでの間で）一度だけ、保持中セッションの
+  // writer 更新を止める。判定は min(stallMs, 5 秒) ごとの setInterval で行う。
   // unref() でこのタイマーがプロセス終了を妨げないようにしている。
   const stall = setInterval(
     () => {

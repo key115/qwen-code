@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ACP セッションで公開する「推論強度（reasoning effort / 思考の強さ）」の
+// 設定項目を扱う。具体的には:
+// - モデルごとに選べる推論強度の段階（low / medium / high / xhigh / max）や、思考のオン/オフのみか
+//   （toggleOnly）、思考を無効化できるか（canDisable）を決める（組み込み表 MODEL_CONFIGURATIONS・
+//   GPT 系の組み込み能力・設定ファイルの capabilities.reasoning の順に参照）。
+// - クライアント（IDE/WebShell）に見せる ACP の SessionConfigOption（選択肢 UI）を組み立てる。
+// - ユーザーの選択（ReasoningSelection）を ContentGeneratorConfig.reasoning に反映する。
+// - samplingParams / extra_body に直接書かれた reasoning_effort 等の「上書き設定」を検出・解釈する。
+// 主な呼び出し元: packages/cli/src/acp-integration/acpAgent.ts、session/Session.ts、
+// packages/cli/src/serve/workspace-providers-status.ts、packages/cli/src/ui/commands/effort-command.ts
+// （getReasoningEffortsForConfig）、packages/cli/src/ui/hooks/useStatusLine.ts（getReasoningForDisplay）。
 import { normalizeReasoningEffort } from '@qwen-code/qwen-code-core/core/reasoning-effort.js';
 import {
   resolveModelPreferenceReasoning,
@@ -40,6 +51,11 @@ import type { SessionConfigOption } from '@agentclientprotocol/sdk';
 import type { LoadedSettings } from '../config/settings.js';
 import { ACP_ROUTE_ID_PREFIX } from '../utils/acpModelUtils.js';
 
+// 【補足】モデルの推論能力の型。2 通りのどちらか（判別可能なユニオン型）に、任意の profile
+// （推論パラメータの送り方の種類）を交差型 `&` で足したもの。
+// - toggleOnly: true … 思考のオン/オフだけを切り替えられる（段階は選べない）。
+// - それ以外 … efforts（選べる段階）・defaultEffort（既定段階）・defaultEnabled（既定で思考を有効にするか）を持つ。
+// canDisable?: false は「思考を無効化できない」ことを表す（指定しなければ無効化可能）。
 export type ModelReasoningConfiguration = (
   | {
       readonly thinking: true;
@@ -56,6 +72,8 @@ export type ModelReasoningConfiguration = (
     }
 ) & { readonly profile?: ReasoningProfile };
 
+// 【補足】Qwen モデルの組み込み推論能力表（モデル ID の完全一致で引く）。
+// qwen3.5〜3.7 系はオン/オフのみ、qwen3.8 系と qwen4-max は段階選択に対応する。
 const MODEL_CONFIGURATIONS: Readonly<
   Record<string, { readonly reasoning?: ModelReasoningConfiguration }>
 > = {
@@ -112,6 +130,9 @@ const MODEL_CONFIGURATIONS: Readonly<
   },
 };
 
+// 【補足】段階以外の特別な選択値: 'default' は「モデル/プロバイダーの既定に任せる」、'none' は「思考を無効化」。
+// ReasoningSelection はユーザーが選べる値全体（段階 | 'none' | 'default'）のユニオン型。
+// `typeof REASONING_EFFORT_NONE` は定数の値そのもの（'none'）をリテラル型として使う書き方。
 export const REASONING_EFFORT_DEFAULT = 'default';
 export const REASONING_EFFORT_NONE = 'none';
 
@@ -120,11 +141,15 @@ export type ReasoningSelection =
   | typeof REASONING_EFFORT_NONE
   | typeof REASONING_EFFORT_DEFAULT;
 
+// 【補足】ACP の session/set_config_option で使う _meta のキー。前者はクライアント（デーモンの HTTP ルート
+// packages/cli/src/serve/routes/session.ts で persist: true のとき付与）が「推論強度の選択を永続化してほしい」と
+// 要求するフラグ、後者は acpAgent.ts が永続化を行ったことを応答で知らせるフラグ。
 export const PERSIST_REASONING_SELECTION_META_KEY =
   'qwenCode/persistReasoningSelection';
 export const REASONING_SELECTION_PERSISTED_META_KEY =
   'qwenCode/reasoningSelectionPersisted';
 
+// 【補足】各段階の表示名（選択肢 UI のラベル）。
 export const REASONING_EFFORT_NAMES: Record<ReasoningEffort, string> = {
   low: 'Low',
   medium: 'Medium',
@@ -133,6 +158,8 @@ export const REASONING_EFFORT_NAMES: Record<ReasoningEffort, string> = {
   max: 'Max',
 };
 
+// 【補足】選択肢 UI を組み立てるときの現在状態。enabled: 思考が有効か、effort: 現在の段階、
+// thinkingMandatory: 思考を無効化できないか、enableValue / canEnable: 思考を有効化するときに使う値・有効化できるか。
 export type ModelReasoningConfigState = {
   enabled?: boolean;
   effort?: ReasoningEffort;
@@ -146,6 +173,10 @@ export function getDefaultReasoningConfig(
   settings: LoadedSettings,
 ): ContentGeneratorConfig['reasoning'] {
   // Runtime snapshots already include the persisted selection, not its defaults.
+  // 実行時スナップショットには永続化された選択が含まれており、既定値ではないので、ここでは使わない。
+  // 【補足】この関数は「既定の reasoning 設定」を返す。実行時スナップショットでなければモデルレジストリの
+  // 解決済み設定（モデル個別の generationConfig.reasoning）を、無ければ settings の
+  // model.generationConfig.reasoning を返す。'default' 選択時の復元値として applyReasoningSelection() に渡される。
   const authType = config.getAuthType?.();
   const model =
     authType && !config.getActiveRuntimeModelSnapshot?.()
@@ -163,6 +194,17 @@ export function getDefaultReasoningConfig(
   )?.reasoning;
 }
 
+// 【補足】samplingParams / extra_body に直接書かれた推論パラメータ（フラットな `reasoning_effort` や
+// OpenRouter 形式の入れ子 `reasoning: { enabled, effort, max_tokens }`）による「上書き」状態を解釈する。
+// 上書きがあれば { enabled, effort, useDefaultEffort, blocksTierChange: true } を返し、無ければ undefined。
+// blocksTierChange: true は「設定ファイル側で固定されているので UI から段階を変えられない」ことを示す。
+// 対象は GPT 系の組み込み能力を持つモデル、または profile が openai-effort / openai-reasoning のモデルのみ。
+// 大まかな判定順:
+// 1. OpenRouter 以外でフラットな reasoning_effort が実値なら、それを上書きとして返す
+//    （ただし思考必須モデルで 'none' が指定された場合は除外: removedFlatNone）。
+// 2. 入れ子の reasoning が無ければ、条件次第で上書きとみなすか undefined を返す。
+// 3. OpenRouter でない、または reasoning: null なら「既定の段階で固定」とみなす。
+// 4. OpenRouter の入れ子 reasoning から enabled / effort を解釈する。
 export function getGptReasoningOverrideState(
   generation: ContentGeneratorConfig,
   configuredReasoning?: ModelReasoningConfiguration,
@@ -275,6 +317,10 @@ export function getGptReasoningOverrideState(
   };
 }
 
+// 【補足】永続化された選択値（value）から、選択肢 UI 用の状態を復元する。
+// profile 付きの段階型、または GPT 系（設定に能力宣言なし）の場合は、選択値をモデルが対応する段階に丸め込む
+// （clampReasoningEffort）。未指定・'default'・非対応の選択なら thinkingMandatory だけを返す。
+// `||=` は左辺が偽のときだけ右辺を代入する演算子。
 export function resolvePersistedReasoningConfigState(
   modelId: string | undefined,
   value: unknown,
@@ -316,6 +362,11 @@ export function resolvePersistedReasoningConfigState(
     : { enabled: true, effort: selection, thinkingMandatory };
 }
 
+// 【補足】モデルの推論能力を決める。優先順位:
+// 1. 設定ファイル由来の能力宣言（parseModelReasoningCapabilities で検証済みのもの）。
+//    profile が無く GPT 系の組み込み情報が思考必須なら canDisable: false を付け足す。
+// 2. GPT 系の組み込み能力（getGptReasoningCapabilities）。
+// 3. 組み込みの Qwen 表 MODEL_CONFIGURATIONS（完全一致）、無ければ段階型 Qwen 接頭辞のフォールバック。
 export function getModelConfiguration(
   modelId: string | undefined,
   reasoning?: ModelReasoningConfiguration,
@@ -357,6 +408,12 @@ export function getModelConfiguration(
  * (low/high/xhigh, default high); other qwen4* routes and the invitation-only
  * latest-series previews keep the stable qwen3.8-max ladder, so existing models
  * retain their shipped effort controls.
+ *
+ * 日本語
+ * 表に完全一致の行が無い段階型 Qwen ID（日付付きスナップショットや `-latest` エイリアス）のための
+ * 接頭辞フォールバック。qwen4-max だけが qwen4-max の段階（low/high/xhigh、既定 high）を使い、
+ * その他の qwen4* 経路や招待制の latest-series プレビューは安定版の qwen3.8-max の段階を維持する。
+ * これにより既存モデルは出荷済みの推論強度の操作をそのまま保つ。
  */
 function tieredQwenManifest(
   modelId: string,
@@ -371,6 +428,11 @@ function tieredQwenManifest(
  * carries a tiered contract for the model: the new Qwen prefixes and the
  * stable tiered family they inherit their ladder from. Toggle-only manifest
  * entries stay on the generic route guard.
+ *
+ * 日本語
+ * 経路指定された（中身が不透明な opaque）セレクターでも、表がそのモデルに段階型の契約を持っていれば
+ * 推論強度の操作を残す。対象は新しい Qwen 接頭辞と、それらが段階を継承する安定版の段階型ファミリー。
+ * オン/オフのみの表エントリは汎用の経路ガードのまま扱う。
  */
 export function hasTieredManifestReasoning(
   modelId: string | undefined,
@@ -381,6 +443,10 @@ export function hasTieredManifestReasoning(
   return !!entry && !entry.toggleOnly;
 }
 
+// 【補足】現在の Config（認証・ベース URL・リクエストモデル）からモデルの推論能力を解決する。
+// 実行時スナップショット使用中や ACP 経路 ID（ACP_ROUTE_ID_PREFIX で始まるモデル）の場合は undefined。
+// 設定・組み込みの解決（resolveReasoningForModel）で見つからなければ、fallbackToManifest が true のとき
+// このファイルの getModelConfiguration()（組み込み表）にフォールバックする。
 export function getConfiguredModelReasoning(
   config: Config,
   modelId = config.getModel?.(),
@@ -419,11 +485,15 @@ export function getReasoningEffortsForConfig(
   // lookup must include the built-in tables like the model dialog's controls
   // do: skipping them offered the whole ladder for models whose tiers are
   // already known, and persisted a tier the wire then re-tiered (#17411).
+  // `/effort` とワークフローエージェントの呼び出し単位の effort で段階ルールは 1 つだが、参照はモデル選択
+  // ダイアログの操作と同じく組み込みの表も含めなければならない。表を飛ばすと、段階が既に分かっている
+  // モデルにも全段階を提示してしまい、さらに通信時に別の段階へ丸め直される段階を永続化してしまった（#17411）。
   return reasoningEffortsForCapability(
     getConfiguredModelReasoning(config, modelId),
   );
 }
 
+// 【補足】unknown な入力を ReasoningSelection（'none' / 'default' / 既知の段階）に変換する。該当しなければ undefined。
 export function parseReasoningSelection(
   value: unknown,
 ): ReasoningSelection | undefined {
@@ -433,6 +503,10 @@ export function parseReasoningSelection(
   return REASONING_EFFORT_TIERS.find((tier) => tier === value);
 }
 
+// 【補足】そのモデルでその選択が有効か。
+// - 推論能力が分からない Qwen 系（'qwen*' / 'coder-model'）は一切非対応。
+// - 'default' は常に可、'none' は思考を無効化できる場合のみ可。
+// - 段階は、能力が分かっていれば段階型でその段階を含む場合のみ可。能力不明（Qwen 以外）なら既知の段階すべて可。
 export function isReasoningSelectionSupported(
   modelId: string | undefined,
   selection: ReasoningSelection,
@@ -458,6 +532,11 @@ export function isReasoningSelectionSupported(
     : REASONING_EFFORT_TIERS.includes(selection);
 }
 
+// 【補足】ユーザーが UI で推論強度を選び直す前に、extra_body / samplingParams にある推論系の上書き
+// （enable_thinking / reasoning_effort / thinking_budget、DeepSeek なら thinking と reasoning.effort も）を消す。
+// GPT 系や、上書きが段階変更をブロックする設定（blocksTierChange）の場合は何も消さずに戻る。
+// 元オブジェクトは直接変更せず、コピー（next）を作って差し替える。
+// `as const` を付けた配列により source の型が 'extra_body' | 'samplingParams' に絞られ、generation[source] が型安全になる。
 export function clearReasoningRequestOverrides(
   generation: ContentGeneratorConfig,
   config?: Pick<Config, 'getResolvedModelConfig'>,
@@ -490,6 +569,7 @@ export function clearReasoningRequestOverrides(
         typeof reasoning === 'object' &&
         !Array.isArray(reasoning)
       ) {
+        // 【補足】分割代入の残余（rest）構文で effort だけを取り除く。残りが空なら reasoning 自体を削除する。
         const { effort: _effort, ...rest } = reasoning as Record<
           string,
           unknown
@@ -502,6 +582,13 @@ export function clearReasoningRequestOverrides(
   }
 }
 
+// 【補足】ユーザーの選択を ContentGeneratorConfig.reasoning に反映する。
+// - 'none': reasoning = false（思考を無効化）。
+// - 'default': defaultReasoning があればそれに戻す。無ければ既存の reasoning から effort だけを外す。
+// - 段階: 既存の reasoning（無ければ defaultReasoning）に effort を設定する。
+// 反映先は現在の生成設定（live）と、モデル切り替え時に再構築に使われる ModelsConfig 側の設定の両方
+// （同一オブジェクトなら 1 回だけ）。DeepSeek の組み込み推論では、設定の由来（sources）情報も
+// 'none' なら「プログラムによる指定」として記録し、それ以外なら削除する。
 export function applyReasoningSelection(
   config: Config,
   selection: ReasoningSelection,
@@ -563,6 +650,13 @@ export function applyReasoningSelection(
   }
 }
 
+// 【補足】ACP クライアントに見せる「Reasoning effort」選択肢（SessionConfigOption, type: 'select'）を組み立てる。
+// 1. モデルの推論能力が無ければ undefined（選択肢を出さない）。
+// 2. 無効化可否・有効状態・現在の段階（必要なら対応段階に丸め込み）から currentValue を決める。
+// 3. 選択肢: 無効化可能なら 'Thinking off'、toggleOnly なら 'Thinking on'、段階型なら
+//    （既定段階が無いときだけ）'Default' と各段階。
+// 4. _meta['qwenCode/reasoning'] に toggleOnly / thinkingMandatory / defaultEffort などの補助情報を載せ、
+//    クライアント側の表示制御に使わせる。
 export function buildModelReasoningConfigOption(
   modelId: string | undefined,
   state: ModelReasoningConfigState = {},
@@ -658,6 +752,11 @@ export function buildModelReasoningConfigOption(
   };
 }
 
+// 【補足】生成設定（generation）の上書き状態も考慮した選択肢のプレビューを返す（配列 1 要素 or undefined）。
+// - profile 付きで「有効・既定段階」の上書きがあるなら、選択肢を出さない。
+// - 上書きがあれば enabled / effort を上書き値で置き換える。
+// - reasoning を外した状態でも上書きが段階変更をブロックするなら、有効化時の値（enableValue）か
+//   有効化不可（canEnable: false）を付ける。
 export function buildModelReasoningConfigPreview(
   modelId: string | undefined,
   state: ModelReasoningConfigState = {},
@@ -721,6 +820,12 @@ export function buildModelReasoningConfigPreview(
   return option ? [option] : undefined;
 }
 
+// 【補足】特定のモデル経路（generation）についての選択肢プレビューを作る。主な流れ:
+// 1. 解決済みの推論能力が無ければ、段階型 Qwen の組み込み表で代用する（qwenManifest）。
+// 2. 不透明な経路（opaqueRoute）で、サブスクリプション以外・profile も組み込み表も DeepSeek 状態も無いなら出さない。
+// 3. モデルの好み設定（preference）があれば、それを generation.reasoning に反映し、selection は使わない。
+// 4. 選択が無い/非対応なら DeepSeek の状態を補完し、buildModelReasoningConfigPreview() に委ねる。
+// 呼び出し元: acpAgent.ts、packages/cli/src/serve/workspace-providers-status.ts。
 export function buildModelReasoningRoutePreview(
   generation: ContentGeneratorConfig,
   reasoning: ResolvedReasoning | undefined,
@@ -808,6 +913,9 @@ export function buildModelReasoningRoutePreview(
   );
 }
 
+// 【補足】ステータスライン等に表示する実効の reasoning を返す（packages/cli/src/ui/hooks/useStatusLine.ts から呼ばれる）。
+// 優先順: 推論能力が未解決ならそのまま → DeepSeek の状態 → GPT 系の上書き状態 → /effort の上書きがあれば
+// 生成設定の値 → それ以外は getEffectiveReasoning() による実効値。false は「思考無効」を表す。
 export function getReasoningForDisplay(
   config: Config,
   generation: ContentGeneratorConfig,

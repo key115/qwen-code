@@ -8,6 +8,15 @@ import type {
   ManagedWorkspaceFileLocator,
 } from './managed-agent-provider';
 
+// 【補足】このファイルの役割: 入力欄からファイルを Managed セッションのワークスペースへアップロードし、
+// アップロード済みファイルを入力欄のタグ（@ ファイル参照）として挿入できるようにする React フック
+// useManagedFileUpload を提供する。
+// 主な呼び出し元: use-managed-file-references.ts（uploadTarget として利用）。
+// 戻り値は FileUploadClient（hooks/useFileUpload.ts の共通インターフェース）を含むオブジェクトで、
+// 条件を満たさない（API 非対応・スコープ不明・上限サイズ不正など）場合は undefined。
+
+// 【補足】アップロード済みファイルを参照するためのメタデータ。入力欄タグの metadata.managedUpload に入れて
+// 送信時にサーバー側で「このスコープ（リビジョン）でアップロードしたファイル」と照合できるようにする。
 export interface ManagedUploadReference {
   version: 1;
   source: string;
@@ -15,6 +24,9 @@ export interface ManagedUploadReference {
   path: string;
 }
 
+// 【補足】`A & B` は交差型（intersection type）: 両方のプロパティを併せ持つ型。
+// ファイルの場所（workspaceId + cwdRelative、または sessionId）に、参照元・スコープのリビジョン・
+// アップロード上限バイト数を加えたもの。
 type UploadScope = ManagedWorkspaceFileLocator & {
   source: string;
   scopeRevision: string;
@@ -36,6 +48,8 @@ export function useManagedFileUpload(
     source && scopeRevision
       ? JSON.stringify([source, scopeRevision])
       : undefined;
+  // 【補足】currentTarget は「現在の」アップロード先キー。アップロードの途中でワークスペースが
+  // 切り替わったら（targetKey が変わったら）、古いアップロード結果を使わないよう assertCurrent で例外にする。
   const currentTarget = useRef(targetKey);
   currentTarget.current = targetKey;
   useEffect(() => {
@@ -46,6 +60,7 @@ export function useManagedFileUpload(
     };
   }, [targetKey]);
   const maxBytes = scope?.maxUploadBytes;
+  // 【補足】上限サイズは 1〜8 MiB の安全な整数でなければ機能を無効化する（サーバー値の防御的検証）。
   return useMemo(() => {
     if (
       !api?.upload ||
@@ -59,6 +74,7 @@ export function useManagedFileUpload(
       maxBytes > 8 * 1024 * 1024
     )
       return undefined;
+    // 【補足】パス → アップロード参照。createReference で、実際にアップロード完了したパスかを確認するのに使う。
     const uploaded = new Map<string, ManagedUploadReference>();
     function assertCurrent(signal?: AbortSignal) {
       signal?.throwIfAborted();
@@ -66,6 +82,13 @@ export function useManagedFileUpload(
         throw new Error('Workspace changed; select the file again.');
     }
     const client: FileUploadClient = {
+      // 【補足】アップロード処理の流れ:
+      // 1) データを Blob に正規化（Uint8Array はコピーして ArrayBuffer 化）
+      // 2) クライアント側でランダムな uploadId を採番して api.upload で送信
+      // 3) 失敗時: 4xx は即エラー。5xx やネットワーク断など結果が分からない場合は
+      //    api.queryUpload(uploadId) で実際に完了したかを問い合わせて回復を試みる
+      // 4) 応答の uploadId / path / サイズ / スコープリビジョン / SHA-256 形式を検証
+      // 5) uploaded に記録し、hash 付きのアップロード結果を返す
       async uploadWorkspaceFile(request) {
         assertCurrent(request.signal);
         const data =
@@ -77,6 +100,8 @@ export function useManagedFileUpload(
                   : request.data,
               ]);
         const uploadId = randomUUID();
+        // 【補足】Awaited<ReturnType<NonNullable<typeof api.upload>>> は「api.upload が返す Promise の中身の型」を
+        // 型演算で取り出したもの（NonNullable で undefined を除き、ReturnType で戻り値、Awaited で Promise を剥がす）。
         let result: Awaited<ReturnType<NonNullable<typeof api.upload>>>;
         try {
           result = await api.upload!(
@@ -137,6 +162,7 @@ export function useManagedFileUpload(
       client,
       targetKey,
       maxBytes,
+      // 【補足】アップロード済みのパスから入力欄のファイル参照タグを作る（未完了ならエラー）。
       createReference(path: string): WebShellComposerTag {
         assertCurrent();
         const managedUpload = uploaded.get(path);

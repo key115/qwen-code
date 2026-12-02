@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: ローカル（daemon）版 Web Shell にはあるが Managed（サーバー管理型）版では
+// 提供していない、または一部のみ提供している画面・機能（surface）の一覧と、その理由を定義する静的データ。
+// 主な呼び出し元: ManagedSurfaceDecisionsDialog.tsx（「Managed で使えない機能」ダイアログでカテゴリ別に
+// 一覧表示し、全言語の文言と Issue 番号を対象に検索できるようにしている）。
+// データのみでロジックは持たない。機能を追加・解禁したときはここを更新する。
+
+// 【補足】機能のカテゴリ（設定、ナレッジ、会話、ファイル、ランタイム）。
 export type ManagedSurfaceCategory =
   | 'configuration'
   | 'knowledge'
@@ -5,6 +12,11 @@ export type ManagedSurfaceCategory =
   | 'files'
   | 'runtime';
 
+// 【補足】1 機能分の判断記録。
+// - id: 機能の識別子
+// - issue: 追跡している GitHub Issue 番号（リテラル型のユニオンなので、この 3 つ以外の番号は型エラーになる）
+// - label / reason: [英語, 簡体中国語] の 2 要素タプル（readonly [string, string]）。
+//   繁体中国語・ロシア語は無いため、表示側の localized() は該当要素が無ければ英語（先頭）にフォールバックする
 export interface ManagedSurfaceDecision {
   id: string;
   category: ManagedSurfaceCategory;
@@ -13,6 +25,8 @@ export interface ManagedSurfaceDecision {
   reason: readonly [string, string];
 }
 
+// 【補足】カテゴリ名の表示文言。[英語, 簡体中国語, 繁体中国語, ロシア語] の順の 4 要素タプル。
+// Record<ManagedSurfaceCategory, ...> なので、全カテゴリのキーが揃っていないとコンパイルエラーになる。
 export const MANAGED_SURFACE_CATEGORY_LABELS: Record<
   ManagedSurfaceCategory,
   readonly [string, string, string, string]
@@ -49,6 +63,8 @@ export const MANAGED_SURFACE_CATEGORY_LABELS: Record<
   ],
 };
 
+// 【補足】機能ごとの判断一覧（表示順もこの配列順）。理由文（reason）は利用者向けの説明であり、
+// Managed で代わりに使える機能（例: セッション単位の承認ルール、ワークスペースへのアップロード）にも触れている。
 export const MANAGED_SURFACE_DECISIONS: readonly ManagedSurfaceDecision[] = [
   {
     id: 'settings',

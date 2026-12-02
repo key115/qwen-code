@@ -72,7 +72,7 @@
 // 落ちたかを示す diagnostics 行が付く。そのため、いつまでも引退しないループを、後片付けで消される証拠ではなく、ラウンド自身の出力から診断できる。
 //
 // 【補足】このファイルの役割: 逆監査ループの各ラウンドで「どのチャンクに監査担当を起動するか」を決めるスケジューラー
-// （主な公開関数は scheduleRound()。結果の型は RoundSchedule）。判定の材料は prompt-record.ts が記録したプロンプトと
+// （主な公開関数は scheduleReverseAuditRound()。結果の型は RoundSchedule）。判定の材料は prompt-record.ts が記録したプロンプトと
 // transcripts.ts が読むエージェントの実行記録で、各監査の戻り値を yielded / dry / unknown に分類する。
 // 用語: チャンク（chunk）＝差分を分割した担当範囲（テリトリー）、受領文（receipt）＝「問題なし — 何をどう見直したか」という
 // 決まった形式の dry 応答、引退（retired）＝毎ラウンドの監査を外し 1 ラウンドおきの確認だけにした状態。
@@ -165,7 +165,7 @@ export interface RetiredChunk {
   nextColdCheck: number;
 }
 
-// 【補足】scheduleRound() の戻り値。このラウンドで起動すべきチャンク（due）と、省いたチャンク・その理由をまとめる。
+// 【補足】scheduleReverseAuditRound() の戻り値。このラウンドで起動すべきチャンク（due）と、省いたチャンク・その理由をまとめる。
 export interface RoundSchedule {
   /** Chunk ids to build this round, in the order the caller gave them. （このラウンドで作成するチャンク ID。呼び出し側が与えた順序のまま。） */
   due: number[];
@@ -754,10 +754,14 @@ function findingsListFor(
     // — THIS record's prompt — would serve one chunk's launch text as every
     // other chunk's findings list. On a miss each record falls back to its
     // OWN prompt (no entry matches there → stays hot), uncached.
+    // 日本語
+    // メモ化するのは読み取りに成功したときだけ: ポインターはラウンドの全チャンクで共有される（ファイルのキーにチャンクは含まれない）ので、
+    // 失敗時の代替（この記録のプロンプト）をキャッシュすると、あるチャンクの起動文を他のすべてのチャンクの指摘一覧として返してしまう。
+    // 読めなかった場合、各記録はキャッシュせずに自分自身のプロンプトへ後退する（そこではどの項目も一致しない → 熱いまま）。
     memo.set(pointer, content);
     return content;
   } catch {
-    return prompt; // Fall back to this record's own prompt.
+    return prompt; // Fall back to this record's own prompt. （この記録自身のプロンプトに後退する。）
   }
 }
 
@@ -770,6 +774,12 @@ function findingsListFor(
  * the receipt is the form's refusal. Fence- and blockquote-aware like the
  * gap strip — a QUOTED layer line stays, and fails the form, the safe
  * way (#9213).
+ *
+ * 日本語
+ * 戻り値の `Layer walked:` 行（指示書が定めるもう 1 つの行形式で、audit-layers が解析する）を、予算不足（budget gap）の行と並べて取り除く。
+ * そうすれば、モデル化されたシステムの差分に対する dry の戻り値（「問題なし」行の「上」にレイヤーの受領文がある）でも、
+ * 受領文が単独で立つ。照合器は audit-layers 自身のもの: それがレイヤーの受領文と読まない行は文章であり、受領文の横の文章は形式が拒否する。
+ * 予算不足の除去と同様にコードフェンスと引用ブロックを考慮する: 引用されたレイヤー行は残り、形式に落ちる（安全側。#9213）。
  */
 function stripLayerReceiptLines(finalText: string): string {
   const kept: string[] = [];
@@ -810,6 +820,25 @@ function stripLayerReceiptLines(finalText: string): string {
  * `territory` is the diff lines the record's own prompt bakes for this
  * chunk (1-based, inclusive); empty when it bakes no read, where the old
  * bar — any successful diff read — stands.
+ *
+ * 日本語
+ * 監査担当 1 人の戻り値を分類する。
+ *
+ * yielded が何よりも優先する: 実在のファイルに対して指摘を提出した戻り値は、他に何を書いていてもテリトリーが熱いことを証明する。
+ * dry には、構造的に中身のある「問題なし」受領文と、それを信じられるものにするツール呼び出しの「両方」が必要である。差分を一度も
+ * 開かなかったエージェントは読んでいない行について意見を述べているだけで、それは仮装した空振りである（計測: 実際のトランスクリプト 129 件中
+ * 80 件がツール呼び出しをせず、そのすべてが自信に満ちた具体的に聞こえる文章を返した）。さらに、読み取りはチャンクのテリトリーに
+ * 当たっていなければならない: 差分の最初の 1 画面を読めても、1000 行下の行については何も証明しない。それ以外はすべて unknown で、
+ * スケジューラーは dry ではないと扱う。failure は検査順で「最初に」落ちた基準を名指しするので、スケジューラーは 2 回監査された
+ * チャンクがなぜ引退しなかったかを言える（#9206: 以前はどの拒否も同じ無言の unknown に落ちていた）。
+ *
+ * territory は、記録自身のプロンプトがこのチャンクに埋め込んだ差分の行範囲（1 始まり、両端を含む）。読み取りが埋め込まれていなければ空で、
+ * その場合は旧来の基準（差分の読み取りが 1 回でも成功したか）が適用される。
+ *
+ * 【補足】検査の順序（最初に落ちたものが failure になる）:
+ * 1. 戻ってきたか → 2. 未提出の指摘があれば yielded → 3. ツール呼び出しの成功 → 4. 差分の読み取り → 5. テリトリーの読み取り →
+ * 6. 受領文の一致 → 7. 受領文の単独性 → 8. 先頭部の否定マーカー → 9. 節の言い直し → 10. 節の否定マーカー → 11. 走査の明示 →
+ * 12. 節の中身の下限 → 13. 指摘一覧の読み取り → すべて通れば dry。
  */
 function classifyReturn(
   rec: AgentRecord,
@@ -821,6 +850,9 @@ function classifyReturn(
   // keeps the last non-empty assistant text, narration included, so a
   // died-mid-flight auditor's flushed narration can carry a receipt shape
   // or a quoted finding; neither is a return.
+  // 日本語
+  // 何よりも先に「戻ってきたか」（yield の分岐も含む）: finalText は最後の空でないアシスタントの文（途中経過の語りも含む）を保持するので、
+  // 実行途中で終了した監査担当が書き出した語りに、受領文の形や引用した指摘が含まれ得る。どちらも戻り値ではない。
   if (!rec.returned) {
     return { outcome: 'unknown', failure: 'auditor never returned' };
   }
@@ -835,6 +867,12 @@ function classifyReturn(
     // list cannot be a new finding against it. Skipping costs an audit at
     // most; counting a quotation re-opens the never-retire direction on
     // the loop's most common honest return.
+    // 日本語
+    // このエージェントには累積の一覧が手元にある: #8597 以降、一覧は起動プロンプトが指すダイジェスト名の指摘ファイルに載り
+    // （以前はプロンプトに逐語で埋め込まれていた）、その各項目は File と Severity を持つ完全なブロックである。
+    // 「既に報告済みなので再報告しない」と説明する監査担当は項目全体を引用し得るが、その引用を提出と読んではならない:
+    // ファイル行がそのまま既に一覧にある項目は、一覧に対する新しい指摘ではあり得ない。飛ばしても失うのは最大で監査 1 回分だが、
+    // 引用を数えると、ループで最も多い正直な戻り値について「引退しない」方向を再び開いてしまう。
     for (const m of text.matchAll(FILE_LINE_RE)) {
       const file = (m[1] ?? '').trim();
       if (file === '' || /^N\/A\b/i.test(file)) continue;
@@ -861,6 +899,16 @@ function classifyReturn(
   // Re-trimmed after the strip: a disclosure line parted from the receipt
   // by a blank line leaves a leading \n, and the anchored matcher's ^ must
   // not die on the strip's own leftover whitespace (#9213).
+  // 日本語
+  // 受領文は予算不足の開示行を「除いて」判定する。2 つの失敗の仕方が、これを反対側から挟む。
+  // 監査担当が「上限のために途中で打ち切ったもの」を認める記述が、受領文の中身のある節を兼ねてはならない: 除去すると、
+  // 開示だけが中身だった戻り値は unknown と読み、チャンクは監査下に残る。一方、それが「なくても」中身のある受領文
+  // （これまでと同じツール呼び出しとテリトリー読み取りの基準で証明された実際の走査で、新しい問題は見つからず、行わなかった探索を別途開示したもの）
+  // は引退できる: 以前の案は予算不足を含む戻り値をすべて unknown と読んでいたが、逆監査担当の上限はふつうに到達する
+  // （指示書が 65〜82 KB の指摘一覧の全読を命じるため）ので、収束が不可能になり、予算付きのループはすべてラウンド上限まで回った。
+  // このモジュール自身の doc コメントが警告する「引退しない」失敗そのものである。予算不足自体は失われない: 確認範囲の集計が報告し、
+  // ステップ 3D がそれを判定する。引退が認証するのは実際に行われた監査であり、行われなかった探索ではない。
+  // 除去の後にもう一度 trim する: 受領文と空行で隔てられた開示行は先頭に \n を残し、先頭固定の照合器の ^ が除去の残した空白で失敗してはならない（#9213）。
   const judged = stripLayerReceiptLines(stripBudgetGapLines(text)).trim();
   const receipt = DRY_RECEIPT_RE.exec(judged);
   // The clause is cut at any INLINE disclosure marker before its checks
@@ -873,6 +921,11 @@ function classifyReturn(
   // test and its length the substance floor, certifying a receipt the
   // identical two-line form refuses (#9213) — cut at whichever marker
   // comes first.
+  // 日本語
+  // 節の検査の前に、行内の開示マーカーで節を切る: 1 行の戻り値（`No new issues found — …; Budget gap: X`）は行単位の除去をすり抜け、
+  // 節のキャプチャが予算不足の文を取り込んで、その中身で合格してしまう（告白が受領文を兼ねる問題の 1 行下での再発）。
+  // 受領文の行に続けて書かれた `Layer walked:` ラベルも、マーカーが違うだけで同じ取り込みである: ラベル自身の "walked" が走査検査を通り、
+  // その長さが中身の下限を通って、同一の 2 行形式なら拒否される受領文を認証してしまう（#9213）。先に現れたマーカーで切る。
   const clause = receipt?.[1] ?? '';
   const inlineGap = INLINE_BUDGET_GAP_RE.exec(clause);
   const inlineLayer = INLINE_LAYER_WALKED_RE.exec(clause);
@@ -881,6 +934,7 @@ function classifyReturn(
     inlineLayer?.index ?? clause.length,
   );
   const judgedClause = clause.slice(0, cutAt);
+  // 【補足】unknown は「unknown 判定の Classification を作る」小さなヘルパー（アロー関数）。以下の if 群は上から順に基準を検査し、最初に落ちたところで返す。
   const unknown = (failure: CertificationFailure): Classification => ({
     outcome: 'unknown',
     failure,
@@ -895,6 +949,10 @@ function classifyReturn(
   // not the form — an admission there reads exactly as one inside the
   // clause, and the anchor refuses prose BEFORE it the same way (#9213):
   // identical prose on either side of the line, identical `unknown`.
+  // 日本語
+  // 受領文は「単独で立つ」こと: 構造化された行を除いた後は形式が戻り値全体なので、受領文の行の後の文章は形式ではない。
+  // そこにある告白は節の中にある場合とまったく同じに読まれ、先頭固定は「前」の文章を同じように拒否する（#9213）:
+  // 行のどちら側でも同じ文章なら、同じ unknown。
   if (judged.slice(receipt[0].length).trim() !== '')
     return unknown('receipt not alone');
   // The polarity bars, each naming itself (#9259) and each single-domain
@@ -905,12 +963,21 @@ function classifyReturn(
   // marker-test the residue, so a hedge riding the filler
   // (`…found but only skimmed.`) contradicts the claim exactly as one
   // inside the clause.
+  //
+  // 日本語
+  // 極性の基準。それぞれ自分の名前を持ち（#9259）、それぞれ単一の領域だけを見る（#9272 — 先頭部と節の境界をまたいで読む基準はないので、
+  // 分割によって境界をまたぐ文を、それを必要とするガードから隠すことはできない）:
+  //
+  // 先頭部: そこに自分の定型句の核があるのは想定どおり。それを除いて残りをマーカー検査するので、埋め草に乗った言い逃れ
+  // （`…found but only skimmed.`）は節の中の言い逃れとまったく同様に主張と矛盾する。
   const receiptLead = receipt[0].slice(0, receipt[0].length - clause.length);
   if (NEGATION_MARKER_RE.test(receiptLead.replace(PHRASE_CORE_RE, ' ')))
     return unknown('receipt lead contradicts the phrase');
   // The CLAUSE must not restate the all-clear at all — the form's close
   // over the executed passive/reduced-passive/spliced entrance family,
   // no enumeration (#9272).
+  // 日本語
+  // 節は「問題なし」を一切言い直してはならない: 実行で見つかった受動態・縮約受動・連結文の入り口の系統を、列挙なしに形式で塞ぐ（#9272）。
   if (CLAUSE_CORE_RE.test(judgedClause))
     return unknown('receipt clause restates the all-clear');
   if (NEGATION_MARKER_RE.test(judgedClause))
@@ -926,6 +993,10 @@ function classifyReturn(
   // territory hot whatever else was skipped, and gating it before
   // classification flipped a round from yielded to dry and retired a chunk
   // with a live finding.
+  // 日本語
+  // dry の基準だけに適用し、最後に置く: 指示書の方法全体が累積の指摘一覧との比較であり、一覧を一度も開かなかった監査担当の「問題なし」受領文は、
+  // 誰も行っていない比較を認証することになる。提出された指摘（上）にはこのゲートは要らない: 指摘は他に何を飛ばしていてもテリトリーが熱いことを
+  // 証明し、分類の前にゲートをかけると、あるラウンドが yielded から dry に反転し、有効な指摘のあるチャンクを引退させてしまった。
   if (!findingsRead) return unknown('findings list unread');
   return { outcome: 'dry', failure: null };
 }
@@ -936,6 +1007,13 @@ function classifyReturn(
  * an oversized chunk, and each page overlaps the territory even though no
  * single read holds it all. A read with no line range (a `read_file` with
  * no limit) proves no lines at all and overlaps nothing.
+ *
+ * 日本語
+ * トランスクリプトの読み取りのいずれかが、チャンクに埋め込まれたテリトリーに当たっているか。基準は包含ではなく重なり:
+ * 正直な監査担当は大きすぎるチャンクをページ分けして読み、どの 1 回の読み取りも全体を含まなくても、各ページはテリトリーと重なる。
+ * 行範囲のない読み取り（limit なしの read_file）は何の行も証明せず、何とも重ならない。
+ *
+ * 【補足】区間 [s, e] と [ts, te] が重なる条件は `s <= te && ts <= e`（閉区間の重なり判定の定石）。
  */
 export function openedTheTerritory(
   diffReads: Array<[number, number]>,
@@ -954,6 +1032,11 @@ export function openedTheTerritory(
  * transcript — and the merge fails toward auditing: any yield proves the
  * territory hot, a dry needs at least one substantive receipt and no yield,
  * and an empty set proves nothing.
+ *
+ * 日本語
+ * 1 つの（チャンク、ラウンド）について、それに関わるすべての記録とトランスクリプトから 1 つの結果を出す。1 ラウンドに両方が複数あるのは
+ * 正当である（規則を直して同じラウンドを作り直せば 2 つ目の記録、再起動すれば 2 つ目のトランスクリプト）。統合は監査の側に倒れる:
+ * yielded が 1 つでもあればテリトリーは熱く、dry には中身のある受領文が少なくとも 1 つあり yielded がないことが必要で、空集合は何も証明しない。
  */
 function mergeOutcomes(outcomes: AuditOutcome[]): AuditOutcome {
   if (outcomes.includes('yielded')) return 'yielded';
@@ -968,12 +1051,20 @@ function mergeOutcomes(outcomes: AuditOutcome[]): AuditOutcome {
  * limit then runs them in — so they are ONE launch, the way SKILL.md counts
  * the pair for convergence. Every later round is its own launch, built after
  * the merge of everything before it.
+ *
+ * 日本語
+ * 逆監査ラウンドが作成された起動（launch）。ラウンド 1 と 2 は収束ペアである: 同時実行数の制限によって実際の実行順がどうなろうと、
+ * どちらかが戻る前に、1 つの指摘一覧に対し 1 つのワークフローで両方とも作成される（SKILL.md ステップ 5）。そのため、SKILL.md が収束のために
+ * ペアを数えるのと同じく、両者は「1 つの」起動である。それ以降のラウンドは、それまでのすべてのマージ後に作られる、それぞれ独立の起動である。
+ *
+ * 【補足】例: launchOf(1) = launchOf(2) = 2、launchOf(3) = 3。
  */
 function launchOf(round: number): number {
   return Math.max(round, CONVERGENCE_PAIR_LAST_ROUND);
 }
 
-/** The later round of the convergence pair. */
+// 【補足】const は宣言より前で参照すると実行時エラー（TDZ）になるが、launchOf は呼び出し時（モジュール読み込み後）に参照するので問題ない。
+/** The later round of the convergence pair. （収束ペアの後のほうのラウンド。） */
 const CONVERGENCE_PAIR_LAST_ROUND = 2;
 
 /**
@@ -1007,6 +1098,29 @@ const CONVERGENCE_PAIR_LAST_ROUND = 2;
  * (`TranscriptsUnavailableError` included): the CALLER owns the fail-open,
  * because the right degradation — build every chunk — is a build decision,
  * not a schedule.
+ *
+ * 日本語
+ * ハーネスとプロンプト記録が一致する監査履歴から、ラウンド round で監査担当が必要なチャンクを求める。加えて、起動が指名したが
+ * 自分では対応付かなかったすべてのブロック（これはチャンクを監査下に留める方向にしか働かない）。
+ *
+ * 引退: 直近 2 回の監査がどちらも dry のチャンクは偶数ラウンドだけ対象になる。1 ラウンド飛ばし、1 ラウンド冷えた確認を行う。
+ * これはすべての引退済みチャンクが共有する「単一の全体の偶奇」で交互になるので、ずれて取得した認証も揃い直し、全チャンク引退による
+ * 収束に到達できる（起点がチャンク自身の偶奇ではない理由は下のループで説明する）。冷えた確認で指摘が出た引退済みチャンクは、
+ * 単に「直近 2 回が dry」の規則を満たさなくなり、再び毎ラウンド対象になる。状態はどこにも保持しない。履歴そのものが状態である。
+ *
+ * 絞り込み（#10104）: 修正監査ラウンドでは呼び出し側が delta のテリトリーを渡し、ラウンド 3 からは delta 以外のチャンクが、
+ * 中身のある dry の起動（そのメンバー全員が dry）を「1 回」経ればウェーブを離れ、1 ラウンドおきの冷えた確認でも戻らない。
+ * これはこの姿勢が意図した再現率のトレードオフ（「前回のウェーブで指摘を出したチャンクと delta のチャンクだけを再起動する」）であり、
+ * 「前回」は SKILL.md の読み方に従う（収束ペアで 1 ウェーブ）。ラウンド上限を下げるのではなくウェーブの「幅」を絞るのは、
+ * 修正が引き起こす Critical が実測で後半のウェーブに現れ続けたからである。失敗の方向は変わらない: unknown は熱いと読み、
+ * yielded は再起動し、絞り込みの文脈がなければスケジュールは従来とまったく同じ。
+ *
+ * トランスクリプトや記録の読み取り側が投げる例外（TranscriptsUnavailableError を含む）はそのまま投げる: fail-open は呼び出し側の責任である。
+ * 正しい劣化（全チャンクを作成する）はスケジュールではなく作成の判断だからである。
+ *
+ * 【補足】引数: planPath ＝計画 JSON のパス、chunkIds ＝全チャンク ID、round ＝今回のラウンド番号（1 始まり）、
+ * env ＝環境変数（テストで差し替え可能にするため既定値 process.env の引数にしている）、diffPath ＝差分ファイルのパス（テリトリー判定用）、
+ * narrowing ＝修正監査ラウンドでの delta チャンク集合（null/省略なら絞り込みなし）。
  */
 export function scheduleReverseAuditRound(
   planPath: string,
@@ -1018,6 +1132,7 @@ export function scheduleReverseAuditRound(
 ): RoundSchedule {
   // Rounds 1 and 2 establish each chunk's record; retirement needs two
   // consecutive dry audits, so nothing can retire before round 3.
+  // ラウンド 1 と 2 は各チャンクの実績を作る。引退には連続 2 回の dry 監査が必要なので、ラウンド 3 より前には何も引退できない。
   if (round < 3) {
     return {
       due: [...chunkIds],
@@ -1040,6 +1155,14 @@ export function scheduleReverseAuditRound(
   // certified): fail-safe, but retirement silently off on exactly the
   // retries with the least time left. A record older than the plan is the
   // dead attempt's, and reads as absent.
+  // 日本語
+  // 計画より古いトランスクリプトは、同じセッション内の以前のレビューのもの（coverageFromTranscripts が防いでいるのと同じ衝突）。
+  // 記録も同じ境界（フェンス）で区切る: 記録ディレクトリを消すものは何もなく、失敗した試行の CI 再試行は、失敗した試行の記録がディスクに
+  // 残ったまま同じ計画パスでレビューを再実行する。再試行の正直な起動（指摘一覧は失敗した試行のものを同じ順序で含む上位集合）は、
+  // ある（チャンク、ラウンド）について「両方の」記録を逐語で含むので、区切らない記録は下の単射性ガード（記録 2 つ、トランスクリプト 1 つ、
+  // どちらも認証されない）に引っかかる。安全側ではあるが、残り時間が最も少ない再試行でこそ引退が黙って無効になる。
+  // 計画より古い記録は失敗した試行のもので、存在しないものとして読む。
+  // 【補足】since ＝計画ファイルの更新時刻（ミリ秒）。これより古いトランスクリプト・記録は今回の試行のものではないとみなす。
   const since = statSync(planPath).mtimeMs;
   // Run-scoped: a resumed run's earlier rounds ran in a different session,
   // and their dry receipts are exactly what lets the continuation retire
@@ -1049,6 +1172,11 @@ export function scheduleReverseAuditRound(
   // launching any current-session agent, so its own transcript dir does not
   // exist yet; without the option this throws and re-audits territory the
   // prior attempt already retired.
+  // 日本語
+  // 実行（run）単位: 再開した実行の以前のラウンドは別のセッションで動いており、それらの dry 受領文こそ、続きの実行が監査し直さずに
+  // テリトリーを引退させるための材料である。境界は計画の更新時刻のまま（再開は意図的にそれを変えない）。
+  // currentDirOptional: 再開した実行は現在のセッションのエージェントを起動する「前に」次のラウンドをスケジュールするので、
+  // 自分のトランスクリプトディレクトリはまだ存在しない。このオプションがないと例外になり、前の試行が既に引退させたテリトリーを再監査してしまう。
   const transcripts = readRunTranscripts(planPath, since, env, diffPath, {
     currentDirOptional: true,
   });
@@ -1057,6 +1185,9 @@ export function scheduleReverseAuditRound(
   // The prior-round records: one per (chunk, round) prompt this CLI built.
   // Only PRIOR rounds are history — a record of the round being built is a
   // rebuild of it (a repaired delivery), not evidence about the territory.
+  // 日本語
+  // 過去ラウンドの記録: この CLI が作った（チャンク、ラウンド）のプロンプトごとに 1 つ。履歴になるのは「過去の」ラウンドだけ:
+  // 作成中のラウンドの記録はその作り直し（配送の修復）であり、テリトリーについての証拠ではない。
   const recordDir = promptRecordDir(planPath);
   const findingsMemo = new Map<string, string>();
   const records: Array<{
@@ -1068,7 +1199,7 @@ export function scheduleReverseAuditRound(
     findings: string;
     pointer: string | null;
     key: string;
-    /** When its block was built — birth time, else last write — for the clock. */
+    /** When its block was built — birth time, else last write — for the clock. （そのブロックが作成された時刻。生成時刻、なければ最終書き込み時刻。時系列の判定用。） */
     builtAt: number;
   }> = [];
   for (const [key, prompt] of built) {
@@ -1087,6 +1218,13 @@ export function scheduleReverseAuditRound(
     // wrote it. A record whose time cannot be read (a race with a cleanup)
     // reads as built before every return, so any earlier return that was not
     // dry holds its launch.
+    // 日本語
+    // 記録から分かる範囲での、この試行におけるブロックの最初の作成時刻。recordPrompt は記録をその場で書き換えるので、同じキーでの
+    // 再出力（ステップ 5 の単独監査担当の修復）は mtime を動かすが生成時刻（birth time）は動かさない。両者の早いほうを読むので、
+    // 最終書き込みより後の生成時刻（mtime を巻き戻した場合）が記録をそれより後の日付にすることはない。計画より前に生まれた記録は、
+    // この試行が書き直した失敗した試行のものであり、生成時刻を保持しないファイルシステムは 0 を返す: どちらも最終書き込みを日付とする。
+    // 最初の書き込みが失われた記録は、それを書いた修復の時点で生まれたことになる。時刻を読めない記録（後片付けとの競合）は、
+    // すべての戻り値より前に作成されたと読むので、それより前の dry でない戻り値はその起動を引き留める。
     let builtAt = -Infinity;
     try {
       const st = statSync(recordedPromptPath(planPath, key));
@@ -1095,7 +1233,7 @@ export function scheduleReverseAuditRound(
           ? Math.min(st.birthtimeMs, st.mtimeMs)
           : st.mtimeMs;
     } catch {
-      // Left at -Infinity.
+      // Left at -Infinity. （-Infinity のまま残す。）
     }
     records.push({
       chunkId: Number(m[1]),
@@ -1104,6 +1242,9 @@ export function scheduleReverseAuditRound(
       // Flattened ONCE per record, beside the once-per-transcript flatten
       // below: the pairing walk pays neither half per (record, transcript)
       // pair.
+      // 日本語
+      // 記録ごとに 1 回だけ平坦化する（下のトランスクリプトごとに 1 回の平坦化と対になる）: 対応付けの走査は、
+      // （記録、トランスクリプト）の組ごとにどちらの半分の費用も払わない。
       lines: promptLines(prompt),
       territory: bakedRanges(prompt, diffPath),
       findings: findingsListFor(prompt, recordDir, findingsMemo),
@@ -1131,6 +1272,17 @@ export function scheduleReverseAuditRound(
   // relaunch) each certify it, the multi-transcript merge `mergeOutcomes`
   // promises.
   //
+  // 日本語
+  // どのトランスクリプトがどの記録を認証するか。近道を実際に抑える方向、つまり「各トランスクリプトが何件の記録に一致するか」で単射的に決める。
+  // wasDeliveredVerbatim は追加を許すので、複数の記録済みプロンプトを逐語で含む起動プロンプトはそのすべてに一致する:
+  // 1 人のエージェントに複数のブロックを渡す（またはラウンド全体を連結して渡す）ことこそ、このモジュールが捕まえるべき近道である。
+  // その近道は「1 回の」起動であり、記録ごとにトランスクリプトを数えても見えない: 単一のトランスクリプトが各記録の唯一の一致になるので、
+  // すべてのチャンクが同じ dry 受領文で認められ、ラウンド全体が引退してしまう。そこで関係を逆にする: 複数の記録に一致するトランスクリプトは
+  // 特定のテリトリーを指しておらず、何も認証しない。失敗はここでのすべての失敗と同じく監査の側に落ちる。正直な起動はどちらにしても影響を受けない:
+  // ラウンド番号と各チャンクのテリトリーはプロンプトに埋め込まれているので、正直な起動はちょうど 1 つの記録（自分のもの）に一致する。
+  // 1 つの記録に対する複数の正直なトランスクリプト（義務付けられた空振り時の再起動）はそれぞれそれを認証する。mergeOutcomes が約束する
+  // 複数トランスクリプトの統合である。
+  //
   // The pairing walk is O(records × transcripts) over multi-KB prompts, on
   // the critical path before the round is admitted — so cut the transcript
   // side down to the launches that carry the role marker first — a launch
@@ -1140,6 +1292,13 @@ export function scheduleReverseAuditRound(
   // already flattened once per record, above). A transcript the cut drops
   // certifies nothing; if its record was lost as well, nothing here names its
   // block either — a double fault DESIGN.md lists.
+  //
+  // 日本語
+  // 対応付けの走査は数 KB のプロンプトに対する O(記録数 × トランスクリプト数) で、ラウンドが受理される前のクリティカルパス上にある。
+  // そこでまずトランスクリプト側を役割マーカーを含む起動に絞り込み（どの記録にも一致し得る起動はそれを含み、ブロックの指示書を開いた呼び出しも
+  // 同様。REVERSE_AUDIT_MARKER 参照）、残ったものを組ごとではなく 1 回だけ平坦化する（記録側は上で記録ごとに 1 回平坦化済み）。
+  // 絞り込みで落としたトランスクリプトは何も認証しない。その記録も失われていれば、ここでそのブロックを指名するものも何もない。
+  // DESIGN.md が挙げる二重障害である。
   const candidates = transcripts
     .filter(
       (t) =>
@@ -1147,6 +1306,7 @@ export function scheduleReverseAuditRound(
         t.successfulCallArgs.some((a) => a.includes(REVERSE_AUDIT_MARKER)),
     )
     .map((t) => ({ transcript: t, flat: flattenPrompt(t.launchPrompt) }));
+  // 【補足】matchesByRecord[i] ＝ records[i] のプロンプトを逐語で含む（配送された）トランスクリプトの一覧。
   const matchesByRecord = records.map((rec) =>
     candidates
       .filter((c) => deliveredVerbatimLines(c.flat, rec.lines))
@@ -1165,6 +1325,14 @@ export function scheduleReverseAuditRound(
   // (the same directory on a case-insensitive filesystem) names the same
   // keys, and a path that merely ends that way names a key too, which costs
   // an audit.
+  // 日本語
+  // 各起動がどの記録キーと対応付き、どのキーを指名しているか。すべての起動ブロックは、この計画の記録ディレクトリ内に記録自身のキーで
+  // 保存された指示書をエージェントに指す（writeBrief）ので、トランスクリプトは、指示書の横の記録が残っているかどうかにかかわらず、
+  // 起動対象のすべてのキーを指名する。キーは平坦化した起動、つまり対応付けそのものが読むテキストから読む: 配送確認が受け入れる配送
+  // （空白の位置でパスを折り返したもの）は同じキーを指名する。照合は、この計画の記録ディレクトリのどの絶対表記にも共通する末尾
+  // （ディレクトリ自身の名前、続いてキー、大文字小文字は不問）だけを読む。そのため、シンボリックリンク経由、相対パス、別の大文字小文字
+  // （大文字小文字を区別しないファイルシステム上の同じディレクトリ）で綴った計画も同じキーを指名する。単にその形で終わるだけのパスもキーを
+  // 指名するが、その代償は監査 1 回分である。
   const paired = new Map<AgentRecord, Set<string>>();
   matchesByRecord.forEach((matches, i) => {
     for (const t of matches) {
@@ -1174,6 +1342,8 @@ export function scheduleReverseAuditRound(
     }
   });
   const recordTail = sep + basename(recordDir) + sep;
+  // 【補足】briefKeyRe は `<記録ディレクトリ名>/reverse-audit--chunk-N--round-K--<digest>.brief.md` を探す正規表現を作る。
+  // tail 内の正規表現の特殊文字は replace でエスケープする。lead/quote は「起動文中の素のパス」と「JSON 文字列値の中のパス」を切り替えるためのもの。
   const briefKeyRe = (lead: string, tail: string, quote: string) =>
     new RegExp(
       `${quote}${lead}${tail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` +
@@ -1194,6 +1364,14 @@ export function scheduleReverseAuditRound(
   // record — lost or too partly written to pair, a dead attempt's, or of a
   // round not yet history — and then it names that block like any other, so
   // the launch certifies nothing.
+  // 日本語
+  // 起動がブロックを指名する方法はさらに 2 つある。配送が、途中で指示書の行だけを落としたり綴り直したりして、ブロックの記録の他の行を
+  // すべて含む場合: 起動が対応付いた（チャンク、ラウンド）の記録を除くすべての記録に対して読む。空の一覧での作り直しは、兄弟の記録と
+  // 指示書の行だけが異なり得るからである。そして、どの記録とも対応付かなかった起動は、そのエージェントが開いた指示書を指名する:
+  // ハーネスが記録した呼び出しを、その末尾で終わる JSON 文字列値全体として読む（openedBrief が読む証拠）。対応付いた起動自身の記録は
+  // 既にそのブロックを指名しており、兄弟の指示書を開くことはそれを実行することではない: 対応付いた起動については、開いた指示書は
+  // そのブロックの記録とどの起動も対応付かなかった場合（失われた、対応付けられないほど部分的にしか書かれなかった、失敗した試行のもの、
+  // まだ履歴になっていないラウンドのもの）に限って数え、その場合は他と同様にそのブロックを指名するので、その起動は何も認証しない。
   const openedKey = briefKeyRe(
     '[^"]*',
     JSON.stringify(recordTail).slice(1, -1),
@@ -1220,6 +1398,8 @@ export function scheduleReverseAuditRound(
     AgentRecord,
     Array<{ chunk: number; round: number; digest: string; key: string }>
   >();
+  // 【補足】named ＝トランスクリプト（起動）ごとに、それが指名しているブロックのキー一覧。上で説明した 3 つの経路
+  // （起動文中の指示書パス、指示書行を除いた逐語一致、開いた指示書）から集める。
   for (const { transcript: t, flat } of candidates) {
     const keys = [...flat.matchAll(launchedKey)].map(keyOf);
     const own = records.filter((rec) => paired.get(t)?.has(rec.key));
@@ -1247,6 +1427,10 @@ export function scheduleReverseAuditRound(
   // several blocks — back into a certificate for the block whose record
   // survived (#10136 R25-1). A launch that certifies nothing still proves
   // heat: the classification walk below counts its yield.
+  // 日本語
+  // 起動が記録を認証するのは、その記録「だけ」と対応付き、かつその記録以外のキーを指名していない場合に限る。対応付いた記録数だけを
+  // 数えていると、記録が 1 つ失われた場合に、このガードが防ぐ近道（1 人のエージェントに複数ブロック）が、記録が残ったブロックについての
+  // 認証に戻ってしまった（#10136 R25-1）。何も認証しない起動も熱さは証明する: 下の分類の走査はその指摘を数える。
   const certifiesAlone = (t: AgentRecord): boolean => {
     const own = paired.get(t);
     return own?.size === 1 && (named.get(t) ?? []).every((n) => own.has(n.key));
@@ -1264,6 +1448,14 @@ export function scheduleReverseAuditRound(
   // one being built, joins that round's history below — as the yield it
   // filed, or as a member that certified nothing — with its digest, its
   // session and when it returned.
+  // 日本語
+  // 対応付けの走査が記録に結び付けられなかった起動（#10136 R25-1）。記録の書き込みと読み取りはどちらもベストエフォートであり
+  // （recordPrompt、readRecordedPrompts）、fail-open の作成はスケジュールが何と言おうと全チャンクを出力するので、ラウンドが実行され
+  // （プロンプトが配送され、戻り値が提出され）ても、この走査が対応付ける記録を残さないことがある。取りまとめ役が改変した配送も、
+  // 残った記録の横で何とも対応付かない。存在しないものとして読むと、その起動はチャンクの履歴から消える: それより前の古い dry の起動が
+  // 最新として読まれ、失われた冷えた確認によって、引退済みチャンクが自分の提出した指摘を無視して省略・収束してしまう。
+  // そこで、作成中のラウンドより前のラウンドについて、起動が指名したが対応付かなかったすべてのキーを、下でそのラウンドの履歴に加える。
+  // 提出した指摘として、または何も認証しなかったメンバーとして、ダイジェスト、セッション、戻った時刻とともに。
   const lostLaunches: Array<{
     chunk: number;
     round: number;
@@ -1271,7 +1463,7 @@ export function scheduleReverseAuditRound(
     session: string;
     returnedAt: number;
     yielded: boolean;
-    /** The finding a yielded lost launch filed — the witness's subject. */
+    /** The finding a yielded lost launch filed — the witness's subject. （指摘ありの失われた起動が提出した指摘。証人が照合する対象。） */
     filedFile?: string;
   }> = [];
   for (const [t, keys] of named) {
@@ -1282,12 +1474,16 @@ export function scheduleReverseAuditRound(
       // naming it: the record fence reads that record as absent, not lost. A
       // retry whose rewrite of that record failed hides its own launch here,
       // which takes the dead attempt and the failed write together.
+      // 日本語
+      // 記録がディスクにあるが計画より古いキーは、同じ計画パスでの失敗した試行のものであり、それを指名する遅れたトランスクリプトも同様:
+      // 記録の境界はその記録を「失われた」ではなく「存在しない」と読む。その記録の書き直しに失敗した再試行は、自分の起動をここで隠すことになるが、
+      // それは失敗した試行と失敗した書き込みが重なった場合である。
       try {
         if (statSync(recordedPromptPath(planPath, n.key)).mtimeMs < since) {
           continue;
         }
       } catch {
-        // No record on disk: lost, or never written — the case read here.
+        // No record on disk: lost, or never written — the case read here. （ディスクに記録がない: 失われたか、書かれなかった。ここで扱うのはこの場合。）
       }
       // What it returned: a yield counts as one and outranks a dry sibling of
       // its round in the fold, as any yield does. Its quotation guard reads
@@ -1296,6 +1492,11 @@ export function scheduleReverseAuditRound(
       // costs audits), never a pointer the delivered text could steer; a list
       // that is not on disk reads as empty, which counts a quotation as a
       // filing. Nothing it returned can certify dry: it proves no territory.
+      // 日本語
+      // 何を返したか: 指摘ありは 1 件として数え、他のすべての指摘と同様に、統合の際に同じラウンドの dry の兄弟より優先する。
+      // 引用ガードは、CLI がキー自身のラウンドとダイジェストの下に保存した一覧を読む（findingsFileFor と同じ綴り。綴りがずれると空の一覧を
+      // 読むが、それは監査の費用が増えるだけ）。配送されたテキストが誘導できるポインターは決して使わない。ディスクにない一覧は空として読み、
+      // 引用を提出として数える。それが返したものは何も dry を認証できない: どのテリトリーも証明しないからである。
       let list = '';
       try {
         list = readFileSync(
@@ -1306,8 +1507,9 @@ export function scheduleReverseAuditRound(
           'utf8',
         );
       } catch {
-        // No list on disk: every file line reads as a filing.
+        // No list on disk: every file line reads as a filing. （ディスクに一覧がない: すべてのファイル行を提出として読む。）
       }
+      // 【補足】テリトリーは空配列（[]）、指摘一覧の読み取りは true として分類する。ここで知りたいのは yielded かどうかだけである。
       const lostClassification = classifyReturn(t, [], list, true);
       lostLaunches.push({
         chunk: n.chunk,
@@ -1328,11 +1530,16 @@ export function scheduleReverseAuditRound(
   // names when a chunk that looked certifiable never retires (#9206) — the
   // refusal is the same fail-toward-audit refusal it always was, only no
   // longer silent.
+  // 日本語
+  // 各記録の分類結果と、認証されなかったものそれぞれが落ちた基準: どのトランスクリプトとも一致しない記録は `no matching transcript`、
+  // 一致したものが単独では認証できない記録は `launch matched multiple records` または `launch named several blocks`、
+  // トランスクリプトが認証する記録は分類器自身の基準を持つ。認証できそうに見えたチャンクが引退しないとき、ラウンドの診断が名指しするのはこれらである（#9206）。
+  // 拒否は従来どおり監査側へ倒れる拒否で、ただもう黙っていないだけである。
   const classificationsByRecord: Classification[][] = [];
   const failuresByRecord: CertificationFailure[][] = [];
-  /** The transcript of each classification, index for index. */
+  /** The transcript of each classification, index for index. （各分類に対応するトランスクリプト。添字が一対一で対応する。） */
   const returnsByRecord: AgentRecord[][] = [];
-  /** The launches that could not certify a record alone. */
+  /** The launches that could not certify a record alone. （単独では記録を認証できなかった起動。） */
   const ambiguousByRecord: AgentRecord[][] = [];
   matchesByRecord.forEach((matches, i) => {
     // The findings-read fact rides INTO the classification and gates only
@@ -1343,6 +1550,11 @@ export function scheduleReverseAuditRound(
     // again from trim-normalized lines asks the same question under a
     // different normalization, and trimming defeats the `^…$` anchors
     // that reject indented quotations.
+    // 日本語
+    // 指摘一覧を読んだという事実は分類の「中に」渡し、そこで dry の分岐だけにゲートをかける: ここ（外側）でフィルターとして適用すると、
+    // 提出された指摘まで抑え込み、ラウンドを dry に反転させて、有効な指摘のあるチャンクを引退させてしまった。ポインターは findingsListFor と
+    // 同じ呼び出しで「生の」プロンプトから 1 回だけ抽出した: trim で正規化した行から再抽出すると、同じ問いを別の正規化で問うことになり、
+    // trim はインデントした引用を拒否する `^…$` のアンカーを無効にしてしまう。
     const classify = (t: AgentRecord): Classification =>
       classifyReturn(
         t,
@@ -1356,6 +1568,9 @@ export function scheduleReverseAuditRound(
     // yield it filed joins this record's fold, so a dry relaunch of the same
     // record cannot decide the round over it. Anything short of a yield
     // certifies nothing.
+    // 日本語
+    // 何も認証しない起動も熱さは証明する（#10136 R25-1）: それが提出した指摘はこの記録の統合に加わるので、同じ記録の dry の再起動が
+    // それを押し切ってラウンドを決めることはできない。指摘未満のものは何も認証しない。
     const heat = shared.filter((t) => classify(t).outcome === 'yielded');
     const classifications: Classification[] = [
       ...unique.map(classify),
@@ -1369,11 +1584,16 @@ export function scheduleReverseAuditRound(
     // records it touches. `recover-findings` refuses one that matched several
     // records the same way, so across a resume whatever it filed may never
     // reach the list: it rides as a return that was not dry.
+    // 日本語
+    // 自分の記録を単独で認証しない起動は、それが触れるどの記録も認証しない。recover-findings も複数の記録に一致した起動を同じように拒否するので、
+    // 再開をまたぐと、それが提出したものは一覧に届かないかもしれない: dry でない戻り値として扱う。
     ambiguousByRecord.push(shared);
     if (classifications.some((c) => c.outcome === 'dry')) {
       // The record certified dry, so its failures have nothing left to
       // explain; a yield beside the dry outranks it in the fold and explains
       // its own heat.
+      // 日本語
+      // 記録は dry と認証されたので、その失敗にはもう説明すべきことがない。dry の横の指摘は統合で dry より優先し、自分自身の熱さを説明する。
       failuresByRecord.push([]);
       return;
     }
@@ -1401,6 +1621,15 @@ export function scheduleReverseAuditRound(
   // proves it dry. The narrowing still counts such a record as an uncertified
   // member (`memberOutcomes`, `heldSessions`), and every block a launch names
   // but did not pair with joins its round too.
+  //
+  // 日本語
+  // チャンク ID → 過去のラウンド → そのラウンドの記録が生んだすべての結果、および unknown の背後にある認証の失敗。
+  // 認証するトランスクリプトも指摘もない記録（空の部分的な書き込み、配送されなかった作成、単独で認証できず何も提出しなかった起動）は
+  // 統合に結果を加えず、そのような記録だけのラウンドは unknown に分類される: そのラウンドはこのチャンクのためにスケジュールされ、dry を証明するものは何もない。
+  // 絞り込みはそのような記録も認証されていないメンバーとして数え（memberOutcomes、heldSessions）、起動が指名したが対応付かなかったすべての
+  // ブロックもそのラウンドに加わる。
+  //
+  // 【補足】Map<チャンクID, Map<ラウンド番号, エントリ>> の 2 段の Map（Java の Map<Integer, Map<Integer, Entry>> と同じ）。
   const history = new Map<
     number,
     Map<
@@ -1408,12 +1637,16 @@ export function scheduleReverseAuditRound(
       {
         outcomes: AuditOutcome[];
         failures: CertificationFailure[];
-        /** The findings-list digests this round's launches were built on. */
+        /** The findings-list digests this round's launches were built on. （このラウンドの起動が作成の基にした指摘一覧のダイジェスト。） */
         digests: Set<string>;
         /**
          * The sessions of this round's returns that were not dry (a launch
          * that certified nothing, or left no record, included), and of its
          * dry receipts — the resume rule in the narrowing branch.
+         *
+         * 日本語
+         * このラウンドの dry でない戻り値（何も認証しなかった起動や記録を残さなかった起動を含む）のセッションと、dry 受領文のセッション。
+         * 絞り込みの分岐での再開規則に使う。
          */
         heldSessions: Set<string>;
         drySessions: Set<string>;
@@ -1421,6 +1654,9 @@ export function scheduleReverseAuditRound(
          * When this round's first record was built, and when its latest
          * return that was not dry was written — the clock in the narrowing
          * branch.
+         *
+         * 日本語
+         * このラウンドの最初の記録が作成された時刻と、最新の dry でない戻り値が書かれた時刻。絞り込みの分岐での時系列判定に使う。
          */
         builtAt: number;
         heldReturnedAt: number;
@@ -1432,16 +1668,26 @@ export function scheduleReverseAuditRound(
          * certified the territory (#10136 R20-2). A record with no
          * certifying transcript and no yield is a member too — it names no
          * outcome of its own, and the round was still scheduled for it.
+         *
+         * 日本語
+         * ラウンドの監査「メンバー」ごとに 1 つの結果。上のラウンド単位の統合はこれを隠す（mergeOutcomes は ['unknown', 'dry'] を 'dry' に畳む）が、
+         * 絞り込みの分岐はこれを必要とする: 認証されていない兄弟の横に dry 受領文を 1 つ持つ起動は、テリトリーを認証した起動ではない（#10136 R20-2）。
+         * 認証するトランスクリプトも指摘もない記録もメンバーである: 自分の結果は持たないが、ラウンドはそのためにスケジュールされた。
          */
         memberOutcomes: AuditOutcome[];
         /**
          * The filed files of this round's yielded members — the lines a
          * later launch's list must carry (#10136 R26-1).
+         *
+         * 日本語
+         * このラウンドの指摘ありメンバーが提出したファイル。後の起動の一覧が含んでいなければならない行（#10136 R26-1）。
          */
         filedFiles: Set<string>;
       }
     >
   >();
+  // 【補足】entryFor は 2 段の Map から該当エントリを取り出し、なければ初期値で作って登録する（Java の computeIfAbsent に相当）。
+  // builtAt の初期値 Infinity と heldReturnedAt の初期値 -Infinity は、それぞれ Math.min / Math.max の単位元。
   const entryFor = (chunkId: number, r: number) => {
     let byRound = history.get(chunkId);
     if (!byRound) {
@@ -1477,6 +1723,9 @@ export function scheduleReverseAuditRound(
       // it dry, and the round was scheduled for it — an uncertified member,
       // not an absent one. `outcomes` is left alone, so the round's fold is
       // unchanged by it; the narrowing reads the member.
+      // 日本語
+      // 認証するトランスクリプトも指摘もない記録: dry を証明するものはなく、ラウンドはそのためにスケジュールされた。存在しないメンバーではなく、
+      // 認証されていないメンバーである。outcomes には触れないのでラウンドの統合は変わらず、絞り込みがメンバーを読む。
       entry.memberOutcomes.push('unknown');
     } else {
       entry.memberOutcomes.push(
@@ -1499,6 +1748,9 @@ export function scheduleReverseAuditRound(
     // relaunch of the same record it may still carry a filing that never
     // merged, so the launch it belongs to is not dry in every member. (A
     // record with no classification already counts as one `unknown` above.)
+    // 日本語
+    // …さらに、それは何も認証しなかったラウンドのメンバーでもある: 同じ記録の dry の再起動の横で、マージされなかった提出を持っているかもしれないので、
+    // それが属する起動はすべてのメンバーで dry とは言えない（分類のない記録は上で既に unknown 1 件として数えている）。
     if (
       ambiguousByRecord[i].length > 0 &&
       classificationsByRecord[i].length > 0
@@ -1509,6 +1761,9 @@ export function scheduleReverseAuditRound(
   // …and every block a launch names but did not pair with, a member of that
   // block's round (#10136 R25-1): a yield joins the fold as any yield does, and
   // a launch that filed nothing adds no outcome but names its failure.
+  // 日本語
+  // …そして、起動が指名したが対応付かなかったすべてのブロックは、そのブロックのラウンドのメンバーになる（#10136 R25-1）:
+  // 指摘ありは他の指摘と同じく統合に加わり、何も提出しなかった起動は結果を加えず、失敗の名前だけを加える。
   for (const lost of lostLaunches) {
     const entry = entryFor(lost.chunk, lost.round);
     if (lost.yielded) entry.outcomes.push('yielded');
@@ -1525,6 +1780,8 @@ export function scheduleReverseAuditRound(
   const skipped: RetiredChunk[] = [];
   const narrowed: Array<{ chunkId: number; dryRound: number }> = [];
   const diagnostics: string[] = [];
+  // 【補足】ここからチャンクごとの判定ループ。各チャンクについて (1) 修正監査の絞り込み → (2) 引退していなければ毎ラウンド対象（+ 診断行）→
+  // (3) 引退済みなら偶数ラウンドで冷えた確認、奇数ラウンドで省略、の順に決める。
   for (const chunkId of chunkIds) {
     const audits = [...(history.get(chunkId)?.entries() ?? [])]
       .map(([r, entry]) => ({
@@ -1577,6 +1834,32 @@ export function scheduleReverseAuditRound(
     // every dry receipt of the latest launch, or it holds the narrowing. The
     // session boundary is exact; a second copy of recovery's bar here would
     // be one more re-implementation to drift.
+    // 日本語
+    // 姿勢による絞り込み。引退より前に判定するので、delta 以外のチャンクが、姿勢が実行しない冷えた確認の枠を得ることはない。
+    //
+    // 基準は「順序」であり、指摘一覧の表記では決してない（#10136 R20-3）。1 つの dry 受領文がチャンクを外せるのは、それが、より前の指摘や
+    // 認証されなかった受領文の指摘が累積の一覧に入る「前に」作られたはずがない場合だけで、その順序はループ自身が固定する: 指摘は各ラウンドの
+    // 作成前に無条件にマージされ、唯一の例外は 2 つのラウンドが 1 つの一覧に対して同時に作られる収束ペアである（SKILL.md ステップ 5）。
+    // したがって単位は「起動」である。dry 受領文を数えるのは、その起動の全メンバーが dry の場合だけで（指摘ありまたは認証されていない相方の横の
+    // dry のペアメンバーや、ラウンドの認証されていない兄弟の横の dry の再起動は、それらが提出したものより前に作られた。#10136 R17-1、R20-2）、
+    // dry の起動が作られる前に戻った、より前の起動の dry でない戻り値は、その順序により、起動が作られた一覧に既に入っている。
+    //
+    // 代わりに一覧を読む方法（項目の集合、戻り値が提出した位置、戻り値の引用）を 8 回のレビューラウンドで試したが、そのたびに、読み違いが
+    // 絞り込みを「許可してしまう」表記（折り返した一覧、範囲、集約、`./` 接頭辞、同じ位置の 2 つ目の指摘）が見つかった。順序には表記がない。
+    // 残した一覧の事実は正確なバイト列だけである: dry と認証されていないメンバーを持つより前のラウンドの指摘ダイジェストが、dry の起動のものと
+    // 一致するなら、その間のマージは実行されなかったことを意味し、それはチャンクをウェーブに留める方向にしか働かない。dry の起動の作成後に
+    // 戻った戻り値についての下の時刻判定も同様である。
+    //
+    // ただし順序は「稼働中の」取りまとめ役のものである: それは受け取った戻り値をマージする。再開したセッションは中断した試行の戻り値を
+    // recover-findings を通じてしか受け取らず、その基準（指示書を開いた、指摘一覧を読んだ、差分を読んだ）はこのモジュールの走査より厳しい。
+    // そのため、記録上のすべての dry でない戻り値（指摘あり、または引用ガードが拒否した提出を含み得る unknown）は、最新の起動のすべての
+    // dry 受領文と「1 つの」スタンプ付きセッションを共有しなければならず、さもなければ絞り込みを止める。セッションの境界は正確であり、
+    // 復旧の基準をここに複製すると、ずれ得る再実装がまた 1 つ増えるだけである。
+    //
+    // 【補足】絞り込みが成立する条件（すべて満たすときだけ narrowed に入れる）:
+    // launchDry（最新起動の全メンバーが dry）、!unmerged（マージ漏れの痕跡なし）、!acrossResume（セッションをまたいでいない）、
+    // !lateReturn（最新起動の作成後に戻った非 dry なし）、!partialMerge（部分マージの痕跡なし）。
+    // `narrowing != null` は null と undefined の両方を除外する（`!=` の緩い比較をこの用途で使う JS の慣用）。
     if (narrowing != null && !narrowing.deltaChunkIds.has(chunkId)) {
       const latest = audits[audits.length - 1];
       if (latest !== undefined && latest.outcome === 'dry') {
@@ -1592,6 +1875,10 @@ export function scheduleReverseAuditRound(
             // uncertified member may still hold a filing that never merged.
             // A round dry in every member changes nothing on the list, so
             // sharing its bytes is the ordinary case, not a skipped merge.
+            // 日本語
+            // 起動の基準と同じくメンバー単位で見る: 認証されていないメンバーの横で dry に畳まれたラウンドは、マージされなかった提出を
+            // まだ持っているかもしれない。全メンバーが dry のラウンドは一覧に何も変化を与えないので、そのバイト列を共有するのは
+            // マージの省略ではなく普通のことである。
             a.memberOutcomes.some((o) => o !== 'dry') &&
             a.digests.some((d) => members.some((m) => m.digests.includes(d))),
         );
@@ -1603,6 +1890,11 @@ export function scheduleReverseAuditRound(
         // filed nothing and needs no merge.
         // Every round, not only earlier launches: a return inside the latest
         // launch that was not dry already fails `launchDry`.
+        // 日本語
+        // 記録上に dry でない戻り値が 1 つでもあれば、それと最新の起動のすべての dry 受領文は 1 つのスタンプ付きセッションを共有しなければならない:
+        // dry 受領文が 2 つのセッションにまたがる起動や、どのセッションもスタンプしていない戻り値は、稼働中のマージがそれを含んだことを示せない。
+        // すべて dry の履歴は何も提出しておらず、マージは要らない。
+        // より前の起動だけでなく全ラウンドを見る: 最新の起動の中の dry でない戻り値は既に launchDry で落ちている。
         const acrossResume = audits.some((a) =>
           a.heldSessions.some(
             (s) => s === '' || [...launchSessions].some((d) => d !== s),
@@ -1613,6 +1905,9 @@ export function scheduleReverseAuditRound(
         // built, cannot be on the list that launch was built against — a
         // block of an earlier round launched again inside a later wave pairs
         // with its own old record, on a digest the dry launch does not share.
+        // 日本語
+        // 時刻は同じ順序を反対側から示す: 最新の起動の最初の記録が作られた後に書かれた dry でない戻り値は、その起動が作られた一覧に入っているはずがない。
+        // 後のウェーブの中で再起動された、より前のラウンドのブロックは、dry の起動とは共有しないダイジェストで、自分の古い記録と対応付く。
         const launchBuiltAt = Math.min(...members.map((m) => m.builtAt));
         const lateReturn = audits.some(
           (a) => launchOf(a.round) < launch && a.heldReturnedAt > launchBuiltAt,
@@ -1635,6 +1930,15 @@ export function scheduleReverseAuditRound(
         // direction this module states for itself; a file absent from disk
         // is no evidence either way, so the check skips it and today's
         // rules stand.
+        // 日本語
+        // 部分マージの証人（#10136 R26-1）。拒否だけに使い、許可には決して使わない。unmerged のバイト比較が検出するのはマージの「全面的な」省略である。
+        // 部分的な省略（稼働中の取りまとめ役があるラウンドの戻り値の一部をマージし、1 つを落とした）は必ずバイト列を変えるので、仕掛けは false のままで、
+        // どの一覧にも届かなかった指摘を無視して絞り込みが許可されてしまう。マージはモデルへの文章の指示（SKILL.md ステップ 5）であって仕組みではないので、
+        // マージが書いた唯一の成果物、つまり dry の起動が作られた指摘ファイルで証明する。指摘ありのメンバーを持つより前の各ラウンドについて、
+        // この起動のメンバーが作られた一覧（CLI がその起動自身のラウンドとダイジェストで保存したファイルから読む。失われた起動の経路と同じ呼び出しで、
+        // 配送テキストが誘導できるポインターは決して使わない）は、その指摘が提出した `**File:**` 行を含んでいなければならない
+        // （classifyReturn が既に適用している所属判定）。読み違いは拒否にしかならず、それはこのモジュールが自ら述べる方向である。
+        // ディスクにないファイルはどちらの証拠にもならないので、確認はそれを飛ばし、現行の規則がそのまま適用される。
         const launchLists: string[] = [];
         for (const m of members) {
           for (const d of m.digests) {
@@ -1649,7 +1953,7 @@ export function scheduleReverseAuditRound(
                 ),
               );
             } catch {
-              // Not on disk: no evidence either way.
+              // Not on disk: no evidence either way. （ディスクにない: どちらの証拠にもならない。）
             }
           }
         }
@@ -1680,12 +1984,19 @@ export function scheduleReverseAuditRound(
     if (!retired) {
       // Hot — including a chunk with no history at all, one whose latest
       // receipt was a whiff, and one whose cold check yielded.
+      // 日本語
+      // 熱い: 履歴がまったくないチャンク、最新の受領文が空振りだったチャンク、冷えた確認で指摘が出たチャンクを含む。
       due.push(chunkId);
       // The diagnostic the silent never-retire loop never printed (#9206):
       // a chunk with two audits on record that NEITHER yielded NOR retired
       // failed certification somewhere — name the bar, round by round. A
       // yield explains its own heat, and one audit is still establishing
       // its record; both stay quiet.
+      // 日本語
+      // 黙ったまま引退しないループが一度も出さなかった診断（#9206）: 記録上に 2 回の監査があり、指摘も引退もしなかったチャンクは、
+      // どこかで認証に失敗している。その基準をラウンドごとに名指しする。指摘ありは自分の熱さを説明し、監査 1 回はまだ実績を作っている途中なので、
+      // どちらも何も出さない。
+      // 【補足】出力例: `chunk 3 — round 4: receipt clause too thin; round 5: no read of the diff`
       const certifiable =
         lastTwo.length === 2 && lastTwo.every((a) => a.outcome !== 'yielded');
       if (certifiable) {
@@ -1713,6 +2024,12 @@ export function scheduleReverseAuditRound(
     // certificate that completes on an odd last-dry round simply takes its
     // first cold check one round sooner; after that every retired chunk
     // skips and cold-checks together, and convergence is reachable again.
+    // 日本語
+    // 冷えた確認は、チャンク自身の認証の偶奇ではなく、「1 つの全体の偶奇」（偶数ラウンド）に置く。チャンクごとの起点では二度と揃わない:
+    // ラウンド 2,3 で dry（最後の dry が奇数）のチャンクと 1,2 で dry（偶数）のチャンクは、永遠に反対のラウンドで冷えた確認を行い、
+    // 全チャンク引退による収束（CONVERGED）の出口が決して発火せず、ループは常に上限まで回る。それが起きるのは、引退が想定する、
+    // ずれのある大規模 PR の形でこそである。最後の dry が奇数ラウンドで完成した認証は、最初の冷えた確認を 1 ラウンド早く受けるだけで、
+    // それ以降はすべての引退済みチャンクが一緒に省略と冷えた確認を行い、収束に再び到達できる。
     if (round % 2 === 0) {
       due.push(chunkId);
       coldChecks.push(chunkId);
@@ -1725,6 +2042,9 @@ export function scheduleReverseAuditRound(
         // composer's question, not the schedule's: the plan's cap
         // (`reverseAuditRoundCap` in budget.ts, floored at the huge-diff
         // tier's 3) is what the admission gate enforces.
+        // 日本語
+        // 次の偶数ラウンド。この分岐は奇数ラウンドでしか実行されないので、常に round + 1 になる。上限がそれを許すかは注記を作る側の問題で
+        // あってスケジュールの問題ではない: 受理ゲートが強制するのは計画の上限（budget.ts の reverseAuditRoundCap。巨大差分の段階の 3 が下限）である。
         nextColdCheck: round + 1,
       });
     }
@@ -1742,6 +2062,11 @@ export function scheduleReverseAuditRound(
     // reachable from nothing. A narrowed-out chunk does not block
     // convergence: leaving the wave is what the posture ruled for it, and
     // the note that discloses the narrowing is the record of the trade.
+    // 日本語
+    // 空の chunkIds は due を空虚に空にする。何も監査下になかったので、何も冷えていると証明していない。runAllChunks はスケジュールよりずっと前に
+    // チャンクのない計画を拒否するが、この関数はエクスポートされており、収束は exit 5 で終了する規則なので、何もないところから到達できてはならない。
+    // 絞り込みで外されたチャンクは収束を妨げない: ウェーブを離れることは姿勢がそのチャンクに下した判定であり、絞り込みを開示する注記がその
+    // トレードオフの記録である。
     converged: chunkIds.length > 0 && due.length === 0,
     diagnostics,
   };

@@ -12,6 +12,14 @@ import express from 'express';
 import type { Application, ErrorRequestHandler } from 'express';
 import { isLoopbackAddress } from './loopback-binds.js';
 
+// 【補足】このファイルの役割: WebShell を配信するゲートウェイ（Express）から、ループバック上の Java 製
+// コントロールプレーンへ API リクエストとターミナル用 WebSocket を中継（リバースプロキシ）する。
+// ブラウザーは Java に直接アクセスせず、ゲートウェイがテナント/アクター情報と HMAC 署名を付けて転送する。
+// 主な利用箇所: packages/cli/src/serve/server.ts（mountManagedLocalWeb()、WebSocket upgrade 時の
+// forwardManagedTerminalUpgrade()）、managed-web-serve.ts、managed-local-serve.ts（signedManagedHeaders()）。
+
+// 【補足】中継設定。javaUrl は Java の origin、signingKey は署名鍵、tenantId/actorId は署名に含める主体、
+// productScope / agentId / modelPresets / managedOnly は /managed/boot で WebShell に渡す UI 用の情報。
 export interface ManagedLocalWebOptions {
   javaUrl: string;
   signingKey: string;
@@ -27,6 +35,9 @@ export interface ManagedLocalWebOptions {
   }>;
 }
 
+// 【補足】WebSocket upgrade を中継してよいパス（/api/agent/web-shell/v1/sessions/<id>/terminal）。
+// `(?!\.{1,2}\/)` は否定先読みで、セッション ID 部分が '.' や '..' で始まるパス操作を弾く。
+// 中継してよい WebSocket ハンドシェイクのヘッダーは、要求・応答それぞれ下の許可リストに限る。
 const MANAGED_TERMINAL_UPGRADE_PATH =
   /^\/api\/agent\/web-shell\/v1\/sessions\/(?!\.{1,2}\/)[A-Za-z0-9._-]+\/terminal$/;
 
@@ -53,6 +64,16 @@ export function isManagedTerminalUpgradePath(rawPath: string): boolean {
  * gateway forwards only the WebSocket handshake headers (never cookies or
  * authorization) and lets the control plane consume the ticket. Every other
  * upgrade path stays refused.
+ *
+ * 日本語
+ * ターミナルの WebSocket upgrade をコントロールプレーンへ中継する。ブラウザーは upgrade 要求に
+ * ゲートウェイの Bearer トークンを設定できないので、ターミナルは代わりに使い捨てのチケットを
+ * Sec-WebSocket-Protocol のサブプロトコルに載せる。ゲートウェイは WebSocket ハンドシェイクのヘッダーだけを
+ * 転送し（Cookie や Authorization は決して転送しない）、チケットの消費はコントロールプレーンに任せる。
+ * それ以外の upgrade パスはすべて拒否のままである。
+ * 【補足】tracked は中継中のソケット集合で、ゲートウェイ終了時に呼び出し側がまとめて破棄するために使う。
+ * 上流が 101 を返したら、ブラウザー側に 101 応答を書き戻して両ソケットを pipe で相互接続する。
+ * 101 以外の応答なら、そのステータスだけ返して切断する。
  */
 export function forwardManagedTerminalUpgrade(
   java: URL,
@@ -63,6 +84,8 @@ export function forwardManagedTerminalUpgrade(
 ): void {
   // Track both ends (including the in-flight upgrade) so gateway shutdown can
   // destroy them; closeAllConnections() does not reach upgraded sockets.
+  // ゲートウェイ終了時に破棄できるよう、両端（upgrade 途中のものを含む）を追跡する。
+  // closeAllConnections() は upgrade 済みのソケットには届かないため。
   tracked.add(socket);
   socket.once('close', () => tracked.delete(socket));
   const headers: Record<string, string> = {
@@ -81,6 +104,8 @@ export function forwardManagedTerminalUpgrade(
   // Track the upstream socket as soon as it is assigned — before the 101
   // arrives — so shutdown destroys an in-flight upgrade's control-plane leg
   // too, not just the browser end.
+  // 上流ソケットは割り当てられた時点（101 が届く前）で追跡する。そうすれば終了処理で、upgrade 途中の
+  // コントロールプレーン側の区間も（ブラウザー側だけでなく）破棄できる。
   upstream.on('socket', (upstreamSocket) => {
     tracked.add(upstreamSocket);
     upstreamSocket.once('close', () => tracked.delete(upstreamSocket));
@@ -108,6 +133,10 @@ export function forwardManagedTerminalUpgrade(
     // abrupt browser teardown (RST) emits 'close' without 'end', which pipe
     // does not forward; destroy the tunnel explicitly or the control-plane
     // relay never sees EOF and the PTY plus its durable hold leak.
+    // 101 の後、Node はソケットを ClientRequest から切り離すので、ブラウザー切断時の外側の upstream.destroy() は
+    // この区間には効かない。ブラウザーが突然切断（RST）すると 'end' 無しで 'close' だけが発生し、pipe はそれを
+    // 転送しない。トンネルを明示的に破棄しないと、コントロールプレーン側の中継が EOF を受け取れず、
+    // PTY とその永続的な保持（hold）がリークする。
     socket.once('close', () => upstreamSocket.destroy());
   });
   upstream.on('response', (res) => {
@@ -123,10 +152,17 @@ export function forwardManagedTerminalUpgrade(
   // Shutdown destroys the tracked browser socket, which emits 'close' (not
   // 'error'); tear down the in-flight upstream request too, or it survives
   // close() and a late 101 is relayed to a client that no longer exists.
+  // 終了処理は追跡中のブラウザーソケットを破棄し、それは（'error' ではなく）'close' を発生させる。
+  // その時点で進行中の上流リクエストも破棄する。そうしないとそれが close() 後も生き残り、
+  // 遅れて届いた 101 が既に存在しないクライアントへ中継されてしまう。
   socket.once('close', () => upstream.destroy());
   upstream.end();
 }
 
+// 【補足】Java コントロールプレーンの署名認証（qwen-broker-auth-v1）用ヘッダーを作る。
+// 正規化文字列 = 改行区切りで [方式名, メソッド, パス, クエリ, テナント, アクター, UNIX 秒, ボディの SHA-256,
+// 冪等キー]。これを signingKey で HMAC-SHA256 し、`X-Qwen-Signature: v1=<hex>` として付ける。
+// タイムスタンプを含めるのはリプレイ攻撃対策、ボディのハッシュを含めるのは改ざん検知のため【推測】。
 export function signedManagedHeaders(options: {
   method: string;
   path: string;
@@ -160,6 +196,8 @@ export function signedManagedHeaders(options: {
   };
 }
 
+// 【補足】上流（Java）の応答からブラウザーへ転送してよいヘッダーの許可リスト（Set-Cookie 等は転送しない）。
+// ARTIFACT_CONTENT は成果物（artifact）の本体ダウンロード用パスで、GET/HEAD のみ中継する。
 const RESPONSE_HEADERS = [
   'content-type',
   'content-length',
@@ -174,6 +212,8 @@ const RESPONSE_HEADERS = [
 const ARTIFACT_CONTENT =
   /^\/v1\/agents\/sessions\/[^/?]+\/artifacts\/[^/?]+\/content$/u;
 
+// 【補足】Java の URL が「http・ループバックアドレス・認証情報なし・パス/クエリ/フラグメントなし」の
+// origin であることを確認する。署名付きリクエストを外部ホストへ送ってしまうのを防ぐ。
 export function parseManagedLocalJavaUrl(javaUrl: string): URL {
   const java = new URL(javaUrl);
   if (
@@ -194,6 +234,14 @@ export function mountManagedLocalWeb(
   app: Application,
   options: ManagedLocalWebOptions,
 ): void {
+  // 【補足】登録するルート:
+  // 1. GET /managed/boot — WebShell が起動時に読む設定（マネージドモード、モデルプリセット等）。
+  // 2. /api/agent/web-shell/v1/* と成果物本体 — ボディを生のまま（最大 10 MiB、展開なし）受け取り、
+  //    パス形式の検査、Idempotency-Key ヘッダーの重複禁止を経て、署名ヘッダーと許可したヘッダー
+  //    （content-type, accept, if-match, range）だけを付けて Java へ転送し、応答をストリームで返す。
+  //    上流エラーはヘッダー送信前なら 502、送信後なら接続破棄。ブラウザー切断時は上流も破棄。
+  // 3. それ以外の Java 系パス（/api/agent, /v1/agents, 内部 API）は 404 で塞ぐ（内部 API を外部に晒さない）。
+  // 4. ボディ解析エラーは 413（サイズ超過）または 400。
   const java = parseManagedLocalJavaUrl(options.javaUrl);
   app.get('/managed/boot', (_req, res) => {
     res.set('Cache-Control', 'no-store').json({

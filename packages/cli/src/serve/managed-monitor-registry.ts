@@ -39,7 +39,7 @@ import type { ToolResultExpectedIdentity } from '@qwen-code/qwen-code-core/manag
 export class ManagedMonitorRegistry {
   private readonly physical: ManagedBackgroundShellRegistry;
 
-  // 【補足】eofGraceMs は出力ストリームの EOF 後に終了を確定させるまでの猶予（Shell レジストリへそのまま渡す）【推測】。
+  // 【補足】eofGraceMs はプロセス終了後に stdout/stderr パイプの EOF を待つ猶予（Shell レジストリへそのまま渡す。省略時 5 秒）。
   constructor(eofGraceMs?: number) {
     this.physical = new ManagedBackgroundShellRegistry(eofGraceMs);
   }
@@ -66,7 +66,7 @@ export class ManagedMonitorRegistry {
 
   /** Registers a watching unit started by the admission flow. （受付フローで起動された監視ユニットを登録する） */
   // 【補足】process は監督下の子プロセス、sink/publisher は出力の永続キャプチャ先、
-  // identity はツール結果の期待される身元。戻り値は終了時に解決されるレシート【推測】。
+  // identity はツール結果の期待される身元。戻り値は監視の終了（完了処理）時に解決されるレシートの Promise。
   register(params: {
     unitName: string;
     sessionId: string;

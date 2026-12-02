@@ -18,8 +18,18 @@ import type {
 // recording runs until stop(). On WSL/headless Linux the binary exists but
 // open() fails because there is no ALSA card; we probe by spawning and racing
 // a short timer: still alive after the grace window => the device opened.
+//
+// 日本語
+// arecord には無音で止める機能が無いため silenceDetection は無視され、録音は stop() まで続く。
+// WSL やヘッドレスの Linux では実行ファイルはあっても ALSA のサウンドカードが無く open() に失敗する。
+// そこで起動して短いタイマーと競争させて確かめる: 猶予時間を過ぎても生きていればデバイスを開けたとみなす。
+//
+// 【補足】このファイルの役割: Linux の ALSA 付属コマンド `arecord` を子プロセスとして起動し、
+// 一時ディレクトリの WAV ファイル（16kHz・モノラル・16bit）に録音する VoiceRecorder 実装。
+// voice-recorder.ts の createVoiceRecorder() が Linux でのみ最後のフォールバックとして使う。
 const DEVICE_OPEN_GRACE_MS = 200;
 
+// 【補足】spawn の ENOENT（実行ファイルが見つからない）を、インストール方法を示すメッセージに置き換える。
 function toArecordError(error: Error): Error {
   if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
     return new Error(
@@ -29,6 +39,8 @@ function toArecordError(error: Error): Error {
   return error;
 }
 
+// 【補足】状態: child = 録音中の arecord プロセス、tmpDir/filePath = 録音先、
+// closeResult = プロセス終了時の終了コード/シグナル（終了済みかの判定にも使う）、closePromise = 終了を待つ Promise。
 class ArecordRecorder implements VoiceRecorder {
   private child: ChildProcess | null = null;
   private tmpDir: string | null = null;
@@ -42,6 +54,7 @@ class ArecordRecorder implements VoiceRecorder {
     signal: NodeJS.Signals | null;
   }> | null = null;
 
+  // 【補足】一時ディレクトリを削除し、状態をすべて初期化する（録音の成否にかかわらず stop()/start() 失敗時に呼ぶ）。
   private async cleanup(): Promise<void> {
     const tmpDir = this.tmpDir;
     if (tmpDir) {
@@ -54,6 +67,9 @@ class ArecordRecorder implements VoiceRecorder {
     this.closePromise = null;
   }
 
+  // 【補足】引数名の先頭 `_` は「未使用」を示す慣習（オプションは受け取るが使わない）。
+  // 起動後、猶予時間（200ms）内に error / close が来たら失敗として reject、来なければ成功とみなす。
+  // settled フラグで「最初に起きた 1 つのイベントだけで決着させる」ようにしている。
   async start(_options: VoiceRecorderStartOptions = {}): Promise<void> {
     this.tmpDir = await mkdtemp(path.join(tmpdir(), 'qwen-voice-'));
     this.filePath = path.join(this.tmpDir, 'recording.wav');
@@ -88,6 +104,7 @@ class ArecordRecorder implements VoiceRecorder {
         let settled = false;
         const grace = setTimeout(() => {
           // Process is still alive after the grace window: it opened the device.
+          // 猶予時間を過ぎてもプロセスが生きている: デバイスを開けた。
           settled = true;
           resolve();
         }, DEVICE_OPEN_GRACE_MS);
@@ -118,6 +135,8 @@ class ArecordRecorder implements VoiceRecorder {
     }
   }
 
+  // 【補足】SIGINT（Ctrl+C 相当）を送って arecord に WAV ヘッダーを確定させて終了させ、終了を待ってファイルを読む。
+  // SIGINT 以外の理由で異常終了していた場合や、ファイルが空の場合はエラー。finally で必ず一時ファイルを片付ける。
   async stop(): Promise<RecordedVoiceAudio> {
     if (!this.child || !this.tmpDir || !this.filePath) {
       throw new Error('Voice recorder was not started.');

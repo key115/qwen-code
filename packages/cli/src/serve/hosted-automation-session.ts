@@ -735,9 +735,10 @@ export class HostedAutomationSession {
    * 定義が生きていれば現在のプロンプトと claim が記録した出力で、退役していれば claim を取り消すことで。
    *
    * 【補足】分岐の概要:
-   *   - 既存 run あり: ディスパッチ済み/終端ならそのまま返す。claim のみ（intent）なら、定義が消えていれば cancelled、
+   *   - 既存 run あり: ディスパッチ済み/終端ならそのまま返す。claim のみ（intent）なら、定義が消えている/退役していれば cancelled、
    *     生きていれば dispatch() で補完する。
-   *   - 既存 run なし: 定義が無い/退役/リビジョン不一致なら、借りのあるプローブ解放をしてからエラー。
+   *   - 既存 run なし: 定義が無い/退役/リビジョン不一致なら、プローブ用セッションを解放（借りがあれば必須、
+   *     無ければ好意で短時間だけ待つ）してからエラー。
    *     ゲートがあればプローブし、output 以外ならゲート要約だけ返す（run は作らない）。output なら出力を
    *     リソースとして公開し、claim → dispatch。
    */
@@ -1296,7 +1297,7 @@ export class HostedAutomationSession {
   }
 
   // 【補足】run レコードをコミットする。コマンド ID は `<runId>:<revision>` で、同じリビジョンの再コミットは
-  // authority 側で冪等に扱われる。input を渡すと、入力（と wake）が同じトランザクションでコミットされる。
+  // authority 側で冪等に扱われる【推測】。input を渡すと、入力（と wake）が同じトランザクションでコミットされる。
   private async commitRun(
     record: AutomationRun,
     revision: number,

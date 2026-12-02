@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: チャットのトランスクリプト内に表示される「MCP サーバー管理パネル」
+// （CLI の `/mcp` 相当の TUI 風 UI）。MCP（Model Context Protocol: 外部ツールを LLM に提供する規格）
+// サーバーの一覧・状態表示、再接続・承認・有効/無効・OAuth 認証などの操作、ツール一覧とスキーマ表示を行う。
+// - メッセージ本文は「センチネル文字列 + JSON」形式で保存され、daemon-status-cards.tsx が
+//   parseMcpStatusMessage() で判定・復元してこのコンポーネントを描く。型 SerializedMcpStatusMessage は
+//   App.tsx や components/mcp/McpManagerPage.tsx からも参照される。
+// - 操作はデーモン SDK の useMcp() フック（manageServer / restartServer / reload / loadTools 等）経由。
+// - 画面遷移は step（'servers' → 'server' → 'tools' → 'tool'、認証時は 'oauth'）で管理し、
+//   キーボード（↑↓/Enter/Esc）でも操作できる。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DaemonWorkspaceActions,
@@ -12,13 +21,19 @@ import { useI18n } from '../../i18n';
 import { extractErrorDetail } from '../../utils/errorDetail';
 import { createSentinelSerializer } from '../../utils/sentinelMessage';
 import styles from './McpStatusMessage.module.css';
+// 【補足】ACTIVE_EVENT: 複数の MCP パネルが同時に開かないよう、window 上で「このパネルが開いた」ことを
+// 知らせ合うカスタムイベント名。VISIBLE_TOOLS_COUNT: ツール一覧で一度に表示する行数（仮想スクロール）。
 const ACTIVE_EVENT = 'web-shell:mcp-panel-active';
 const VISIBLE_TOOLS_COUNT = 10;
 
+// 【補足】loadMcpStatus() の戻り値（Promise）の中身の型を取り出す。ReturnType で関数の戻り値型を、
+// Awaited で Promise を剥がした型を得る TypeScript のユーティリティ型（Java には直接の相当物は無い）。
 type DaemonWorkspaceMcpStatus = Awaited<
   ReturnType<DaemonWorkspaceActions['loadMcpStatus']>
 >;
 
+// 【補足】パネルの画面状態。servers=サーバー一覧、server=サーバー詳細と操作、oauth=OAuth 認証の進行表示、
+// tools=ツール一覧、tool=ツール詳細。
 type McpPanelStep = 'servers' | 'server' | 'oauth' | 'tools' | 'tool';
 
 type McpServerAction = {
@@ -36,6 +51,7 @@ type McpServerAction = {
 
 type McpPanelActiveEvent = CustomEvent<{ id: string; active: boolean }>;
 
+// 【補足】トランスクリプトに保存されるパネルの初期データ（MCP 状態のスナップショット）。
 interface SerializedMcpStatusMessage {
   status: DaemonWorkspaceMcpStatus;
   toolsByServer: Record<string, DaemonWorkspaceMcpToolsStatus>;
@@ -44,6 +60,12 @@ interface SerializedMcpStatusMessage {
    * browse them offline. Keyed by server name. Optional because messages
    * serialized by older clients omit it — consumers must read defensively
    * (`?? {}`), and the optional type forces that at compile time.
+   *
+   * 日本語
+   * サーバーごとの MCP リソース。ダイアログがオフラインでも閲覧できるよう、ツールと一緒に事前読み込み
+   * される。キーはサーバー名。古いクライアントがシリアライズしたメッセージには含まれないため省略可能に
+   * している — 利用側は防御的に（`?? {}` で）読む必要があり、省略可能な型にすることでそれを
+   * コンパイル時に強制している。
    */
   resourcesByServer?: Record<string, DaemonWorkspaceMcpResourcesStatus>;
   showDescriptions: boolean;
@@ -51,6 +73,8 @@ interface SerializedMcpStatusMessage {
   showTips: boolean;
 }
 
+// 【補足】'web-shell:mcp-status:v1:' という接頭辞（センチネル）+ JSON で、メッセージ文字列と
+// オブジェクトを相互変換する関数ペアを作る（utils/sentinelMessage.ts）。分割代入で別名を付けて受け取っている。
 const {
   serialize: serializeMcpStatusMessage,
   parse: parseRawMcpStatusMessage,
@@ -58,6 +82,7 @@ const {
   'web-shell:mcp-status:v1:',
 );
 
+// 【補足】センチネル付きの文字列でなければ、または status が欠けていれば null（MCP パネルではない）。
 function parseMcpStatusMessage(
   content: string,
 ): SerializedMcpStatusMessage | null {
@@ -72,6 +97,8 @@ export {
   type SerializedMcpStatusMessage,
 };
 
+// 【補足】サーバーの状態を「アイコン・文言・CSS クラス」に変換する。判定は優先順位順:
+// 無効化 > 承認待ち > 拒否 > 認証中 > 認証失敗 > 要認証 > 接続状態（connected/connecting/disconnected）。
 function statusDisplay(
   server: DaemonWorkspaceMcpServerStatus,
   t: ReturnType<typeof useI18n>['t'],
@@ -141,6 +168,8 @@ function statusDisplay(
   }
 }
 
+// 【補足】ツールの入力スキーマ（JSON Schema）を取り出す。形式の違いに備え、parametersJsonSchema →
+// parameters → スキーマそのもの、の順に探す。
 function schemaObject(
   tool: DaemonWorkspaceMcpToolStatus,
 ): Record<string, unknown> | null {
@@ -168,6 +197,8 @@ function serverGroupLabel(
   return server.extensionName ? t('mcp.extensionMcp') : t('mcp.userMcp');
 }
 
+// 【補足】サーバー設定の出所（プロジェクトの .mcp.json / ワークスペース設定 / 拡張機能 / ユーザー設定）
+// を表示用ラベルにする。configOrigin が無い古いデーモン向けに、旧フィールド source も見る。
 function sourceLabel(
   server: DaemonWorkspaceMcpServerStatus,
   t: ReturnType<typeof useI18n>['t'],
@@ -192,6 +223,7 @@ function sourceLabel(
   return t('mcp.source.user');
 }
 
+// 【補足】接続方式に応じた接続先の表示。httpUrl → Streamable HTTP、url → SSE、command → stdio（子プロセス起動）。
 function formatServerCommand(
   server: DaemonWorkspaceMcpServerStatus,
   t: ReturnType<typeof useI18n>['t'],
@@ -206,6 +238,8 @@ function formatServerCommand(
   return server.transport ? `(${server.transport})` : t('mcp.status.unknown');
 }
 
+// 【補足】MCP ツールのアノテーション（destructiveHint=破壊的、readOnlyHint=読み取り専用、openWorldHint=外部に
+// 作用、idempotentHint=冪等）を表示用ラベルに変換する。
 function toolAnnotationText(
   tool: DaemonWorkspaceMcpToolStatus,
   t: ReturnType<typeof useI18n>['t'],
@@ -227,6 +261,7 @@ function dispatchActive(id: string, active: boolean): void {
   );
 }
 
+// 【補足】OAuth 認証画面に表示するテキスト（サーバー名・開始メッセージ・認証 URL 等の詳細）を組み立てる。
 function oauthAuthMessage(
   serverName: string,
   t: ReturnType<typeof useI18n>['t'],
@@ -244,6 +279,8 @@ function requiredMarker(required: boolean, t: ReturnType<typeof useI18n>['t']) {
   return required ? t('mcp.required') : '';
 }
 
+// 【補足】ツールのパラメーター一覧を「• 名前(必須): 型 - 説明」の形式で描く。properties が無いスキーマは
+// JSON をそのまま整形表示する。
 function schemaSummary(
   tool: DaemonWorkspaceMcpToolStatus,
   t: ReturnType<typeof useI18n>['t'],
@@ -292,6 +329,8 @@ function schemaSummary(
   );
 }
 
+// 【補足】パネル本体。message（保存時点のスナップショット）を初期値として localStatus / localToolsByServer に
+// コピーし、操作後の再取得結果でローカル状態を更新していく（保存済みメッセージ自体は書き換えない）。
 export function McpStatusMessage({
   message,
 }: {
@@ -305,6 +344,7 @@ export function McpStatusMessage({
   );
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 【補足】パネルごとの一意 ID（ACTIVE_EVENT で自分自身の通知かどうかを区別するため）。
   const panelIdRef = useRef(`mcp-${Math.random().toString(36).slice(2)}`);
   const [isOpen, setIsOpen] = useState(true);
   const [step, setStep] = useState<McpPanelStep>('servers');
@@ -324,6 +364,8 @@ export function McpStatusMessage({
     [selectedServer, localToolsByServer],
   );
   const selectedTool = selectedTools[selectedToolIndex] ?? null;
+  // 【補足】ツール一覧の表示開始位置。選択行が常に表示範囲（VISIBLE_TOOLS_COUNT 行）の末尾以内に
+  // 収まるよう、選択に追従してずらす。
   const toolScrollOffset = useMemo(() => {
     if (selectedTools.length <= VISIBLE_TOOLS_COUNT) return 0;
     if (selectedToolIndex < VISIBLE_TOOLS_COUNT - 1) return 0;
@@ -344,6 +386,7 @@ export function McpStatusMessage({
     (server) => !server.disabled && server.mcpStatus === 'connecting',
   ).length;
 
+  // 【補足】サーバーを「ユーザー MCP」「拡張機能 MCP」のグループに分ける（出現順を保つ）。
   const groupedServers = useMemo(() => {
     const groups: Array<{
       label: string;
@@ -361,6 +404,7 @@ export function McpStatusMessage({
     return groups;
   }, [servers, t]);
 
+  // 【補足】名前列の幅（ch 単位＝文字幅）。最長の名前 + 2 を上限付きで使い、列を揃える。
   const serverNameWidth = useMemo(() => {
     if (servers.length === 0) return 20;
     return Math.min(
@@ -377,6 +421,10 @@ export function McpStatusMessage({
     );
   }, [selectedTools]);
 
+  // 【補足】選択中サーバーで実行可能な操作の一覧を状態に応じて組み立てる。
+  // - ツールがあればツール表示、切断中なら再接続、承認待ちなら承認。
+  // - 拡張機能が管理するサーバーは（無効化済みでない限り）有効/無効を切り替えられない。
+  // - OAuth トークンがあれば再認証とトークン消去、無ければ認証。
   const serverActions = useMemo<McpServerAction[]>(() => {
     if (!selectedServer) return [];
     const actions: McpServerAction[] = [];
@@ -427,6 +475,13 @@ export function McpStatusMessage({
     return actions;
   }, [selectedServer, selectedTools.length, t]);
 
+  // 【補足】操作後に最新状態を取り直す処理。
+  // 1. ensureRuntime() でデーモン側のランタイム（エージェント実行環境）を起動させる。
+  // 2. 最大 81 回（1.5 秒間隔、約 2 分）runtimeStatus() をポーリングし、MCP 機能が ready かつ
+  //    runtimeEpoch（ランタイムの世代番号。再起動ごとに変わる）が一致したら reload() で状態を取得する。
+  //    状態が 'live' 由来で同じ世代なら採用。MCP 機能が error ならすぐ例外。
+  // 3. 選択中サーバーが承認待ちでなければツール一覧も取り直し、世代が食い違えばタイムアウト扱いにする。
+  // 世代を照合するのは、途中でランタイムが再起動した場合に古い世代の結果を混ぜないため。
   const reloadSelectedServer = useCallback(async () => {
     let nextStatus: DaemonWorkspaceMcpStatus | undefined;
     let runtimeEpoch: number | undefined;
@@ -477,6 +532,11 @@ export function McpStatusMessage({
     }
   }, [mcp, selectedServer?.name, t]);
 
+  // 【補足】操作の実行。view-tools は画面遷移のみ。reconnect は restartServer()、それ以外は
+  // manageServer(name, action.id) を呼ぶ。restartServer の結果は単一形式（restarted/reason）と複数形式
+  // （entries）の 2 通りがあり（`'restarted' in result` で判別する型の絞り込み）、どれも再起動されなければ
+  // スキップ理由をエラーとして表示する。その後 reloadSelectedServer() で状態を更新するが、manageServer が
+  // 詳細メッセージ（認証 URL など）を返していれば、再取得の失敗は無視してそのメッセージを優先表示する。
   const runServerAction = useCallback(
     async (action: McpServerAction) => {
       if (!selectedServer || action.disabled || busy) return;
@@ -553,12 +613,14 @@ export function McpStatusMessage({
     [busy, mcp, reloadSelectedServer, selectedServer, t],
   );
 
+  // 【補足】開閉状態を他のパネルへ通知する（アンマウント時は閉じたと通知）。
   useEffect(() => {
     const id = panelIdRef.current;
     dispatchActive(id, isOpen);
     return () => dispatchActive(id, false);
   }, [isOpen]);
 
+  // 【補足】他のパネルが開いたら自分は閉じる（同時に 1 つだけ開いている状態を保つ）。
   useEffect(() => {
     const onActiveChange = (event: Event) => {
       const detail = (event as McpPanelActiveEvent).detail;
@@ -570,6 +632,10 @@ export function McpStatusMessage({
     return () => window.removeEventListener(ACTIVE_EVENT, onActiveChange);
   }, []);
 
+  // 【補足】キーボード操作。Esc で 1 段階戻る（一覧なら閉じる）、↑↓で選択移動、Enter で決定/実行。
+  // useDelayedGlobalKeyDown は window の keydown リスナーを少し（既定 50ms）遅延して登録するフック（パネルを開いた
+  // キー入力そのものに反応しないためと思われる【推測】）。入力欄にフォーカスがあっても、
+  // data-keyboard-scope 内ならこのハンドラが動く。
   useDelayedGlobalKeyDown(
     (event: KeyboardEvent) => {
       if (!isOpen) return;
@@ -660,6 +726,7 @@ export function McpStatusMessage({
     );
   }
 
+  // 【補足】step ごとのタイトル・サブタイトル（三項演算子の連鎖で分岐）。
   const title =
     step === 'servers'
       ? t('mcp.manageServers')
@@ -689,6 +756,8 @@ export function McpStatusMessage({
               )
             : (selectedTool?.serverToolName ?? selectedServer?.name ?? '');
 
+  // 【補足】描画: 起動中サーバーがあれば注記 → ヘッダー → step に応じた本体（サーバー一覧はグループ別、
+  // globalIndex は全グループ通しの番号）→ ショートカット説明。
   return (
     <div className={styles.panel} data-keyboard-scope>
       {connectingCount > 0 && (

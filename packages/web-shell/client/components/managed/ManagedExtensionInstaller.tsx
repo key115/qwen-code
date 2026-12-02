@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: マネージドエージェントのセッションに、スキル/拡張機能（アーカイブを
+// アップロード）や MCP サーバー（フォーム入力から JSON を生成）を「セルフサービス」で追加・更新するフォーム。
+// ManagedExtensionsManagerPage.tsx と ManagedMcpManagerPage.tsx から使われる。
+// インストールは 2 段階:
+//   1. review(): パッケージをサーバーでプレビュー（検査）し、必要な設定キー等を確認する。
+//   2. install(): managed-extension-install.ts の状態機械（stage: publish → settings → apply）を進める。
+//      各段階の進行状況は sessionStorage に保存され、ページを再読み込みしても途中から再開できる。
 import { useEffect, useRef, useState } from 'react';
 import { useI18n } from '../../i18n';
 import { Alert, AlertDescription } from '../ui/alert';
@@ -32,6 +39,12 @@ import {
   type ManagedExtensionInstallCommand,
 } from './managed-extension-install';
 
+// 【補足】props:
+// - catalog / snapshot: ワークスペースの拡張機能カタログと、セッションの現在の拡張機能構成。
+//   セルフサービスの可否（canPublish / canApply）もここから判定する。
+// - initialKind: 最初に選択しておく種類。skillsOnly: スキル専用モード（種類の選択を隠す）。
+// - editing: 既存の MCP 拡張機能を編集する場合の対象と検査結果（フォームを事前入力する）。
+// - onChanged / onInstalled / onExitEdit: 構成変更時・インストール完了時・編集終了時のコールバック。
 export interface ManagedExtensionInstallerProps {
   provider: ManagedAgentProvider;
   workspaceId: string;
@@ -46,6 +59,8 @@ export interface ManagedExtensionInstallerProps {
   onExitEdit?: () => void;
 }
 
+// 【補足】JSON 文字列を解析し、「値がすべて文字列のオブジェクト」であることを検証して返す
+// （環境変数やヘッダーの入力欄用）。配列や null、文字列以外の値を含む場合は例外を投げる。
 function stringRecord(text: string): Record<string, string> {
   const result: unknown = JSON.parse(text);
   if (
@@ -58,6 +73,16 @@ function stringRecord(text: string): Record<string, string> {
   return result as Record<string, string>;
 }
 
+// 【補足】MCP サーバーのフォーム入力から、サーバーへアップロードする JSON（Blob）を組み立てる。
+// 検証内容:
+//   - secretKeys（秘密の設定名）が環境変数名として妥当で重複がないこと。各キーは sensitive な設定になる。
+//   - timeout が 1〜600000 ミリ秒の整数であること。args が文字列配列であること。
+//   - 伏せ字 '[redacted]' が残っていないこと（編集時に表示された伏せ字のまま保存させない）。
+//   - ヘッダーの値は `${KEY}` または `Bearer ${KEY}`、環境変数の値は `${KEY}` 形式で、宣言済みの
+//     secretKeys を参照していること。つまり資格情報の生の値をレシピに直接書かせず、必ず設定（settings）
+//     経由で注入させるためのセキュリティ上の制約。
+// transport が stdio なら command/args/env、それ以外（streamable-http → 'http'、sse）なら url/headers のレシピになる。
+// ManagedExtensionInstaller.test.tsx から直接テストされるため export されている。
 export function buildManagedMcpInput(input: {
   name: string;
   serverName: string;
@@ -181,6 +206,9 @@ export function ManagedExtensionInstaller(
     inspection: ManagedExtensionInspection;
     reusableSettingsRevision?: number;
   }>();
+  // 【補足】request: 進行中の review/install 通信の AbortController（新しい操作を始めたら古いものを中断）。
+  // source: 公開（publish）段階でアップロードするパッケージ本体。mounted: アンマウント後の state 更新防止フラグ。
+  // storageKey: 途中経過を sessionStorage に保存するキー（ワークスペース・セッション・スキル専用モード別）。
   const request = useRef<AbortController | undefined>(undefined);
   const source = useRef<Blob | undefined>(undefined);
   const mounted = useRef(true);
@@ -191,6 +219,9 @@ export function ManagedExtensionInstaller(
     ? `managed-extension-install:${management.storageScope}:${workspaceId}:${sessionId}${props.skillsOnly ? ':skills' : ''}`
     : undefined;
 
+  // 【補足】対象（ワークスペース/セッション/編集対象）が変わったら状態をリセットし、sessionStorage に
+  // 中断されたインストールが保存されていれば復元する。復元データが不正なら削除する。
+  // 編集モード中に復元された場合は restoredInEditor を立て、先に中断中のインストールを完了させるよう促す。
   useEffect(() => {
     mounted.current = true;
     setPending(undefined);
@@ -218,6 +249,7 @@ export function ManagedExtensionInstaller(
         } else if (raw) sessionStorage.removeItem(storageKey);
       } catch {
         /* Storage is optional. */
+        // （ストレージは任意機能。プライベートモード等で使えなくても動作は続行する）
       }
     }
     return () => {
@@ -227,6 +259,8 @@ export function ManagedExtensionInstaller(
     };
   }, [storageKey, workspaceId, sessionId, provider, editing?.extensionId]);
 
+  // 【補足】編集モード: MCP サーバーを 1 つだけ含む拡張機能なら、その検査結果のレシピからフォームを事前入力する。
+  // レシピに command があれば stdio、type が 'sse' なら SSE、それ以外は Streamable HTTP と判定する。
   useEffect(() => {
     if (!editing) return;
     const { inspection } = editing;
@@ -264,6 +298,7 @@ export function ManagedExtensionInstaller(
     );
   }, [editing]);
 
+  // 【補足】インストールの途中経過（コマンド）を state と sessionStorage の両方に保存する。undefined なら削除。
   const save = (value: ManagedExtensionInstallCommand | undefined) => {
     if (!mounted.current) return;
     setPending(value);
@@ -273,9 +308,14 @@ export function ManagedExtensionInstaller(
         else sessionStorage.removeItem(storageKey);
       } catch {
         /* Storage is optional. */
+        // （ストレージは任意機能。失敗しても無視する）
       }
     }
   };
+  // 【補足】allowed: provider が必要な API を備え、カタログで公開（publish）、セッションで適用（apply）が
+  // 許可されているときだけフォームを表示する。blocked: 構成変更が保留中かどうか。
+  // identity: フォーム入力全体を JSON 化した文字列。プレビュー後に入力が変わったかの検出に使い、
+  // previewMatches が false ならプレビューをやり直させる。
   const allowed =
     !!management?.importPackage &&
     !!management.previewPackage &&
@@ -325,6 +365,9 @@ export function ManagedExtensionInstaller(
           timeout,
         })
       : file;
+  // 【補足】レビュー（プレビュー）: 入力から source を作り、内容のダイジェスト等のメタデータとともに
+  // サーバーで検査させる。更新対象の既存拡張機能があり、新しいパッケージが要求する設定キーがすべて
+  // 既存の設定に含まれていれば、既存の設定を再利用できる（reusableSettingsRevision）。
   const review = async () => {
     if (!management?.previewPackage || busy) return;
     const controller = new AbortController();
@@ -388,6 +431,11 @@ export function ManagedExtensionInstaller(
       if (mounted.current) setBusy(false);
     }
   };
+  // 【補足】インストール実行。保存済みのコマンド（pending）か引数 authorized があればそこから再開し、
+  // 無ければ新規にコマンドを作る。新規作成時は、プレビュー後にセッション構成が変わっていないか
+  // （revision の一致と進行中操作の有無）を確認してから createManagedExtensionInstall() を呼ぶ（楽観的並行制御）。
+  // continueManagedExtensionInstall() が各段階を進め、段階が変わるたびにコールバックで保存・状態表示する。
+  // 最終的に適用まで完了すれば保存データを消して onInstalled を呼び、未完了なら「保存済み・未適用」を表示する。
   const install = async (authorized?: ManagedExtensionInstallCommand) => {
     if (!management || busy || !allowed) return;
     const controller = new AbortController();
@@ -478,6 +526,8 @@ export function ManagedExtensionInstaller(
     }
   };
 
+  // 【補足】セルフサービス不可なら何も表示しない。編集モードで中断中のインストールが復元された場合は、
+  // 先にそれを片付けるよう案内する表示だけを出す。
   if (!allowed) return null;
   if (editing && restoredInEditor)
     return (

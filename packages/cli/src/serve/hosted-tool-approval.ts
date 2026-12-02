@@ -496,7 +496,7 @@ export class HostedApprovalWaiters {
     }
   }
 
-  // 【補足】待機を「停靠（park）」する: タイマーを止めて待機者を外す（Promise は解決しないまま放置）。
+  // 【補足】待機を「保留（park）」する: タイマーを止めて待機者を外す（Promise は解決しないまま放置）。
   // セッションを停止（suspend）して Turn を凍結する際に呼ばれる（hosted-harness-session/turn.ts、
   // hosted-workspace-tool-turn.ts の freeze）。ポーリング中や回答処理中は安全に凍結できないので false。
   park(requestId: string): boolean {

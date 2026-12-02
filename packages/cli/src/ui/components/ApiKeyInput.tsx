@@ -13,6 +13,14 @@ import { useKeypress } from '../hooks/useKeypress.js';
 import { t } from '../../i18n/index.js';
 import Link from 'ink-link';
 
+// 【補足】このファイルの役割: 認証設定で API キーを 1 行入力させる小さなフォーム。
+// Enter で送信（空・検証エラーなら赤字でエラー表示して送信しない）、Esc でキャンセル（前の画面に戻る）。
+// プラン（Coding Plan / Token Plan など）ごとに、キー取得先 URL・説明文・プレースホルダー・検証関数を
+// ApiKeyInputPlan として外から差し込む。
+// 【推測】現時点の本番コードでは import 元が見当たらず（Grep では shared/TextInput.tsx のコメントと
+// auth/AuthDialog.test.tsx の関数名に名前が出るのみ）、認証 UI の再構成で使われなくなった可能性がある。
+
+// 【補足】validate は任意。エラーメッセージ文字列を返すと送信を止め、null なら有効とみなす。
 export interface ApiKeyInputPlan {
   apiKeyUrl: string;
   helpText: string;
@@ -26,6 +34,8 @@ interface ApiKeyInputProps {
   plan: ApiKeyInputPlan;
 }
 
+// 【補足】各プランの API キー発行ページ（Alibaba Cloud Bailian / Model Studio のコンソール）。
+// CODING_PLAN_* は中国版と国際版（INTL）、TOKEN_PLAN_* は Token Plan のドキュメントページ。
 export const CODING_PLAN_API_KEY_URL =
   'https://bailian.console.aliyun.com/?tab=model#/efm/coding_plan';
 
@@ -43,6 +53,9 @@ export function ApiKeyInput({
   const [apiKey, setApiKey] = useState('');
   const [error, setError] = useState<string | null>(null);
 
+  // 【補足】useKeypress は端末のキー入力を購読するフック（../hooks/useKeypress.ts）。
+  // 文字入力そのものは TextInput が処理し、ここでは Enter/Esc だけを拾う。
+  // `plan.validate?.(x)` はオプショナルチェーン呼び出しで、validate が未定義なら呼ばずに undefined になる。
   useKeypress(
     (key) => {
       if (key.name === 'escape') {
@@ -64,6 +77,8 @@ export function ApiKeyInput({
     { isActive: true },
   );
 
+  // 【補足】ink-link の Link は対応端末で URL をクリック可能なハイパーリンク（OSC 8）として出力する。
+  // fallback={false} は非対応端末で「テキスト (URL)」の形に URL を重複表示しない指定。
   return (
     <Box flexDirection="column">
       <TextInput

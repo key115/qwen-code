@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: status.ts の runStatus()（`qwen autofix-pr status` の本体）の単体テスト。
+// runStatus() はクローン内の各作業ツリーの `.qwen/tmp` にある状態ファイル・gate カーソル・
+// 修正マーカーなどを読むだけで監視（watch）の一覧を JSON 用オブジェクトとして返す読み取り専用処理。
+// デーモンの HTTP ルート（packages/cli/src/serve/routes/autofix-pr-watches.ts）や
+// スキル（/autofix-pr status・resume）がこの結果を使うため、
+//   - どのセッションの監視も列挙すること
+//   - 壊れた・偽造された・別リポジトリの状態ファイルを信用しないこと（セキュリティ）
+//   - FIFO などでブロックしないこと
+// を重点的に検証する。実際に git init した一時リポジトリで process.chdir() して実行する。
+
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
@@ -34,6 +44,9 @@ describe('runStatus', () => {
   let savedCwd: string;
   let savedSession: string | undefined;
 
+  // 【補足】write(): PR 番号 pr の最小限の状態ファイルを書き、アンカー（writeAnchor: リポジトリ→監視ルートの対応記録）も置く
+  // テスト用ヘルパー。patch で一部フィールドを上書きできる（Partial<T> は全プロパティを省略可能にした型）。
+  // worktreePath を存在しない '/moved/away' にして、既定では「作業ツリーがない」監視になる。
   const write = (pr: number, patch: Partial<AutofixPrState> = {}) => {
     const paths = autofixPrPaths(repo, pr);
     mkdirSync(dirname(paths.statePath), { recursive: true });
@@ -62,6 +75,8 @@ describe('runStatus', () => {
     return paths;
   };
 
+  // 【補足】各テストで新しい git リポジトリを作り、cwd とセッション ID（QWEN_CODE_SESSION_ID）を差し替える。
+  // afterEach で必ず元に戻し、テスト間で状態が漏れないようにする。
   beforeEach(() => {
     repo = realpathSync(mkdtempSync(join(tmpdir(), 'autofix-status-')));
     execFileSync('git', ['init', '-q', '-b', 'main', repo]);
@@ -85,6 +100,10 @@ describe('runStatus', () => {
     });
   });
 
+  // 【補足】runStatus() が返す 1 監視分の全フィールドを網羅的に検証する中心的なテスト。
+  // PR 7 は自セッション（thisSession: true）の監視で、gate の確認時刻（checkedPath の mtime）と
+  // 最終周期（snapshotPath の mtime）がファイルの更新時刻から読まれることを確かめる。
+  // PR 12 は別セッション所有でも一覧に出ること、pr 指定での絞り込み、work: false で git 走査を省くことも確認する。
   it('lists every watch from its files, whichever session owns it', () => {
     const item = {
       sha: HEAD,
@@ -181,6 +200,9 @@ describe('runStatus', () => {
     );
   });
 
+  // 【補足】バックグラウンド修正（fix.ts のマーカーファイル fixPath）の表示を検証する。
+  // マーカーの mtime が新しければ fresh: true（試行が実行中）、5 分前なら fresh: false、
+  // JSON として読めなければ attempt/startedAt は null になる。
   it("shows a background fix's attempt, and whether its session still refreshes it", () => {
     const paths = write(7, {
       watch: { every: 2, reply: true, instructions: '', task: 'feedc0ffee12' },
@@ -217,6 +239,8 @@ describe('runStatus', () => {
     });
   });
 
+  // 【補足】最終周期（lastRound）の時刻は、通常のスナップショットと修正試行が取ったスナップショット
+  // （autofix-pr-7-fix-snapshot.json）のうち新しい方の mtime になることを検証する。
   it('dates the last round by the snapshot a claimed attempt took, when it is the latest', () => {
     const paths = write(7);
     const round = new Date('2026-10-01T01:30:00.000Z');
@@ -237,6 +261,8 @@ describe('runStatus', () => {
     );
   });
 
+  // 【補足】checkedRecently は「監視間隔（every）の 2 倍以内に gate が確認したか」。
+  // every: 5 分なので 9 分前なら true、11 分前なら false。監視が止まっていないかの判定に使われる。
   it("says whether a gate checked within two of the watch's intervals", () => {
     const paths = write(7, {
       watch: { every: 5, reply: true, instructions: '' },
@@ -269,6 +295,8 @@ describe('runStatus', () => {
   // FIFOs are POSIX only.
   // FIFO は POSIX のみで利用できる。
   it.skipIf(process.platform === 'win32')(
+    // 【補足】gate カーソルや状態ファイルの位置に FIFO があっても読み取りで固まらず、
+    // カーソルは無視（lastCheck: null）、状態ファイルは unreadable に理由付きで報告されることを検証する。
     'never blocks on a state file or cursor that is not a regular file',
     () => {
       const paths = write(7);
@@ -291,6 +319,8 @@ describe('runStatus', () => {
     },
   );
 
+  // 【補足】gate カーソルの mtime が監視の準備時刻（preparedAt）より古ければ、以前の監視の残骸とみなし
+  // stopped（closed など）を採用しないことを検証する。PR が再オープンされ再監視されたケースを想定。
   it("takes nothing from a cursor older than the watch, a former watch's", () => {
     const paths = write(7, { preparedAt: '2026-10-20T00:00:00.000Z' });
     writeGateCursor(paths.gatePath, {
@@ -318,12 +348,14 @@ describe('runStatus', () => {
     expect(runStatus({}).watches[0]).toMatchObject({ stopped: 'closed' });
   });
 
+  // 【補足】cleanup が作業ツリーを残したまま監視を終了した場合（ended あり）、ended をそのまま返し watch は null になる。
   it('says a watch cleanup ended while keeping its worktree', () => {
     const ended = { at: '2026-10-25T00:00:00.000Z', reason: 'kept' };
     write(7, { ended });
     expect(runStatus({}).watches[0]).toMatchObject({ ended, watch: null });
   });
 
+  // 【補足】gate が PR のマージを検知した（stopped: 'merged'）が cleanup されていない監視を、その旨表示する。
   it('says a watch the gate saw end was not cleaned up', () => {
     const paths = write(7);
     writeGateCursor(paths.gatePath, {
@@ -344,6 +376,8 @@ describe('runStatus', () => {
     expect(runStatus({}).watches[0]).toMatchObject({ stopped: 'merged' });
   });
 
+  // 【補足】同じ PR 番号でも別リポジトリ（owner: 'fork'）のカーソルや、未対応バージョンのカーソルは
+  // 読み飛ばし、stopped / lastCheck に反映しないことを検証する。
   it("takes nothing from a cursor of another repository's PR of that number, or one it cannot read", () => {
     const paths = write(7);
     writeGateCursor(paths.gatePath, {
@@ -369,6 +403,8 @@ describe('runStatus', () => {
     expect(runStatus({}).watches[0]).toMatchObject({ pr: 7, stopped: null });
   });
 
+  // 【補足】`autofix-pr-007-state.json` のようにヘルパーが付けない名前のファイルは読まず、
+  // PR 8 のファイルに PR 7 の内容が入っている場合は unreadable として報告することを検証する。
   it('reads only the files the helpers name, each of its own PR', () => {
     write(7);
     const eight = write(8);
@@ -384,6 +420,8 @@ describe('runStatus', () => {
     ]);
   });
 
+  // 【補足】不正な状態ファイル（remote がオプション注入 `--upload-pack=x`）が 1 つあっても、
+  // それを unreadable に報告し、ほかの監視は列挙し続けることを検証する。
   it('reports a state file it cannot read and lists the others', () => {
     write(7);
     const bad = write(8);
@@ -395,6 +433,8 @@ describe('runStatus', () => {
     ]);
   });
 
+  // 【補足】リンクされた作業ツリー（git worktree add）側に置かれた監視も、メイン作業ツリーから
+  // 実行した status に列挙されること、root を明示すればその作業ツリーだけを走査することを検証する。
   it('lists a watch rooted in a linked worktree of the clone', () => {
     // A daemon session prepares its watch under its own worktree; the listing
     // scans every worktree of the clone, so the main worktree still sees it.
@@ -458,6 +498,7 @@ describe('runStatus', () => {
     }
   });
 
+  // 【補足】同じ PR の状態ファイルが 2 つのルートにある場合、監視用作業ツリーが実在する方を採用することを検証する。
   it('prefers the root with a live worktree when a PR has state in two roots', () => {
     execFileSync(
       'git',
@@ -534,6 +575,7 @@ describe('runStatus', () => {
     }
   });
 
+  // 【補足】別の作業ツリーの `.qwen/tmp` が壊れていても（ENOTDIR）、一覧全体を失敗させないことを検証する。
   it('keeps listing healthy watches when a sibling worktree has a malformed .qwen/tmp', () => {
     execFileSync(
       'git',
@@ -573,6 +615,11 @@ describe('runStatus', () => {
   });
 
   // The rewritten gitfile and the fsmonitor hook are POSIX spellings.
+  // 書き換えた gitfile と fsmonitor フックは POSIX 環境の書き方である。
+  // 【補足】セキュリティテスト: 攻撃者が別の作業ツリーの `.git`（gitfile）を書き換え、core.fsmonitor に
+  // 任意コマンドを設定した偽リポジトリを指させた場合でも、status が偽の監視を列挙せず、
+  // そのリポジトリの設定（fsmonitor フック＝git 実行時に走るスクリプト）を実行しないことを検証する。
+  // マーカーファイル pwned が作られていなければ、フックが実行されなかった証拠になる。
   it.skipIf(process.platform === 'win32')(
     'does not trust a watch nested in a sibling worktree whose gitfile was rewritten',
     () => {
@@ -598,6 +645,7 @@ describe('runStatus', () => {
         cwd: repo,
       });
       // A replacement repository whose fsmonitor hook writes a marker.
+      // 実行されるとマーカーファイルを作る fsmonitor フックを設定した、差し替え用のリポジトリ。
       const replacement = realpathSync(
         mkdtempSync(join(tmpdir(), 'autofix-repl-')),
       );
@@ -626,6 +674,8 @@ describe('runStatus', () => {
       try {
         // A watch worktree of the replacement, nested in the sibling, with a
         // self-consistent gitfile and a planted state file.
+        // 差し替え用リポジトリの監視用作業ツリーを別の作業ツリーの中に入れ子で作り、
+        // つじつまの合う gitfile と仕込んだ状態ファイルを用意する。
         const nestedPaths = autofixPrPaths(sibling, 7);
         mkdirSync(dirname(nestedPaths.worktreePath), { recursive: true });
         execFileSync(
@@ -634,6 +684,7 @@ describe('runStatus', () => {
           { cwd: replacement },
         );
         // Rewrite the sibling's gitfile so it vouches for the replacement.
+        // 別の作業ツリーの gitfile を書き換え、差し替え用リポジトリを正規のものと見せかける。
         writeFileSync(
           join(sibling, '.git'),
           `gitdir: ${join(replacement, '.git')}\n`,
@@ -663,6 +714,10 @@ describe('runStatus', () => {
         // (the fsmonitor hook) never runs. Adding the nested worktree above
         // already checked out through the replacement's hook, so clear the
         // marker first to isolate what status itself executes.
+        // status は本来のクローンを信頼の基準にしなければならず、書き換えられた別の作業ツリーを基準にしてはならない。
+        // 仕込まれた監視は信頼されず、その設定（fsmonitor フック）は実行されない。
+        // 上で入れ子の作業ツリーを追加した時点で差し替え用リポジトリのフックが動いているため、
+        // status 自体が実行したものだけを判別できるよう先にマーカーを消す。
         rmSync(marker, { force: true });
         const { watches } = runStatus({});
         // The rewritten sibling is not vouched for against the genuine clone,
@@ -678,6 +733,10 @@ describe('runStatus', () => {
     },
   );
 
+  // 【補足】以降のテストで使う共通ヘルパー。
+  // commitBase(): 空コミットを作る（git worktree add には HEAD が必要なため）。
+  // stateAt(): 任意のルート（paths）に状態ファイルとアンカーを書く。write() と異なり worktreePath は実在パス。
+  // addWatchWorktree(): 監視用ブランチを作り、監視用作業ツリーとしてチェックアウトする。
   const commitBase = () =>
     execFileSync(
       'git',
@@ -735,12 +794,15 @@ describe('runStatus', () => {
     );
   };
 
+  // 【補足】メイン作業ツリー自身の `.qwen/tmp` が読めない場合は、空の一覧を返して誤魔化さず例外にする
+  // （兄弟の作業ツリーの読み取り失敗は無視するのと対照的）。
   it('surfaces a read failure of the primary worktree, not an empty listing', () => {
     mkdirSync(join(repo, '.qwen'), { recursive: true });
     writeFileSync(join(repo, '.qwen', 'tmp'), 'not a directory');
     expect(() => runStatus({})).toThrow();
   });
 
+  // 【補足】正規のリンク作業ツリー配下の正規の監視は gitTrusted: true（git コマンドを実行してよい）と報告されること。
   it('reports gitTrusted true for a genuine watch rooted in a linked worktree', () => {
     commitBase();
     const linked = `${repo}-linked`;
@@ -771,6 +833,8 @@ describe('runStatus', () => {
     }
   });
 
+  // 【補足】上の 'prefers the root with a live worktree…' の逆パターン。メイン側に稼働中の監視、
+  // リンク側に古い状態ファイルがある場合もメイン側を採用し、重複して列挙しないこと。
   it('prefers a live main-rooted watch over a stale state file in a linked root', () => {
     commitBase();
     const mainPaths = autofixPrPaths(repo, 7);
@@ -804,6 +868,7 @@ describe('runStatus', () => {
     }
   });
 
+  // 【補足】監視用作業ツリーの中（モデルが編集できる領域）に置かれた偽の状態ファイルを監視として列挙しないこと。
   it('does not list a watch forged inside a watch worktree own .qwen/tmp', () => {
     commitBase();
     const host = autofixPrPaths(repo, 3);
@@ -836,6 +901,8 @@ describe('runStatus', () => {
     });
     // Delete the worktree without prune, then check out an unrelated repo at
     // the same path holding its own watch state.
+    // prune せずに作業ツリーを削除し、同じパスに監視状態を持つ無関係なリポジトリを作る。
+    // 【補足】git の作業ツリー一覧には古い登録が残るため、そのパスにある別リポジトリの監視を読まないことを確認する。
     rmSync(linked, { recursive: true, force: true });
     execFileSync('git', ['init', '-q', '-b', 'main', linked]);
     stateAt(autofixPrPaths(linked, 9), 9, { repo: 'thing', owner: 'other' });
@@ -849,6 +916,9 @@ describe('runStatus', () => {
     }
   });
 
+  // 【補足】in-place 監視（専用作業ツリーを作らず利用者のチェックアウトで直接作業するモード）の報告を検証する。
+  // 監視自身の .qwen/tmp のファイルは「未保存の作業」に数えず、利用者のファイル変更（dirty.txt）は
+  // 'it has uncommitted changes' として報告されること。
   it('reports an in-place watch from the checkout the state names', () => {
     commitBase();
     const sha = execFileSync('git', ['rev-parse', 'HEAD'], {

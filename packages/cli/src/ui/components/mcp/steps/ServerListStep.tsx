@@ -105,9 +105,13 @@ export const ServerListStep: React.FC<ServerListStepProps> = ({
 
   const currentPosition = getSelectionPosition(selectedIndex);
 
+  // 【補足】JSX 内コメントの訳:
+  // - 分组服务器列表: グループ化したサーバー一覧
+  // - 提示信息…: ヒント表示。「本当に接続に失敗した」サーバーがある場合だけ出す。承認ゲートで
+  //   スキップされた（承認待ちの）サーバーはエラーではないので、ログ確認は促さない。
   return (
     <Box flexDirection="column">
-      {/* 分组服务器列表 （グループ化したサーバー一覧） */}
+      {/* 分组服务器列表 */}
       {groupedServers.map((group, groupIndex) => (
         <Box
           key={group.source}
@@ -153,6 +157,10 @@ export const ServerListStep: React.FC<ServerListStepProps> = ({
                   ? 'yellow'
                   : getStatusColor(server.status);
 
+              // 【補足】JSX 内コメントの訳:
+              // - 服务器名称 - 固定宽度: サーバー名。固定幅
+              // - 状态图标和文本: 状態アイコンとテキスト
+              // - 显示无效工具警告: 無効なツールがあれば警告を表示
               return (
                 <Box key={server.name}>
                   <Box minWidth={2}>
@@ -164,7 +172,7 @@ export const ServerListStep: React.FC<ServerListStepProps> = ({
                       {isSelected ? '❯' : ' '}
                     </Text>
                   </Box>
-                  {/* 服务器名称 - 固定宽度 （サーバー名。固定幅） */}
+                  {/* 服务器名称 - 固定宽度 */}
                   <Box width={serverNameWidth}>
                     <Text
                       color={
@@ -176,7 +184,7 @@ export const ServerListStep: React.FC<ServerListStepProps> = ({
                     </Text>
                   </Box>
                   <Text color={theme.text.secondary}> · </Text>
-                  {/* 状态图标和文本 （状態アイコンとテキスト） */}
+                  {/* 状态图标和文本 */}
                   <Text
                     color={
                       statusColor === 'green'
@@ -197,7 +205,7 @@ export const ServerListStep: React.FC<ServerListStepProps> = ({
                           ? t('needs authentication')
                           : t(server.status)}
                   </Text>
-                  {/* 显示无效工具警告 （無効なツールがあれば警告を表示） */}
+                  {/* 显示无效工具警告 */}
                   {!!server.invalidToolCount && server.invalidToolCount > 0 && (
                     <Text color={theme.status.warning}>
                       {' '}
@@ -214,9 +222,7 @@ export const ServerListStep: React.FC<ServerListStepProps> = ({
       ))}
 
       {/* 提示信息：仅针对"真正连接失败"的 server；被门控跳过（awaiting
-          approval）不是错误，不提示查日志
-          （訳）ヒント表示: 「本当に接続に失敗した」サーバーがある場合だけ出す。承認ゲートで
-          スキップされた（承認待ちの）サーバーはエラーではないので、ログ確認は促さない。 */}
+          approval）不是错误，不提示查日志 */}
       {servers.some(
         (s) => s.status === 'disconnected' && !s.isDisabled && !s.approvalState,
       ) && (

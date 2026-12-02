@@ -1076,7 +1076,8 @@ export class ManagedMcpRuntime {
       // 【補足】トランスポートの選択:
       // - stdio + 拡張機能プロセス管理あり → ManagedExtensionStdioTransport（プロセス所有者で管理）
       // - stdio（Windows）→ SDK 標準の StdioClientTransport
-      // - stdio（その他）→ launchManagedStdio() で封じ込め起動してから StdioClientTransport
+      // - stdio（その他）→ launchManagedStdio() でコマンドを Node 製ランチャー経由（専用プロセス
+      //   グループで実行）に書き換えたうえで StdioClientTransport
       // - streamable-http / sse → HTTP 系トランスポート（リダイレクトは 'error' で拒否）
       // stdio の環境変数は、SDK が既定で継承する変数を空文字で上書きし、HOME をセッションの
       // 作業ディレクトリにするなど、ホストの環境をサーバープロセスへ漏らさない構成にしている。

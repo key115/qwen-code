@@ -6,6 +6,15 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: managed-dingtalk.ts（隠しサブコマンド `qwen channel managed-dingtalk`）の
+// ハンドラーのテスト。チャネル設定の読み込み（runtime.js）、制御プレーンの HTTP クライアント、
+// 設定ファイル、プロキシ解決、DingTalk アダプター本体をすべてモックにして、
+//   - --cwd がチャネル設定の解決に渡り、アダプターには解決済みの cwd が渡ること
+//   - DingTalk 以外の種別のチャネルを拒否すること
+//   - 送信用プロキシと解析済みの認証情報が依存オブジェクト生成（createManagedDingtalkDeps）に渡ること
+// を検証する。ハンドラーは SIGINT を受けるまで待ち続けるので、各テストで process.emit('SIGINT') を送って終了させる。
+
+// 【補足】チャネル設定の読み込みを差し替え、要求された名前で DingTalk 設定を 1 件返す（cwd は defaultCwd）。
 vi.mock('./runtime.js', () => ({
   loadChannelsConfig: vi.fn(() => ({})),
   parseConfiguredChannels: vi.fn(
@@ -33,6 +42,8 @@ vi.mock('./proxy.js', () => ({
   resolveProxyUrl: vi.fn(() => 'http://proxy.internal:8080'),
 }));
 
+// 【補足】生成されたアダプターに渡された cwd を記録する配列。
+// vi.mock は巻き上げられるが、工場関数内の参照はモジュール読み込み時（＝この行の評価後）に解決されるので参照できる。
 const adapterInstances: Array<{ cwd: string }> = [];
 vi.mock('@qwen-code/channel-dingtalk', () => ({
   ManagedDingtalkAdapter: vi
@@ -62,10 +73,12 @@ import { resolveProxyUrl } from './proxy.js';
 import { loadChannelsConfig, parseConfiguredChannels } from './runtime.js';
 import { managedDingtalkCommand } from './managed-dingtalk.js';
 
+// 【補足】yargs のパースを通さず、テスト用の argv を直接渡してハンドラーを呼ぶための型変換。
 const handler = managedDingtalkCommand.handler as unknown as (
   argv: Record<string, unknown>,
 ) => Promise<void>;
 
+// 【補足】必須オプションを揃えたパース済み argv 相当のオブジェクトを作る。
 function argv(cwd: string): Record<string, unknown> {
   return {
     _: ['managed-dingtalk'],
@@ -85,6 +98,9 @@ beforeEach(() => {
 });
 
 describe('managed-dingtalk command workspace resolution', () => {
+  // 【補足】--cwd（デーモンのワークスペース）が設定読み込み・チャネル解析の既定 cwd・設定ファイル読み込みに使われ、
+  // アダプターにはチャネル設定側で解決された cwd が渡ることを検証する（従来のデーモン経路と同じ挙動）。
+  // setImmediate を 1 回待つのは、ハンドラーが SIGINT の待機を登録するところまで進めるため。
   it('threads --cwd through channel config resolution, matching the Legacy daemon', async () => {
     // Keep the resolved config cwd distinct from the raw --cwd: the adapter's
     // state directory follows the resolved one, while the proxy reads the raw
@@ -109,6 +125,7 @@ describe('managed-dingtalk command workspace resolution', () => {
     expect(loadSettings).toHaveBeenCalledWith('/daemon/workspace');
   });
 
+  // 【補足】指定した名前のチャネルが DingTalk 以外（ここでは email）なら、アダプターを作らずに例外で終了することを検証する。
   it('refuses a channel that is not DingTalk', async () => {
     vi.mocked(parseConfiguredChannels).mockResolvedValueOnce([
       { name: 'ding', config: { type: 'email', cwd: '/workspace' } },
@@ -119,6 +136,8 @@ describe('managed-dingtalk command workspace resolution', () => {
     expect(adapterInstances).toEqual([]);
   });
 
+  // 【補足】settings.json の proxy 設定から外向き通信用のプロキシ URL を解決し、DingTalk API 呼び出し用の
+  // 依存オブジェクト生成に渡すことを検証する（社内ネットワークでプロキシ必須の環境向け）。
   it('resolves the egress proxy and hands it to the deps (R6-1)', async () => {
     const running = handler(argv('/daemon/workspace'));
     await new Promise((resolve) => setImmediate(resolve));
@@ -135,6 +154,8 @@ describe('managed-dingtalk command workspace resolution', () => {
     );
   });
 
+  // 【補足】ロボットの認証情報（clientId / clientSecret）は dingtalkSettings() で解析・整形した値を
+  // 依存オブジェクトに渡すことを検証する。これがないとインタラクティブカードの送信機能が使えない（H5e）。
   it('hands the parsed robot credential to the deps so the card send exists (H5e)', async () => {
     // The raw config is whitespace-padded; the parsed settings are trimmed.
     // The deps must receive the PARSED credential, not the raw config, so a

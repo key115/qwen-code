@@ -5,7 +5,8 @@
  */
 
 // 【補足】このファイルの役割: hosted-harness セッションルート（hosted-harness-session.ts）の
-// 多数のテストファイル（hosted-harness-session.*.test.ts、約 40 ファイル）が共有するテスト用フィクスチャ。
+// 多数のテストファイル（hosted-harness-session.*.test.ts や他の *.test-helper.ts など約 40 ファイル）が
+// import して共有するテスト用フィクスチャ。
 // 主な内容:
 //   - vi.mock による依存モジュールの差し替え（HTTP セッションストアをローカル JSONL ジャーナルで代替、
 //     モデル実行・ワークフロー実行をスタブ化、ドメイン有効化ゲートの切り替えなど）
@@ -195,7 +196,8 @@ vi.mock('./hosted-never-started-reconcile.js', async (importOriginal) => {
 //   - root: テスト用一時ディレクトリ（ジャーナルやリソースの保存先）
 //   - wakeDispatch / actionParking / ...: ストアが対応する機能（supports*）のオン/オフ
 //   - storeOptions / ownership* / ingestRequests: モックストアへの呼び出し記録
-//   - ownershipReleaseFault / appendFault: 故障注入フック（所有権解放やジャーナル追記を失敗させる）
+//   - ownershipReleaseFault / appendFault: 故障注入フック（所有権解放を失敗させる、ジャーナル追記を
+//     横取り・失敗させる。appendFault が true を返すと本来の追記は行われない）
 //   - approvalSelections: セッションごとの承認モード選択（定義・受理時に記録される）
 //   - model / workflow: モデル実行・ワークフロー実行のモック（既定は固定テキストを返す）
 const state = vi.hoisted(() => ({
@@ -431,7 +433,7 @@ vi.mock(
         return opened;
       };
       // 【補足】ここから下がモックのストアオブジェクト本体。supports* は state のフラグで機能対応を切り替え、
-      // ingestEvents は常に受理して cursor を進め、releaseOwnership はジャーナルを封印して
+      // ingestEvents は常に受理して cursor を進め、releaseOwnership は（未封印なら）ジャーナルを封印して
       // RELEASED の領収書を返す。
       return {
         supportsWakeDispatch: () => state.wakeDispatch,

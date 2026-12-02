@@ -38,6 +38,15 @@ import { StreamingState } from '../types.js';
 
 import type { PasteProgress } from '../contexts/KeypressContext.js';
 
+// 【補足】このファイルの役割: 入力欄の下に表示するフッター（ステータスバー）。
+// - 左列: ユーザー定義のステータスライン（ui.statusLine のスクリプト出力）、実行サンドボックス表示、
+//   worktree / workflow モードの表示、そして 1 行の「状態ヒント」（leftBottomContent）と各種ピル
+//   （バックグラウンドタスク、MCP の状態、キュー件数、レビュー待ちスキル）
+// - 右列: サンドボックス種別、Safe Mode、Debug Mode、コンテキスト使用率、goal、cron タスク数を「 | 」区切りで並べる
+// 狭い端末（isNarrowWidth）では左右を縦積みにする。
+// 主な呼び出し元: components/Composer.tsx（ショートカット一覧や補完候補の表示中は描画されない）。
+
+// 【補足】大きなテキストを貼り付け中（ブラケットペーストの受信中）に「Pasting… 120 KB」と進捗を出す小部品。
 const PasteProgressBar: React.FC<{ progress: PasteProgress }> = ({
   progress,
 }) => {
@@ -67,6 +76,8 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
   const statusLineRef = useRef<DOMElement>(null);
   const { width: statusLineWidth, hasMeasured: hasMeasuredStatusLine } =
     useBoxMetrics(statusLineRef);
+  // 【補足】useBoxMetrics で左列の実測幅を取り、ステータスラインのスクリプトに渡す幅にする
+  // （計測前は undefined を渡す）。useStatusLine はユーザー定義コマンドを実行してその出力行を返すフック。
   const { pasteProgress } = useKeypressContext();
   const {
     lines: statusLineLines,
@@ -79,6 +90,7 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
   );
   const configInitMessage = useConfigInitMessage(uiState.isConfigInitialized);
 
+  // 【補足】オブジェクトリテラルをその場で分割代入しているだけで、2 つの const を宣言するのと同じ。
   const { promptTokenCount, showAutoAcceptIndicator } = {
     promptTokenCount: uiState.sessionStats.lastPromptTokenCount,
     showAutoAcceptIndicator: uiState.showAutoAcceptIndicator,
@@ -86,6 +98,9 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
 
   const executionSandbox = formatExecutionSandbox(config);
   // Legacy whole-CLI backends still use their inherited marker.
+  // CLI 全体をサンドボックス内で動かす従来方式のバックエンドは、引き継いだ目印（環境変数 SANDBOX）を今も使う。
+  // 【補足】SANDBOX='sandbox-exec' は macOS の Seatbelt、'qwen-code...' で始まればコンテナ（docker/podman）。
+  // ツール単位の実行サンドボックス（executionSandbox）が有効な場合はそちらを左列に表示し、こちらは出さない。
   const sandboxEnv = process.env['SANDBOX'];
   const sandboxInfo =
     !executionSandbox && sandboxEnv
@@ -97,6 +112,7 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
       : null;
 
   // Check if debug mode is enabled
+  // デバッグモードが有効かを確認する
   const debugMode = config.getDebugMode();
 
   const contextWindowSize =
@@ -104,6 +120,8 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
 
   // Hide "? for shortcuts" when a custom status line is active (it already
   // occupies the footer, so the hint is redundant). Matches upstream behavior.
+  // カスタムのステータスラインが有効なときは "? for shortcuts" を隠す（それがフッターを占めるので
+  // ヒントは冗長）。上流（upstream）の挙動に合わせている。
   const suppressHint = statusLineLines.length > 0;
 
   // MCP init progress lives in this row (not a standalone component above the
@@ -115,6 +133,18 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
   // `configInitMessage` is placed ahead of `showAutoAcceptIndicator` so users
   // launched with YOLO / auto-accept-edits still see the ~1s startup progress;
   // the approval-mode indicator takes over as soon as init finishes.
+  //
+  // 日本語
+  // MCP 初期化の進捗は（入力欄の上の独立したコンポーネントではなく）この行に表示する。これにより既定の場合は
+  // ライブ領域の高さが一定になり、別ブロックがアンマウントされた後に空行が残る表示崩れを避けられる。
+  // カスタムのステータスラインが有効な場合は、準備完了に切り替わる際にこの行が 1 行縮む — 初期化の進捗を
+  // 隠すよりは、一度きりの小さな後退のほうを選んだ。
+  //
+  // `configInitMessage` は `showAutoAcceptIndicator` より前に置き、YOLO / auto-accept-edits で起動した
+  // ユーザーにも約 1 秒の起動進捗が見えるようにする。初期化が終わるとすぐに承認モード表示に切り替わる。
+  // 【補足】ネストした三項演算子で「上にあるものほど優先」の 1 つを選ぶ。優先順位:
+  //   終了確認(Ctrl+C/D) > Esc でクリア確認 > 貼り付け進捗 > 巻き戻し確認 > vim モード > シェルモード >
+  //   初期化進捗 > IDE 接続中/失敗 > 応答中の操作案内 > 承認モード > "? for shortcuts"
   const leftBottomContent = uiState.ctrlCPressedOnce ? (
     <Text color={theme.status.warning}>{t('Press Ctrl+C again to exit.')}</Text>
   ) : uiState.ctrlDPressedOnce ? (
@@ -163,6 +193,7 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
     <Text color={theme.text.secondary}>{t('? for shortcuts')}</Text>
   );
 
+  // 【補足】右列に並べる項目。条件を満たすものだけを順に push し、描画時に " | " で区切る。
   const rightItems: Array<{ key: string; node: React.ReactNode }> = [];
   if (sandboxInfo) {
     rightItems.push({
@@ -186,6 +217,10 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
   // alongside the other background-task kinds. The previous `◆ dreaming`
   // right-column indicator was removed to avoid two simultaneous signals
   // for the same underlying state.
+  //
+  // 日本語
+  // Dream タスクは現在、他の種類のバックグラウンドタスクと並んで BackgroundTasksPill（例: "1 dream"）に表示される。
+  // 以前の右列の `◆ dreaming` 表示は、同じ状態に対して 2 つの表示が同時に出るのを避けるため削除した。
   if (promptTokenCount > 0 && contextWindowSize && !hideContextIndicator) {
     rightItems.push({
       key: 'context',
@@ -203,6 +238,10 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
   // Goal pill: only present in `rightItems` when a goal is active so the
   // divider chain stays tight; the pill itself does the live elapsed-time
   // refresh internally.
+  // Goal ピル: goal が有効なときだけ `rightItems` に入れ、区切りの連なりを詰めたままにする。
+  // 経過時間のライブ更新はピル自身が内部で行う。
+  // 【補足】useFooterGoalState / useFooterCronTaskCount はフック呼び出しなので、条件分岐の中ではなく
+  // 毎回必ず呼ぶ必要がある（React のフックの規則）。ここでは呼んだ後に結果で分岐している。
   const goalState = useFooterGoalState();
   if (isLiveGoalSnapshot(goalState)) {
     rightItems.push({
@@ -217,6 +256,23 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
 
   // Layout matches upstream: left column has status line (top) + hints/mode
   // (bottom), right section has indicators. Status line and hints coexist.
+  // レイアウトは上流に合わせる: 左列にステータスライン（上）とヒント/モード（下）、右側にインジケーター。
+  // ステータスラインとヒントは共存する。
+  //
+  // 【補足】JSX 内の既存コメントの訳:
+  // (1) 左列 — 上にステータスライン、下にヒント/モード。
+  // (2) 組み込みの worktree 表示。worktree が有効な間は既定で常に表示し、カスタムのステータスラインが設定されて
+  //     いてもユーザーが必ず UI 上で気付けるようにする — そのスクリプトは `payload.worktree` を描画しないかもしれず
+  //     （Phase C より前に書かれた、意図的に無視している、一部のフィールドしか描画しない等）、表示を黙って隠すと
+  //     ユーザーが誤ったカレントディレクトリで作業しかねない。抑制したいユーザー（ステータスラインが既に worktree を
+  //     描画している等）は `ui.hideBuiltinWorktreeIndicator` 設定でオプトインできる。
+  //     Ctrl による終了警告の間は隠し、警告を優先する。（PR #4174 レビュー #3256241831。）
+  // (3) P7-trigger: 現在のターンは `workflow` キーワードによって Workflow ツールへ誘導された。
+  //     Ctrl による終了警告の間は隠し、警告を優先する（上の worktree 表示と同じ）。
+  // (4) この縮小可能な行の子はすべて wrap="truncate" を保つこと。さもないと行がはみ出した時点で
+  //     ターンの途中にフッターの高さが伸びてしまう（#8667/#8666）。
+  // (5) 右側 — 決して縮めず、上揃えにする。左側の複数行ステータスラインがインジケーターを中央に押しやらないように。
+  // 【補足】`uiState.skillReviewPending!` の `!` は、直前の条件で存在確認済みのため付けた非 null アサーション。
   return (
     <Box
       ref={containerRef}

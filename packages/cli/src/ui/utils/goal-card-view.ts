@@ -10,13 +10,24 @@
  * and shared, so the ink and OpenTUI renderers cannot word the same record
  * differently. Text is returned as recorded; a renderer that writes to a
  * terminal sanitizes it.
+ *
+ * 日本語
+ * 2 種類の Goal カード（v2 の `goal_state` カードと旧形式の `goal_status` カード）を、
+ * そのまま描画できる形（ビュー）に変換する。純粋関数なのでライフサイクルの全状態を単体テストでき、
+ * 共有されているので Ink と OpenTUI の 2 つのレンダラーが同じレコードを異なる文言で表示することはない。
+ * テキストは記録されたまま返す。端末に書き出すレンダラー側でサニタイズ（制御文字の除去等）する。
  */
+
+// 【補足】このファイルの役割（補足）: ビューモデル（表示用データ）を作る層で、色は意味的な名前
+// （GoalCardColor）で返し、実際の色への対応はレンダラー側が行う。
+// 利用元: packages/cli/src/ui/components/messages/GoalStatusMessage.tsx（Ink）、
+// packages/cli/src/ui/opentui/transcript-view.tsx（OpenTUI）。
 
 import { ICON } from '../constants.js';
 import { formatTokenCount } from '../statusLinePresets.js';
 import { formatDuration } from './formatters.js';
 
-/** Loose GoalSnapshotV2 shape (goal-protocol.ts) for display purposes. */
+/** Loose GoalSnapshotV2 shape (goal-protocol.ts) for display purposes. （表示用に緩めた GoalSnapshotV2（goal-protocol.ts）の形。全項目が省略可能） */
 export type GoalSnapshotLike = {
   goal?: {
     objective?: string;
@@ -32,7 +43,7 @@ export type GoalSnapshotLike = {
   activity?: string;
 };
 
-/** The fields of a legacy `goal_status` history item a card is drawn from. */
+/** The fields of a legacy `goal_status` history item a card is drawn from. （旧形式 `goal_status` 履歴アイテムのうち、カード描画に使う項目） */
 export type GoalLegacyCardData = {
   kind: string;
   condition: string;
@@ -41,7 +52,7 @@ export type GoalLegacyCardData = {
   lastReason?: string;
 };
 
-/** Semantic palette slot of a goal card; the backend maps it to theme colors. */
+/** Semantic palette slot of a goal card; the backend maps it to theme colors. （Goal カードの意味的な色の枠。描画側がテーマの色に対応付ける） */
 export type GoalCardColor =
   | 'secondary'
   | 'accent'
@@ -49,7 +60,10 @@ export type GoalCardColor =
   | 'error'
   | 'success';
 
-/** Render-ready view of a v2 goal_state card (ink GoalStateCard). */
+// 【補足】下の GoalCardView は `state` を判別キーとするユニオン型（判別可能なユニオン / discriminated union）。
+// `view.state === 'card'` と判定した分岐では icon や title に安全にアクセスできる。
+
+/** Render-ready view of a v2 goal_state card (ink GoalStateCard). （v2 goal_state カードの描画用ビュー。Ink の GoalStateCard に相当） */
 export type GoalCardView =
   | { state: 'hidden' }
   | { state: 'cleared' }
@@ -64,7 +78,14 @@ export type GoalCardView =
     };
 
 /** Computes the GoalStateCard view (icon/title/subtitle/objective/reason)
- * from a v2 snapshot, pure so every lifecycle state is unit-testable. */
+ * from a v2 snapshot, pure so every lifecycle state is unit-testable.
+ * （v2 スナップショットから GoalStateCard のビュー（アイコン/タイトル/サブタイトル/目的/理由）を計算する。
+ * 純粋関数なのでライフサイクルの全状態を単体テストできる）
+ * 【補足】手順:
+ * 1. goal が無ければ、cause が 'clear' なら「クリア済み」、それ以外は非表示
+ * 2. status（未設定なら active）と activity（running / verifying）からアイコン・色・タイトルを決める
+ * 3. 使用ターン数・稼働時間・トークン数を「使用量/予算」の形で subtitle にまとめる（例: "3/10 turns · 5s · 1.2k tokens"）
+ * 4. 停止系の状態や検証中のときだけ lastReason（最後の判定理由）を reason として付ける */
 export function describeGoalCard(
   snapshot: GoalSnapshotLike | undefined,
   cause?: string,
@@ -156,7 +177,7 @@ export function describeGoalCard(
   };
 }
 
-/** Render-ready view of a legacy goal_status card (ink kind form). */
+/** Render-ready view of a legacy goal_status card (ink kind form). （旧形式 goal_status カードの描画用ビュー。Ink の kind 別表示に相当） */
 export type LegacyGoalCardView =
   | {
       state: 'checking';
@@ -176,7 +197,11 @@ export type LegacyGoalCardView =
   | { state: 'hidden' };
 
 /** Computes the legacy goal card view from a goal_status item's fields,
- * pure so every kind is unit-testable. */
+ * pure so every kind is unit-testable.
+ * （goal_status アイテムの項目から旧形式の Goal カードのビューを計算する。純粋関数なので全 kind を単体テストできる）
+ * 【補足】kind が 'checking'（判定中・未達成）は専用の形、set/achieved/cleared/failed/aborted/paused は
+ * 対応表（titleByKind）でアイコン・色・タイトルを決め、未知の kind は非表示にする。
+ * 終了系（achieved/aborted/failed）のときだけ最後の判定理由を lastCheck として付ける。 */
 export function describeLegacyGoalCard(
   legacy: GoalLegacyCardData,
 ): LegacyGoalCardView {

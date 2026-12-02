@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qwen サブスクリプション（Qwen アカウントの OAuth ログインによる契約）向けの
+// スラッシュコマンド `/logout`（サインアウト）と `/upgrade`（料金プランのページを開く）の定義。
+// どちらも認証方式が AuthType.QWEN_SUBSCRIPTION でサインイン済みのときだけ意味を持つため、
+// filterSubscriptionCommands() でコマンド一覧から出し入れする。呼び出し元:
+// packages/cli/src/ui/hooks/use-subscription-command-visibility.ts、packages/cli/src/ui/opentui/commands-dispatch.ts。
+
 import { getQwenSubscriptionPlansUrl } from '@qwen-code/qwen-code-core/qwen/oauth-config.js';
 import { QwenSubscriptionSession } from '@qwen-code/qwen-code-core/qwen/subscription-session.js';
 import { SubscriptionOAuthError } from '@qwen-code/qwen-code-core/qwen/subscription-oauth-client.js';
@@ -20,6 +26,8 @@ export const logoutCommand: SlashCommand = {
   },
   kind: CommandKind.BUILT_IN,
   supportedModes: ['interactive'],
+  // 【補足】サインアウト（資格情報の削除・トークン失効）の途中で ESC により中断されると状態が中途半端になるため、
+  // キャンセル不可にしている。
   canCancel: false,
   action: async (context) => {
     const { config } = context.services;
@@ -35,6 +43,7 @@ export const logoutCommand: SlashCommand = {
         ),
       };
     }
+    // 【補足】モデルの応答中にサインアウトすると、実行中のリクエストが資格情報を失うため、完了を待たせる。
     if (!context.ui.isIdleRef.current) {
       return {
         type: 'message',
@@ -44,6 +53,9 @@ export const logoutCommand: SlashCommand = {
         ),
       };
     }
+    // 【補足】signOut() はローカルの資格情報削除とサーバー側セッションの失効（revoke）を行う。
+    // 失効（stage === 'revoke'）だけが失敗した場合はローカルではサインアウト済みなので、警告を出して続行する。
+    // ローカル資格情報の削除自体に失敗した場合はエラーとして中断する。
     let warning: string | undefined;
     try {
       await new QwenSubscriptionSession().signOut();
@@ -62,6 +74,10 @@ export const logoutCommand: SlashCommand = {
         };
       }
     }
+    // 【補足】サインアウト後の後始末: 実行中の /btw を中断し、バックグラウンドタスクをすべて
+    // 通知なしで中断（状態は 'cancelled' として保存）し、保持していた契約プラン情報を消す。
+    // ここで config が null でないことは、冒頭の `config?.getAuthType() !== ...` の早期 return により
+    // TypeScript が型の絞り込み（narrowing）で把握しているので、`?.` なしで呼べる。
     context.ui.cancelBtw();
     config
       .getBackgroundTaskRegistry()
@@ -97,6 +113,7 @@ export const upgradeCommand: SlashCommand = {
         ),
       };
     }
+    // 【補足】ブラウザ起動が抑止されている環境（SSH 接続中など）では開かず、URL を表示するだけにする。
     const url = getQwenSubscriptionPlansUrl('cli');
     if (!context.services.config?.isBrowserLaunchSuppressed()) {
       try {
@@ -117,6 +134,10 @@ export const upgradeCommand: SlashCommand = {
   },
 };
 
+// 【補足】Qwen サブスクリプションでサインイン済みでなければ、/logout と /upgrade をコマンド一覧から除く。
+// 判定はコマンド名ではなく action 関数の参照の同一性で行う（別名や改名に影響されないため）。
+// signedIn はデフォルト引数で、呼び出し時に毎回サインイン状態を確認する（テストでは差し替え可能）。
+// 除外した場合は Object.freeze() で変更不可の配列にして返す（引数の型 readonly SlashCommand[] に合わせる）。
 export function filterSubscriptionCommands(
   commands: readonly SlashCommand[],
   authType: AuthType | undefined,

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ハウスキーピング（古いログ・一時ファイルの掃除など）のタスクを、
+// 「マシン全体で一定間隔に 1 回だけ」実行するためのユーティリティ runThrottledOnce() を提供する。
+// - マーカーファイルの mtime で「前回実行からの経過時間」を判定する（間隔制御）。
+// - O_EXCL（open の 'wx' フラグ）で作るロックファイルで、同時起動した複数の qwen プロセス間の排他を取る。
+// 主な呼び出し元: packages/cli/src/services/housekeeping/scheduler.ts（OpenAI ログ掃除などの各パス）。
+// Java でいえば、ファイルロック（FileChannel.tryLock）＋最終実行時刻ファイルによる簡易な分散スロットリングに近い。
 import { mkdir, open, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { createDebugLogger } from '@qwen-code/qwen-code-core';
@@ -12,6 +18,8 @@ const debugLogger = createDebugLogger('HOUSEKEEPING');
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const STALE_LOCK_MS = 60 * 60 * 1000;
+// 【補足】ONE_DAY_MS は既定の実行間隔（24 時間）、STALE_LOCK_MS はクラッシュ等で残ったロックを
+// 「古い」とみなして奪い取るまでの時間（1 時間）。
 
 export interface ThrottledOnceOptions {
   // mtime-bearing file: if its mtime is within minIntervalMs, skip.
@@ -41,6 +49,12 @@ export interface ThrottledOnceOptions {
   name: string;
 }
 
+// 【補足】runThrottledOnce() の戻り値。TypeScript の判別可能なユニオン型（discriminated union）で、
+// status の値によって他のプロパティの有無が決まる（Java の sealed interface + record に近い）。
+// - completed: タスクを実行し正常完了した（マーカー更新済み）
+// - fresh: 前回実行から minIntervalMs 経っていないのでスキップ。retryAfterMs 後なら再実行可能
+// - locked: 他プロセスがロックを保持中なのでスキップ
+// - incomplete: タスクを実行したが false を返した（未完了扱い。マーカーは更新しない）
 export type ThrottledOnceResult =
   | { status: 'completed' }
   | { status: 'fresh'; retryAfterMs: number }
@@ -61,6 +75,13 @@ export async function runThrottledOnce(
   opts: ThrottledOnceOptions,
   task: () => Promise<void | false>,
 ): Promise<ThrottledOnceResult> {
+  // 【補足】処理の流れ:
+  // 1. ロックファイルの親ディレクトリを作成（非再帰）
+  // 2. マーカーが新しければ 'fresh' で即終了
+  // 3. ロック取得を試み、失敗したら古いロックの奪取を 1 回だけ試す。それでもダメなら 'locked'
+  // 4. ロック取得後にマーカーを再確認（TOCTOU 対策）
+  // 5. タスク実行 → 成功ならマーカー書き込み → finally でロック削除
+  // `??` は null/undefined のときだけ右辺を使う演算子（Java の Objects.requireNonNullElse に相当）。
   const minIntervalMs = opts.minIntervalMs ?? ONE_DAY_MS;
   const staleLockMs = opts.staleLockMs ?? STALE_LOCK_MS;
 
@@ -195,6 +216,8 @@ export async function runThrottledOnce(
   }
 }
 
+// 【補足】マーカーファイルの mtime（最終更新時刻）が minIntervalMs 以内なら「残り待ち時間（ms）」を返し、
+// 古い・存在しない場合は undefined を返す。undefined が「実行してよい」の意味になる。
 async function markerFreshForMs(
   markerPath: string,
   minIntervalMs: number,
@@ -216,6 +239,9 @@ async function markerFreshForMs(
   return undefined;
 }
 
+// 【補足】open(path, 'wx') は「ファイルが既に存在すれば EEXIST で失敗する」排他的作成（O_CREAT|O_EXCL）。
+// ファイル作成の原子性を利用したロック取得で、成功すれば true、既に存在すれば false を返す。
+// EEXIST 以外のエラー（権限不足など）は呼び出し元へそのまま投げる。
 async function tryAcquire(lockPath: string): Promise<boolean> {
   try {
     const fh = await open(lockPath, 'wx');

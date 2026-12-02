@@ -288,8 +288,8 @@ export class RequiredExternalToolGuard {
         if (error) reject(error);
         else resolve(result);
       };
-      // 【補足】localhost は DNS 解決を経ずに 127.0.0.1 へ固定して接続する（hosts ファイル改ざん等で
-      // 外部に向かないように）。https の場合は証明書検証用に servername を localhost にする。
+      // 【補足】localhost は名前解決を経ずに 127.0.0.1 へ固定して接続する（【推測】名前解決の結果に
+      // 左右されずループバックに留めるため）。https の場合は証明書検証用に servername を localhost にする。
       // IPv6 の `[::1]` は URL 上の角括弧を外して接続先ホストに渡す。
       const hostname = this.endpoint.hostname;
       const localhost = hostname.toLowerCase() === 'localhost';

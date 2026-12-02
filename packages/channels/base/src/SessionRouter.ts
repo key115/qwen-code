@@ -22,6 +22,25 @@ import type {
 import { sanitizeLogText } from './sanitize.js';
 import { canonicalizeWorkspacePath } from './paths.js';
 
+// 【補足】このファイルの役割: チャット側の宛先（チャネル名・送信者・チャット・スレッド）を
+// エージェントセッション ID に対応付ける「ルーター」。受信メッセージごとに resolve() が呼ばれ、
+// 既存セッションを返すか、ブリッジ（ChannelAgentBridge: AcpBridge / DaemonChannelBridge）経由で
+// セッションを新規作成・再ロードする。対応表は JSON ファイルに永続化し、再起動後に復元できる。
+// 主な呼び出し元:
+//   - packages/channels/base/src/ChannelBase.ts（コンストラクタで生成、受信処理で resolve()、
+//     セッション終了通知で handleSessionDied()）
+//   - packages/cli/src/commands/channel/start.ts（qwen channel start で生成し restoreSessions()）
+//   - packages/cli/src/commands/channel/daemon-worker.ts（デーモン配下では lazy モードで restoreRoutes()）
+//   - packages/channels/base/src/named-session-manager.ts（名前付きタスクセッション用の managed 系 API）
+// 主な設計上の論点:
+//   - セッションスコープ（user/thread/chat_thread/single）でルーティングキーの粒度が変わる。
+//   - 同じキーへの同時リクエストで重複作成しないよう、作成中の Promise（SessionOperation）を共有する。
+//   - 非同期処理の途中で dispose/ルート削除が起きた場合に古い結果を採用しないよう、
+//     世代番号（lifecycleGeneration）とルートトークンで「まだ有効か」を検査する。
+//   - セッション作成/ロード中に「そのセッションが死んだ」通知が来る競合をロードウィンドウで検出する。
+//   - ローテーション（一定ターン数/時間でセッションを作り直す）と worktree 分離された managed セッション。
+
+// 【補足】永続化ファイルの 1 エントリ（キーはルーティングキー）。turns/startedAt はローテーション判定用。
 interface PersistedEntry {
   sessionId: string;
   target: SessionTarget;
@@ -31,16 +50,27 @@ interface PersistedEntry {
   // Present only for managed worktree routes: the generic restore cannot
   // resolve a worktree cwd to its workspace, so cold-start restore must
   // re-attach these through the managed load path with the workspace root.
+  // managed な worktree ルートの場合だけ存在する: 汎用の復元処理は worktree の cwd からワークスペースを
+  // 解決できないため、コールドスタート時の復元では managed のロード経路でワークスペースルートを使って
+  // 再接続する必要がある。
   isolation?: 'worktree';
   workspaceCwd?: string;
 }
 
+// 【補足】外から resolve/reject できる Promise（いわゆる Deferred）。復元中のキーを予約するのに使う。
 interface SessionReservation {
   promise: Promise<string>;
   resolve: (sessionId: string) => void;
   reject: (error: unknown) => void;
 }
 
+// 【補足】あるルーティングキーに対する進行中のセッション作成/ロード処理。
+//   promise: 結果のセッション ID。同じキーへの後続リクエストはこれを待つ（重複作成防止）。
+//   lifecycleGeneration: 開始時の世代。dispose() で世代が進むと無効扱いになる。
+//   routeToken: 開始時のルートトークン。途中でルートが削除/置換されるとトークンが変わり無効扱いになる。
+//   invalidationError: 無効化されたときに投げるエラー。
+// 【補足】このオブジェクト自体がブリッジへの「バインドトークン」としても渡され、discardSession で
+// 対応するバインドだけを解放するのに使われる。
 interface SessionOperation {
   promise: Promise<string>;
   target: SessionTarget;
@@ -49,6 +79,8 @@ interface SessionOperation {
   invalidationError?: Error;
 }
 
+// 【補足】ロードウィンドウ: セッション作成/ロード中に「死んだ」と通知されたセッション ID を記録する Set。
+// 作成直後のセッションがこの Set に入っていれば、作成完了前に死んだと判断して使わない。
 type SessionLoadWindow = Set<string>;
 interface ResolveOptions {
   routingThreadId?: string;
@@ -56,6 +88,8 @@ interface ResolveOptions {
   holdForTurn?: boolean;
 }
 
+// 【補足】'eager': ルートに登録されたセッションは常に生存とみなす（従来の ACP 子プロセス方式）。
+// 'lazy': 再起動後はルートだけを復元し、実際に使われたときにセッションをロードする（デーモン方式）。
 export type SessionRecoveryMode = 'eager' | 'lazy';
 export type ManagedSessionIsolation = 'shared' | 'worktree';
 
@@ -63,6 +97,14 @@ export type ManagedSessionIsolation = 'shared' | 'worktree';
  * Read the daemon's typed error code off a `DaemonHttpError` (matched by
  * shape: channels/base keeps no SDK dependency), walking `cause` chains so
  * callers that wrap errors (the named-session manager) stay transparent.
+ *
+ * 日本語
+ * `DaemonHttpError` からデーモンの型付きエラーコードを読み取る（channels/base は SDK に依存しないため、
+ * クラスではなく形（shape）で照合する）。`cause` の連鎖をたどるので、エラーをラップする呼び出し元
+ * （named-session manager）があっても透過的に読める。
+ *
+ * 【補足】409（Conflict）の応答ボディの `code` だけを対象にする。循環参照で無限ループしないよう
+ * 最大 5 段までたどる。呼び出し元: ChannelBase.ts のエラー処理。
  */
 export function readDaemonHttpErrorCode(error: unknown): string | undefined {
   let current: unknown = error;
@@ -89,6 +131,11 @@ export function readDaemonHttpErrorCode(error: unknown): string | undefined {
 /**
  * The replacement session id from a `409 worktree_session_superseded`
  * daemon response, when the error carries one.
+ *
+ * 日本語
+ * デーモンの `409 worktree_session_superseded` 応答に含まれる、置き換え先セッション ID（エラーが持っていれば）。
+ * 【補足】worktree のリセットでセッションが新しいものに置き換えられた（superseded）場合に返される。
+ * loadManagedSession() のリダイレクト処理で使う。
  */
 export function readSupersededReplacementId(
   error: unknown,
@@ -120,6 +167,7 @@ export function readSupersededReplacementId(
   return undefined;
 }
 
+// 【補足】ルーターのオプション。recoveryMode は既定 'eager'。
 export interface SessionRouterOptions {
   recoveryMode?: SessionRecoveryMode;
 }
@@ -129,6 +177,11 @@ export interface SessionRouterOptions {
  * every group and every direct message. Exported so consumers that reason about
  * persisted keys (a channel's legacy-route purge, for one) name the same string
  * the router does instead of re-deriving it.
+ *
+ * 日本語
+ * `single` スコープがチャネルに対して作るルーティングキー: すべてのグループとすべてのダイレクトメッセージで
+ * 1 つのコンテキストを共有する。永続化されたキーを扱う利用側（例えばチャネルの旧ルート削除処理）が、
+ * 自前で導出し直すのではなくルーターと同じ文字列を使えるように export している。
  */
 export function singleScopeRoutingKey(channelName: string): string {
   return `${channelName}:__single__`;
@@ -139,6 +192,12 @@ export function singleScopeRoutingKey(channelName: string): string {
  * (`resolve` with `routeKey`) wraps its chat-level key in a fixed two-element
  * tuple so a message route can never collide with a chat route; the wrap and
  * the unwrap below are the only two places that shape is encoded.
+ *
+ * 日本語
+ * メッセージルートのルーティングキーの永続化形式。メッセージ単位のルート（`routeKey` 付きの `resolve`）は、
+ * チャット単位のキーを固定の 2 要素タプルで包むので、メッセージルートがチャットルートと衝突することはない。
+ * この形を知っているのは、下の wrap と unwrap の 2 か所だけ。
+ * 【補足】例: `JSON.stringify(['dingtalk:u1:c1', 'route-a'])` → `["dingtalk:u1:c1","route-a"]`
  */
 export function wrapMessageRoutingKey(
   baseKey: string,
@@ -154,6 +213,12 @@ export function wrapMessageRoutingKey(
  * non-wrapper `[` string is returned unchanged rather than discarded: every
  * purging caller must fail toward inspecting the route, never toward skipping
  * one it cannot classify.
+ *
+ * 日本語
+ * ルーティングキーの中にあるチャット単位のキー。キーの形を知らずにルーターからキーを受け取った呼び出し元
+ * （削除処理の孤児判定）向け。チャネル名が `[` で始まることも正当にありうるので、パースできない、または
+ * ラッパー形式でない `[` 始まりの文字列は捨てずにそのまま返す: 削除処理を行う呼び出し元は、分類できない
+ * ルートを読み飛ばす方向ではなく、必ず調べる方向に倒れなければならない。
  */
 export function unwrapMessageRoutingKey(key: string): string {
   if (!key.startsWith('[')) return key;
@@ -168,16 +233,19 @@ export function unwrapMessageRoutingKey(key: string): string {
     }
   } catch {
     // Fall through: treat it as a base key that merely starts with '['.
+    // 下に抜ける: たまたま '[' で始まるだけの基本キーとして扱う。
   }
   return key;
 }
 
 export class SessionRouter {
-  private toSession: Map<string, string> = new Map(); // routing key → session ID
-  private toTarget: Map<string, SessionTarget> = new Map(); // session ID → target
-  private toCwd: Map<string, string> = new Map(); // session ID → cwd
+  // 【補足】中核となる対応表。toSession はキー→セッション、それ以外はセッション ID をキーにした付随情報。
+  private toSession: Map<string, string> = new Map(); // routing key → session ID （ルーティングキー → セッション ID）
+  private toTarget: Map<string, SessionTarget> = new Map(); // session ID → target （セッション ID → 返信先）
+  private toCwd: Map<string, string> = new Map(); // session ID → cwd （セッション ID → 作業ディレクトリ）
   private toTurns = new Map<string, number>();
   private toStartedAt = new Map<string, number>();
+  // 【補足】ルーティングのリース数: ターン処理中のセッションをローテーションで差し替えないための参照カウント。
   private routingLeases = new Map<string, number>();
   private channelRotations = new Map<string, SessionRotationConfig>();
   private rotationActivity = new Map<string, (sessionId: string) => boolean>();
@@ -189,6 +257,9 @@ export class SessionRouter {
     string,
     { isolation: 'worktree'; workspaceCwd: string }
   > = new Map();
+  // 【補足】creatingSessions: キー → 進行中の作成/ロード処理。liveSessionIds: lazy モードで実際にロード済みの ID。
+  // staleBridgeBindings: worktree リセット失敗でブリッジ側にバインドが残っている ID。
+  // routeTokens: キーごとの現在のトークン（同一性比較用の空オブジェクト）。
   private creatingSessions: Map<string, SessionOperation> = new Map();
   private sessionLoadWindows: Set<SessionLoadWindow> = new Set();
   private readonly liveSessionIds = new Set<string>();
@@ -203,6 +274,7 @@ export class SessionRouter {
   private channelApprovalModes: Map<string, string> = new Map();
   private readonly channelsWithoutLoops = new Set<string>();
   private persistPath: string | undefined;
+  // 【補足】restoreDepth > 0 の間（復元中）は永続化を保留し、終了後にまとめて書く（persistPending）。
   private restoreDepth = 0;
   private persistPending = false;
   private readonly recoveryMode: SessionRecoveryMode;
@@ -221,7 +293,7 @@ export class SessionRouter {
     this.recoveryMode = options.recoveryMode ?? 'eager';
   }
 
-  /** Replace the bridge instance (used after crash recovery restart). */
+  /** Replace the bridge instance (used after crash recovery restart). （ブリッジのインスタンスを差し替える。クラッシュ復旧で再起動した後に使う） */
   setBridge(bridge: ChannelAgentBridge): void {
     this.bridge = bridge;
     this.liveSessionIds.clear();
@@ -229,11 +301,13 @@ export class SessionRouter {
     this.staleBridgeBindings.clear();
   }
 
-  /** Set scope override for a specific channel. */
+  /** Set scope override for a specific channel. （特定チャネルのスコープを上書き設定する） */
   setChannelScope(channelName: string, scope: SessionScope): void {
     this.channelScopes.set(channelName, scope);
   }
 
+  // 【補足】チャネルのローテーション設定。maxTurns（ターン数上限）/ maxAgeHours（経過時間上限）の
+  // どちらかが正の有効値ならセッションを定期的に作り直す。どちらも無効なら設定を削除する。
   setChannelRotation(
     channelName: string,
     rotation: SessionRotationConfig | undefined,
@@ -257,6 +331,8 @@ export class SessionRouter {
     }
   }
 
+  // 【補足】ActivityChecker: セッションが処理中なら true を返し、その間はローテーションしない。
+  // RotationListener: ローテーションで古いセッションを外すときに呼ばれる後片付け用コールバック。
   setRotationActivityChecker(
     channelName: string,
     checker: (sessionId: string) => boolean,
@@ -271,6 +347,7 @@ export class SessionRouter {
     this.rotationListeners.set(channelName, listener);
   }
 
+  // 【補足】resolve(..., { holdForTurn: true }) で取ったリースを、ターン終了時に ChannelBase が返却する。
   releaseRoutingLease(sessionId: string): void {
     const count = this.routingLeases.get(sessionId);
     if (count === undefined) return;
@@ -278,6 +355,7 @@ export class SessionRouter {
     else this.routingLeases.set(sessionId, count - 1);
   }
 
+  // 【補足】ターン数上限または経過時間上限に達していればローテーション対象。
   private shouldRotate(channelName: string, sessionId: string): boolean {
     const rotation = this.channelRotations.get(channelName);
     if (!rotation) return false;
@@ -291,6 +369,8 @@ export class SessionRouter {
     );
   }
 
+  // 【補足】ルーティング 1 回分の利用を記録する（ローテーション設定がある場合のみ）。ターン数を加算し、
+  // 初回利用時刻を記録して永続化する。holdForTurn ならリースも取る。
   private recordRoutedUse(
     channelName: string,
     sessionId: string,
@@ -358,6 +438,12 @@ export class SessionRouter {
     }
   }
 
+  // 【補足】スコープに応じてルーティングキーを作る。どの会話を同じセッションに束ねるかがここで決まる。
+  //   'user'（既定）: チャネル:送信者:チャット — 同じチャットでも人ごとに別セッション
+  //   'thread': チャネル:スレッド（無ければチャット）— スレッド単位で共有
+  //   'chat_thread': チャネル:チャット[:スレッド] — チャット内のスレッドごと
+  //   'single': チャネルで 1 つだけ
+  // routeKey があればさらにメッセージルート単位に分割する（wrapMessageRoutingKey）。
   private routingKey(
     channelName: string,
     senderId: string,
@@ -387,6 +473,8 @@ export class SessionRouter {
     }
   }
 
+  // 【補足】セッション作成/ロード時にブリッジへ渡すオプション（承認モード、ループ機能の無効化、出どころ ID）。
+  // `...(cond ? {...} : {})` は条件付きでプロパティを追加する定番の書き方。
   private sessionOptions(
     channelName: string,
   ): ChannelAgentBridgeSessionOptions {
@@ -399,6 +487,17 @@ export class SessionRouter {
     };
   }
 
+  // 【補足】受信メッセージの宛先からセッション ID を得る中核メソッド。for(;;) ループの 1 周の流れ:
+  //   1. ルーティングキーを計算し、既存セッションを探す。ローテーション条件を満たし、リースも処理中の
+  //      作業も無ければ、古いセッションを外して新規作成に回す（retiring）。
+  //   2. 既存セッションが生存していれば、それを返す（グループ化の反映と利用記録を行う）。
+  //   3. 同じキーで作成中の処理があれば、その結果を待って共有する。待っていた処理が失敗したら
+  //      最大 3 回までループをやり直す（無効化によるエラーならそのまま投げる）。
+  //   4. どれでもなければ新しい SessionOperation を作って登録し、
+  //      ローテーション時: 古いセッションを破棄してから新規作成 / 保存済み ID あり: ロードを試み、
+  //      失敗したら新規作成で置き換え / それ以外: 新規作成。
+  //   5. 完了後、結果がまだ有効（キーが同じセッションを指している等）か検査してから返す。
+  // 【補足】`for (;;)` は Java の `while (true)` と同じ無限ループ。
   async resolve(
     channelName: string,
     senderId: string,
@@ -529,10 +628,12 @@ export class SessionRouter {
     }
   }
 
+  // 【補足】eager モードでは常に生存扱い、lazy モードでは実際にロード済みのものだけ生存扱い。
   private isLive(sessionId: string): boolean {
     return this.recoveryMode === 'eager' || this.liveSessionIds.has(sessionId);
   }
 
+  // 【補足】新しいセッションを作成し、ルート表に登録して永続化する。
   private async createAndStoreSession(
     key: string,
     input: {
@@ -581,6 +682,9 @@ export class SessionRouter {
     }
   }
 
+  // 【補足】保存済みセッション ID をブリッジでロード（再接続）する。ブリッジが別 ID を返した場合は
+  // 付随情報を新 ID に引き継いで差し替える。ロードに失敗したら新しいセッションを作って置き換え、
+  // それも失敗したら作成エラーを投げる。
   private async loadOrReplaceSession(
     key: string,
     savedSessionId: string,
@@ -717,6 +821,11 @@ export class SessionRouter {
     // sender-owned session on this channel. Single scope has no sender-owned
     // no-chat lookup, so callers must pass chatId for an exact single-session
     // check.
+    //
+    // 日本語
+    // chatId があればスコープに沿った厳密な検索を行い、無ければこのチャネル上で送信者が持つセッションを
+    // 何か 1 つでも探す。single スコープには「送信者所有・チャット指定なし」の検索が無いので、
+    // single セッションを厳密に確認したい呼び出し元は chatId を渡す必要がある。
     if (chatId) {
       return this.toSession.has(
         this.routingKey(channelName, senderId, chatId, threadId, routeKey),
@@ -737,6 +846,11 @@ export class SessionRouter {
     return this.toCwd.get(sessionId);
   }
 
+  // 【補足】以下の *Managed* 系メソッドは named-session-manager.ts（名前付きタスクセッション）専用。
+  // 通常の resolve() と違い、ルーティングキーではなくセッション ID を直接管理し、ワークスペースごと
+  // （isolation='worktree' なら git worktree で分離された作業ディレクトリ）にセッションを作る。
+  // createManagedSession: 新規作成（最大 2 回試行。作成直後に死んだら作り直す）。worktree の場合は
+  // デーモンが正しい worktree を証明（attest）したかを validateManagedSessionIdentity で検証する。
   async createManagedSession(
     target: SessionTarget,
     workspaceCwd: string,
@@ -801,6 +915,9 @@ export class SessionRouter {
     }
   }
 
+  // 【補足】managed セッションをロードする。既に生存していれば身元検証だけ行う。置き換え済み（superseded）
+  // エラーなら 1 回だけ置き換え先へリダイレクトしてロードし、ルート表を修復する（2 段以上の連鎖は失敗させる）。
+  // 戻り値の loaded は実際にロードしたか、redirectedFrom はリダイレクト元 ID。
   async loadManagedSession(
     sessionId: string,
     target: SessionTarget,
@@ -837,6 +954,9 @@ export class SessionRouter {
         // Attaching over that binding reports the session as replaced, which
         // aborts this very load, so release it first. Tokenless: the surviving
         // binding carries the previous load's token.
+        // worktree リセットの失敗で、ブリッジがこの ID のクライアントを保持したままになっている。
+        // そのバインドの上に接続するとセッションが置き換えられたと報告され、このロード自体が中止されるので、
+        // 先に解放する。トークンなしで行う: 残っているバインドは前回ロード時のトークンを持っているため。
         await bridge.discardSession?.(sessionId).catch(() => undefined);
       }
       loadedSessionId = await bridge.loadSession(
@@ -888,6 +1008,9 @@ export class SessionRouter {
       // ownership to a replacement. Redirect the load once, then heal the
       // route mappings so the stale id is never consulted again. A redirect
       // chain (or a self-redirect) fails closed.
+      // 置き換え済みリダイレクト: worktree リセットでこのセッションのチェックアウト所有権が置き換え先へ
+      // 移った。ロードを 1 回だけリダイレクトし、その後ルート対応表を修復して古い ID が二度と参照されない
+      // ようにする。リダイレクトの連鎖（または自分自身へのリダイレクト）は安全側（失敗）に倒す。
       const replacementId = readSupersededReplacementId(error);
       if (
         allowSupersededRedirect &&
@@ -919,6 +1042,10 @@ export class SessionRouter {
    * Remap every route that still points at a superseded session to its
    * replacement, and drop the superseded id's bookkeeping. The manager's
    * own task registry heals separately (it owns the task-name mapping).
+   *
+   * 日本語
+   * 置き換え済みセッションをまだ指しているすべてのルートを置き換え先に付け替え、置き換え済み ID の
+   * 管理情報を捨てる。マネージャー自身のタスク登録簿は別途修復される（タスク名の対応はマネージャーが持つ）。
    */
   private healSupersededRoute(
     oldSessionId: string,
@@ -937,6 +1064,7 @@ export class SessionRouter {
     if (managedMeta !== undefined) {
       // The replacement owns the same worktree, so the route's restore
       // metadata follows it.
+      // 置き換え先は同じ worktree を所有するので、ルートの復元用メタデータも引き継ぐ。
       this.toManagedMeta.set(newSessionId, managedMeta);
       this.toManagedMeta.delete(oldSessionId);
       changed = true;
@@ -957,6 +1085,16 @@ export class SessionRouter {
    * registry keeps pointing at the old id, and the next selection's load
    * heals it through the superseded redirect — the failed reset drops the
    * old id from the live set so that load consults the daemon again.
+   *
+   * 日本語
+   * worktree リセット: タスクセッションのチェックアウト所有権を、デーモン上の新しい置き換えセッションへ
+   * 移し、置き換え先の証明（attestation）を検証してルーティングする。タスク登録簿そのものの差し替えは
+   * named-session manager が行う（タスク名の対応を持っているため）。この呼び出しはルーター側の
+   * セッション管理情報をつなぎ直すだけ。
+   *
+   * デーモン側のマーカー切り替え後に失敗しても何も巻き戻さない: 登録簿は古い ID を指したままで、
+   * 次の選択時のロードが置き換え済みリダイレクトで修復する。そのため、失敗したリセットは古い ID を
+   * 生存集合から外し、そのロードがデーモンに再確認するようにする。
    */
   async replaceManagedWorktreeSession(
     sessionId: string,
@@ -1023,6 +1161,12 @@ export class SessionRouter {
       // keeps holding its client either way, so record the id — the re-load has
       // to release that binding before attaching, and attaching over it would
       // report the session as replaced and abort the load that recovers it.
+      // デーモン側のマーカー切り替え後に失敗すると、このセッションはサーバー側で置き換え済みになるが、
+      // それを知らせる退去イベントは来ない。ID が生存扱いのままだと次のロードが近道してデーモンに問い合わせず、
+      // 置き換え済みリダイレクトで修復される機会が永遠に来ない。そこで生存フラグだけを落とす: ルート対応表は
+      // 残すので、切り替え前の失敗ならこの ID が再ロードされる。どちらの場合もブリッジはクライアントを
+      // 保持し続けるので、ID を記録しておく — 再ロードは接続前にそのバインドを解放する必要があり、
+      // その上に接続すると置き換えと報告されて、回復のためのロード自体が中止されてしまう。
       this.staleBridgeBindings.add(sessionId);
       this.liveSessionIds.delete(sessionId);
       throw error;
@@ -1031,6 +1175,10 @@ export class SessionRouter {
     }
   }
 
+  // 【補足】worktree 分離セッションの身元検証。デーモンのセッション一覧から該当セッションを探し、
+  // ワークスペースが一致する / worktree が永続化済み（persisted-v1）/ worktree パスが絶対パスで
+  // ワークスペースそのものではない / 期待した cwd と一致する、をすべて満たすときだけ worktree パスを返す。
+  // 満たさなければ例外（別ディレクトリで作業してしまう事故を防ぐ安全策）。'shared' は検証不要。
   private validateManagedSessionIdentity(
     bridge: ChannelAgentBridge,
     sessionId: string,
@@ -1066,6 +1214,8 @@ export class SessionRouter {
     return canonicalWorktree;
   }
 
+  // 【補足】managed セッションを、target から計算したルーティングキーに結び付けて有効化する。
+  // worktree の場合は復元用メタデータ（toManagedMeta）も記録し、変化があれば永続化する。
   activateManagedSession(
     sessionId: string,
     target: SessionTarget,
@@ -1105,6 +1255,7 @@ export class SessionRouter {
     this.persist();
   }
 
+  // 【補足】managed セッションに関するルートと管理情報をすべて削除する（ブリッジ側には触れない）。
   forgetManagedSession(sessionId: string): void {
     let changed = false;
     for (const [key, mappedSessionId] of this.toSession) {
@@ -1134,6 +1285,9 @@ export class SessionRouter {
         // so the superseded redirect can heal the id, while the bridge keeps
         // holding the client and its event pump. Discarding an id the bridge
         // has no binding for is a no-op.
+        // 生存フラグに関係なく解放する: worktree リセットが失敗すると、置き換え済みリダイレクトで ID を
+        // 修復できるよう生存フラグは落とされるが、ブリッジはクライアントとイベントポンプを保持し続けている。
+        // バインドを持たない ID の破棄は何もしない（no-op）。
         await this.bridge.discardSession(sessionId);
       } else if (this.liveSessionIds.has(sessionId)) {
         throw new Error('Managed session detach is not supported');
@@ -1146,6 +1300,10 @@ export class SessionRouter {
 
   /**
    * Remove session(s) for the given sender. Returns the removed session IDs.
+   *
+   * 日本語
+   * 指定した送信者のセッションを削除する。削除したセッション ID を返す。
+   * 【補足】ChannelBase の /clear（/reset, /new）コマンド処理から呼ばれる。進行中の作成処理も無効化する。
    */
   removeSession(
     channelName: string,
@@ -1171,6 +1329,7 @@ export class SessionRouter {
       return removedIds;
     } else {
       // No chatId: remove all sessions for this sender on this channel.
+      // chatId なし: このチャネル上のこの送信者のセッションをすべて削除する。
       for (const [k, mappedSessionId] of [...this.toSession.entries()]) {
         const target = this.toTarget.get(mappedSessionId);
         if (
@@ -1195,7 +1354,8 @@ export class SessionRouter {
     return removedIds;
   }
 
-  /** Remove a session mapping by daemon/ACP session ID. */
+  /** Remove a session mapping by daemon/ACP session ID. （デーモン/ACP のセッション ID でセッション対応を削除する） */
+  // 【補足】対応表に無い ID でも、ロード中のウィンドウには記録する（作成途中のセッションが死んだ場合の検出用）。
   removeSessionId(sessionId: string): boolean {
     let removed = false;
     for (const [key, mappedSessionId] of [...this.toSession.entries()]) {
@@ -1229,6 +1389,8 @@ export class SessionRouter {
     return removed;
   }
 
+  // 【補足】ブリッジから「セッションが終了した」通知を受けたときの処理。eager モードではルートごと削除、
+  // lazy モードではルートを残して生存フラグだけ落とす（次のメッセージで再ロードされる）。
   handleSessionDied(sessionId: string): boolean {
     if (this.recoveryMode === 'eager') {
       return this.removeSessionId(sessionId);
@@ -1255,6 +1417,7 @@ export class SessionRouter {
     return sessionId;
   }
 
+  // 【補足】一度でもグループとして使われたセッションは isGroup=true に昇格させる（逆方向には戻さない）。
   private promoteTargetToGroup(
     sessionId: string,
     isGroup: boolean | undefined,
@@ -1266,7 +1429,7 @@ export class SessionRouter {
     this.persist();
   }
 
-  /** Get all session entries for crash recovery. */
+  /** Get all session entries for crash recovery. （クラッシュ復旧用に全セッションエントリを取得する） */
   getAll(): Array<{ key: string; sessionId: string; target: SessionTarget }> {
     const entries: Array<{
       key: string;
@@ -1282,6 +1445,9 @@ export class SessionRouter {
     return entries;
   }
 
+  // 【補足】lazy モード専用の復元: 永続化ファイルからルート表だけをメモリに戻し、セッションのロードはしない
+  // （実際にメッセージが来たときに resolve() → loadOrReplaceSession() でロードされる）。
+  // 呼び出し元: packages/cli/src/commands/channel/daemon-worker.ts。
   restoreRoutes(): { restored: number; dropped: number } {
     if (this.recoveryMode !== 'lazy') {
       throw new Error('restoreRoutes requires lazy recovery mode');
@@ -1311,6 +1477,11 @@ export class SessionRouter {
    * Restore session mappings from a previous bridge.
    * Called after bridge restart — attempts loadSession for each saved mapping.
    * Failed loads are dropped (new session on next message).
+   *
+   * 日本語
+   * 以前のブリッジのセッション対応を復元する。ブリッジ再起動後に呼ばれ、保存された各対応について
+   * loadSession を試みる。ロードに失敗したものは捨てる（次のメッセージで新規セッションを作る）。
+   * 【補足】eager モードの復元。呼び出し元: packages/cli/src/commands/channel/start.ts、QQChannel.ts。
    */
   async restoreSessions(): Promise<{
     restored: number;
@@ -1351,6 +1522,10 @@ export class SessionRouter {
 
     // Reserve every persisted key up front so inbound messages during restart
     // wait for restore instead of returning stale IDs or creating duplicates.
+    // 永続化された全キーを最初に予約しておくことで、再起動中に届いた受信メッセージが古い ID を返したり
+    // 重複セッションを作ったりせず、復元完了を待つようにする。
+    // 【補足】予約は「外から resolve できる Promise」を作成中処理として登録する仕組み。resolve() は
+    // creatingSessions にある処理の Promise を待つので、自然に復元の完了を待つことになる。
     for (const key of Object.keys(entries)) {
       this.deleteByKey(key);
       const reservation = this.createSessionReservation();
@@ -1389,6 +1564,17 @@ export class SessionRouter {
             // yields between its return and the route set, so a death
             // notification cannot interleave (run-to-completion). The next
             // death event lands after routing and is handled normally.
+            //
+            // 日本語
+            // 汎用の復元処理は永続化された worktree の cwd を解決できない（デーモンは登録済みワークスペースの
+            // ルートと完全一致でしか照合しない）ので、managed 経路で再接続する: ワークスペースルートでロードし、
+            // デーモンの worktree 証明を再検証する。置き換え済みの ID は managed ロード内部で置き換え先へ
+            // リダイレクトされる。復元中の死亡は、汎用分岐のようにここで再確認することは意図的にしない:
+            // managed ロード内部のウィンドウがロード自体をカバーしており、その戻りからルート設定までの間に
+            // 処理を譲る（yield する）箇所が無いので、死亡通知が割り込むことはない（run-to-completion）。
+            // 次の死亡イベントはルーティング後に届き、通常どおり処理される。
+            // 【補足】run-to-completion: JavaScript のイベントループでは、await しない同期コードの区間は
+            // 他のコールバックに割り込まれない。
             const managed = await this.loadManagedSession(
               entry.sessionId,
               entry.target,
@@ -1403,6 +1589,9 @@ export class SessionRouter {
               // operation-keyed discard can never match here; release
               // tokenless and roll back the maps the load committed.
               // No persist — the loop's guarded final write owns the file.
+              // loadManagedSession は独自のトークンでバインドするので、operation をキーにした破棄では
+              // 決して一致しない。トークンなしで解放し、ロードが確定させた対応表を巻き戻す。
+              // ここでは永続化しない — ファイルへの書き込みはループ後のガード付き最終書き込みが担う。
               if (![...this.toSession.values()].includes(managed.sessionId)) {
                 void this.bridge
                   .discardSession?.(managed.sessionId)
@@ -1464,6 +1653,7 @@ export class SessionRouter {
             new Error('Session restore failed', { cause: err }),
           );
           // Session can't be loaded — will create fresh on next message
+          // セッションをロードできない — 次のメッセージで新規作成される
           failed++;
           changed = true;
         } finally {
@@ -1478,6 +1668,7 @@ export class SessionRouter {
     }
 
     // Update persist file to only include successfully restored sessions
+    // 永続化ファイルを、復元に成功したセッションだけを含むように更新する
     if (changed && restoreGeneration === this.lifecycleGeneration) {
       this.persist();
     }
@@ -1485,6 +1676,8 @@ export class SessionRouter {
     return { restored, failed };
   }
 
+  // 【補足】メモリ上の状態をすべて破棄する。世代番号を進めるので、進行中の非同期処理は完了しても
+  // assertOperationCurrent() で無効と判定され、結果が採用されない。永続化ファイルは消さない。
   dispose(): void {
     this.lifecycleGeneration++;
     this.persistPending = false;
@@ -1505,7 +1698,7 @@ export class SessionRouter {
     this.routeTokens.clear();
   }
 
-  /** Clear in-memory state and delete persist file. Used on clean shutdown. */
+  /** Clear in-memory state and delete persist file. Used on clean shutdown. （メモリ上の状態を消去し永続化ファイルも削除する。正常終了時に使う） */
   clearAll(): void {
     this.dispose();
     if (this.persistPath && existsSync(this.persistPath)) {
@@ -1513,10 +1706,14 @@ export class SessionRouter {
         unlinkSync(this.persistPath);
       } catch {
         // best-effort
+        // ベストエフォート
       }
     }
   }
 
+  // 【補足】永続化ファイルを読み込み検証する。JSON として壊れている、またはオブジェクトでない場合は
+  // `.corrupt-<時刻>` に退避（隔離）して undefined を返す（起動を止めないため）。形式不正のエントリは
+  // droppedKeys として報告し、正しいものだけを返す。
   private readPersistedEntries():
     | {
         entries: Record<string, PersistedEntry>;
@@ -1536,6 +1733,7 @@ export class SessionRouter {
         renameSync(persistPath, quarantinePath);
       } catch {
         // Keep startup available even if quarantine itself fails.
+        // 隔離（退避）自体が失敗しても、起動はできる状態を保つ。
       }
       process.stderr.write(
         `[SessionRouter] Corrupted persist file at ${sanitizeLogText(persistPath, 1024)}: ${sanitizeLogText(error instanceof Error ? error.message : String(error), 512)}\n`,
@@ -1552,6 +1750,7 @@ export class SessionRouter {
         renameSync(persistPath, quarantinePath);
       } catch {
         // Keep startup available even if quarantine itself fails.
+        // 隔離（退避）自体が失敗しても、起動はできる状態を保つ。
       }
       process.stderr.write(
         `[SessionRouter] Invalid route store at ${sanitizeLogText(persistPath, 1024)}: expected an object\n`,
@@ -1568,6 +1767,7 @@ export class SessionRouter {
     return { entries, dropped: droppedKeys.length, droppedKeys };
   }
 
+  // 【補足】永続化エントリの実行時型チェック（型ガード）。必須フィールドと任意フィールドの型・値域を検証する。
   private isPersistedEntry(value: unknown): value is PersistedEntry {
     if (typeof value !== 'object' || value === null) return false;
     const entry = value as Record<string, unknown>;
@@ -1604,6 +1804,8 @@ export class SessionRouter {
     );
   }
 
+  // 【補足】ルート表を JSON ファイルに書き出す。一時ファイルに書いてから rename で置き換える
+  // （アトミック更新）。パーミッションは 0o600。失敗してもログに出すだけで例外は投げない。
   private persist(): void {
     if (!this.persistPath) return;
 
@@ -1636,6 +1838,7 @@ export class SessionRouter {
         chmodSync(dir, 0o700);
       } catch {
         // Windows and some filesystems do not implement POSIX modes.
+        // Windows や一部のファイルシステムは POSIX のパーミッションを実装していない。
       }
       writeFileSync(tempPath, JSON.stringify(data, null, 2), {
         encoding: 'utf-8',
@@ -1646,6 +1849,7 @@ export class SessionRouter {
         chmodSync(this.persistPath, 0o600);
       } catch {
         // Windows and some filesystems do not implement POSIX modes.
+        // Windows や一部のファイルシステムは POSIX のパーミッションを実装していない。
       }
     } catch (error) {
       process.stderr.write(
@@ -1656,6 +1860,7 @@ export class SessionRouter {
         rmSync(tempPath, { force: true });
       } catch {
         // best-effort temp cleanup
+        // ベストエフォートの一時ファイル削除
       }
     }
   }
@@ -1666,6 +1871,8 @@ export class SessionRouter {
       this.toStartedAt.set(sessionId, entry.startedAt);
   }
 
+  // 【補足】ブリッジで新規セッションを作る。作成完了前に死んだ（ロードウィンドウに記録された）場合は
+  // もう 1 回だけ作り直し、それでも死んだら例外。
   private async createLiveSession(
     cwd: string,
     loadWindow: SessionLoadWindow,
@@ -1696,12 +1903,17 @@ export class SessionRouter {
     );
   }
 
+  // 【補足】ロードウィンドウを開く。開いている間に死亡通知されたセッション ID がこの Set に記録される。
+  // 必ず finally で endSessionLoad() を呼んで閉じる。
   private beginSessionLoad(): SessionLoadWindow {
     const loadWindow: SessionLoadWindow = new Set();
     this.sessionLoadWindows.add(loadWindow);
     return loadWindow;
   }
 
+  // 【補足】SessionOperation を作る。キーのルートトークンを取得（無ければ新規作成）し、現在の世代を記録する。
+  // `Promise.resolve().then(() => run(operation))` で run の実行をマイクロタスクに遅らせ、operation を
+  // creatingSessions に登録し終えてから処理が始まるようにしている。失敗時は無効化エラーを優先して投げる。
   private createSessionOperation(
     key: string,
     target: SessionTarget,
@@ -1727,6 +1939,7 @@ export class SessionRouter {
     return operation;
   }
 
+  // 【補足】キーのルートトークンを捨て、進行中の処理を無効化する（ルート削除/付け替え時に呼ぶ）。
   private invalidateRouteOperation(key: string): void {
     this.routeTokens.delete(key);
     const operation = this.creatingSessions.get(key);
@@ -1741,6 +1954,7 @@ export class SessionRouter {
     );
   }
 
+  // 【補足】処理がまだ有効か（世代が同じで無効化されていないか）を検査し、無効なら例外を投げる。
   private assertOperationCurrent(operation: SessionOperation): void {
     if (operation.lifecycleGeneration !== this.lifecycleGeneration) {
       this.invalidateOperation(operation);
@@ -1750,6 +1964,7 @@ export class SessionRouter {
     }
   }
 
+  // 【補足】結果の採用前検査: ルートトークンが変わっていない、かつキーがそのセッションを指していることも確認する。
   private assertOperationResultCurrent(
     key: string,
     sessionId: string,
@@ -1764,6 +1979,7 @@ export class SessionRouter {
     this.assertOperationCurrent(operation);
   }
 
+  // 【補足】キーにセッションも進行中処理も無くなったら、そのキーのルートトークンを片付ける（メモリリーク防止）。
   private releaseRouteToken(key: string, operation: SessionOperation): void {
     if (
       this.routeTokens.get(key) === operation.routeToken &&
@@ -1774,6 +1990,7 @@ export class SessionRouter {
     }
   }
 
+  // 【補足】無効化された処理が作ったセッションを、どのルートからも参照されていなければ非同期に破棄する。
   private scheduleDiscardInvalidatedSession(
     sessionId: string,
     operation: SessionOperation,
@@ -1785,6 +2002,7 @@ export class SessionRouter {
         .catch(() => undefined);
     } catch {
       // Best-effort cleanup must not replace the terminal invalidation.
+      // ベストエフォートの後片付けが、本来の無効化エラーを置き換えてはならない。
     }
   }
 
@@ -1799,9 +2017,12 @@ export class SessionRouter {
         .catch(() => undefined);
     } catch {
       // Best-effort cleanup must not block bridge recovery.
+      // ベストエフォートの後片付けがブリッジの復旧を妨げてはならない。
     }
   }
 
+  // 【補足】Deferred を作る。`let x!: T` の `!` は「後で必ず代入される」と TypeScript に伝える
+  // 明確な代入アサーション（definite assignment assertion）。Promise のコンストラクタ内で同期的に代入される。
   private createSessionReservation(): SessionReservation {
     let resolveReservation!: (sessionId: string) => void;
     let rejectReservation!: (error: unknown) => void;

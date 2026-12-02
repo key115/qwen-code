@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-web-serve.ts の runManagedWebServe()（`qwen serve` の
+// 「Managed Web ゲートウェイ」モード。packages/cli/src/commands/serve.ts から動的 import で呼ばれる）の結合テスト。
+// ゲートウェイはブラウザ向けに Web Shell の静的アセットを配信し、短いブラウザトークンで認証したうえで、
+// ループバック上の制御プレーン（Java 側。ここでは偽の peer HTTP サーバーで代用）へ HMAC 署名付きで
+// リクエストを中継する。主な検証内容:
+//   - 公開アセット/認証付き boot、通常デーモンのルート（ファイル・セッション等）を一切公開しないこと
+//   - 署名対象の正規化文字列とテナント/アクターの固定（ブラウザからの偽装ヘッダーを上書き）
+//   - SSE のストリーミング、Origin 制限、ターミナル WebSocket アップグレードの転送と切断・終了時の後始末
+//   - 不正な設定や弱い/共有された資格情報では listen 前に失敗すること
+
 import { createHmac, createHash } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
@@ -13,6 +23,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runManagedWebServe } from './managed-web-serve.js';
 
+// 【補足】ブラウザ用トークンと、制御プレーンへの署名に使う運用者（operator）署名鍵。
+// 鍵末尾の改行と空白は、ファイル読み込み時のトリム処理を検証するための意図的なもの【推測】。
 const browserToken = 'browser-token';
 const signingKey = 'operator-signing-key-with-thirty-two-bytes\n ';
 
@@ -30,6 +42,12 @@ describe('dedicated Managed Web gateway', () => {
     body: Buffer;
   }> = [];
 
+  // 【補足】各テストの準備:
+  //   1. 環境変数 QWEN_SERVER_TOKEN を未設定にする（vi.stubEnv。afterEach の unstubAllEnvs で復元）
+  //   2. 一時ディレクトリに Web Shell の index.html とハッシュ付きアセットを置く
+  //   3. 署名鍵ファイルを所有者専用権限（0o600）で作成
+  //   4. 受信内容を calls に記録し handler に応答を任せる偽の制御プレーン（peer）を起動
+  //   5. ゲートウェイ設定ファイル（apiUrl・テナント・アクター・鍵ファイル）を保存
   beforeEach(async () => {
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
     calls.length = 0;
@@ -74,6 +92,7 @@ describe('dedicated Managed Web gateway', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】ゲートウェイ設定 JSON を書き出す。extra で項目を上書き/追加して不正設定を作れる。
   function saveConfig(extra: Record<string, unknown> = {}) {
     return writeFile(
       configFile,
@@ -87,6 +106,9 @@ describe('dedicated Managed Web gateway', () => {
     );
   }
 
+  // 【補足】ゲートウェイを起動する。ポート 0 で空きポートを使い、シグナルハンドラーは登録しない
+  // （テストプロセスの SIGINT 等を乗っ取らないため）。`Parameters<typeof f>[0]` は関数 f の
+  // 第 1 引数の型を取り出す TypeScript のユーティリティ型。
   async function start(
     options: Partial<Parameters<typeof runManagedWebServe>[0]> = {},
   ) {
@@ -103,6 +125,7 @@ describe('dedicated Managed Web gateway', () => {
     return gateway;
   }
 
+  // 【補足】ブラウザトークン付きでゲートウェイにリクエストするヘルパー（options.headers で上書き可能）。
   function get(path: string, options: RequestInit = {}) {
     return fetch(`${gateway!.url}${path}`, {
       ...options,
@@ -110,6 +133,10 @@ describe('dedicated Managed Web gateway', () => {
     });
   }
 
+  // 【補足】index.html とアセットは認証なしで配信され、HTML に managed 用 meta タグが入り、トークンや
+  // 署名鍵は埋め込まれないこと。/managed/boot・/capabilities・/health はトークンなし/誤りで 401、
+  // 正しいトークンで managed 専用の boot 情報を返す（鍵ファイルパスや鍵は含まない）。
+  // これらはゲートウェイ自身が応答し、制御プレーンには 1 件も転送されない（calls が 0 件）。
   it('serves public assets and authenticated Managed-only boot with a short browser token', async () => {
     await start();
     const html = await (await fetch(`${gateway!.url}/`)).text();
@@ -142,6 +169,9 @@ describe('dedicated Managed Web gateway', () => {
     expect(calls).toHaveLength(0);
   });
 
+  // 【補足】通常の `qwen serve` デーモンが持つルート（ファイル読み取り、ワークスペース、セッション、MCP、
+  // ACP 等）は、正しいトークンでも、HTML を要求する Accept（SPA へのフォールバック狙い）でも 404 JSON を
+  // 返し、制御プレーンにも転送しないことを検証。署名鍵ファイルを読まれる等の情報漏えいを防ぐ。
   it('rejects daemon routes even with a valid browser token and HTML Accept', async () => {
     await start();
     for (const accept of ['application/json', 'text/html']) {
@@ -175,6 +205,13 @@ describe('dedicated Managed Web gateway', () => {
     expect(calls).toHaveLength(0);
   });
 
+  // 【補足】制御プレーンへの中継の検証:
+  //   - ボディは 1 バイトも変えずに転送（前後の空白や漢字を含む UTF-8 もそのまま）
+  //   - ブラウザが送った X-Qwen-Tenant-Id / X-Qwen-Actor-Id は設定値（tenant-a / operator-a）で上書きされ、
+  //     Authorization と X-Qwen-Writer-Token は転送しない（なりすまし・資格情報漏えい防止）
+  //   - 署名は「qwen-broker-auth-v1 / メソッド / パス / クエリ / テナント / アクター / タイムスタンプ /
+  //     ボディの SHA-256 / Idempotency-Key」を改行で連結した正規化文字列の HMAC-SHA256
+  //   - 成果物（artifact）取得では Range と If-Match ヘッダーを保持して転送する
   it('signs exact bytes with the fixed principal and preserves artifact range', async () => {
     await start();
     const path = '/api/agent/web-shell/v1/sessions/create?q=a%2Fb+c';
@@ -213,6 +250,8 @@ describe('dedicated Managed Web gateway', () => {
     expect(calls[1]?.headers['if-match']).toBe('"revision"');
   });
 
+  // 【補足】SSE（Server-Sent Events）がバッファリングされずに最初のイベントから届くこと、
+  // ブラウザ側が AbortController で切断したら上流（制御プレーン）への接続も閉じることを検証。
   it('streams SSE without buffering and closes upstream on browser disconnect', async () => {
     let disconnected = false;
     handler = (_req, res) => {
@@ -238,6 +277,9 @@ describe('dedicated Managed Web gateway', () => {
     await vi.waitFor(() => expect(disconnected).toBe(true));
   });
 
+  // 【補足】0.0.0.0（非ループバック）でも認証付きで動作し、自身の URL と明示許可した Origin
+  // （https://managed.example）は 200、それ以外の Origin は 403（CSRF 対策）になること。
+  // また /acp への WebSocket アップグレードは受け付けない（upgrade イベントが来たら失敗）ことを検証。
   it('supports authenticated non-loopback HTTP and an explicit TLS ingress origin', async () => {
     await start({
       hostname: '0.0.0.0',
@@ -276,6 +318,9 @@ describe('dedicated Managed Web gateway', () => {
     });
   });
 
+  // 【補足】ターミナルの WebSocket アップグレードを制御プレーンへ転送する検証。パスとクエリ、
+  // チケットを含むサブプロトコル（Sec-WebSocket-Protocol: qwen-ws, qwen-bearer.ticket-abc）はそのまま渡し、
+  // 101 応答と選択されたサブプロトコル（qwen-ws）をブラウザへ返す。ゲートウェイの Bearer は転送しない。
   it('forwards the terminal upgrade to the control plane with its ticket subprotocol', async () => {
     let peerPath: string | undefined;
     let peerProtocol: string | undefined;
@@ -331,10 +376,14 @@ describe('dedicated Managed Web gateway', () => {
     );
     expect(peerProtocol).toBe('qwen-ws, qwen-bearer.ticket-abc');
     // The gateway bearer must not leak to the control-plane upgrade.
+    // ゲートウェイの Bearer トークンを制御プレーンへのアップグレードに漏らしてはならない。
     expect(peerAuthorization).toBeUndefined();
     peerSocket?.destroy();
   });
 
+  // 【補足】セッション ID 部分が '.' や '..'（パストラバーサルになり得るドットのみの値）のアップグレードは
+  // 制御プレーンに届けずに切断（ステータス 0 = 応答なしで接続終了）し、'tenant.v1' のような通常の
+  // ドット入り ID は 101 で転送されることを検証。
   it('rejects dot-only selectors at the standalone gateway while preserving ordinary dotted ids', async () => {
     const peerPaths: string[] = [];
     const peerSockets = new Set<import('node:stream').Duplex>();
@@ -400,6 +449,8 @@ describe('dedicated Managed Web gateway', () => {
     }
   });
 
+  // 【補足】101 後のトンネルで、ブラウザ → 制御プレーン（browser-to-java）と制御プレーン → ブラウザ
+  // （java-to-browser）の双方向にデータが中継されることを検証。
   it('relays distinct post-upgrade payloads in both directions', async () => {
     let peerSocket: import('node:stream').Duplex | undefined;
     let browserSocket: import('node:stream').Duplex | undefined;
@@ -456,6 +507,8 @@ describe('dedicated Managed Web gateway', () => {
     }
   });
 
+  // 【補足】制御プレーンがアップグレードを 401 で拒否した場合、ゲートウェイは 101 を返さず
+  // そのステータス（401）をブラウザへ転送することを検証。
   it('forwards the control-plane refusal status instead of completing a 101 relay', async () => {
     handler = (_req, res) => {
       res.writeHead(401);
@@ -489,6 +542,8 @@ describe('dedicated Managed Web gateway', () => {
     expect(status).toBe(401);
   });
 
+  // 【補足】101 後にブラウザ側が RST で突然切断した場合でも、上流のトンネルを破棄し、制御プレーン側に
+  // EOF/close が届くこと（半開き接続のまま PTY 等がリークしないこと）を 5 秒以内に確認する。
   it('tears down the upstream tunnel when the browser drops abruptly after the 101', async () => {
     let peerSocket: import('node:stream').Duplex | undefined;
     peer.on('upgrade', (_req, socket) => {
@@ -530,6 +585,9 @@ describe('dedicated Managed Web gateway', () => {
     // The control-plane relay reads EOF on its browser leg as 'end' (a full
     // 'close' needs the peer's writable side closed too); either proves the
     // tunnel was torn down rather than left half-open.
+    // 制御プレーン側の中継は、ブラウザ側の脚（leg）の EOF を 'end' として読む（完全な 'close' には
+    // 相手側の書き込み側も閉じる必要がある）。どちらが来ても、トンネルが半開きのまま放置されず
+    // 破棄されたことの証明になる。
     const peerClosed = new Promise<void>((resolve) => {
       peerSocket!.once('close', () => resolve());
       peerSocket!.once('end', () => resolve());
@@ -542,6 +600,9 @@ describe('dedicated Managed Web gateway', () => {
     // 101 Node has detached the socket from the ClientRequest, so the tunnel
     // must be destroyed explicitly or the control-plane relay never sees EOF
     // and the PTY plus its durable hold leak.
+    // ブラウザの突然の切断（RST）は 'end' なしで 'close' を発火させる。101 の後、Node はソケットを
+    // ClientRequest から切り離しているため、トンネルは明示的に破棄しなければならない。さもないと
+    // 制御プレーン側の中継が EOF を受け取れず、PTY とその永続的な保持（durable hold）がリークする。
     clientSocket.resetAndDestroy();
     await Promise.race([
       peerClosed,
@@ -550,6 +611,9 @@ describe('dedicated Managed Web gateway', () => {
     peerSocket?.destroy();
   });
 
+  // 【補足】ターミナルが接続中（アップグレード済みソケットあり）のままゲートウェイを close() しても
+  // ハングせず、ブラウザ側ソケットも閉じられることを検証。`.unref()` はタイマーが Node プロセスの
+  // 終了を妨げないようにする指定。Promise.race でタイムアウトと競わせて「ハングしない」ことを確かめる。
   it('shutdown destroys an attached terminal instead of hanging', async () => {
     let peerSocket: import('node:stream').Duplex | undefined;
     peer.on('upgrade', (_req, socket) => {
@@ -596,6 +660,8 @@ describe('dedicated Managed Web gateway', () => {
       );
     // An attached, idle terminal is an upgraded socket closeAllConnections()
     // does not reach; shutdown must destroy it rather than wait on it.
+    // 接続中でアイドルなターミナルは、closeAllConnections() が届かないアップグレード済みソケットである。
+    // シャットダウンはそれを待つのではなく破棄しなければならない。
     await Promise.race([
       gateway!.close(),
       timeout('gateway close hung with a terminal attached'),
@@ -607,6 +673,8 @@ describe('dedicated Managed Web gateway', () => {
     peerSocket?.destroy();
   });
 
+  // 【補足】制御プレーンが 101 を返さず保留しているアップグレード処理中にシャットダウンした場合、
+  // close() がハングせず、ブラウザ側ソケットを閉じ、遅れて届く 101 をブラウザへ中継しないことを検証。
   it('shutdown tears down an in-flight upgrade whose 101 is withheld', async () => {
     let peerSocket: import('node:stream').Duplex | undefined;
     const peerReceived = new Promise<void>((resolve) => {
@@ -614,6 +682,7 @@ describe('dedicated Managed Web gateway', () => {
         peerSocket = socket;
         socket.resume();
         // Withhold the 101 so the upgrade stays in flight at shutdown.
+        // 101 を返さずに保留し、シャットダウン時にアップグレードが処理中のままになるようにする。
         resolve();
       });
     });
@@ -650,6 +719,7 @@ describe('dedicated Managed Web gateway', () => {
         setTimeout(() => reject(new Error(message)), 5_000).unref(),
       );
     // Ensure the control-plane leg is actually established before shutdown.
+    // シャットダウン前に、制御プレーン側の脚が実際に確立していることを確かめる。
     await Promise.race([
       peerReceived,
       timeout('peer never received the upgrade'),
@@ -660,6 +730,8 @@ describe('dedicated Managed Web gateway', () => {
     ]);
     // Shutdown must tear the browser end down rather than wait on the in-flight
     // upgrade, and no late 101 may be relayed to a client that no longer exists.
+    // シャットダウンは処理中のアップグレードを待たずにブラウザ側を破棄しなければならず、
+    // もう存在しないクライアントへ遅れた 101 を中継してはならない。
     await Promise.race([
       clientClosed,
       timeout('client socket survived gateway shutdown'),
@@ -667,9 +739,17 @@ describe('dedicated Managed Web gateway', () => {
     expect(relayed101).toBe(false);
     // The control-plane leg is destroyed by shutdown; drop our reference so the
     // peer server can close cleanly.
+    // 制御プレーン側の脚はシャットダウンで破棄される。peer サーバーがきれいに閉じられるよう、
+    // こちらの参照も破棄しておく。
     peerSocket?.destroy();
   });
 
+  // 【補足】起動前検証（fail fast）:
+  //   - ブラウザトークンが未指定・空・空白のみ、または署名鍵と同じ値（共有された資格情報）なら拒否
+  //   - apiUrl がループバック以外・パス付き・クエリ付き、テナント ID に空白、アクター ID が空、
+  //     鍵ファイルが相対パス、設定ファイルに鍵そのものを直書き、のいずれも拒否
+  //   - 鍵が弱い（短い）場合も拒否
+  //   - トークン未指定でも環境変数 QWEN_SERVER_TOKEN があればそれを使って起動できる
   it('fails before listening for invalid configuration or missing, weak, shared credentials', async () => {
     for (const token of [
       undefined,

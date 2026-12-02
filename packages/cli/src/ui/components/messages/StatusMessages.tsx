@@ -78,7 +78,8 @@ export const StatusMessage: React.FC<StatusMessageProps> = ({
   );
 };
 
-// 【補足】情報メッセージ。presentation === 'subscription-success'（サブスクリプション登録成功）のときだけ
+// 【補足】情報メッセージ。presentation === 'subscription-success'（Qwen サブスクリプションでのサインイン成功。
+// packages/cli/src/ui/auth/useAuth.ts が発行）のときだけ
 // 特別なレイアウト: 先頭 2 行は ✓ 付き（各行の先頭 2 文字を slice(2) で除去して ✓ に置き換え）、
 // 3 行目以降は字下げした薄い色の補足行として描画する。それ以外は通常の StatusMessage で、
 // linkUrl があれば ink-link によるクリック可能なリンク（対応ターミナルのみ）を footer に出す。

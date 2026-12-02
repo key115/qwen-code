@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: エージェントがユーザーに質問する ask_user_question ツールの回答 UI。
+// LLM が「どれにしますか？」と選択肢付きの質問（複数可）を出したとき、これを権限リクエスト（PermissionRequest）
+// として受け取り、選択肢ボタン・自由入力欄（「その他」）・前へ/次へ・送信/無視ボタンを表示する。
+// - 質問の中身は request.rawInput.questions（ツール呼び出しの引数）から読む。
+// - 送信は request.options の 'allow_once' 選択肢、無視（キャンセル）は 'reject_once' / 'reject_always' を選んだ扱いで
+//   onConfirm に渡す。回答は「質問番号 → 表示文字列」の answers と、ID ベースの structuredAnswers の 2 形式。
+// - キーボード操作（数字キー/矢印/j,k/Home/End/Enter/Ctrl+Enter/Esc）とスクリーンリーダー対応（ARIA）に力を入れている。
+// - 呼び出し元: packages/web-shell/client/chat-core/ChatSurface.tsx（質問オーバーレイ）など。
 import {
   useState,
   useEffect,
@@ -16,6 +24,8 @@ import { localizeToolDisplayName } from './toolFormatting';
 import styles from './AskUserQuestion.module.css';
 import { BrowserNotificationControl } from './BrowserNotificationControl';
 
+// 【補足】1 つの質問の形。required（既定 true）、allowText（自由入力を許すか、既定 true）、
+// multiSelect（複数選択）、maxTextLength / multilineText（自由入力欄の制約・複数行入力）。
 interface Question {
   id?: string;
   question: string;
@@ -28,6 +38,8 @@ interface Question {
   multilineText?: boolean;
 }
 
+// 【補足】以下は小さな判定ヘルパー。選択肢の「値」は選択肢の添字を文字列化したもの（'0', '1', ...）。
+// questionRowCount は、自由入力可なら「その他」行を 1 行足した行数を返す（キーボード移動の範囲に使う）。
 function optionValue(index: number): string {
   return String(index);
 }
@@ -46,6 +58,8 @@ function questionRowCount(question: Question): number {
     : question.options.length;
 }
 
+// 【補足】下書き（回答途中の状態）の保存形式。キーは質問 ID（無ければ添字）、値は選んだ選択肢 ID と自由入力テキスト。
+// ホストはこれを保持しておき、別の画面/セッションへ切り替えて戻ったときに initialDraft として復元できる。
 export type AskUserQuestionDraft = Record<
   string,
   { optionIds: string[]; text: string }
@@ -61,19 +75,23 @@ interface AskUserQuestionProps {
   ) => Promise<boolean>;
   onError: (error: unknown, fallback: string) => void;
   variant?: 'inline' | 'floating';
-  /** Disables answering and submitting while keeping questions inspectable. */
+  /** Disables answering and submitting while keeping questions inspectable. （質問は閲覧できるまま、回答と送信を無効にする。） */
   disabled?: boolean;
-  /** Blocks only submission (Submit button and submit shortcuts) while keeping inputs editable. */
+  /** Blocks only submission (Submit button and submit shortcuts) while keeping inputs editable. （入力は編集可能なまま、送信（送信ボタンと送信ショートカット）だけを止める。） */
   submitDisabled?: boolean;
-  /** Optional initial draft hydrated when a request mounts or changes identity. */
+  /** Optional initial draft hydrated when a request mounts or changes identity. （リクエストのマウント時や別リクエストへの切替時に復元する、任意の初期下書き。） */
   initialDraft?: AskUserQuestionDraft;
-  /** Emitted after user-driven answer edits so a host can preserve drafts across switches. */
+  /** Emitted after user-driven answer edits so a host can preserve drafts across switches. （ユーザー操作で回答が変わった後に呼ばれ、ホストが切替をまたいで下書きを保持できるようにする。） */
   onDraftChange?: (draft: AskUserQuestionDraft) => void;
   customInputLabel?: string;
   /**
    * Opens a side task that explains the pending question before the user
    * answers. Omitted when the host has no side-task surface, which hides the
    * action entirely.
+   *
+   * 日本語
+   * ユーザーが回答する前に、保留中の質問を説明するサイドタスクを開く。
+   * ホストにサイドタスク表示の仕組みが無い場合は省略され、その操作（ボタン）自体が非表示になる。
    */
   onAskDetails?: () => void;
   /**
@@ -82,14 +100,23 @@ interface AskUserQuestionProps {
    * question in one pane doesn't steal focus from the pane the user is in; like
    * ToolApproval, keyboard handling is focus-scoped, so it stays operable once
    * the user tabs/clicks into it.
+   *
+   * 日本語
+   * この質問が最前面になったとき、最初の選択肢へキーボードフォーカスを引き寄せるか。既定は true。
+   * 分割表示のペインでは false を渡し、あるペインの質問がユーザーの作業中のペインからフォーカスを奪わないようにする。
+   * ToolApproval と同様にキーボード操作はフォーカス範囲内に限定されるので、ユーザーが Tab やクリックで
+   * 入ってくれば操作可能なままになる。
    */
   keyboardActive?: boolean;
 }
 
+// 【補足】`value is string` は型ガード（type predicate）。true を返したとき、呼び出し側で value が string 型に絞り込まれる
+// （Java の instanceof 後のキャスト不要化に近い）。空白だけの入力は「回答なし」とみなす。
 function hasCustomAnswer(value: string | undefined): value is string {
   return Boolean(value?.trim());
 }
 
+// 【補足】その質問に回答済みか: 自由入力があれば回答済み。複数選択なら 1 つ以上選択、単一選択なら有効な選択肢を選択していること。
 function isQuestionAnswered(
   question: Question,
   index: number,
@@ -109,6 +136,12 @@ function isQuestionAnswered(
   );
 }
 
+// 【補足】下書き（AskUserQuestionDraft）から画面の内部状態を復元する（hydrate = 保存データから状態を組み立てる）。
+// 1. 各質問について、下書きの選択肢 ID を現在の選択肢の添字に対応付ける（存在しない ID や重複は無視）。
+// 2. 複数選択なら選択集合と自由入力の両方、単一選択なら選択肢を優先し、無ければ自由入力を復元。
+// 3. 最初の質問が必須・単一選択で未回答なら、先頭の選択肢を既定で選んでおく。
+// 4. 最初にフォーカス（選択ハイライト）する行の添字 firstSelectedIdx を決める。
+// 内部状態のキーは質問の添字（number）、下書きのキーは質問 ID である点に注意。
 function hydrateQuestionDraft(
   questions: readonly Question[],
   draft: AskUserQuestionDraft | undefined,
@@ -179,6 +212,7 @@ function hydrateQuestionDraft(
   return { answers, selectedMulti, customInputs, firstSelectedIdx };
 }
 
+// 【補足】hydrateQuestionDraft の逆変換。内部状態から下書きを作る（何も回答していない質問は含めない）。
 function buildQuestionDraft(
   questions: readonly Question[],
   multiSelections: Record<number, string[]>,
@@ -206,6 +240,11 @@ function buildQuestionDraft(
   return draft;
 }
 
+// 【補足】コンポーネント本体。状態の主なもの:
+// - currentIdx: 表示中の質問番号。selectedIdx: その質問内でハイライト（フォーカス）中の行。
+// - answers（単一選択の回答）/ selectedMulti（複数選択の回答）/ customInputs（自由入力）: いずれも質問番号がキー。
+// - customFocused: 自由入力欄を編集中か。collapsed: パネルを折りたたみ中か。submitting: 送信中か。
+// 多数の useRef は「再描画を待たずに最新値を読みたい」値や、一度きりのフォーカス移動フラグを保持するために使っている。
 export function AskUserQuestion({
   request,
   onConfirm,
@@ -219,6 +258,7 @@ export function AskUserQuestion({
   customInputLabel,
   onAskDetails,
 }: AskUserQuestionProps) {
+  // 【補足】送信ショートカットの表示を Mac なら ⌘↵、それ以外は Ctrl↵ にする（SSR 等で navigator が無い場合も考慮）。
   const submitShortcutLabel =
     typeof navigator !== 'undefined' &&
     /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '')
@@ -256,6 +296,9 @@ export function AskUserQuestion({
   const submissionAttemptRef = useRef(0);
   // Roving-tabindex refs: option buttons (one per question option) plus the
   // "Other" trigger that reveals the custom input.
+  // 日本語
+  // ローヴィング・タブインデックス（roving tabindex: グループ内で Tab 到達可能な要素を 1 つだけにし、
+  // 矢印キーで移動させる手法）用の参照。選択肢ボタン（選択肢ごとに 1 つ）と、自由入力欄を開く「その他」ボタン。
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const customRef = useRef<HTMLButtonElement | null>(null);
   const selectedIdxRef = useRef<number | null>(selectedIdx);
@@ -266,6 +309,8 @@ export function AskUserQuestion({
   const focusAfterQuestionChangeRef = useRef(false);
   const focusCustomTriggerAfterEditRef = useRef(false);
   const focusCustomTriggerAfterSubmitFailureRef = useRef(false);
+  // 【補足】props のコールバック/初期値を ref に毎回代入しておくと、effect の依存配列に入れずに最新値を参照できる
+  // （コールバックが変わるたびに effect が再実行されるのを避ける定型パターン）。
   const initialDraftRef = useRef(initialDraft);
   initialDraftRef.current = initialDraft;
   const onDraftChangeRef = useRef(onDraftChange);
@@ -275,6 +320,8 @@ export function AskUserQuestion({
   const questionTextId = useId();
   const headingId = useId();
 
+  // 【補足】別の質問リクエストに切り替わったら（questions または request.id が変化）、下書きから状態を全部作り直す。
+  // submissionAttemptRef を進めることで、前のリクエストの送信結果（遅れて返る Promise）を無視させる。
   useEffect(() => {
     if (
       hydratedSourceRef.current.questions === questions &&
@@ -292,6 +339,9 @@ export function AskUserQuestion({
     setCurrentIdx(0);
     // Sync the ref too so the focus effect (which runs in this same commit on a
     // new request) reads the fresh index, not the previous request's selection.
+    // 日本語
+    // ref も同期しておく。新しいリクエストでは同じコミット内でフォーカス用 effect が走るため、
+    // 前のリクエストの選択ではなく新しい添字を読ませる必要がある。
     selectedIdxByQuestionRef.current = { 0: hydrated.firstSelectedIdx };
     selectedIdxRef.current = hydrated.firstSelectedIdx;
     setSelectedIdx(hydrated.firstSelectedIdx);
@@ -302,6 +352,8 @@ export function AskUserQuestion({
     focusCustomTriggerAfterSubmitFailureRef.current = false;
   }, [questions, request.id]);
 
+  // 【補足】ユーザー操作で回答が変わったとき（draftDirtyRef が true）だけ、ホストへ下書きを通知する。
+  // 初期復元や切替時の状態リセットでは通知しない。
   useEffect(() => {
     if (!draftDirtyRef.current || !onDraftChangeRef.current) return;
     onDraftChangeRef.current(
@@ -309,6 +361,7 @@ export function AskUserQuestion({
     );
   }, [answers, customInputs, questions, selectedMulti]);
 
+  // 【補足】表示中の質問に関する派生値。cancelOption は「無視」ボタンに使う拒否系の選択肢。
   const current = questions[currentIdx];
   const isMulti = current?.multiSelect ?? false;
   const currentRequired = current ? isQuestionRequired(current) : true;
@@ -328,6 +381,9 @@ export function AskUserQuestion({
     [currentIdx],
   );
 
+  // 【補足】従来形式の回答 { "0": "ラベル", "1": "A, B, 自由入力" } を作る。
+  // 複数選択は選択ラベル（+自由入力）をカンマ区切り、単一選択は選択ラベル、無ければ自由入力。
+  // 引数の既定値に現在の state を使い、キー操作直後の「まだ state に反映されていない最新値」も渡せるようにしている。
   const buildResult = useCallback(
     (
       multiSelections: Record<number, string[]> = selectedMulti,
@@ -361,6 +417,8 @@ export function AskUserQuestion({
     [questions, selectedMulti, customInputs, answers],
   );
 
+  // 【補足】ID ベースの構造化回答（QuestionAnswer[]: chat-core/contract.ts）を作る。
+  // value は従来形式の表示文字列、optionIds は全選択肢に ID がある場合のみ、text は自由入力がある場合のみ付ける。
   const buildStructuredAnswers = useCallback(
     (
       multiSelections: Record<number, string[]> = selectedMulti,
@@ -387,6 +445,9 @@ export function AskUserQuestion({
             );
         // Unanswered optional questions are omitted from structured answers
         // (Managed backends reject answer objects with neither optionIds nor text).
+        // 日本語
+        // 未回答の任意質問は構造化回答から除外する
+        // （マネージド環境のバックエンドは optionIds も text も無い回答オブジェクトを拒否するため）。
         if (
           !isQuestionRequired(question) &&
           selected.length === 0 &&
@@ -411,6 +472,10 @@ export function AskUserQuestion({
     [answers, buildResult, customInputs, questions, selectedMulti],
   );
 
+  // 【補足】選んだ選択肢（送信 or 無視）をホストへ通知する。
+  // - submittedRef で二重送信を防止。onConfirm が false を返すか例外なら失敗扱い。
+  // - attempt 番号で「この送信がまだ最新か」を確認し、リクエストが切り替わった後の失敗は無視する。
+  // - 失敗時は送信可能な状態へ戻し、onError でエラー表示を依頼する。
   const submitDecision = useCallback(
     async (
       optionId: string,
@@ -442,6 +507,8 @@ export function AskUserQuestion({
     [disabled, onConfirm, onError, request.id, t],
   );
 
+  // 【補足】送信処理: 必須質問がすべて回答済みか確認 → 'allow_once' の選択肢を探す → 全質問・全選択肢に ID があれば
+  // 構造化回答も付けて submitDecision。ID が欠けている（古い形式の）質問では従来形式の回答のみを送る。
   const handleSubmit = useCallback(
     (
       submittedAnswers?: Record<string, string>,
@@ -521,6 +588,8 @@ export function AskUserQuestion({
     void submitDecision(cancelOption.id);
   }, [cancelOption, disabled, submitDecision]);
 
+  // 【補足】「その他」の自由入力欄を開いてフォーカスする。単一選択では自由入力と選択肢は排他なので、選択肢の回答を外す。
+  // 既存の入力に改行があるか multilineText 指定なら textarea（複数行）、そうでなければ input を使う。
   const focusCustomInput = useCallback(
     (initialValue?: string) => {
       if (!currentAllowText || controlsDisabled) return;
@@ -556,6 +625,7 @@ export function AskUserQuestion({
     ],
   );
 
+  // 【補足】選択肢を選ぶ。複数選択ならトグル、単一選択なら選択（任意質問で同じものを再度選ぶと解除）し、自由入力を消す。
   const handleSelectOption = useCallback(
     (idx: number) => {
       if (!current || controlsDisabled) return;
@@ -606,6 +676,7 @@ export function AskUserQuestion({
     ],
   );
 
+  // 【補足】複数選択の質問で選択肢のオン/オフを切り替える。
   const handleToggle = useCallback(
     (idx: number) => {
       if (!current || !isMulti || controlsDisabled) return;
@@ -637,6 +708,9 @@ export function AskUserQuestion({
   // Unified option activation for click, native Enter/Space, and digit
   // shortcuts: the "Other" row reveals/focuses the custom input; otherwise
   // toggle (multi) or pick (single).
+  // 日本語
+  // クリック、ネイティブの Enter/Space、数字キーショートカットに共通の選択肢決定処理:
+  // 「その他」行なら自由入力欄を表示/フォーカスし、それ以外は複数選択ならトグル、単一選択なら選択する。
   const chooseOption = useCallback(
     (idx: number) => {
       if (!current || controlsDisabled) return;
@@ -666,6 +740,10 @@ export function AskUserQuestion({
   // tabindex, and — for required single-select — the committed answer in sync,
   // so aria-checked follows focus per the radiogroup contract. Optional
   // single-select moves focus only so navigating never fabricates an answer.
+  // 日本語
+  // 選択位置を指定した添字へ動かし、フォーカス・ローヴィング tabindex・（必須の単一選択なら）確定済み回答を同期させる。
+  // こうすることで radiogroup の仕様どおり aria-checked がフォーカスに追従する。任意の単一選択ではフォーカスだけを動かし、
+  // 移動しただけで勝手に回答が作られないようにする。
   const selectIndex = useCallback(
     (idx: number) => {
       if (!current) return;
@@ -705,6 +783,7 @@ export function AskUserQuestion({
     ],
   );
 
+  // 【補足】選択位置を delta（+1 / -1）だけ動かす。末尾の次は先頭へ戻る（循環）。
   const moveSelection = useCallback(
     (delta: number) => {
       if (!current) return;
@@ -712,12 +791,15 @@ export function AskUserQuestion({
       if (total === 0) return;
       // Compute from the ref (kept in sync) so rapid key repeats advance
       // correctly before re-render.
+      // ref（常に同期済み）から計算するので、キーを押しっぱなしにした連続入力でも再描画を待たずに正しく進む。
       const base = selectedIdxRef.current ?? 0;
       selectIndex((base + delta + total) % total);
     },
     [current, selectIndex],
   );
 
+  // 【補足】質問を切り替えたときに、どの行をハイライトするか決める:
+  // 以前その質問で覚えていた位置 → 自由入力があれば「その他」行 → 単一選択なら回答済みの選択肢 → 先頭。
   const getSelectedIndexForQuestion = useCallback(
     (questionIdx: number): number | null => {
       const question = questions[questionIdx];
@@ -748,6 +830,7 @@ export function AskUserQuestion({
     [answers, customInputs, questions],
   );
 
+  // 【補足】表示する質問を切り替える。必須の単一選択で未回答なら、先頭の選択肢を既定回答として入れる。
   const selectQuestion = useCallback(
     (nextIdx: number) => {
       const question = questions[nextIdx];
@@ -784,6 +867,8 @@ export function AskUserQuestion({
     selectQuestion(currentIdx + 1);
   }, [currentIdx, questions.length, selectQuestion]);
 
+  // 【補足】Enter 等で「次へ進む」: 最後の質問でなければ次の質問へ、最後なら送信する。
+  // 送信に失敗したときに備え、自由入力中だったら「その他」ボタンへフォーカスを戻すフラグを立てる。
   const advanceQuestion = useCallback(
     (
       submittedAnswers?: Record<string, string>,
@@ -813,6 +898,9 @@ export function AskUserQuestion({
     ],
   );
 
+  // 【補足】以下 3 つの effect はフォーカス制御:
+  // (1) 質問切替後にハイライト行へフォーカス、(2) Esc で自由入力を抜けたら「その他」ボタンへ、
+  // (3) 送信失敗後にフォーカスが失われていたら（body にあるなら）「その他」ボタンへ戻す。
   useEffect(() => {
     if (!focusAfterQuestionChangeRef.current || !current) return;
     focusAfterQuestionChangeRef.current = false;
@@ -848,6 +936,8 @@ export function AskUserQuestion({
     }
   }, [customFocused, submitting]);
 
+  // 【補足】自由入力欄のキー処理。IME 変換中（isComposing / keyCode 229）は無視（日本語入力の確定 Enter で送信しないため）。
+  // Esc で入力欄を閉じる、Enter（textarea で Shift+Enter は改行）で次の質問へ進む/送信。
   const handleCustomInputKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
@@ -873,6 +963,17 @@ export function AskUserQuestion({
 
   // Panel-wide action shortcuts stay consistent across controls;
   // option navigation remains scoped to the roving-tabindex option group.
+  // 日本語
+  // パネル全体の操作ショートカット（送信・無視など）はどのコントロール上でも同じに動かし、
+  // 選択肢の移動はローヴィング tabindex の選択肢グループ内にフォーカスがあるときだけ効くようにする。
+  // 【補足】処理の順序:
+  // 1. ブラウザ通知の設定ポップオーバーが開いている間は、送信/選択系のキーを握りつぶす（誤送信防止）。
+  // 2. IME 変換中は無視。折りたたみ中は Esc / Ctrl+Enter を無効化するだけ。
+  // 3. Ctrl/Cmd+Enter で送信。入力欄上ならそれ以外は入力欄に任せる。Esc で無視（キャンセル）。
+  // 4. 選択肢以外にフォーカスがあるとき: ←/→ で質問移動、↑/↓ で選択肢グループへフォーカスを入れる。
+  // 5. 選択肢上: ←/→ 質問移動、↓/j・↑/k 行移動、Home/End 先頭/末尾、Enter 決定して次へ、1〜9 で直接選択。
+  //    Enter では、まだ選んでいない選択肢を「選んでから進む」ために、更新後の値を直接 advanceQuestion に渡している
+  //    （setState は非同期なので、state 経由だと古い値で送信されてしまう）。
   const handleKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLDivElement>) => {
       if (
@@ -1036,6 +1137,11 @@ export function AskUserQuestion({
   // Pull focus to the current option (or the custom input while editing) when
   // this question becomes the topmost one or a new request arrives. See
   // ToolApproval's matching effect for the prev-flag reasoning.
+  // 日本語
+  // この質問が最前面になったとき、または新しいリクエストが届いたときに、現在の選択肢（編集中なら自由入力欄）へ
+  // フォーカスを引き寄せる。直前値フラグ（prev-flag）を使う理由は ToolApproval の対応する effect を参照。
+  // 【補足】keyboardActive が false → true に変わった瞬間か、リクエストが変わった瞬間だけフォーカスし、
+  // 毎回の再描画でフォーカスを奪い続けないようにしている。
   const prevKeyboardActiveRef = useRef(false);
   const prevRequestIdRef = useRef(request.id);
   useEffect(() => {
@@ -1056,6 +1162,7 @@ export function AskUserQuestion({
     }
   }, [current, currentAllowText, currentIdx, keyboardActive, request.id]);
 
+  // 【補足】質問が無ければ何も描画しない（フックの呼び出し順を保つため、早期 return はすべての Hook 呼び出しの後に置く）。
   if (questions.length === 0) return null;
 
   const displayIdx = Math.min(currentIdx, questions.length - 1);
@@ -1069,6 +1176,8 @@ export function AskUserQuestion({
     !customFocused &&
     selectedIdx === current.options.length &&
     !hasCurrentCustomAnswer;
+  // 【補足】画面下部に出すショートカットの案内文を、状態（自由入力中か・複数選択か・最後の質問か・質問が 1 問だけか）
+  // に応じて切り替える。2 問目以降なら「← 前へ」の案内を前に付ける。
   const contextualShortcutHint =
     customFocused && !hasCurrentCustomAnswer
       ? t('askUser.shortcuts.inputEmpty')
@@ -1106,6 +1215,15 @@ export function AskUserQuestion({
       ? `${t('askUser.shortcuts.previous')} · ${contextualShortcutHint}`
       : contextualShortcutHint;
 
+  // 【補足】JSX 内の既存コメント（{/* ... */}）の訳:
+  // - "Header line like CLI": CLI と同様の見出し行。
+  // - "Progress indicator + collapse toggle": 進捗表示（質問数のタブ）と折りたたみボタン。
+  // - "Question text": 質問文。
+  // - "Options list — roving tabindex. ...": 選択肢リスト（ローヴィング tabindex）。単一選択は radio の意味付け
+  //   （radiogroup/radio + aria-checked）でスクリーンリーダーに排他性を伝え、複数選択はトグルボタン（aria-pressed）を使う。
+  //   「その他」行は入力欄を表示するトリガー（ボタンの中に対話的要素を入れ子にしないため、入力欄はボタンの外に置く）。
+  // - "Other / custom input option": 「その他」/ 自由入力の選択肢。
+  // 【補足】onMouseDown: 入力欄やボタン以外をクリックしたらパネル自体にフォーカスし、キーボードショートカットを受けられるようにする。
   return (
     <div
       className={`${styles.question} ${
@@ -1119,6 +1237,10 @@ export function AskUserQuestion({
       // with BOTH the tool name and the question (otherwise the tool-name
       // context is dropped). The tool-name span is display:none but accname
       // still uses a directly-referenced hidden element's text.
+      // 日本語
+      // aria-labelledby は aria-label より優先されるので、展開時はツール名と質問文の「両方」で
+      // ダイアログを命名する（そうしないとツール名の文脈が失われる）。ツール名の span は display:none だが、
+      // アクセシブルネーム計算（accname）は直接参照された非表示要素のテキストも使う。
       aria-labelledby={collapsed ? undefined : `${headingId} ${questionTextId}`}
       onMouseDown={(e) => {
         const target = e.target as HTMLElement;
@@ -1190,7 +1312,7 @@ export function AskUserQuestion({
       {!collapsed && (
         <>
           {current ? (
-            /* Question content */
+            /* Question content （質問の内容） */
             <>
               {/* Question text */}
               <p className={styles.text} id={questionTextId}>
@@ -1277,6 +1399,10 @@ export function AskUserQuestion({
                         // inner trigger/input — activate the "Other" option. The
                         // trigger button has no onClick of its own; its click (and
                         // native Enter/Space activation) bubbles up to here.
+                        // 日本語
+                        // 行全体がクリック可能（styles.option で cursor:pointer が付く）なので、内側のトリガーや入力欄だけでなく
+                        // 余白部分のクリックでも「その他」が有効になる。トリガーボタン自体は onClick を持たず、そのクリック
+                        // （およびネイティブの Enter/Space による起動）はここまでバブリング（伝播）してくる。
                         onClick={() => {
                           if (!controlsDisabled) {
                             chooseOption(current.options.length);
@@ -1335,6 +1461,7 @@ export function AskUserQuestion({
                               // Clicking inside the textarea positions the caret;
                               // don't let it bubble to the row's onClick and
                               // re-trigger the option choice.
+                              // textarea 内のクリックはキャレット位置の指定なので、行の onClick へ伝播させて選択処理を再実行させない。
                               onClick={(e) => e.stopPropagation()}
                               onFocus={() =>
                                 rememberSelectedIndex(current.options.length)
@@ -1366,6 +1493,7 @@ export function AskUserQuestion({
                               // Clicking inside the input positions the caret; don't
                               // let it bubble to the row's onClick and re-trigger the
                               // option choice.
+                              // input 内のクリックはキャレット位置の指定なので、行の onClick へ伝播させて選択処理を再実行させない。
                               onClick={(e) => e.stopPropagation()}
                               onFocus={() =>
                                 rememberSelectedIndex(current.options.length)

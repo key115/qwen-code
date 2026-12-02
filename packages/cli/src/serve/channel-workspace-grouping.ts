@@ -10,7 +10,7 @@ import type { WorkspaceRuntimeProvenance } from './managed-scratch-workspace.js'
 import type { ServeChannelSelection } from './types.js';
 
 // 【補足】このファイルの役割: `qwen serve` デーモンで `--channel` 指定されたチャネル
-// （Slack/DingTalk 等の外部チャットボット連携）を、どの登録済みワークスペースが
+// （DingTalk/Telegram/Feishu 等の外部チャットボット連携）を、どの登録済みワークスペースが
 // 所有するかで振り分ける（グルーピングする）純粋関数を提供する。
 // 主な呼び出し元: packages/cli/src/serve/run-qwen-serve.ts の
 // resolveChannelWorkspaceGroupsAtListen() やチャネル再起動処理。

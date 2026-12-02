@@ -103,7 +103,8 @@ export function registerSubscriptionAuthRoutes(
   const queries = new Set<AbortController>();
   let disposed = false;
   let signingOut = false;
-  // 【補足】dispose（停止）後はすべてのルートを 404 にするミドルウェア。
+  // 【補足】dispose（停止）後にフロー・userinfo・revoke の各ルートを 404 にするミドルウェア。
+  // GET /auth/subscription はこれを通さず、停止後は enabled: false を返す。
   const allowed: RequestHandler = (_req, res, next) => {
     if (disposed) {
       res.status(404).json({ code: 'subscription_unavailable' });
@@ -290,7 +291,7 @@ export function registerSubscriptionAuthRoutes(
       }
     },
   );
-  // 【補足】停止関数。以後のリクエストは allowed ミドルウェアで 404 になる。
+  // 【補足】停止関数。以後、allowed ミドルウェアを通るルートへのリクエストは 404 になる。
   return () => {
     disposed = true;
     for (const id of flows.keys()) cancel(id);

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./presentation.ts の deriveAgentViewPresentation() の単体テスト。
+// Agent View のセッション状態ファイル（state）とアクティビティファイル（activity）から、
+// 一覧表示用のグループ（working / needs_input / completed）、アイコンの形と色、サブタイトル、
+// 可能な操作（返信・停止・休止・再起動など）を導出する純粋関数を検証する。
+// 結果は supervisor-process.ts（追加入力・休止の可否判定）や一覧 UI で使われる。
+// 入力は末尾の session() / activity() ファクトリで既定値＋差分（overrides）として作る。
 import { describe, expect, it } from 'vitest';
 import type {
   AgentViewActivityFile,
@@ -12,6 +18,7 @@ import type {
 import { deriveAgentViewPresentation } from './presentation.js';
 
 describe('deriveAgentViewPresentation', () => {
+  // 【補足】作業中（working）のセッションは Working グループに入り、停止はできるが返信（追加入力）はできない。
   it('maps running sessions to the Working group', () => {
     expect(
       deriveAgentViewPresentation({
@@ -30,6 +37,9 @@ describe('deriveAgentViewPresentation', () => {
     });
   });
 
+  // 【補足】入力待ちの区別を検証する:
+  // - blocking（ツール実行の承認待ち等）: inputState='permission'。答えないと進まないので、自由な返信や休止は不可
+  // - soft（モデルが応答を待っているだけ、または soft 指定の質問）: inputState='soft_question'。返信・休止とも可
   it('distinguishes blocking needs input from soft questions', () => {
     expect(
       deriveAgentViewPresentation({
@@ -79,6 +89,7 @@ describe('deriveAgentViewPresentation', () => {
     });
   });
 
+  // 【補足】設定確認待ち（setting_confirmation）は認証・設定入力（auth_or_settings）として分類する。
   it('classifies settings confirmations as auth or settings input', () => {
     expect(
       deriveAgentViewPresentation({
@@ -94,6 +105,9 @@ describe('deriveAgentViewPresentation', () => {
     });
   });
 
+  // 【補足】完了（ready）・ユーザー停止（stopped）・失敗（failed）はすべて Completed グループ。
+  // 完了時のサブタイトルは最後の結果（lastResult）。プロセスが終了済み（exited）の停止・失敗セッションは
+  // 再起動可能（restartable）で、アタッチ・返信・再生成（respawn）ができる。
   it('keeps ready, stopped, and failed sessions in the Completed group', () => {
     expect(
       deriveAgentViewPresentation({
@@ -146,6 +160,7 @@ describe('deriveAgentViewPresentation', () => {
   });
 });
 
+// 【補足】テスト用のセッション状態ファイル（既定はアイドル・プロセス生存・未アタッチの managed セッション）。
 function session(
   overrides: Partial<AgentViewSessionStateFile> = {},
 ): AgentViewSessionStateFile {
@@ -166,6 +181,7 @@ function session(
   };
 }
 
+// 【補足】テスト用のアクティビティファイル（何を待っているか waitingFor、最後の結果 lastResult 等を上書きする）。
 function activity(
   overrides: Partial<AgentViewActivityFile> = {},
 ): AgentViewActivityFile {

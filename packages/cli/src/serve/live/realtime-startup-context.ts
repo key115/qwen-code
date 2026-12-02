@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Live（リアルタイム音声会話）の開始時に、上流 Realtime モデル
+// （qwen-realtime-session.ts で接続する DashScope Realtime API）へ渡す「起動時コンテキスト」文字列を組み立てる。
+// 内容は次の 4 セクションで、それぞれにトークン予算（上限）があり、超えた分は中央を省略して切り詰める。
+//   1. Current Thread: 結び付いたエージェントセッションの直近のユーザー/アシスタントのやり取り
+//   2. Recent Work: 全ワークスペースの最近のセッション一覧（Git リポジトリ単位にグループ化）
+//   3. Machine / Workspace Map: カレントディレクトリ・Git ルート・ホームのディレクトリツリー（浅く）
+//   4. Notes: このコンテキストの作り方の説明
+// 主な呼び出し元: packages/cli/src/serve/live/live-session-coordinator.ts（通話開始時に
+// buildRealtimeStartupContext() を呼び、結果を buildQwenRealtimeInstructions() でシステム指示に埋め込む）。
+// 【補足】トークン数は実際のトークナイザーを使わず「UTF-8 で 4 バイト ≒ 1 トークン」と近似している。
+// 音声モデルの指示は短くしておく必要があるため、厳密さより軽さを優先した設計と考えられる（【推測】）。
+
 import { readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -24,6 +36,10 @@ import type {
 } from '../workspace-registry.js';
 import { createWorkspaceRuntimeSessionService } from '../workspace-runtime-storage.js';
 
+// 【補足】コンテキスト冒頭の説明文（モデル向けプロンプト）と、各セクション・件数の上限。
+// *_TOKEN_BUDGET はセクションごとのおおよそのトークン上限、MAX_* は列挙件数・文字数の上限、
+// TREE_MAX_DEPTH / DIR_ENTRY_LIMIT はディレクトリツリーの深さと 1 ディレクトリあたりの表示件数。
+// NOISY_DIR_NAMES はツリーに出しても役に立たないビルド成果物・キャッシュ等のディレクトリ名。
 const STARTUP_CONTEXT_HEADER =
   'Startup context from Qwen Code.\nThis is background context about recent work and machine/workspace layout. It may be incomplete or stale. Use it to inform responses, and do not repeat it back unless relevant.';
 const CURRENT_THREAD_SECTION_TOKEN_BUDGET = 1_200;
@@ -53,6 +69,7 @@ const NOISY_DIR_NAMES = new Set([
 ]);
 const debugLogger = createDebugLogger('LIVE_REALTIME_CONTEXT');
 
+// 【補足】Recent Work セクション用に、セッション一覧の 1 件（SessionListItem）から必要な情報だけを抜き出した形。
 interface RecentThread {
   cwd: string;
   updatedAt: number;
@@ -60,6 +77,8 @@ interface RecentThread {
   gitBranch?: string;
 }
 
+// 【補足】buildRealtimeStartupContext() の引数。runtime + sessionId で現在のスレッド履歴を読み、
+// workspaceRegistry で全ワークスペースの最近のセッションを列挙する。userRoot 省略時はホームディレクトリ。
 export interface RealtimeStartupContextOptions {
   runtime: WorkspaceRuntime;
   workspaceRegistry: WorkspaceRegistry;
@@ -68,10 +87,14 @@ export interface RealtimeStartupContextOptions {
   userRoot?: string;
 }
 
+// 【補足】UTF-8 バイト数 ÷ 4 の切り上げで、おおよそのトークン数を求める。
 function approxTokenCount(text: string): number {
   return Math.ceil(Buffer.byteLength(text, 'utf8') / APPROX_BYTES_PER_TOKEN);
 }
 
+// 【補足】UTF-8 で byteLimit バイトに収まる先頭部分（takeUtf8Suffix は末尾部分）を、文字の途中で切らずに取り出す。
+// `for...of` やスプレッド `[...text]` は文字列をコードポイント単位で走査するので、絵文字などの
+// サロゲートペアも 1 文字として扱われる（Java の char 単位の走査とは異なる点に注意）。
 function takeUtf8Prefix(text: string, byteLimit: number): string {
   let bytes = 0;
   let result = '';
@@ -98,6 +121,10 @@ function takeUtf8Suffix(text: string, byteLimit: number): string {
   return result;
 }
 
+// 【補足】テキストを指定トークン予算（≒ budgetTokens × 4 バイト）に収める。超える場合は
+// 「先頭の半分 + `…N tokens truncated…` + 末尾の半分」の形にして中央を省略する。
+// 省略マーカー自体もバイト数を食うため、結果が上限に収まるまで本文の使用バイト数を 1 ずつ減らして再試行する。
+// 例: 予算 10 トークン（40 バイト）なら、マーカー（約 20 バイト強）を差し引いた残りを先頭と末尾で半分ずつ使う。
 export function truncateRealtimeTextToTokenBudget(
   text: string,
   budgetTokens: number,
@@ -127,10 +154,18 @@ export function truncateRealtimeTextToTokenBudget(
   return '';
 }
 
+// 【補足】チャット記録 1 件のメッセージ部品（parts）をテキストに連結する。`?.` と `??` で message 欠落時は空配列扱い。
 function textOf(record: ChatRecord): string {
   return partToString(record.message?.parts ?? []).trim();
 }
 
+// 【補足】Current Thread セクションの本文を作る。
+// 1. 記録を「実ユーザーの発言で始まるターン」に区切る（provenance が real_user 以外＝自動生成の
+//    ユーザーメッセージは除外。最初のユーザー発言より前のアシスタント発言も捨てる）。
+// 2. 新しいターンから順に、1 ターンあたり REALTIME_TURN_TOKEN_BUDGET、全体で
+//    CURRENT_THREAD_SECTION_TOKEN_BUDGET の範囲で追加する。
+// 3. 1 ターンも入らなければ undefined（セクション自体を省略）。
+// 新しい順に並ぶため、見出しは「Latest turn」「Previous turn 1」… となる。
 function buildCurrentThreadSection(
   records: readonly ChatRecord[],
 ): string | undefined {
@@ -207,6 +242,9 @@ function recentThread(item: SessionListItem): RecentThread {
   };
 }
 
+// 【補足】登録済みの全ワークスペースから、アクティブ（未アーカイブ）なセッションを並列に取得し、
+// 更新時刻の新しい順に最大 MAX_RECENT_THREADS 件を返す。エージェントが内部的に作ったセッション
+// （AGENT_*_SESSION_SOURCE_TYPE）は人の作業ではないので除外する。失敗しても起動は止めず空配列を返す。
 async function loadRecentThreads(
   workspaceRegistry: WorkspaceRegistry,
 ): Promise<RecentThread[]> {
@@ -239,10 +277,17 @@ async function loadRecentThreads(
   }
 }
 
+// 【補足】グループ化のキー。Git リポジトリ内なら Git ルート、そうでなければディレクトリそのもの。
 function groupRoot(cwd: string): string {
   return findGitRoot(cwd) ?? cwd;
 }
 
+// 【補足】Recent Work セクションの本文を作る。
+// 1. 最近のセッションを groupRoot() でグループ化する。
+// 2. 現在のディレクトリのグループを先頭に、残りは最新活動の新しい順（同じならパス名順）に並べ、最大 MAX_RECENT_WORK_GROUPS 個。
+// 3. 各グループに見出し・件数・最終活動時刻・ブランチと、最初のユーザー発言（重複除去・空白正規化・長さ制限）を列挙する。
+// 行数が 5 を超えるグループだけを出力する。ブランチ行が無い場合は発言 0 件のグループ（見出し等の 5 行だけ）が除外される。
+// 【注意: 実装との差異】ブランチ行（Latest branch）がある場合は発言 0 件でも 6 行になり、そのまま出力される。
 function buildRecentWorkSection(
   currentCwd: string,
   recentThreads: readonly RecentThread[],
@@ -300,10 +345,14 @@ function buildRecentWorkSection(
   return sections.length > 0 ? sections.join('\n\n') : undefined;
 }
 
+// 【補足】隠しファイル（`.` 始まり）と NOISY_DIR_NAMES をツリーから除外する判定。
 function isNoisyName(name: string): boolean {
   return name.startsWith('.') || NOISY_DIR_NAMES.has(name);
 }
 
+// 【補足】ディレクトリを再帰的に読み、`- name/` 形式のインデント付き行を lines に追加する（深さ TREE_MAX_DEPTH まで）。
+// ディレクトリを先、ファイルを後にして名前順に並べ、1 階層あたり DIR_ENTRY_LIMIT 件を超えた分は件数だけ示す。
+// 読めないディレクトリ（権限不足など）は黙って飛ばす。起動時に一度だけ動く小さな走査なので同期 API を使っている。
 function collectTreeLines(
   directory: string,
   depth: number,
@@ -344,6 +393,8 @@ function renderTree(root: string): string[] | undefined {
   return lines.length > 0 ? lines : undefined;
 }
 
+// 【補足】Machine / Workspace Map セクションの本文。カレントディレクトリ・Git ルート・ユーザールート
+// （既定はホーム）の情報とツリーを出す。同じディレクトリを重複して描画しないよう、パスが一致する場合は省く。
 function buildWorkspaceSection(
   currentCwd: string,
   userRoot: string | undefined,
@@ -373,6 +424,7 @@ function buildWorkspaceSection(
   return lines.join('\n');
 }
 
+// 【補足】`## タイトル` 見出しを付け、見出し分を差し引いたトークン予算に本文を切り詰める。本文が空なら undefined。
 function formatSection(
   title: string,
   body: string | undefined,
@@ -387,6 +439,9 @@ function formatSection(
   return bounded ? `${heading}${bounded}` : undefined;
 }
 
+// 【補足】公開エントリポイント。各セクションを組み立てて `<startup_context>…</startup_context>` で囲んだ文字列を返す。
+// 現在のセッションの読み込み失敗は catch で undefined 扱いにし、Live の開始を妨げない。
+// どのセクションも空なら undefined を返し、呼び出し側（live-session-coordinator.ts）は起動時コンテキスト無しで指示を作る。
 export async function buildRealtimeStartupContext(
   options: RealtimeStartupContextOptions,
 ): Promise<string | undefined> {

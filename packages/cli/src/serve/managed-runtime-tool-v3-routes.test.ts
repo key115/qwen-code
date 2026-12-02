@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-runtime-tool-v3-routes.ts の
+// registerManagedRuntimeToolV3Routes()（Tool v3 プロトコル: 出力キャプチャ付きの Shell / Monitor
+// 実行を /internal/managed-runtime/v3/{execute,status,cancel,acknowledge} で受ける内部 HTTP ルート）
+// の結合テスト。実際の Managed Session（core の managed-runtime: 実行イベントのジャーナル、
+// ハーネスのチェックポイント、結果セグメントストア）を一時ディレクトリ上に組み立て、Express サーバー
+// を立てて fetch で叩く。主に次を検証する:
+//   - 契約フィクスチャ（core/src/managed-runtime/contracts/managed-tool-result-v1.fixtures.json）の
+//     不正リクエストが 400 になること、引数の食い違いで 409 になること
+//   - Shell の結果がセッションへ tool.receipt として記録され、status / acknowledge が元の受領に紐づくこと
+//   - セグメント保存失敗時に副作用を再実行しないこと
+//   - 子プロセス（managed-runtime-tool-v3-host.test-helper.ts）として動かした本物のワーカーホストが
+//     終了・クラッシュした後の永続データの扱い
+
 import { createServer, type Server } from 'node:http';
 import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -41,6 +54,10 @@ import {
 import { registerManagedRuntimeToolRoutes } from './managed-runtime-tool-routes.js';
 import { registerManagedRuntimeToolV3Routes } from './managed-runtime-tool-v3-routes.js';
 
+// 【補足】全テスト共通のフィクスチャ。identity はキャプチャ（出力記録）の識別子で、
+// invocationDigest は Shell 入力 JSON の SHA-256。reference の argsDigest にも同じ値を使い、
+// 「同じ呼び出し」であることを両者で一致させている。headers はワーカー内部ルートの認証
+// （Bearer トークン + リース ID / エポック）に必要なヘッダー一式。
 const sessionKey = {
   tenantId: 'tenant-a',
   workspaceId: 'workspace-a',
@@ -80,6 +97,9 @@ let lease: SessionWriterLease | undefined;
 let session: ManagedSession | undefined;
 let executor: ManagedToolExecutor | undefined;
 let root: string | undefined;
+// 【補足】各テスト前にディスパッチゲート（同時実行制御用のプロセス内グローバル状態）を初期化し、
+// 各テスト後に executor → HTTP サーバー → ストア → セッション（またはリース）→ 一時ディレクトリ
+// の順に後片付けする。セッションを開いていればリースはセッション側が解放する。
 beforeEach(resetManagedRuntimeDispatchGatesForTest);
 afterEach(async () => {
   await executor?.close();
@@ -103,6 +123,18 @@ afterEach(async () => {
 });
 
 describe('Tool v3 local worker routes', () => {
+  // 【補足】v3 ルート全体の正常系と主要な拒否系を一通り通すテスト。手順:
+  //   1. 書き込みリースを取得し、セグメントストア・リソースストア・Managed Session を開く
+  //   2. ターン完了 → tool.intent イベント追記 → commitAwaitRuntime で「ランタイムの Shell 結果待ち」
+  //      状態のチェックポイントを作る（実際のエージェントループが Shell をワーカーへ委ねる直前の状態）
+  //   3. v3 ルートと v2 ルートを同じ executor で登録した Express サーバーを起動
+  //   4. 契約フィクスチャの不正リクエストがすべて 400 になること
+  //   5. intent と異なる引数での execute は 409 で、コマンド（touch）も実行されないこと
+  //   6. 正しい execute は 200・settled・committed になり、tool.receipt イベントの resultRef が
+  //      manifest と一致し、チェックポイントが results_ready へ進むこと
+  //   7. v3 で実行した呼び出しを v2 の status / cancel で照会すると 409（プロトコル混在の禁止）
+  //   8. acknowledge は受領内容が一致するときだけ 200、manifest 欠落や historyRevision 違いは 409、
+  //      ACK 後に別引数で execute し直すのも 409 になること
   it('executes one Shell and binds status and ACK to the original receipt', async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-tool-v3-'));
     const executionCallId = path.basename(root);
@@ -433,6 +465,12 @@ describe('Tool v3 local worker routes', () => {
     ).toBe(409);
   }, 30_000);
 
+  // 【補足】出力セグメントの publish が常に ENOSPC で失敗するストアを使い、次を検証する:
+  //   - 同じ呼び出しの同時 2 件（入力・capture のキー順だけ違う）は 1 回だけ実行され同じ結果を共有する
+  //   - キャプチャは unavailable / blocked になっても Shell 自体は success で、再送や status 照会で
+  //     コマンドが再実行されない（マーカーファイルへの追記は 'x' の 1 回だけ）
+  //   - 受領（accept）自体が失敗した別呼び出しは unknown になり、その再送でも再実行されない
+  //     （追記は合計 'xx' の 2 回まで）。Session は「未完了の作業あり」に留まらない
   it('does not rerun a Shell side effect after segment storage fails', async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-tool-v3-fault-'));
     const runtimeBaseDir = path.join(root, 'runtime');
@@ -559,6 +597,11 @@ describe('Tool v3 local worker routes', () => {
     expect(await fs.readFile(marker, 'utf8')).toBe('xx');
   }, 30_000);
 
+  // 【補足】managed-runtime-tool-v3-host.test-helper.ts を tsx 付きの子プロセスとして fork し、
+  // 100 MiB の stdout を出す Shell を実際に実行・コミットさせる。子が正常終了した後、別ワーカー
+  // （worker-b）としてセッションとストアを開き直し、記録済みの受領（committed）と manifest、
+  // stdout の長さ・SHA-256・末尾 5 バイトの読み出しが一致することを検証する
+  // （プロセスをまたいで永続化された結果を再読できること）。IPC（process.send / 'message'）で結果を受け取る。
   it('reopens the committed 100 MiB after the real worker host exits', async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-tool-v3-host-'));
     const helper = path.resolve(
@@ -673,6 +716,11 @@ describe('Tool v3 local worker routes', () => {
     ).toEqual({ status: 'ok', result: Buffer.alloc(5, 0x91) });
   }, 120_000);
 
+  // 【補足】子ホストに crashBeforeReceipt を指示し、出力の封印（seal）後・受領記録前に SIGKILL で
+  // 落とさせる。その後、封印済みの 100 MiB のセグメントはストアに残っているが、トランスクリプトに
+  // tool.receipt は無く、チェックポイントは await_runtime のまま。recorded() は null を返し、
+  // 同じ呼び出しの prepare も「before dispatch」で拒否される（受領の無い結果を後から採用しない）
+  // ことを検証する。captureId は sessionKey・executionCallId・世代から決定的に導出される。
   it('keeps sealed bytes without admitting an unreceipted result after host death', async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-tool-v3-crash-'));
     const helper = path.resolve(
@@ -795,6 +843,10 @@ describe('Tool v3 local worker routes', () => {
     ).rejects.toThrow(/before dispatch/);
   }, 120_000);
 
+  // 【補足】v3 の execute ルートは toolName が run_shell_command か monitor のときだけ受け付ける。
+  // monitor は受理されて Monitor の受け入れ処理まで進み（cgroup v2 が無い環境では not_started で
+  // settle）、edit などそれ以外のツール名は 400 になることを検証。
+  // `{} as never` は publisher を使わないことを型検査上だけ満たすためのキャスト。
   it('admits a native Monitor payload into the Monitor admission family', async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-tool-v3-monitor-'));
     executor = new ManagedToolExecutor(
@@ -840,6 +892,8 @@ describe('Tool v3 local worker routes', () => {
     // The payload ran as far as the monitor admission family; without a
     // delegated cgroup root this exact Runtime accurately refuses the start
     // rather than the payload.
+    // ペイロードは Monitor の受け入れ処理まで到達した。委譲された cgroup ルートが無いこの Runtime では、
+    // ペイロードではなく「起動」を正しく拒否する。
     expect(await admitted.json()).toMatchObject({
       protocolVersion: 3,
       state: 'settled',

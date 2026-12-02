@@ -8,16 +8,24 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { linkCommand, handleLink } from './link.js';
 import yargs from 'yargs';
 
+// 【補足】このファイルの役割: link.ts（`qwen extensions link <path>`）のテスト。
+// link はローカルディレクトリをコピーせず参照（リンク）としてインストールする開発者向けコマンドで、
+// 実処理は ExtensionManager.installExtension() に type: 'link' を渡して委ねる。
+// ここでは yargs の引数検証と、handleLink() の成功・失敗・「確定済みだが再読み込みで警告」の 3 パターンを確認する。
+
+// 【補足】vi.mock() のファクトリから参照するモックを vi.hoisted() で先に用意する。
 const mockInstallExtension = vi.hoisted(() => vi.fn());
 const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 
+// 【補足】getExtensionManager() が installExtension だけを持つ偽オブジェクトを返すようにする。
 vi.mock('./utils.js', () => ({
   getExtensionManager: vi.fn().mockResolvedValue({
     installExtension: mockInstallExtension,
   }),
 }));
 
+// 【補足】同意確認は常に承諾（true）を返すモックにし、端末入力を待たないようにする。
 vi.mock('./consent.js', () => ({
   requestConsentNonInteractive: vi.fn().mockResolvedValue(true),
   requestConsentOrFail: vi.fn(),
@@ -50,11 +58,13 @@ describe('extensions link command', () => {
   });
 });
 
+// 【補足】handleLink() は失敗時に process.exit(1) を呼ぶため、process.exit をスパイで無害化して検証する。
 describe('handleLink', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】installExtension() に { source: パス, type: 'link' } と同意関数の 2 引数だけが渡されることを確認。
   it('should link an extension from a local path', async () => {
     const processExitSpy = vi
       .spyOn(process, 'exit')
@@ -97,6 +107,8 @@ describe('handleLink', () => {
     processExitSpy.mockRestore();
   });
 
+  // 【補足】リンク自体は確定したが実行中ランタイムへの再読み込みに失敗した場合は、警告を出すだけで異常終了しない。
+  // core はモックしていないので、このエラー判定には core の本物の isExtensionCommittedWithWarningsError が使われる。
   it('does not fail after a link was committed with reload warnings', async () => {
     const processExitSpy = vi
       .spyOn(process, 'exit')

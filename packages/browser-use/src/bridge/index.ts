@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: bridge サブモジュールの公開窓口（バレル, barrel）。
+// エラー型・プロトコル定義・ChromeExtensionTransport・フレーム符号化をまとめて再エクスポートする。
+// 利用者: src/runtime.ts、src/playwright/*.ts、src/core/errors.ts、scripts/*.ts。
+// `type X` 付きの再エクスポートは型だけを公開し、JS 出力からは消える（verbatimModuleSyntax 対応）。
 export { BrowserRuntimeError, type RuntimeErrorCode } from './errors.js';
 export {
   CHROME_BRIDGE_PROTOCOL_VERSION,

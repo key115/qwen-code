@@ -39,8 +39,26 @@ import {
 } from '../types.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/arena` の定義（対話モード専用）。
+// Arena は「同じタスクを複数のモデルに並行して解かせ、結果を比べて 1 つを採用する」機能。
+// 各モデルは個別のエージェントとして git worktree（作業ツリーの複製）上で動き、tmux のペインで表示される。
+// サブコマンド:
+//   - start  : `--models m1,m2 <task>` でセッション開始（モデル指定なしならダイアログ）
+//   - stop   : 実行中セッションの停止ダイアログ
+//   - status : 状態表示ダイアログ
+//   - select : 成功したエージェントの差分（diff）を現在のワークスペースに適用して終了。
+//              `--discard` で結果をすべて破棄
+// エージェントの起動・管理の本体は packages/core/src/agents/arena/ArenaManager.ts。
+// このファイルは ArenaManager のイベント（開始・更新・完了・エラー）を購読して UI 履歴に表示し、
+// セッション記録（JSONL）にも保存する。ダイアログは ui/hooks/slashCommandProcessor.ts が
+// `arena_start` 等を受け取って表示する（components/arena/*.tsx）。
+// services/BuiltinCommandLoader.ts で登録される。
+
 /**
  * Parsed model entry with optional auth type.
+ *
+ * 日本語
+ * 認証方式（任意）付きで解析されたモデル指定。
  */
 interface ParsedModel {
   authType?: string;
@@ -57,6 +75,20 @@ interface ParsedModel {
  * Model format: [authType:]modelId
  *   - "gpt-4o" → uses default auth type
  *   - "openai:gpt-4o" → uses "openai" auth type
+ *
+ * 日本語
+ * arena コマンドの引数を解析する。
+ *
+ * 対応する形式:
+ *   /arena start --models model1,model2 <task>
+ *   /arena start --models authType1:model1,authType2:model2 <task>
+ *
+ * モデルの形式: [authType:]modelId
+ *   - "gpt-4o" → 既定の認証方式を使う
+ *   - "openai:gpt-4o" → 認証方式 "openai" を使う
+ *
+ * 【補足】`--models` の部分を取り除いた残りがタスク文になる。タスク文の先頭・末尾の引用符は外す。
+ * `--models` が無ければ models は空配列で、呼び出し側（start サブコマンド）は開始ダイアログを開く。
  */
 function parseArenaArgs(args: string): {
   models: ParsedModel[];
@@ -71,6 +103,7 @@ function parseArenaArgs(args: string): {
     const modelStrings = modelsMatch[1]!.split(',').filter(Boolean);
     models = modelStrings.map((str) => {
       // Check for authType:modelId format
+      // authType:modelId 形式かどうかを確認する
       const colonIndex = str.indexOf(':');
       if (colonIndex > 0) {
         return {
@@ -90,12 +123,18 @@ function parseArenaArgs(args: string): {
 
 const debugLogger = createDebugLogger('ARENA_COMMAND');
 
+// 【補足】ArenaManager.start() に渡す入力（検証済み）。approvalMode は現在の承認モードを
+// 各エージェントへ引き継ぐためのもの。
 interface ArenaExecutionInput {
   task: string;
   models: ArenaModelConfig[];
   approvalMode?: string;
 }
 
+// 【補足】解析結果を検証して ArenaExecutionInput を組み立てる。不備があれば使い方を示す
+// エラーメッセージ（MessageActionReturn）を返す。戻り値がユニオン型なので、呼び出し側は
+// `'type' in executionInput` でどちらかを判別する（エラー側だけが type プロパティを持つ）。
+// 検証内容: タスク文があること、モデルが 2 つ以上あること、画像専用モデルを含まないこと。
 function buildArenaExecutionInput(
   parsed: ReturnType<typeof parseArenaArgs>,
   config: Config,
@@ -137,12 +176,16 @@ function buildArenaExecutionInput(
   }
 
   // Get the current auth type as default for models without explicit auth type
+  // 認証方式が明示されていないモデル用の既定値として、現在の認証方式を取得する
   const contentGeneratorConfig = config.getContentGeneratorConfig();
   const defaultAuthType =
     contentGeneratorConfig?.authType ?? AuthType.USE_OPENAI;
 
   // Build ArenaModelConfig for each model, resolving display names from
   // the model registry when available.
+  //
+  // 日本語
+  // 各モデルの ArenaModelConfig を組み立てる。モデルレジストリに登録があれば、そこから表示名を解決する。
   const modelsConfig = config.getModelsConfig();
   const models: ArenaModelConfig[] = [];
   for (const parsedModel of parsed.models) {
@@ -179,6 +222,15 @@ function buildArenaExecutionInput(
  *
  * Arena events fire asynchronously (after the slash command's recording
  * window has closed), so each item must be recorded individually.
+ *
+ * 日本語
+ * Arena の履歴項目 1 件を、セッションの JSONL ファイルへ永続化する。
+ *
+ * Arena のイベントは（スラッシュコマンドの記録期間が終わった後に）非同期に発生するため、
+ * 各項目を個別に記録する必要がある。
+ *
+ * 【補足】記録しておくことで、セッションを再開（resume）したときにも Arena の結果表示が復元される。
+ * 記録失敗は致命的ではないので、例外は握りつぶしてログだけ出す。
  */
 function recordArenaItem(config: Config, item: HistoryItemWithoutId): void {
   try {
@@ -194,6 +246,12 @@ function recordArenaItem(config: Config, item: HistoryItemWithoutId): void {
   }
 }
 
+// 【補足】Arena セッションを実際に開始する。処理の流れ:
+//   1. メイン会話の履歴（起動時の環境情報部分を除く）を取得し、各エージェントの初期文脈にする
+//   2. ArenaManager を生成し、イベントエミッター（EventEmitter）に各ハンドラーを登録する
+//   3. Config に manager を登録（/arena stop・status・select から参照される）
+//   4. manager.start() を await せずに起動（fire-and-forget）。結果はイベント経由で UI に届く
+// 関数自体は void を返し、スラッシュコマンドはすぐ完了する（エージェントは裏で動き続ける）。
 function executeArenaCommand(
   config: Config,
   ui: CommandContext['ui'],
@@ -203,6 +261,12 @@ function executeArenaCommand(
   // conversational context. Strip the leading startup context (env info
   // user message + model ack) because each agent generates its own for
   // its worktree directory — keeping the parent's would duplicate it.
+  //
+  // 日本語
+  // メインセッションのチャット履歴を取得し、Arena の各エージェントが会話の文脈を持った状態で
+  // 開始できるようにする。先頭の起動時コンテキスト（環境情報のユーザーメッセージ＋モデルの応答）は
+  // 取り除く。各エージェントは自分の worktree ディレクトリ用のものを独自に生成するため、
+  // 親のものを残すと重複してしまう。
   let chatHistory;
   try {
     const fullHistory = config.getLlmClient().getChat().getHistoryShallow();
@@ -213,8 +277,12 @@ function executeArenaCommand(
 
   const manager = new ArenaManager(config);
   const emitter = manager.getEventEmitter();
+  // 【補足】detachListeners: 登録したイベントリスナーを解除する関数の一覧（失敗時にまとめて解除する）。
+  // agentLabels: エージェント ID → モデル ID の対応。エラー表示を読みやすくするために使う。
   const detachListeners: Array<() => void> = [];
   const agentLabels = new Map<string, string>();
+
+  // 【補足】addArenaMessage は UI 表示のみ、addAndRecordArenaMessage は表示＋セッション記録。
 
   const addArenaMessage = (
     type: 'info' | 'warning' | 'error' | 'success',
@@ -239,6 +307,10 @@ function executeArenaCommand(
     // SESSION_START fires synchronously before the first await in
     // ArenaManager.start(), so the slash command processor's finally
     // block already captures this item — no extra recording needed.
+    //
+    // 日本語
+    // SESSION_START は ArenaManager.start() 内の最初の await より前に同期的に発火するため、
+    // スラッシュコマンドプロセッサーの finally ブロックがこの項目を既に記録する。追加の記録は不要。
     addArenaMessage(
       MessageType.INFO,
       t(
@@ -259,6 +331,8 @@ function executeArenaCommand(
     );
   };
 
+  // 【補足】進捗更新。tmux へのアタッチ方法を案内するメッセージだけは、接頭辞で判別して
+  // 翻訳済みの文言に差し替えて表示する。それ以外は種別（success / info / その他＝warning）ごとに表示。
   const handleSessionUpdate = (event: ArenaSessionUpdateEvent) => {
     const attachHintPrefix = 'To view agent panes, run: ';
     if (event.message.startsWith(attachHintPrefix)) {
@@ -292,6 +366,8 @@ function executeArenaCommand(
     );
   };
 
+  // 【補足】エージェント 1 つ分の結果（所要時間・トークン数・ツール呼び出し数・差分など）を
+  // 結果カード表示用のデータに変換する。
   const buildAgentCardData = (
     result: ArenaAgentCompleteEvent['result'],
   ): ArenaAgentCardData => ({
@@ -312,6 +388,7 @@ function executeArenaCommand(
     approachSummary: result.approachSummary,
   });
 
+  // 【補足】エージェントが終端状態（完了・失敗・キャンセル等）になったときだけカードを表示・記録する。
   const handleAgentComplete = (event: ArenaAgentCompleteEvent) => {
     if (!isTerminalStatus(event.result.status)) {
       return;
@@ -342,6 +419,8 @@ function executeArenaCommand(
     recordArenaItem(config, item);
   };
 
+  // 【補足】各イベントにハンドラーを登録し、対応する解除関数を detachListeners に積む。
+  // Node.js の EventEmitter は on() で登録、off() で解除する（Java のリスナー登録/削除に相当）。
   emitter.on(ArenaEventType.SESSION_START, handleSessionStart);
   detachListeners.push(() =>
     emitter.off(ArenaEventType.SESSION_START, handleSessionStart),
@@ -373,6 +452,7 @@ function executeArenaCommand(
 
   config.setArenaManager(manager);
 
+  // 【補足】tmux ペインの大きさを決めるため、現在の端末サイズを渡す（取得できなければ既定値）。
   const cols = process.stdout.columns || 120;
   const rows = Math.max((process.stdout.rows || 40) - 2, 1);
 
@@ -396,9 +476,14 @@ function executeArenaCommand(
 
         // Clear the stored manager so subsequent /arena start calls
         // are not blocked by the stale reference after a startup failure.
+        //
+        // 日本語
+        // 保持している manager を消去し、起動に失敗した後に古い参照が残って
+        // 以降の /arena start がブロックされないようにする。
         config.setArenaManager(null);
 
         // Detach listeners on failure — session is done for good.
+        // 失敗時はリスナーを解除する。セッションはこれで完全に終わりなので。
         for (const detach of detachListeners) {
           detach();
         }
@@ -409,8 +494,14 @@ function executeArenaCommand(
   // may still be alive (IDLE) and accept follow-up tasks. The listeners
   // reference this manager's emitter, so they are garbage collected when
   // the manager is cleaned up and replaced.
+  //
+  // 日本語
+  // 注意: start() が解決（resolve）してもリスナーは解除しない。エージェントがまだ生きていて（IDLE）
+  // 追加のタスクを受け付ける可能性があるため。リスナーはこの manager のエミッターを参照しているので、
+  // manager が後始末されて置き換えられた時点でガベージコレクションの対象になる。
 
   // Store so that stop can wait for start() to fully unwind before cleanup
+  // 保存しておき、stop が後始末の前に start() の処理が完全に終わるのを待てるようにする
   manager.setLifecyclePromise(lifecycle);
 }
 
@@ -433,6 +524,9 @@ export const arenaCommand: SlashCommand = {
         context: CommandContext,
         args: string,
       ): Promise<void | MessageActionReturn | OpenDialogActionReturn> => {
+        // 【補足】全サブコマンド共通のガード: ツールサンドボックス内では worktree や tmux を
+        // 扱えないため利用不可。また対話モード以外（ヘッドレス / ACP）でも利用不可。
+        // `getShellExecutionSandbox?.()` はメソッドが存在する場合だけ呼ぶオプショナル呼び出し。
         if (context.services.config?.getShellExecutionSandbox?.()) {
           return {
             type: 'message',
@@ -464,6 +558,7 @@ export const arenaCommand: SlashCommand = {
         }
 
         // Refuse to start if a session already exists (regardless of status)
+        // セッションが既に存在する場合は（状態にかかわらず）開始を拒否する
         const existingManager = config.getArenaManager();
         if (existingManager) {
           return {
@@ -647,6 +742,7 @@ export const arenaCommand: SlashCommand = {
           };
         }
 
+        // 【補足】まだ実行中（初期化中を含む）なら結果を選べないので拒否する。
         const sessionStatus = manager.getSessionStatus();
         if (
           sessionStatus === ArenaSessionStatus.RUNNING ||
@@ -663,6 +759,12 @@ export const arenaCommand: SlashCommand = {
 
         // Handle --discard flag before checking for successful agents,
         // so users can clean up worktrees even when all agents failed.
+        //
+        // 日本語
+        // 成功したエージェントの有無を確認する前に --discard フラグを処理する。
+        // こうすると、全エージェントが失敗した場合でもユーザーが worktree を片付けられる。
+        // 【補足】破棄は取り消せないため、1 回目は confirm_action で確認を求め、承認されると
+        // overwriteConfirmed=true で同じコマンドが再実行される（cdCommand.ts と同じ仕組み）。
         const trimmedArgs = args.trim();
         if (trimmedArgs === '--discard') {
           if (!context.overwriteConfirmed) {
@@ -700,6 +802,9 @@ export const arenaCommand: SlashCommand = {
         }
 
         // Handle direct model selection via args
+        // 引数によるモデルの直接指定を処理する
+        // 【補足】モデル ID（大文字小文字を無視）が一致する成功エージェントの差分をワークスペースに適用し、
+        // 成功したら worktree 等の Arena 実行環境を片付けてセッションを終える。
         if (trimmedArgs) {
           const matchingAgent = agents.find(
             (a) =>
@@ -744,6 +849,7 @@ export const arenaCommand: SlashCommand = {
         }
 
         // No args → open the select dialog
+        // 引数なし → 選択ダイアログを開く
         return {
           type: 'dialog',
           dialog: 'arena_select',

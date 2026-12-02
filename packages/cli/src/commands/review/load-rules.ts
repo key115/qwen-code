@@ -26,6 +26,14 @@
 // 存在しないファイルは読み飛ばす。
 // ルールが見つからなければ空ファイルを作成し、--out が指定されなければファイルは作成しない。
 // 「no rules found」と報告し、呼び出し側がルール追加の処理を省けるようにする。
+//
+// 【補足】このファイルの役割: /review スキル（packages/core/src/skills/bundled/review/SKILL.md の Step 2）が
+// 実行する `qwen review load-rules <base_ref> --out <path>` サブコマンドの実装。
+// packages/cli/src/commands/review.ts で yargs のサブコマンドとして登録される。
+// 出力ファイルは後続の agent-prompt --roster / emit-workflow が読み、各レビューエージェントへの指示（brief）に埋め込む。
+// ファイル読み取りは作業ツリーではなく `git show <ref>:<path>` で行うため、チェックアウト状態に依存しない。
+// 【注意: 実装との差異】上の英語コメントは「--out が無ければファイルを省略」とあるが、
+// 下の yargs 定義では --out は demandOption: true（必須）であり、常にファイルが書き出される。
 
 import type { CommandModule } from 'yargs';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -33,11 +41,15 @@ import { dirname } from 'node:path';
 import { writeStdoutLine } from '../../utils/stdioHelpers.js';
 import { gitProbe } from './lib/git.js';
 
+// 【補足】yargs が解析したコマンドライン引数の型。base_ref は位置引数（snake_case のまま yargs から渡る）。
 interface LoadRulesArgs {
   base_ref: string;
   out: string;
 }
 
+// 【補足】Markdown 本文から「## Code Review」節（見出し行を含む）を切り出す。見つからなければ null。
+// 見出しの一致は大文字小文字を区別しない（/i）。「### 」などの下位見出しは節の一部として残る。
+// 戻り値型 `string | null` はユニオン型で、Java の「null を返しうる String」を型で明示したもの。
 export function extractCodeReviewSection(content: string): string | null {
   // Find `## Code Review` heading and return everything up to the next
   // top-level `## ` heading, or end of file. Done with line-based scanning
@@ -60,6 +72,10 @@ export function extractCodeReviewSection(content: string): string | null {
   return lines.slice(start, end).join('\n').trim();
 }
 
+// 【補足】baseRef 上の各ルールファイルを順に読み、見出し付きのセクションを「---」区切りで連結する。
+// 戻り値: combined = 連結済み Markdown、loaded = 実際に取り込めたファイル、
+// unread = Git 自体を実行できず読めなかったファイル（「存在しない」とは区別される）。
+// 戻り値の型をインライン（オブジェクト型リテラル）で書いており、Java のように専用クラスを定義していない。
 export function loadCombined(baseRef: string): {
   combined: string;
   loaded: string[];
@@ -82,6 +98,8 @@ export function loadCombined(baseRef: string): {
   // 両者をまとめると空のルールファイルが生成され、「No review rules found」が agent-prompt --roster を介して全担当者への指示に入り、プロジェクトの「Code Review」ルールが適用されない理由も伝わらない。
   // comment-status が信頼できないワークツリーでの機能制限を個別の警告にしているのも同じ理由である。
   const unread: string[] = [];
+  // 【補足】`git show <ref>:<path>` でファイル内容を取得するヘルパー（アロー関数のクロージャで unread を更新する）。
+  // gitProbe は例外を投げず、失敗時は out=null を返す。status===null（起動不能）のときだけ unread に記録する。
   const showFile = (path: string): string | null => {
     const { out, status } = gitProbe('show', `${baseRef}:${path}`);
     if (status === null) unread.push(path);
@@ -146,6 +164,12 @@ export function loadCombined(baseRef: string): {
   };
 }
 
+// 【補足】コマンド本体。ルールを集めて --out に書き出し（出力先ディレクトリは recursive で作成）、
+// 結果を標準出力の 1 行で報告する。報告は 3 種類:
+//   1. 読めないソースがあれば warning（ファイルは「空」ではなく「不完全」と明示）
+//   2. 何も取り込めなければ「No review rules found / could be read」
+//   3. 取り込めたら「Loaded N rule source(s) ...」
+// オーケストレーター（LLM）はこの文言を読んで後続処理を判断する。
 async function runLoadRules(args: LoadRulesArgs): Promise<void> {
   const { base_ref: baseRef, out } = args;
   const { combined, loaded, unread } = loadCombined(baseRef);
@@ -174,6 +198,9 @@ async function runLoadRules(args: LoadRulesArgs): Promise<void> {
   }
 }
 
+// 【補足】yargs の CommandModule 定義（command/describe/builder/handler）。
+// packages/cli/src/commands/review.ts で `.command(loadRulesCommand)` として登録される。
+// handler の `argv as unknown as LoadRulesArgs` は yargs の汎用型から自前の型への強制キャスト（実行時チェックは無い）。
 export const loadRulesCommand: CommandModule = {
   command: 'load-rules <base_ref>',
   describe:

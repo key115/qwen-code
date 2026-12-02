@@ -157,7 +157,8 @@ export class MessageEmitter extends BaseEmitter {
   }
 
   // 【補足】ゴールの状態カード（goalStatus）を送る。goalState が渡されれば `_meta` に追記する。
-  // 呼び出し元: Session.ts（ゴールの設定・変化通知時）。
+  // 呼び出し元: Session.ts（ゴール復元時に、復元できない / 旧形式のゴールを打ち切る
+  // 補完カードを送る経路。例: #supersedeUnrestorableGoal）。
   async emitGoalStatus(
     status: Omit<HistoryItemGoalStatus, 'id' | 'type'>,
     goalState?: unknown,
@@ -258,7 +259,8 @@ export class MessageEmitter extends BaseEmitter {
   // 【補足】ビジョンブリッジ（画像を別の「ブリッジ用モデル」で説明文に変換し、画像を含まない形で
   // 主モデルへ渡す仕組み。packages/core/src/services/visionBridge/vision-bridge-service.ts）
   // の結果通知を送る。modelId は "provider:model" 形式のため、正規表現で先頭の "provider:" を除いて
-  // 表示名にする。egressOccurred は外部へ画像データが送信されたかどうか（プライバシー表示用）。
+  // 表示名にする。egressOccurred は画像とプロンプトがブリッジ用モデルのエンドポイントへ実際に
+  // 送信されたかどうか（データの送信先を利用者に明示するため）。
   // 呼び出し元: Session.ts のプロンプト処理。
   async emitVisionBridgeNotice(
     text: string,

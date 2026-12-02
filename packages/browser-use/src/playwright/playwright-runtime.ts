@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Browser Use ランタイムの中核となるコマンドディスパッチャ
+// PlaywrightRuntime を定義する。SDK（src/sdk/context.ts の backend.dispatch()）から
+// 「メソッド名 + 引数」で呼ばれ、次の順に処理する:
+//   1. 停止済みチェック → commandSchemas（core/schemas.ts）で引数を検証
+//   2. 必要ならプロファイル選択・セッション開始（PlaywrightSession.start）
+//   3. 対象タブを取得し、JS ダイアログ表示中なら DIALOG_OPEN で拒否
+//   4. execute() でメソッドごとの処理へ振り分け（locator.* / cua.* / dom_cua.* は別ファイル）
+//   5. 例外は errors.ts の sanitizeOperationError 等で安定したエラーコードに変換
+// 生成元: src/runtime.ts（ChromeExtensionTransport をブリッジにして生成）。
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
@@ -62,6 +71,11 @@ import { snapshotTab } from './snapshot.js';
 const BROWSER_ID = 'chrome';
 // The stable id tab.getJsDialog reports for a dialog that was already open
 // when the tab was claimed; it has no Playwright handle to key on.
+// タブを引き取った時点で既に開いていたダイアログについて、tab.getJsDialog が報告する固定 ID。
+// そのダイアログには ID の紐付け先となる Playwright のハンドルが存在しないため。
+// 【補足】以下の定数: アップロード上限（1 回 100MB）、タブごとに保持する待機中リソース
+// （ファイル選択・ナビゲーション待ち）の上限、入力後にページのイベント処理を待つ最大時間、
+// 入力操作として扱う（実行後にドレイン待ちをする）locator メソッドの集合。
 const ATTACH_TIME_DIALOG_ID = 'dialog-open-at-attach';
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_PENDING_TAB_RESOURCES = 100;
@@ -85,6 +99,10 @@ export interface PlaywrightRuntimeOptions
   bridge?: ChromeBridge;
 }
 
+// 【補足】ランタイム本体。selectedBrowserId は SDK に見せるブラウザ ID（プロファイル選択後は
+// "chrome:<インスタンス ID>"）、profileChosen は接続済みでプロファイルが確定したか、
+// dialogIds は Playwright の Dialog オブジェクト → 公開用 ID の対応（WeakMap なので Dialog が
+// 不要になれば自動的に GC される）。
 export class PlaywrightRuntime {
   private selectedBrowserId = BROWSER_ID;
   private profileChosen = false;
@@ -125,6 +143,8 @@ export class PlaywrightRuntime {
       );
     // commandSchemas is a plain object literal: an own-property check keeps
     // inherited Object.prototype keys from bypassing the UNKNOWN_METHOD guard.
+    // commandSchemas は普通のオブジェクトリテラルなので、自身のプロパティかを確認することで、
+    // 継承された Object.prototype のキー（例: 'toString'）が UNKNOWN_METHOD の防御をすり抜けるのを防ぐ。
     const schema = Object.hasOwn(commandSchemas, method)
       ? commandSchemas[method as SupportedCommand]
       : undefined;
@@ -140,6 +160,9 @@ export class PlaywrightRuntime {
       if (error instanceof ZodError) throw invalidArguments(method, error);
       throw error;
     }
+    // 【補足】browsers.list / browsers.get はプロファイル対応ブリッジ（bridge.profiles /
+    // selectProfile を持つ）なら特別扱いする。list は全プロファイルを列挙し、get は接続先
+    // プロファイルを選んでから start() し、接続できた後で初めてそれを自分の ID として確定する。
     let tab: TabState | undefined;
     let requested: string | undefined;
     try {
@@ -168,6 +191,8 @@ export class PlaywrightRuntime {
       if (requested !== undefined) {
         // A profile becomes this runtime's id only once it connected; this
         // rejects when a concurrent start bound another profile first.
+        // プロファイルは接続できて初めてこのランタイムの ID になる。並行する start が先に別の
+        // プロファイルを結び付けていた場合、この呼び出しは例外を投げる。
         this.bridge.selectProfile?.(requested);
         this.selectedBrowserId = requested;
       }
@@ -186,12 +211,22 @@ export class PlaywrightRuntime {
       // fails closed by design, so a tab that closed or crashed while the
       // command ran cannot be classified from the error itself. Decide it
       // from the tab's own state, which the page observers keep current.
+      //
+      // 日本語
+      // 固定版 playwright-core のクライアントは閉じたターゲットを普通の Error として表す
+      // （name を設定するのは TimeoutError だけ）。また evaluate チャネルのテキストは設計上
+      // fail closed（分類しない）なので、コマンド実行中にタブが閉じた・クラッシュしたことは
+      // エラー自体からは判別できない。そこで、ページの監視処理が最新に保っているタブ自身の
+      // 状態から判断する。
       if (tab !== undefined && (tab.stale === 'tab' || tab.page.isClosed()))
         throw staleTabError();
       throw sanitizeOperationError(method, error);
     }
   }
 
+  // 【補足】検証済みの引数でメソッドを実行する巨大な switch。ブラウザ/タブ管理は
+  // PlaywrightSession、ナビゲーション等は Playwright の Page API、スクリーンショットは
+  // screenshot.ts、スナップショットは snapshot.ts、locator/cua/dom_cua は各ファイルに委譲する。
   private async execute(
     method: SupportedCommand,
     args: Args,
@@ -258,6 +293,9 @@ export class PlaywrightRuntime {
         // Navigating the user's real Chrome to a file:// or chrome:// URL
         // would hand local file and browser-internal content to the page
         // reads on this tab. Redirects stay the browser's business.
+        // ユーザーの実際の Chrome を file:// や chrome:// の URL へ移動させると、ローカル
+        // ファイルやブラウザ内部の内容を、このタブ上のページ読み取り操作に渡してしまう
+        // （セキュリティ上の制限）。リダイレクトはブラウザに任せる。
         if (!/^https?:/i.test(url))
           throw new BrowserRuntimeError(
             'INVALID_ARGUMENT',
@@ -305,6 +343,12 @@ export class PlaywrightRuntime {
         // event nor its text. Serve a handle so the tab is not stuck behind
         // DIALOG_OPEN; the runtime reports it as an alert with an empty
         // message and resolves it through CDP.
+        //
+        // 日本語
+        // タブを引き取った時点で既に開いていたダイアログは、ブロックされたレンダラーを通じて
+        // しか分からない: Chrome はそのダイアログが開いたイベントもテキストも再通知しない。
+        // タブが DIALOG_OPEN のまま動けなくならないようハンドルを提供し、ランタイムはそれを
+        // 空メッセージの alert として報告し、CDP 経由で解決する。
         if (tab.dialogBlocked === true)
           return {
             dialogId: ATTACH_TIME_DIALOG_ID,
@@ -329,6 +373,9 @@ export class PlaywrightRuntime {
           // A rejection means the dialog is already gone (handled in Chrome
           // or resolved by navigation), so the cached dialog must be
           // cleared either way — but only while it still names this dialog.
+          // reject された場合はダイアログが既に無くなっている（Chrome 上で処理された、または
+          // ナビゲーションで解消された）ので、どちらの場合もキャッシュしたダイアログを消す。
+          // ただし、それがまだこのダイアログを指している場合に限る（別の新しいダイアログを消さない）。
           if (tab.dialog === dialog) {
             tab.dialog = undefined;
             tab.dialogBlocked = false;
@@ -393,6 +440,8 @@ export class PlaywrightRuntime {
       case 'playwright.waitForTimeout':
         await this.tab(args).page.waitForTimeout(numberArg(args, 'timeoutMs'));
         return null;
+      // 【補足】locator.* / dom_cua.* / cua.* は接頭辞で各実装へ振り分ける。入力を伴う操作は
+      // executeInput() で包み、実行後にページのイベント処理が一巡するのを短時間待つ。
       default:
         if (method.startsWith('locator.')) {
           const tab = this.tab(args);
@@ -423,6 +472,10 @@ export class PlaywrightRuntime {
     }
   }
 
+  // 【補足】入力操作を実行した後、ページ内で setTimeout(0) を 1 回待つ（＝入力で発生した
+  // イベントハンドラーやタスクを処理させる「ドレイン」）。最大 250ms で打ち切る。
+  // ダイアログが開いた・ページが閉じた場合は評価できないので待たない。
+  // 【推測】直後の読み取り操作が入力の結果を反映した状態を見られるようにするための処理。
   private async executeInput(
     tab: TabState,
     action: () => Promise<DispatchResult>,
@@ -432,6 +485,7 @@ export class PlaywrightRuntime {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       // Evaluation can wait for the next document's context during navigation.
+      // ナビゲーション中は、評価が次のドキュメントのコンテキストを待ち続けることがある（だから上限時間と競わせる）。
       await Promise.race([
         tab.page.evaluate(
           () =>
@@ -444,12 +498,17 @@ export class PlaywrightRuntime {
     } catch {
       // Input already succeeded. Page-owned timers or a lost context can break
       // this auxiliary drain without making the input safe to retry.
+      // 入力自体は既に成功している。ページ側のタイマーやコンテキストの消失がこの補助的な
+      // ドレイン処理を失敗させることはあるが、だからといって入力を再試行してよいことには
+      // ならない（二重入力になる）ので、エラーは無視する。
     } finally {
       clearTimeout(timer);
     }
     return result;
   }
 
+  // 【補足】ブリッジに 'history.query' を送り閲覧履歴を取得する。日時は ISO 文字列に正規化して
+  // 送り、返ってきた信頼できない値は型を確認して BrowserHistoryEntry に整形する。
   private async history(value: unknown): Promise<BrowserHistoryEntry[]> {
     const options = record(value);
     const entries = await this.bridge.request('history.query', {
@@ -476,6 +535,8 @@ export class PlaywrightRuntime {
     });
   }
 
+  // 【補足】dev.logs の実装。タブに蓄積したコンソールログをレベル・部分文字列で絞り込み、
+  // 新しい方から limit 件（既定 100）を返す。'warning' は 'warn' に読み替える。
   private readLogs(tab: TabState, args: Args): LogEntry[] {
     const levels = Array.isArray(args.levels)
       ? new Set(
@@ -508,6 +569,9 @@ export class PlaywrightRuntime {
   // A dialog known only through the attach-time probe has no Playwright
   // handle; accept or dismiss it over CDP and release the gate either way —
   // a failure means the modal is already gone.
+  // アタッチ時の検査でしか分からないダイアログには Playwright のハンドルがない。CDP の
+  // Page.handleJavaScriptDialog で受諾/却下し、成否に関係なくゲート（dialogBlocked）を解除する。
+  // 失敗はモーダルが既に無くなっていることを意味するため。
   private async handleAttachTimeDialog(
     tab: TabState,
     args: Args,
@@ -546,6 +610,9 @@ export class PlaywrightRuntime {
     );
   }
 
+  // 【補足】filechooser / download イベントを待つ。filechooser は後で setFiles できるよう
+  // ランダムな ID で FileChooser をタブに保存し、その ID を返す（JS ハンドルを SDK 側へ
+  // 直接渡せないため ID で間接参照する設計）。download は開始の確認だけで、保存先は返さない。
   private async waitForEvent(
     tab: TabState,
     args: Args,
@@ -580,6 +647,10 @@ export class PlaywrightRuntime {
     tab.fileChoosers.delete(chooserId);
   }
 
+  // 【補足】expectNavigation(action) の 3 段階 API の実装（SDK 側が begin → action 実行 →
+  // wait（失敗時は cancel）の順に呼ぶ）。begin で先に waitForNavigation を仕掛けておくことで、
+  // クリック直後に起きる速いナビゲーションも取りこぼさない。waiter.catch で未処理の
+  // Promise 拒否（unhandled rejection）警告を防ぎ、実際の失敗は finishNavigationWait の await で拾う。
   private beginNavigationWait(tab: TabState, args: Args): string {
     const id = `navigation-${randomUUID()}`;
     const options = {
@@ -608,6 +679,8 @@ export class PlaywrightRuntime {
     }
   }
 
+  // 【補足】アップロード対象パスの検証: 絶対パスであること、realpath で実在を確認（シンボリック
+  // リンクも実体に解決）、通常ファイルであること、合計 100MB 以下であること。
   private async uploadFiles(value: unknown): Promise<string[]> {
     const paths = stringArray(value);
     let totalBytes = 0;
@@ -655,6 +728,7 @@ export class PlaywrightRuntime {
 
   private assertBrowserSelector(id: string): void {
     // dispatch already had a profile-aware bridge validate the id.
+    // プロファイル対応のブリッジなら、dispatch の中で既に ID を検証させている。
     if (this.bridge.selectProfile !== undefined) return;
     if (id !== this.browserId && id !== 'extension')
       throw new BrowserRuntimeError(
@@ -680,6 +754,9 @@ export class PlaywrightRuntime {
   }
 }
 
+// 【補足】ダイアログゲート。JS ダイアログ（alert/confirm/prompt）表示中はページが応答しない
+// ため、タイムアウトまで待たせずに DIALOG_OPEN で即座に失敗させる。ダイアログの確認・処理、
+// タブを閉じる、URL・ログの読み取りなど、ダイアログ中でも安全な操作だけは許可する。
 function assertDialogAllows(method: string, tab: TabState): void {
   if (
     (tab.dialog === undefined && tab.dialogBlocked !== true) ||
@@ -699,6 +776,8 @@ function assertDialogAllows(method: string, tab: TabState): void {
   );
 }
 
+// 【補足】上限付きの Map 追加。Map は挿入順を保持するので、上限を超えたら最古（先頭）の
+// キーを 1 つ削除する（簡易な FIFO）。
 function setBounded<Key, Value>(
   map: Map<Key, Value>,
   key: Key,

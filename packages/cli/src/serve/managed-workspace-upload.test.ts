@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-workspace-upload.ts（SSH ランタイムのワークスペースへのファイル
+// アップロードを、検証付き・原子的・冪等に行う実装）を、managed-runtime-bootstrap.ts の
+// executeSshBootstrap() 経由でプロセス内から呼び出して検証する単体テスト。
+// アップロードごとに状態ディレクトリへ受領記録（receipt.json）を残し、同じ uploadId の再送は再実行せず
+// 同じ結果を返す。主な観点:
+//   - セッションスコープの固定と、別セッションからの再送拒否
+//   - バイナリ/Unicode パスの保持、サイズ上限、壊れた/非正規の要求の事前拒否
+//   - 並行アップロード時に宛先が一度だけ公開され、途中状態が見えないこと
+//   - 既存ファイルの上書き禁止、予約パス・シンボリックリンク・ルート差し替えの拒否
+//   - 書き込みプロセスがクラッシュした場合の回復（プロセス不在が確実なときだけ）と墓標化
+// process.kill をモックすることで「元のプロセスが存在しない（ESRCH）/判定不能（EPERM）」を再現している。
+
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -27,6 +39,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
   let stateDirectory: string;
   let identity: { device: string; inode: string };
 
+  // 【補足】各テストの準備: ホストのマシン ID を固定（pinHostMachineId）し、一時ディレクトリに
+  // ワークスペース（root）と所有者専用の状態ディレクトリ（stateDirectory）を作り、root の同一性を記録する。
   beforeEach(async () => {
     pinHostMachineId();
     temporary = await fs.realpath(
@@ -45,6 +59,7 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     await fs.rm(temporary, { recursive: true, force: true });
   });
 
+  // 【補足】アップロードのメタデータ（新しい uploadId、相対パス、サイズ、SHA-256）を作る。
   function metadata(
     bytes: Buffer,
     relative = 'file.bin',
@@ -57,6 +72,9 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     };
   }
 
+  // 【補足】executeSshBootstrap を probe 操作で呼び、files に upload（bytes 指定時、base64 データ付き）
+  // または upload-status（bytes 省略時）を載せる。sessionFileScope は指定時だけキーごと含める
+  // （条件付きスプレッド）。結果の files 部分を返す。
   async function request(
     info: WorkspaceUploadMetadata,
     bytes?: Buffer,
@@ -83,9 +101,18 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     return result['files'] as WorkspaceUploadResult;
   }
 
+  // 【補足】uploadId ごとの受領記録ディレクトリ。テストでは receipt.json を消して「確定前にクラッシュした」
+  // 状態を作るのに使う。
   const receiptDirectory = (info: WorkspaceUploadMetadata) =>
     path.join(stateDirectory, 'workspace-uploads', info.uploadId);
 
+  // 【補足】セッション専用 worktree へのアップロードの検証:
+  //   1. スコープ証明なしでは内部 worktree への書き込みを拒否、ありなら completed
+  //   2. 同じスコープでの upload-status は completed、sessionId が違うと upload_conflict（受領記録に
+  //      セッションの身元が固定されている）
+  //   3. worktree を差し替えると新規アップロードは ssh_runtime_file_changed で失敗し、何も作られない
+  //   4. 受領記録を消し、差し替え後の worktree に同名の一時ファイルを置いても、それは別物として
+  //      扱われ削除されない（他者のファイルを誤って回復処理しない）
   it('freezes the Session identity in upload receipts and refuses replay into another Session', async () => {
     const cwd = '.qwen-managed-worktrees/owned';
     await fs.mkdir(path.join(root, cwd), { recursive: true });
@@ -139,6 +166,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readFile(temporary, 'utf8')).toBe('belongs to replacement');
   });
 
+  // 【補足】任意バイト列と Unicode ファイル名、cwd 相対の配置が保たれ、作成ファイルの権限が 0o600 で、
+  // query 応答に maxUploadBytes（アップロード上限）が含まれることを検証。
   it('preserves binary bytes, Unicode paths and cwd and advertises its size limit', async () => {
     await fs.mkdir(path.join(root, 'working', 'nested'), { recursive: true });
     const bytes = Buffer.from([0, 255, 128, 10, 1]);
@@ -168,6 +197,7 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     });
   });
 
+  // 【補足】境界値: 0 バイトと上限ちょうど（8 MiB）のアップロードが成功し、内容が一致すること。
   it.each([0, MAX_WORKSPACE_UPLOAD_BYTES])(
     'supports %i exact bytes',
     async (size) => {
@@ -180,6 +210,9 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     },
   );
 
+  // 【補足】上限超過のサイズ申告、ハッシュ不一致、不正な uploadId（パス区切りを含む）、非正規な base64
+  // （'AB==' は 1 バイトを表すがパディング前のビットが 0 でない非正規形）、upload-status にデータ付き、
+  // をいずれも受領記録（claim）を作る前に拒否し、状態ディレクトリにもワークスペースにも何も残らないこと。
   it('refuses oversized, corrupt and noncanonical payloads before creating a claim', async () => {
     const bytes = Buffer.from('payload');
     const info = metadata(bytes);
@@ -213,6 +246,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readdir(root)).toEqual([]);
   });
 
+  // 【補足】冪等性: 同じ uploadId の upload-status や再 upload は、宛先ファイルを消した後でも
+  // 再実行せずに記録済みの結果を返す（ファイルは再作成されない）。内容が違う（path 変更）要求は upload_conflict。
   it('reconciles repeated IDs without executing again and rejects a changed request', async () => {
     const bytes = Buffer.from('original');
     const info = metadata(bytes);
@@ -226,6 +261,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readdir(root)).toEqual([]);
   });
 
+  // 【補足】同じアップロードを 8 本同時に送っても、各応答は completed か pending のどちらかで、
+  // 最終的に completed となり、宛先には完全な内容のファイル 1 つだけが存在する（一時ファイルが残らない）。
   it('claims concurrent repeats once and never exposes a partial destination', async () => {
     const bytes = Buffer.alloc(256 * 1024, 0x97);
     const info = metadata(bytes);
@@ -242,6 +279,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readdir(root)).toEqual([info.path]);
   });
 
+  // 【補足】宛先に既存ファイルがあれば上書きも「file (1).bin」のような自動採番もせず、
+  // ssh_runtime_file_exists で失敗として確定する（再問い合わせでも同じ結果）。
   it('refuses occupied paths without overwrite or automatic numbering', async () => {
     const bytes = Buffer.from('new');
     const info = metadata(bytes);
@@ -258,6 +297,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readdir(root)).toEqual([info.path]);
   });
 
+  // 【補足】異なる uploadId・異なる内容で同じパスへ同時にアップロードすると、片方だけが completed、
+  // もう片方は failed になり、公開されたファイルの内容は completed 側のハッシュと一致する（混ざらない）。
   it('publishes only one destination under concurrent different uploads', async () => {
     const first = Buffer.from('first');
     const second = Buffer.from('second');
@@ -277,6 +318,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readdir(root)).toEqual([completed.path]);
   });
 
+  // 【補足】ワークスペース外・絶対パス・.git・内部管理ファイル/ディレクトリ・不正な区切り・'.' への
+  // アップロードは例外で拒否し、何も作らない。
   it.each([
     '../escape',
     '/absolute',
@@ -292,6 +335,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readdir(root)).toEqual([]);
   });
 
+  // 【補足】シンボリックリンクを経由した親ディレクトリ、シンボリックリンクそのものの宛先、存在しない
+  // ディレクトリへのアップロードは failed になり、リンク先（ワークスペース外）のファイルは変更されない。
   it('refuses symlink destinations, symlink ancestors and absent directories', async () => {
     const outside = path.join(temporary, 'outside');
     await fs.mkdir(outside);
@@ -311,6 +356,7 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect((await fs.readdir(root)).sort()).toEqual(['alias', 'link']);
   });
 
+  // 【補足】ルートの同一性（inode）が記録と異なる場合は failed になり、ファイルを作らない。
   it('fails a changed root identity without creating a file', async () => {
     identity = { ...identity, inode: '0' };
     const bytes = Buffer.from('file');
@@ -320,6 +366,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readdir(root)).toEqual([]);
   });
 
+  // 【補足】未開始の uploadId に upload-status を送ると not_started の失敗として墓標化され、その後に
+  // 遅れて届いた upload も同じ失敗を返し、ファイルは作られない。
   it('tombstones an unstarted operation before a delayed mutation arrives', async () => {
     const bytes = Buffer.from('late');
     const info = metadata(bytes);
@@ -332,6 +380,11 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readdir(root)).toEqual([]);
   });
 
+  // 【補足】登録済み SSH ストレージ（register-storage でマーカーを登録）の検証:
+  //   1. アップロードを完了させてから root ディレクトリを差し替える
+  //   2. 既に確定した uploadId の upload-status は、状態ディレクトリの受領記録から同じ結果を返せる
+  //   3. 一方で新しいファイルシステムアクセス（query、新規 upload-status/upload）は拒否・失敗となり、
+  //      差し替え後の root には何も書かれない（フェンシング）
   it('returns private terminal receipts after registered SSH storage changes while fencing new filesystem access', async () => {
     const probe = await executeSshBootstrap({
       protocolVersion: 1,
@@ -400,6 +453,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readdir(root)).toEqual([]);
   });
 
+  // 【補足】受領記録が無く一時ファイルが残っている（書き込み途中に見える）場合、元のプロセスが生存
+  // している、または生存確認が EPERM で判定不能なら pending のままにし、一時ファイルにも手を付けない。
   it('keeps a live or unverified original process pending and leaves its temporary file', async () => {
     const bytes = Buffer.from('original');
     const info = metadata(bytes);
@@ -415,6 +470,9 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await fs.readFile(temp, 'utf8')).toBe('in progress');
   });
 
+  // 【補足】元のプロセスの不在が確実（ESRCH）な場合のみ回復処理を行う。宛先が期待内容と一致すれば
+  // completed、異なれば failed で確定し、どちらでも一時ファイルは片付けられ、宛先の内容は変更されない。
+  // 再 upload しても同じ確定結果を返す。
   it.each([true, false])(
     'reconciles only after definite process absence with matching destination %s',
     async (matching) => {
@@ -439,6 +497,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     },
   );
 
+  // 【補足】一時ファイルの削除が失敗（EACCES）した場合、後片付けが不確実なので確定の受領記録を
+  // 書かずに例外を返し、その後の upload-status は pending になることを検証。
   it('leaves an uncertain cleanup without a terminal receipt', async () => {
     const bytes = Buffer.from('original');
     const info = metadata(bytes);
@@ -457,6 +517,8 @@ describe('Managed Workspace upload receipts and filesystem', () => {
     expect(await request(info)).toMatchObject({ state: 'pending' });
   });
 
+  // 【補足】宛先への公開前に中断された（宛先が無く一時ファイルだけ残る）場合、元プロセス不在なら
+  // 一時ファイルを公開せずに削除し、upload_incomplete の失敗として確定する。再 upload でも再実行しない。
   it('cleans an interrupted prepublication temporary file without executing it', async () => {
     const bytes = Buffer.from('original');
     const info = metadata(bytes);

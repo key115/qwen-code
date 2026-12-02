@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen agents join <link>` の実装（./join.ts）の単体テスト。
+// - runAgentsJoin(): ローカルデーモン（qwen serve）の POST /workspaces/<cwd>/agent/hosts/connect を
+//   呼び、応答に応じて標準出力/標準エラーへ案内を出し、終了コード（0/1）を返す関数。
+// - readHiddenLine(): 登録用トークン（enrollment token）を画面に表示せずに TTY から読む関数。
+// fetch・環境変数・入出力はすべて JoinDeps 経由で差し替え可能（依存性注入）なので、
+// 実ネットワークや実端末を使わずに、成功・保存失敗・タイムアウト・切断などの分岐を検証できる。
 import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
 import {
@@ -13,6 +19,10 @@ import {
   type JoinDeps,
 } from './join.js';
 
+// 【補足】テスト用の JoinDeps を組み立てるヘルパー。既定では fetch が「接続成功・providers 2 件」を返し、
+// 環境変数に前後空白付きのトークンを置く（トリムされることの確認にも使う）。
+// out/err は配列に溜めて後から内容を検証する。`Partial<JoinDeps>` は全プロパティを省略可能にした型で、
+// 各テストは必要な依存だけを上書きできる（Java の Builder で一部だけ設定するイメージ）。
 function deps(overrides: Partial<JoinDeps> = {}) {
   const out: string[] = [];
   const err: string[] = [];
@@ -36,6 +46,9 @@ it('waits long enough for a join whose save waits on its lock', async () => {
   // with the token already spent.
   // プログラムの確認が2回、登録、各回10秒で最大3回のハートビート、約13.5秒待つことがある保存を見込む。
   // この時間を過ぎると、トークンを消費した状態で参加失敗と報告される。
+
+  // 【補足】AbortSignal.timeout をスパイし、90 秒のタイムアウトシグナルが作られ、
+  // それがそのまま fetch の signal に渡されていることを確認する。スパイは finally で必ず元に戻す。
   const timeout = vi.spyOn(AbortSignal, 'timeout');
   try {
     const { value } = deps();
@@ -53,6 +66,8 @@ it('waits long enough for a join whose save waits on its lock', async () => {
   }
 });
 
+// 【補足】正常系: リンクを serverUrl と workspaceId に分解し、cwd を URL エンコードしたパスへ POST すること、
+// QWEN_SERVER_TOKEN がデーモン認証用の Bearer ヘッダーになること、トークンの前後空白が除かれることを検証する。
 it('asks the local daemon to connect with the link and token', async () => {
   const { value, out } = deps({
     env: {
@@ -86,6 +101,8 @@ it('asks the local daemon to connect with the link and token', async () => {
   expect(out.join('\n')).toContain('The daemon reconnects after restarts.');
 });
 
+// 【補足】以下の数件は「接続はできたが保存（saved）に失敗した」応答の扱いを検証する。
+// 終了コードは 0 のまま警告だけを stderr に出し、recorded の値によって再実行を勧めるかどうかを切り替える。
 it('warns, and still succeeds, when the daemon could not save the connection', async () => {
   const { value, out, err } = deps({
     fetch: vi.fn(async () =>
@@ -186,6 +203,8 @@ it('advises a rerun when the daemon says the credential recorded the join', asyn
   ]);
 });
 
+// 【補足】エラーステータス（502）で本文が JSON の null の場合でも、プロパティ参照で例外を出さず
+// 「Join failed (502)」として終了コード 1 を返すことを確認する。
 it('reports a JSON null answer as a failed join rather than crashing', async () => {
   const { value, err } = deps({
     fetch: vi.fn(
@@ -202,6 +221,9 @@ it('reports a JSON null answer as a failed join rather than crashing', async () 
   expect(err.join('\n')).toContain('Join failed (502)');
 });
 
+// 【補足】ECONNREFUSED（接続拒否）はデーモン未起動を意味するので、要求は届いていない。
+// その場合は代わりに `qwen serve --join ...` で起動する案内を出し、http リンクなら
+// --agent-host-allow-http も付けることを確認する。
 it('points at `qwen serve --join` when no daemon is running', async () => {
   const { value, err } = deps({
     fetch: vi.fn(async () => {
@@ -224,6 +246,11 @@ it('points at `qwen serve --join` when no daemon is running', async () => {
   );
 });
 
+// 【補足】it.each によるパラメータ化テスト（JUnit の @ParameterizedTest に相当）。
+// タイムアウト、送信後の切断（ECONNRESET / UND_ERR_SOCKET / EPIPE）、本文読み取り中のタイムアウト、
+// JSON でない本文、JSON null、connected のない応答など、「要求はデーモンに届いた可能性がある」ケースを並べ、
+// どれも「参加がまだ完了するかもしれない」という案内になり、未起動扱いや Join failed にならないことを検証する。
+// `as const` は配列をタプル型として固定し、各行の要素の型を正確に推論させるため。
 it.each([
   [
     'does not answer in time',
@@ -322,6 +349,8 @@ it.each([
   },
 );
 
+// 【補足】200 応答の本文読み取りで失敗したとき、SyntaxError（JSON でない）なら「確認せずに応答した」、
+// TimeoutError なら「応答を最後まで返さなかった」と、原因に応じて文言を使い分けることを確認する。
 it.each([
   [
     'an answer that is not JSON',
@@ -355,6 +384,8 @@ it.each([
   expect(err.join('\n')).toContain(phrase);
 });
 
+// 【補足】環境変数にトークンが無ければ promptToken で 1 回だけ対話入力を求め、それでも得られなければ
+// fetch を呼ばずに終了コード 1 で終わり、環境変数名を案内することを検証する。
 it('prompts for the token when the environment has none, and refuses without one', async () => {
   const promptToken = vi.fn(async () => undefined);
   const { value, err } = deps({ env: {}, promptToken });
@@ -367,6 +398,8 @@ it('prompts for the token when the environment has none, and refuses without one
   expect(err.join('\n')).toContain('QWEN_AGENT_HOST_ENROLLMENT_TOKEN');
 });
 
+// 【補足】デーモンが 400 と error メッセージを返したらその理由を表示すること、
+// 参加リンクとして解析できない文字列なら終了コード 1 になることを確認する。
 it('reports the daemon’s refusal and a malformed link', async () => {
   const { value, err } = deps({
     fetch: vi.fn(async () =>
@@ -385,6 +418,8 @@ it('reports the daemon’s refusal and a malformed link', async () => {
   expect(await runAgentsJoin({ link: 'not a link' }, value)).toBe(1);
 });
 
+// 【補足】readHiddenLine 用の偽 TTY。EventEmitter で 'data' イベントを発火させてキー入力を模倣し、
+// setRawMode の呼び出し履歴を modes に記録する。type() は文字列を Buffer にしてイベントを送る。
 function fakeTty(isTTY = true) {
   const emitter = new EventEmitter();
   const modes: boolean[] = [];
@@ -405,6 +440,8 @@ it('reads the enrollment token without echoing it', async () => {
   const { input, modes, type, emitter } = fakeTty();
   const written: string[] = [];
 
+  // 【補足】'x' の直後の \u007f は Backspace（DEL）なので 'x' が消え、'\r'（Enter）で入力が確定する。
+  // 期待値は 'abcd'。テスト後に 'data' リスナーが残っていない（リークしない）ことも確認する。
   const answer = readHiddenLine('Token: ', input, (text) => written.push(text));
   type('ab');
   type('x\u007fc');
@@ -436,6 +473,8 @@ it('drops whole escape sequences instead of their printable tails', async () => 
   await expect(pasted).resolves.toBe('abc');
 });
 
+// 【補足】\u0003 は Ctrl+C。入力途中でも undefined（キャンセル）で解決し、raw モードを戻すこと、
+// TTY でない入力（パイプ等）では raw モードに触れずに即 undefined を返すことを検証する。
 it('cancels the hidden prompt on Ctrl+C and skips it without a TTY', async () => {
   const tty = fakeTty();
   const cancelled = readHiddenLine('Token: ', tty.input, () => undefined);

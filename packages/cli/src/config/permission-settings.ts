@@ -4,13 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: settings.json の permissions（allow / ask / deny のツール権限ルール）を、
+// デーモンの HTTP API や ACP 経由で読み書きするときの読み取り・検証・正規化の共通処理。
+// 主な呼び出し元: packages/cli/src/serve/routes/workspace-permissions.ts、packages/cli/src/serve/acp-http/dispatch.ts、
+// packages/cli/src/serve/workspace-service/index.ts、packages/cli/src/acp-integration/acpAgent.ts。
+// ルール文字列の構文解析は core 側の parseRule()（権限マネージャーと同じ解釈）に任せる。
 import { parseRule } from '@qwen-code/qwen-code-core';
 import type { LoadedSettings } from './settings.js';
 
+// 【補足】ルールの種類（許可 / 確認 / 拒否）と、外部から受け付ける件数・長さの上限（巨大な入力による負荷の防止）。
 export const PERMISSION_RULE_TYPES = ['allow', 'ask', 'deny'] as const;
 export const MAX_PERMISSION_RULES_COUNT = 500;
 export const MAX_PERMISSION_RULE_LENGTH = 512;
 
+// 【補足】`(typeof 配列)[number]` は配列要素の型を取り出す書き方で、ここでは 'allow' | 'ask' | 'deny' になる。
+// 配列と型を 1 か所で定義でき、実行時の値（配列）と型がずれない。
 export type PermissionRuleType = (typeof PERMISSION_RULE_TYPES)[number];
 export type PermissionSettingsScope = 'user' | 'workspace';
 
@@ -25,6 +33,8 @@ export interface PermissionSettingsScopeState {
   rules: PermissionRuleSet;
 }
 
+// 【補足】API で返す権限設定の全体像。v はレスポンス形式のバージョン、merged は全スコープをマージした実効ルール、
+// isTrusted はワークスペースが信頼済みか（未信頼ならワークスペース設定は適用されない）。
 export interface QwenPermissionSettings {
   v: 1;
   user: PermissionSettingsScopeState;
@@ -33,6 +43,8 @@ export interface QwenPermissionSettings {
   isTrusted: boolean;
 }
 
+// 【補足】ルール検証エラー。code はエラー種別を表す固定値で、HTTP API がエラー応答を組み立てるときに使う【推測】。
+// コンストラクター引数の `readonly code` はパラメータープロパティ（同名の読み取り専用フィールドを自動定義）。
 export class PermissionRulesValidationError extends Error {
   constructor(
     message: string,
@@ -43,6 +55,7 @@ export class PermissionRulesValidationError extends Error {
   }
 }
 
+// 【補足】値が 'allow' / 'ask' / 'deny' のいずれかかを判定する型ガード。
 export function isPermissionRuleType(
   value: unknown,
 ): value is PermissionRuleType {
@@ -52,6 +65,8 @@ export function isPermissionRuleType(
   );
 }
 
+// 【補足】設定オブジェクトから permissions を読み、種類ごとの文字列配列にする。
+// 型が不正な値は例外にせず無視する（読み取りは寛容に、書き込み時の normalizePermissionRules() は厳格に）。
 export function readPermissionRuleSet(settings: unknown): PermissionRuleSet {
   const permissions =
     settings && typeof settings === 'object'
@@ -76,6 +91,9 @@ export function readPermissionRuleSet(settings: unknown): PermissionRuleSet {
   };
 }
 
+// 【補足】書き込むルール配列を検証・正規化する（前後空白の除去、重複の除去、順序は維持）。
+// 構文が不正なルールは基本的に例外にするが、既に保存されているルール（existingRules）と同じものは
+// そのまま残す。既存の設定に不正なルールが 1 つあるだけで、他のルールを編集・保存できなくなるのを防ぐため。
 export function normalizePermissionRules(
   value: unknown,
   opts?: { existingRules?: readonly string[] },
@@ -108,6 +126,8 @@ export function normalizePermissionRules(
   return result;
 }
 
+// 【補足】入力の形だけを検証する: 配列であること、件数の上限、空でない文字列であること、長さの上限。
+// 構文の検証はしない（normalizePermissionRules() が行う）。
 export function normalizePermissionRuleInputs(value: unknown): string[] {
   if (!Array.isArray(value)) {
     throw new PermissionRulesValidationError(
@@ -142,6 +162,8 @@ export function normalizePermissionRuleInputs(value: unknown): string[] {
   return result;
 }
 
+// 【補足】読み込み済みの設定（LoadedSettings）から、ユーザー / ワークスペース / マージ後のルールをまとめた
+// API 応答用のオブジェクトを作る。
 export function buildPermissionSettings(
   settings: LoadedSettings,
 ): QwenPermissionSettings {

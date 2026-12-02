@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Agent View のスーパーバイザー（複数のバックグラウンド
+// エージェントセッションを管理する常駐プロセス）が公開するローカル IPC サーバー
+// （supervisor-server.ts の createAgentViewSupervisorServer()）を、実際の Unix ドメイン
+// ソケット（Windows では名前付きパイプ）越しにクライアント（supervisor-client.ts）から
+// 叩いて検証する結合寄りの単体テスト。
+// プロトコルは「1 行 = 1 JSON（改行区切り JSON、NDJSON）」で、検証観点は次のとおり:
+//   1. 通常の要求/応答（status/list/peek/send など）がハンドラーへ届くこと
+//   2. 認証トークン・サイドバンド（ワーカー → スーパーバイザーの内部通信）の認可
+//   3. シャットダウン時の処理中操作の待ち合わせ（drain）
+//   4. subscribe/attachStream といった長寿命ストリームの扱い（バイト列の保全など）
+//   5. ソケットファイルの権限・サイズ上限・タイムアウトなどの防御的動作
+// 本番では packages/cli/src/agent-view/supervisor-runner.ts がこのサーバーを起動する。
 import * as fs from 'node:fs/promises';
 import * as net from 'node:net';
 import * as os from 'node:os';
@@ -19,6 +31,8 @@ import {
 import { createAgentViewSupervisorHandler } from './supervisor-process.js';
 import { createAgentViewSupervisorServer } from './supervisor-server.js';
 
+// 【補足】各テストで作った一時ディレクトリ（ソケット置き場）を記録し、afterEach でまとめて削除する。
+// splice(0) は配列を空にしつつ中身を取り出す書き方で、次のテストに古いパスが残らない。
 const cleanupPaths: string[] = [];
 
 afterEach(async () => {
@@ -30,6 +44,10 @@ afterEach(async () => {
 });
 
 describe('Agent View supervisor server', () => {
+  // 【補足】最小構成のハンドラー（status/list/shutdown）で、要求が JSON IPC 経由で正しく
+  // ハンドラーに届き、結果が返ることを検証する。requestAgentViewSupervisor() は応答
+  // エンベロープ（{ ok, result }）全体を、callAgentViewSupervisor() は result だけを返す点に注目。
+  // params を省略した場合はハンドラーに undefined が渡ることも確認している。
   it('serves status/list/shutdown requests through the JSON IPC client', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -68,9 +86,17 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】シャットダウン時の drain（処理中操作の完了待ち）を検証する。手順:
+  //   1. dispatch を「解放されるまで終わらない」状態で走らせる
+  //   2. shutdown を 2 回送る（2 回目は同じ Promise を共有し、handler.shutdown は 1 回だけ呼ばれるべき）
+  //   3. drain 中の新しい変更系操作（send）は 'is shutting down' で拒否される
+  //   4. workerControl は drain 中でも許可される（supervisor-server.ts の isDrainSafeOperation()）
+  //   5. dispatch を解放すると、dispatch → shutdown の順に完了する
+  // これが無いと、エージェント起動途中でスーパーバイザーが落ちて中途半端な状態が残る。
   it('drains active operations before shutdown and rejects new mutations', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
+    // 【補足】外部から resolve を呼べる Promise（いわゆる deferred）を作り、dispatch をブロックする。
     let releaseDispatch = () => {};
     const dispatchBlocked = new Promise<void>((resolve) => {
       releaseDispatch = resolve;
@@ -99,6 +125,7 @@ describe('Agent View supervisor server', () => {
       });
       await waitFor(() => handler.dispatch.mock.calls.length === 1);
       const shutdown = callAgentViewSupervisor(socketPath, 'shutdown');
+      // 【補足】マイクロタスクを 1 回進めて、1 回目の shutdown 送信を先に処理させる。
       await Promise.resolve();
       const repeatedShutdown = callAgentViewSupervisor(socketPath, 'shutdown');
 
@@ -126,6 +153,8 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】authToken を設定したサーバーは、トークン無し・不一致の要求を 'unauthorized' で拒否し、
+  // 一致する場合のみ処理することを検証する（同一マシンの他プロセスからの操作を防ぐため）。
   it('requires the supervisor auth token when configured', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -163,6 +192,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】サイドバンド操作（workerEvent/workerControl: ワーカープロセスからスーパーバイザーへの
+  // 内部通知）は、authorizeSideband が未登録なら共通 authToken の有無に関係なく拒否される
+  // （フェイルクローズ）ことを検証する。
   it('rejects worker sideband operations when no authorizer is registered', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -197,6 +229,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】サイドバンド操作の認可は、共通 authToken ではなく登録された検証関数
+  // （セッションごとのトークン照合）に委ねられることを検証する。不正トークンでは
+  // ハンドラーが呼ばれず、正しいトークンなら params がそのままハンドラーへ渡る。
   it('delegates worker sideband authorization to the registered validator', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -240,6 +275,10 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】以下 3 つはエラー応答の分類を検証する:
+  //   - ハンドラーにメソッドが無い操作 → 'not_implemented'
+  //   - ハンドラーが例外を投げた → 'internal_error'
+  //   - 結果が JSON 化できない（循環参照）→ 'internal_error'（ソケットを壊さずエラー応答を返す）
   it('returns not_implemented for dispatch without a handler', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -328,6 +367,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】ストリーミング系（attachStream）のハンドラーが例外を投げた場合も、生ソケットに
+  // internal_error の 1 行 JSON が返ることを検証する。ストリーミング操作はクライアント
+  // ヘルパーを使わずに net.createConnection() で直接書き込んでいる。
   it('returns internal_error when a streaming handler throws', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -367,6 +409,10 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】protocolVersion が AGENT_VIEW_PROTOCOL_VERSION（protocol.ts）と異なる要求は
+  // 'incompatible_protocol' で拒否され、ハンドラーが呼ばれないことを検証する。
+  // CLI の更新後に古いスーパーバイザーが残っている場合などの不整合を検出するため。
+  // protocolVersion 省略時は互換とみなされる（他のテストが省略しているのはそのため）。
   it('rejects incompatible protocol versions', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -395,6 +441,7 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】ストリーミング操作（subscribe）でも同じバージョン検査が行われることを検証する。
   it('rejects incompatible protocol versions on streaming ops', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -431,6 +478,8 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】以下 3 つは、peek / pin / rename / send / answer といった個別操作が
+  // params ごとハンドラーへ転送され、戻り値がそのまま返ることを確認する単純な配線テスト。
   it('serves peek requests through the JSON IPC client', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -541,9 +590,13 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】subscribe はハンドシェイク応答後もソケットを開いたままにし、以後サーバーが
+  // 書き込む変更イベントをクライアントへ流し続ける（長寿命ストリーム）。
+  // 不正な行（'not-json'）は無視され、正しい JSON イベントだけがコールバックに届くことを検証する。
   it('keeps subscribe sockets open and forwards changed events', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
+    // 【補足】import('node:net').Socket は「型だけをインライン import する」TypeScript の構文。
     const subscribers = new Set<import('node:net').Socket>();
     const handler = {
       status: vi.fn(() => ({})),
@@ -580,6 +633,8 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】subscribe のハンドシェイクが認証で拒否された場合、エラーが onError に通知され
+  // （例外で落ちず）、ハンドラーの subscribe は呼ばれないことを検証する。
   it('reports rejected subscribe handshakes to the caller', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -609,6 +664,8 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】購読者コールバックが例外を投げても、クライアントは読み取りを継続し、
+  // 後続イベントも配信されることを検証する（1 件の失敗で購読全体が止まらないように）。
   it('keeps reading subscription events when a callback throws', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -649,6 +706,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】attachStream の要求行の直後に端末入力のバイト（'hello'）が同じ書き込みで届いた場合
+  // （TCP/ソケットでは複数の書き込みが 1 チャンクにまとまる＝coalesce することがある）、
+  // サーバーが要求行の後ろの残りバイトを捨てずにハンドラーのソケットへ渡すことを検証する。
   it('forwards attach bytes that arrive with the attachStream request', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -693,6 +753,8 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】上と同じだが、ハンドラーが非同期で 20ms 待ってから 'data' を購読するケース。
+  // その間ソケットが一時停止（pause）されていないと、残りバイトが誰にも受け取られず失われる。
   it('preserves coalesced attach bytes for an async streaming handler', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -748,6 +810,10 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】本番のハンドラー（supervisor-process.ts の createAgentViewSupervisorHandler() が返す
+  // クラスインスタンス）を使い、サーバーがメソッドを this 付きで呼ぶことを検証する。
+  // JavaScript では `const f = obj.method; f()` のようにメソッドを取り出して呼ぶと this が
+  // 失われる（Java と異なる点）ため、その回帰を防ぐテスト。
   it('binds class-based streaming handlers so subscribe succeeds', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -785,6 +851,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】attachStream の端末バイト列が UTF-8 文字列として解釈されず、生のバイトのまま
+  // ハンドラーへ渡ることを検証する。端末入力にはマルチバイト文字の途中や制御バイトが
+  // 含まれうるため、文字列変換すると壊れる（U+FFFD に置換される）。
   it('delivers attach stream bytes without utf8 transcoding', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -846,6 +915,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】購読中のソケットが残っていても server.close() が完了する（ハングしない）ことを検証する。
+  // Node.js の server.close() は既存接続が全部閉じるまで完了しないため、サーバー側で明示的に
+  // 破棄する必要がある。
   it('closes active subscription sockets when the server closes', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -878,6 +950,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】セキュリティ検証: ソケットの親ディレクトリは 0o700、ソケットファイルは 0o600
+  // （所有者のみ読み書き可）で作られることを確認する。他ユーザーがスーパーバイザーを
+  // 操作できないようにするため。Windows（名前付きパイプ）ではファイル権限が無いのでスキップ。
   it('creates local sockets with owner-only permissions', async () => {
     if (process.platform === 'win32') return;
     const { dir } = await makeSocketPath();
@@ -905,6 +980,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】改行の無い 1MiB 超のデータを送ると、サーバーがソケットを切断することを検証する
+  // （MAX_SUPERVISOR_REQUEST_LINE_BYTES = 1MiB）。行が終わらないまま無制限にバッファすると
+  // メモリを食い潰されるため。
   it('destroys sockets that exceed the request line size limit', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -932,6 +1010,8 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】close() 後にソケットファイルが削除されることを検証する。残っていると次回起動時に
+  // EADDRINUSE になったり、生存中のスーパーバイザーがいると誤認されたりする。
   it('cleans up the local socket path when closed', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -954,6 +1034,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】以下 2 つはクライアント側のタイムアウトを検証する。接続は受け付けるが何も返さない
+  // 「無言サーバー」を net.createServer() で用意し、要求・購読ハンドシェイクのどちらも
+  // code: 'timeout' のエラーで終わる（永久に待たない）ことを確認する。
   it('rejects with a timeout error when the server accepts but never responds', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -1003,6 +1086,9 @@ describe('Agent View supervisor server', () => {
     }
   });
 
+  // 【補足】クライアント側（attachAgentViewSupervisorTerminal()）の検証。ハンドシェイク応答と
+  // 端末出力が 1 パケットで届いても、JSON 行の後ろの端末バイトを stdout に書き出すこと。
+  // stdin は即終了する空の入力にして、ブリッジがすぐ戻るようにしている。
   it('flushes coalesced attach bytes to stdout before bridging', async () => {
     const { dir, socketPath } = await makeSocketPath();
     cleanupPaths.push(dir);
@@ -1046,6 +1132,8 @@ describe('Agent View supervisor server', () => {
   });
 });
 
+// 【補足】テスト用のソケットパスを作る。Unix では一時ディレクトリ内のソケットファイル、
+// Windows では名前付きパイプ（\\.\pipe\...）を使う。pid と時刻で衝突を避けている。
 async function makeSocketPath(): Promise<{ dir: string; socketPath: string }> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-agent-view-'));
   const socketPath =
@@ -1055,6 +1143,7 @@ async function makeSocketPath(): Promise<{ dir: string; socketPath: string }> {
   return { dir, socketPath };
 }
 
+// 【補足】条件が真になるまで 10ms 間隔で最大 20 回（約 200ms）ポーリングする簡易待機ヘルパー。
 async function waitFor(predicate: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 20; attempt++) {
     if (predicate()) return;
@@ -1063,6 +1152,8 @@ async function waitFor(predicate: () => boolean): Promise<void> {
   throw new Error('Timed out waiting for supervisor test condition.');
 }
 
+// 【補足】ソケットから最初の 1 行（改行まで）を読んで返す。200ms のタイムアウト、エラー、
+// 切断のいずれでも reject し、どの経路でも cleanup() でリスナーとタイマーを外す。
 async function readLine(socket: net.Socket): Promise<string> {
   return new Promise((resolve, reject) => {
     let buffered = '';
@@ -1097,6 +1188,8 @@ async function readLine(socket: net.Socket): Promise<string> {
   });
 }
 
+// 【補足】書き込まれたバイトをメモリに貯める Writable ストリーム（stdout の代用）。
+// text() で UTF-8 文字列として取り出して内容を検証する。
 class MemoryWritable extends Writable {
   private readonly chunks: Buffer[] = [];
 
@@ -1114,6 +1207,7 @@ class MemoryWritable extends Writable {
   }
 }
 
+// 【補足】何も yield しない非同期ジェネレーター（async function*）。stdin の代わりに渡す。
 async function* emptyInput(): AsyncGenerator<Buffer> {
   // Ends immediately so the bridge returns once the leftover bytes flush.
   //

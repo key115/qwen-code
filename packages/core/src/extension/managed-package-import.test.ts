@@ -20,14 +20,25 @@ import {
   parseManagedPackageImportMetadata,
 } from './managed-package-import.js';
 
+// 【補足】このファイルの役割: managed-package-import.ts（アップロードされた拡張機能アーカイブ・単体 Skill
+// アーカイブ・MCP 定義 JSON を検証し、Managed 拡張パッケージへ変換する「インポート」処理）と、
+// managed-mcp-recipe.ts の parseManagedMcpRecipe()（MCP サーバー定義「レシピ」の厳格な検証）の単体テスト。
+// 本番では packages/cli/src/serve/hosted-package-preparation.ts から呼ばれる。
+// アップロードは信頼できない入力なので、テストは主に「拒否すべきもの」（隠れた追加 Skill、空/巨大な本文、
+// 平文の認証情報、未宣言のプレースホルダー、シンボリックリンク、ダイジェスト不一致、不明なメタデータ）を確認する。
+// tar / archiver（ZIP 作成ライブラリ）で実アーカイブを一時ディレクトリに作って入力にしている。
 const target = { platform: 'linux', arch: 'x64' } as const;
 let temporary: string;
+// 【補足】テストごとに専用の一時ディレクトリを作り、終了後に丸ごと削除する。
 beforeEach(async () => {
   temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'managed-import-test-'));
 });
 afterEach(async () => {
   await fs.rm(temporary, { recursive: true, force: true });
 });
+// 【補足】入力ファイル（アップロードされた想定のバイト列）を書き出し、それに対応するメタデータを作るヘルパー。
+// sourceDigest は実際のバイト列の SHA-256 で、prepareManagedPackageImport() 側で再計算して照合される。
+// `1 as const` でリテラル型 1（コンパイラバージョン）に固定している。
 async function input(
   bytes: string | Buffer,
   sourceKind: 'skill' | 'extension' | 'mcp',
@@ -46,6 +57,8 @@ async function input(
 }
 
 describe('Managed package import', () => {
+  // 【補足】単体 Skill アーカイブには SKILL.md がちょうど 1 つでなければならない。assets/ 配下に別の SKILL.md を
+  // 隠して 2 つ目の Skill を紛れ込ませる手口を 'exactly one SKILL.md' で拒否することを確認する。
   it('rejects hidden additional Skills inside an independent Skill archive', async () => {
     const root = path.join(temporary, 'source');
     await fs.mkdir(path.join(root, 'assets/other'), { recursive: true });
@@ -69,6 +82,12 @@ describe('Managed package import', () => {
       }),
     ).rejects.toThrow('exactly one SKILL.md');
   });
+  // 【補足】ZIP 内で SKILL.md が 1 階層のディレクトリ（download/）に包まれていても受け付け、
+  // Skill 名が「拡張名:スキル名」になり、実行権限付きスクリプトが skills/inspect/ 配下に配置されることを確認する。
+  // archiver のストリームを pipeline() でファイルに書き出し、finalize() 後に書き込み完了（writing）を待つ。
+  // catalogEntryBytes は、本文の ${extensionPath} 等を `extension://ext_<UUID>` に置換した場合のカタログ項目の
+  // バイト長。実装は固定のダミー ID（同じ長さの ext_ UUID）で計測するため、ここでは別の UUID でも長さが一致する。
+  // 絵文字（🐱）を入れて、文字数ではなく UTF-8 のバイト数で数えていることも確かめている。
   it('accepts a standalone Skill ZIP with a single enclosing directory', async () => {
     const zip = path.join(temporary, 'skill.zip');
     const archive = archiver.create('zip');
@@ -109,6 +128,8 @@ describe('Managed package import', () => {
     });
     expect(result.inspection.files).toContain('skills/inspect/scripts/run.sh');
   });
+  // 【補足】単体 Skill の本文が空・空白のみの場合は 'body is empty'、プレースホルダー置換後に上限を超える場合は
+  // 'body exceeds' で拒否されることを確認する（`%#` はテスト名にケース番号を埋め込む vitest の書式）。
   it.each([
     ['', 'body is empty'],
     [' \n\t', 'body is empty'],
@@ -130,6 +151,11 @@ describe('Managed package import', () => {
       }),
     ).rejects.toThrow(error);
   });
+  // 【補足】MCP 定義 JSON を拡張機能パッケージに包む処理の検証:
+  // - 同じ入力から 2 回作ったパッケージのダイジェストが一致する（決定的 deterministic な出力）。
+  // - マニフェストの sourceType は 'snapshot'、sourceRevision は入力のダイジェスト。
+  // - `${TOKEN}` などのプレースホルダーは解決されずにそのまま残り、検査結果でも伏せ字にならない（redacted: false）。
+  // - 生成された qwen-extension.json に実際の秘密値が含まれない。
   it('wraps an MCP document deterministically without resolving its credentials', async () => {
     const source = await input(
       JSON.stringify({
@@ -190,6 +216,7 @@ describe('Managed package import', () => {
     expect(authored).not.toContain('fixture-private-token');
   });
 
+  // 【補足】settings で宣言済みの変数（TENANT）であれば、URL の途中に埋め込まれたプレースホルダーも許可されること。
   it('accepts declared placeholders embedded in an MCP address', async () => {
     const source = await input(
       JSON.stringify({
@@ -210,6 +237,11 @@ describe('Managed package import', () => {
     );
   });
 
+  // 【補足】公開前に拒否すべき MCP 認証情報のパターンを列挙したパラメータ化テスト:
+  // 1) ヘッダーに平文トークン、2) 設定を宣言していても値は平文のまま、3) env に平文トークン、
+  // 4) 未宣言の変数のプレースホルダー、5) URL の userinfo に平文のパスワード、6) URL に未宣言のプレースホルダー。
+  // いずれも 'declared settings placeholders' で拒否され、出力先ディレクトリが作られていない（途中生成物を残さない）ことも確認する。
+  // テスト名の `$recipe` は各ケースのオブジェクトのプロパティを埋め込む vitest の書式。
   it.each([
     {
       recipe: {
@@ -273,6 +305,8 @@ describe('Managed package import', () => {
     },
   );
 
+  // 【補足】単体 Skill を tar.gz で渡したとき、ルート直下に置いた場合（wrapped=false）とディレクトリで包んだ場合
+  // （wrapped=true）の両方で、skills/inspect/ 配下に配置され、スクリプトの実行権限 0o755 が保持されることを確認する。
   it.each([false, true])(
     'preserves a standalone Skill directory and its executable assets (wrapped=%s)',
     async (wrapped) => {
@@ -315,6 +349,8 @@ describe('Managed package import', () => {
     },
   );
 
+  // 【補足】SKILL.md の非対応フロントマター（allowed-tools）は 'unsupported' で拒否され、
+  // アーカイブ内のシンボリックリンク（/etc/passwd を指す）も拒否されることを確認する。
   it('rejects unsupported Skill frontmatter and links before publication', async () => {
     const root = path.join(temporary, 'source');
     await fs.mkdir(root);
@@ -343,6 +379,9 @@ describe('Managed package import', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】メタデータ作成後に入力ファイルが書き換えられた（ダイジェスト不一致）場合は 'digest' で拒否し、
+  // メタデータに未知のキー（source）が含まれる場合も 'unknown' で拒否することを確認する
+  // （呼び出し側が任意のパスを渡して読ませるのを防ぐ）。
   it('rejects changed source bytes and unknown import metadata', async () => {
     const source = await input('{}', 'mcp');
     await fs.writeFile(source.file, '{"changed":true}');
@@ -360,7 +399,10 @@ describe('Managed package import', () => {
   });
 });
 
+// 【補足】parseManagedMcpRecipe() の単体検証。レシピの形が正しく安全であることを確かめる。
 describe('Managed MCP recipe validation', () => {
+  // 【補足】`${URL}` のようなプレースホルダーは allowPlaceholders: true（実行環境で値を埋める前の段階）でのみ許可され、
+  // 既定（値を埋めた後＝hydration 後）では URL として不正なので拒否されることを確認する。
   it('accepts placeholders only before Runtime hydration', () => {
     expect(
       parseManagedMcpRecipe({ url: '${URL}' }, { allowPlaceholders: true }),
@@ -368,6 +410,9 @@ describe('Managed MCP recipe validation', () => {
     expect(() => parseManagedMcpRecipe({ url: '${URL}' })).toThrow();
   });
 
+  // 【補足】不正なトランスポート指定の列挙: command と url の併用、args に数値、file:// スキーム、
+  // URL に認証情報、type が配列、ヘッダー値に改行（CRLF ヘッダーインジェクション）、
+  // timeout が上限（600,000 ms）超過、未知のキー（executor）。すべて 'Invalid Managed MCP recipe' になる。
   it.each([
     { command: 'node', url: 'https://example.test/mcp' },
     { command: 'node', args: [1] },
@@ -387,6 +432,9 @@ describe('Managed MCP recipe validation', () => {
   });
 });
 
+// 【補足】既存（旧来）の拡張機能アーカイブをインポート前に検査（inspectManagedPackageArchive）する場合は、
+// 平文の認証ヘッダー値を拒否せず '[redacted]' に伏せ字化して返し（redacted: true）、
+// 検査結果のどこにも秘密値が含まれないことを確認する（プレビュー表示で秘密が漏れないように）。
 it('redacts literal env/header values when inspecting an existing archive', async () => {
   const root = path.join(temporary, 'legacy');
   await fs.mkdir(root);

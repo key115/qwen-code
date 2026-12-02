@@ -62,11 +62,11 @@ import {
 } from '../workspace-route-runtime.js';
 
 const A2UI_MIME = 'application/a2ui+json';
+// Standard action-tool name from the official A2UI-over-MCP guide
+// (a2ui.org/guides/a2ui_over_mcp).
 //
 // 日本語
 // 公式 A2UI-over-MCP ガイド（a2ui.org/guides/a2ui_over_mcp）で定められた標準のアクションツール名。
-// Standard action-tool name from the official A2UI-over-MCP guide
-// (a2ui.org/guides/a2ui_over_mcp).
 const ACTION_TOOL = 'action';
 const CALL_TIMEOUT_MS = 15_000;
 // 【補足】stdio で起動する MCP サーバーの環境変数から除去するキー。デーモンの認証トークン
@@ -190,12 +190,12 @@ export function buildTransport(
   return new StdioClientTransport({
     command: cfg.command!,
     args: cfg.args ?? [],
+    // Passing `env` prevents the SDK from reading live process.env while
+    // keeping daemon MCP stdio behavior aligned with the core CLI client.
     //
     // 日本語
     // `env` を明示的に渡すことで、SDK が実行中の process.env を読むのを防ぎつつ、
     // デーモンの MCP stdio の挙動をコア CLI のクライアントと揃える。
-    // Passing `env` prevents the SDK from reading live process.env while
-    // keeping daemon MCP stdio behavior aligned with the core CLI client.
     env: buildStdioServerEnv(baseEnv, cfg.env),
     cwd: cfg.cwd,
   });
@@ -305,6 +305,7 @@ export async function callA2uiAction(
 
 // 【補足】POST /session/:id/a2ui-action ルートを登録する。処理の流れ:
 // 1. ワークスペースが信頼されていなければ拒否し、ランタイム世代（generation）がまだ有効か確認する。
+//    （mutate() ミドルウェアは server.ts から渡される変更系ルート共通の前処理）
 // 2. ボディから name（必須）・surfaceId・context を取り出す。
 // 3. UI 用 MCP サーバー設定を探す（デーモン状態 → 設定ファイル）。見つからなければ 503。
 // 4. action ツールを呼び、結果を 200 で返す。失敗時は詳細をログに出し、クライアントには 502 の汎用メッセージ。

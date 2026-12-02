@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: snapshot.ts の buildSnapshot()（準備済みモードのスナップショット作成）を中心に、
+// buildGateSnapshot()・bodyLines()・rerunFrom() を検証する単体テスト。
+// buildSnapshot() は GitHub GraphQL から読んだ PR データ（PrData）と状態ファイル（AutofixPrState）から、
+// 次の action（stop / resync / fix / wait）と、スキルが対応すべきイベント
+// （ci_failed / ci_pending / conflict / review_thread / issue_comment / review / untrusted_comment など）を作る純粋関数。
+// ネットワークも git も使わず、下の state() / pr() / comment() / thread() / threads() で
+// 入力データを組み立てて結果を比較する。主な観点:
+//   - CI の「最新の実行だけで判定」「試行キーによる二重対応の防止」「再実行（rerun）の扱い」
+//   - コメントの信頼判定（OWNER/MEMBER/COLLABORATOR/PR 作者/bot と、信頼されない投稿者）
+//   - 自分（ツール）の返信に反応しないこと（REPLY_MARKER、postedCommentIds）
+//   - 承認レビューに含まれる「保留したチェックリスト」の検出
+// 修正プッシュ予算（trackFailingChecks）は snapshot.fix-budget.test.ts で別に検証している。
+
 import { describe, it, expect } from 'vitest';
 import {
   bodyLines,
@@ -20,6 +33,8 @@ import {
 
 const HEAD = 'a'.repeat(40);
 
+// 【補足】テスト用の最小限の状態ファイル。PR #7 を viewer=me（自分が PR 作者）で監視している想定。
+// overrides でフィールドを部分的に上書きする（スプレッド構文 `...overrides` は後勝ちで上書きされる）。
 function state(overrides: Partial<AutofixPrState> = {}): AutofixPrState {
   return {
     version: 1,
@@ -44,10 +59,16 @@ function state(overrides: Partial<AutofixPrState> = {}): AutofixPrState {
   };
 }
 
+// 【補足】PrData 型の奥にある「CI チェックの配列」の型を取り出す型レベルの演算。
+// `[number]` は配列要素の型、NonNullable<T> は null/undefined を除いた型。
+// Java ならネストしたクラス名を書く場面だが、TypeScript では既存の型から部分を抽出できる。
 type Contexts = NonNullable<
   PrData['commits']['nodes'][number]['commit']['statusCheckRollup']
 >['contexts']['nodes'];
 
+// 【補足】GraphQL の PR 応答を模したテストデータ。既定は OPEN・マージ可能・先端 HEAD で、
+// contexts に渡した CI チェックがその先端の statusCheckRollup に入る。各接続（スレッド・レビュー・コメント）は空で、
+// pageInfo は「打ち切りなし」になっている。
 function pr(overrides: Partial<PrData> = {}, contexts: Contexts = []): PrData {
   return {
     state: 'OPEN',
@@ -74,6 +95,9 @@ function pr(overrides: Partial<PrData> = {}, contexts: Contexts = []): PrData {
   };
 }
 
+// 【補足】コメント（会話・レビュー・スレッド内コメント共通）のテストデータ。
+// association は GitHub の authorAssociation（OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR/NONE）で、信頼判定に使われる。
+// extra.bot で作者を Bot 型にでき、state はレビューの状態（APPROVED/PENDING など）。
 function comment(
   id: string,
   login: string,
@@ -96,6 +120,7 @@ function comment(
   };
 }
 
+// 【補足】レビュースレッドのテストデータ。root には先頭コメントの databaseId が入り、返信の宛先（replyTo）になる。
 function thread(
   id: string,
   comments: Array<ReturnType<typeof comment>>,
@@ -121,6 +146,7 @@ function threads(...nodes: Array<ReturnType<typeof thread>>) {
 }
 
 describe('buildSnapshot', () => {
+  // 【補足】マージ済み・クローズ済みの PR では監視を止める（action: 'stop'）ことを検証する。
   it('stops on a merged or closed PR', () => {
     expect(buildSnapshot(pr({ state: 'MERGED' }), state())).toMatchObject({
       action: 'stop',
@@ -132,6 +158,9 @@ describe('buildSnapshot', () => {
     });
   });
 
+  // 【補足】ワークフロー定義の誤りなどで GitHub が起動できなかった（STARTUP_FAILURE）ワークフローは
+  // チェック実行（CheckRun）を残さないため、checkSuites から拾って ci_failed（startupFailure: true）として報告すること、
+  // 一度対処済み（handledChecks）にしたら同じ先端では再報告しないことを検証する。
   it('reports a workflow GitHub could not start, which leaves no check run', () => {
     const data = pr();
     data.commits.nodes[0]!.commit.checkSuites = {
@@ -186,6 +215,8 @@ describe('buildSnapshot', () => {
     ).toBe('wait');
   });
 
+  // 【補足】bodyLines() はコメント本文を行の配列にし、長い行は断片の配列に折り返す（出力 JSON の可読性のため【推測】）。
+  // サロゲートペアの絵文字を途中で切らないこと、改行の有無で結果が区別できることを検証する。
   it('writes a body as its lines, folding a long one without cutting a character', () => {
     const emoji = '😀';
     const long = `${'x'.repeat(1_999)}${emoji}${'y'.repeat(10)}`;
@@ -205,6 +236,8 @@ describe('buildSnapshot', () => {
     );
   });
 
+  // 【補足】statusCheckRollup が null（チェックが 1 つもない）でも、起動失敗はワークフロー×イベントごとに
+  // 最新の実行だけを 1 回報告し、後で成功した実行に置き換わったもの、レビューコメント起因の実行は除くことを検証する。
   it('counts only the latest run of each workflow the code triggered, once, with no rollup at all', () => {
     const suite = (
       databaseId: number,
@@ -254,6 +287,7 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】ボットのコメントが他コメントへの返信（replyTo あり）なら、スレッドの先頭に見えても依頼として扱わないこと。
   it("takes a bot's comment that answers another for a reply, even as a thread's first", () => {
     // `replyTo` as GraphQL gives it while the parent exists, or as
     // `fetchPrData` sets it from REST once the parent is deleted.
@@ -266,6 +300,8 @@ describe('buildSnapshot', () => {
     expect(snap).toMatchObject({ action: 'wait', events: [] });
   });
 
+  // 【補足】未提出レビューの下書き（PENDING）と、スレッド内のボットの返信は対応対象から除くことを検証する。
+  // ボットとツールが互いの返信に応答し続ける無限ループや、信頼されない人がボット経由で指示を通すことを防ぐ。
   it('leaves out draft review comments, and every reply of a bot in a thread', () => {
     const own = {
       ...comment('PRRC_2', 'me', 'OWNER', { databaseId: 2 }),
@@ -342,6 +378,7 @@ describe('buildSnapshot', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】PR タイトルをスナップショットに含めること。スキルが要約をタイトルと同じ言語で書くための手がかりになる。
   it("carries the PR's title, the language the summary is written in", () => {
     expect(buildSnapshot(pr({ title: '修复登录超时' }), state())).toMatchObject(
       { title: '修复登录超时' },
@@ -359,6 +396,8 @@ describe('buildSnapshot', () => {
     });
   });
 
+  // 【補足】監視が知らない先端（他者のプッシュ）に変わったら action: 'resync'（作業ツリーの同期が必要）とし、
+  // 競合など他のイベントも併せて列挙することを検証する。
   it('resyncs when someone else moved the head, and still lists the rest', () => {
     const moved = 'b'.repeat(40);
     const snap = buildSnapshot(
@@ -376,6 +415,7 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】監視自身がプッシュした SHA（pushedShas）への変化は外部からの移動とみなさないこと。
   it('does not treat its own push as an external move', () => {
     const pushed = 'c'.repeat(40);
     const snap = buildSnapshot(
@@ -394,6 +434,8 @@ describe('buildSnapshot', () => {
     });
   });
 
+  // 【補足】rerunFrom() は「キー@再実行元の実行 ID」形式の記録を Map に戻す。ジョブ名に改行・U+2028・`@` が
+  // 含まれても、最後の `@` で正しく分割できることを検証する。
   it('reads a re-run entry whatever its job name holds', () => {
     for (const name of ['Build', 'Build\nlinux', 'Build\u2028linux', 'B@12']) {
       const key = `run:15368:9:pull_request_review:${name}@${HEAD}`;
@@ -401,6 +443,10 @@ describe('buildSnapshot', () => {
     }
   });
 
+  // 【補足】レビューで起動するワークフロー（pull_request_review）はレビューのたびに同じ結果で再実行されるため、
+  // 実行 ID ではなく「ワークフロー×イベント」単位のキー（`#on:`）で先端ごとに 1 回だけ報告することを検証する。
+  // 再実行（rerunChecks）後の失敗は `#rerun:` キーでもう 1 回だけ報告する。
+  // コード変更起因（pull_request）の実行は従来どおり実行 ID ごとに新しい試行になる。
   it('reports a failure of a workflow a review starts once per head, however many reviews start it', () => {
     const run = (databaseId: number, event: string): Contexts[number] => ({
       __typename: 'CheckRun',
@@ -475,6 +521,9 @@ describe('buildSnapshot', () => {
     ).toMatchObject([{ type: 'ci_failed', key: `Gate@${HEAD}@#200` }]);
   });
 
+  // 【補足】runId（ログ取得や再実行に使う GitHub Actions の実行 ID）は、GitHub Actions アプリ（databaseId 15368）の
+  // 当該リポジトリの実行 URL にだけ付けることを検証する。別アプリ・別リポジトリ・似た URL・StatusContext は null。
+  // 偽装された URL で他リポジトリの実行を操作させないため。
   it("gives a run id only to a GitHub Actions job of the PR's repository", () => {
     const check = (
       detailsUrl: string,
@@ -526,6 +575,8 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】失敗（FAILURE/ERROR）は ci_failed、実行中・保留中は ci_pending にまとめ、CANCELLED は報告しないことを検証する。
+  // 試行キーは CheckRun なら `名前@先端@#databaseId`、StatusContext なら `名前@先端@作成時刻`。
   it('reports failed checks with their run id and waits on pending ones', () => {
     const snap = buildSnapshot(
       pr({}, [
@@ -595,6 +646,8 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】プッシュせずに対処済みにした試行（handledChecks）は再報告しないが、新しい試行（実行 6）の失敗や
+  // 別の先端の同じキーは報告することを検証する。
   it('skips a failed attempt a round handled without a push, but not a re-run that fails again', () => {
     const run = (databaseId: number): Contexts[number] => ({
       __typename: 'CheckRun',
@@ -626,6 +679,7 @@ describe('buildSnapshot', () => {
     expect(buildSnapshot(pr({}, [run(5)]), otherHead).action).toBe('fix');
   });
 
+  // 【補足】SKIPPED の実行は「最新の結果」とみなさず、それ以前の失敗が有効なままであることを検証する。
   it('takes no skipped job for the latest run of its check', () => {
     const gate = (
       databaseId: number,
@@ -678,6 +732,8 @@ describe('buildSnapshot', () => {
     ).toBe('wait');
   });
 
+  // 【補足】rerun.ts が保留した再実行（deferredRuns / heldChecks）の失敗は、そのワークフロー実行が終わるまで
+  // 報告しないこと、ただし保留後に同じ実行で新たに失敗したジョブは報告することを検証する。
   it('leaves out the failures of a deferred re-run until their run has ended', () => {
     const lint = (status: string): Contexts[number] => ({
       __typename: 'CheckRun',
@@ -728,6 +784,9 @@ describe('buildSnapshot', () => {
     });
   });
 
+  // 【補足】プッシュ直後は GitHub API が古い先端を返すことがある。第 3 引数 branchHead（リモートのブランチが実際に指す
+  // コミット）が既知の先端と同じなら lagging: true とし、古い先端のチェックや競合を除外してコメントだけ報告する。
+  // ブランチが別の SHA を指していれば resync になる。
   it('reads an API that has not caught up with the branch as lag, not a push', () => {
     const pushed = 'b'.repeat(40);
     const failing: Contexts[number] = {
@@ -770,6 +829,7 @@ describe('buildSnapshot', () => {
     expect(buildSnapshot(pr(), rolledBack, HEAD).action).toBe('resync');
   });
 
+  // 【補足】マージ競合は、周期が「この先端では人に任せる」と記録する（handledConflictSha）まで報告し続けること。
   it('reports a conflict until a round leaves it for a human on this head', () => {
     const conflicting = pr({ mergeable: 'CONFLICTING' });
     expect(buildSnapshot(conflicting, state()).events).toEqual([
@@ -784,6 +844,8 @@ describe('buildSnapshot', () => {
     ).toEqual([{ type: 'conflict' }]);
   });
 
+  // 【補足】同じチェックの複数の実行は databaseId が最大のもの（最新）だけで判定し、並び順に依存しないこと、
+  // ワークフローやトリガー（event）が違えば別のチェックとして扱うことを検証する。
   it('judges each check by its latest run only', () => {
     const run = (
       databaseId: number,
@@ -831,6 +893,7 @@ describe('buildSnapshot', () => {
     ).toEqual([1]);
   });
 
+  // 【補足】同名でも別アプリ（外部 CI など）のチェックは別物として扱い、片方の成功で他方の失敗を打ち消さないこと。
   it('keeps apart checks of the same name from different apps', () => {
     const external = (
       databaseId: number,
@@ -869,6 +932,7 @@ describe('buildSnapshot', () => {
     ).toEqual([]);
   });
 
+  // 【補足】コミットステータス（StatusContext）は createdAt が最も新しい投稿で判定すること。
   it('judges a commit status by its latest post', () => {
     const status = (createdAt: string, state: string): Contexts[number] => ({
       __typename: 'StatusContext',
@@ -888,6 +952,7 @@ describe('buildSnapshot', () => {
     ).toEqual([]);
   });
 
+  // 【補足】保留中のチェックしかなければ action は 'wait'（修正すべきものはない）。
   it('waits while checks are only pending', () => {
     const snap = buildSnapshot(
       pr({}, [
@@ -906,6 +971,7 @@ describe('buildSnapshot', () => {
     expect(snap.events).toEqual([{ type: 'ci_pending', checks: ['Build'] }]);
   });
 
+  // 【補足】チェック集計のコミット（oid）が PR の先端と違えば古い情報なので無視すること。
   it('ignores a rollup that belongs to an older commit', () => {
     const data = pr({}, [
       {
@@ -921,6 +987,9 @@ describe('buildSnapshot', () => {
     expect(buildSnapshot(data, state()).events).toEqual([]);
   });
 
+  // 【補足】スレッド内の信頼できる未対応コメントを 1 つの review_thread イベントにまとめ、返信先（replyTo）を
+  // スレッド先頭のコメントにすること、信頼されない投稿者のコメントは本文を出さず untrusted_comment にすることを検証する。
+  // 本文を出さないのは、第三者のコメントによるプロンプトインジェクションを防ぐため。
   it('groups trusted thread comments and replies to the top-level comment', () => {
     const snap = buildSnapshot(
       pr(
@@ -962,6 +1031,7 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】authorAssociation と Bot 型から trust（owner/member/collaborator/bot）への対応を検証する。
   it('maps each trusted association', () => {
     const snap = buildSnapshot(
       pr(
@@ -983,6 +1053,7 @@ describe('buildSnapshot', () => {
     ).toEqual(['owner', 'member', 'collaborator', 'bot']);
   });
 
+  // 【補足】信頼されないコメントだけなら報告はするが action は 'wait'（それだけで修正には動かない）。
   it('waits on untrusted comments alone', () => {
     const snap = buildSnapshot(
       pr({
@@ -1004,6 +1075,8 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】PR 作者の信頼は prepare 時に記録したログイン名ではなく、GitHub が現在返す作者名で判定すること
+  // （改名後に旧ログイン名を取得した第三者を作者として信頼しないため）。
   it('trusts the PR author GitHub names now, not the login recorded at prepare', () => {
     // The author renamed their account, and someone took the old login.
     // 作者がアカウント名を変更し、別の人が以前のログイン名を取得した。
@@ -1021,6 +1094,7 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】削除済みアカウント（author: null、GitHub 上は ghost）は、association が OWNER でも信頼しないこと。
   it('treats a deleted author as untrusted', () => {
     const ghost = { ...comment('I1', 'x', 'OWNER'), author: null };
     const snap = buildSnapshot(
@@ -1039,6 +1113,7 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】会話欄のボットのコメント（カバレッジ報告など）は完全に無視すること。
   it('drops bot conversation comments entirely', () => {
     const snap = buildSnapshot(
       pr({
@@ -1052,6 +1127,8 @@ describe('buildSnapshot', () => {
     expect(snap).toMatchObject({ action: 'wait', events: [] });
   });
 
+  // 【補足】ツールの返信を引用したコメントや、他人がマーカーを含めたコメントを「自分の返信」と誤認しないこと。
+  // 自分の返信の判定は isOwnReply()（作者が viewer で、かつ本文の末尾が REPLY_MARKER）で行う。
   it('takes a comment quoting a reply for a new comment', () => {
     // GitHub's quote-reply carries the quoted body, marker included.
     // GitHub の引用返信には、マーカーを含む引用元の本文が入る。
@@ -1076,6 +1153,8 @@ describe('buildSnapshot', () => {
     ).toEqual(['I1', 'I2']);
   });
 
+  // 【補足】スレッドのコメントが新しい方から一部しか読めなくても（hasPreviousPage）、返信先は root の
+  // databaseId になり、打ち切りが truncated に記録されることを検証する。
   it('replies to the thread root even when only the newest replies were read', () => {
     const data = pr(
       threads(
@@ -1091,6 +1170,7 @@ describe('buildSnapshot', () => {
     expect(snap.truncated).toEqual(['reviewThreadComments']);
   });
 
+  // 【補足】自分のマーカー付き返信・投稿済み ID・対処済み ID のコメントには反応しない（自己応答ループ防止）。
   it('never answers itself: marker, posted ids and handled ids are skipped', () => {
     const snap = buildSnapshot(
       pr({
@@ -1110,6 +1190,8 @@ describe('buildSnapshot', () => {
     expect(snap).toMatchObject({ action: 'wait', events: [] });
   });
 
+  // 【補足】認証ユーザー自身がツールの返信を引用して新たな依頼を書いた場合は、新しいコメントとして扱うこと
+  // （マーカーは引用部分 `> ` の中にあり本文の末尾ではないので、isOwnReply() は自分の返信と判定しない）。
   it("takes the viewer's own quote of a reply for a new comment", () => {
     // The viewer quote-replies the tool's reply and adds a request after it.
     // 認証ユーザーがツールの返信を引用して、その後に依頼を書き足す。
@@ -1129,6 +1211,7 @@ describe('buildSnapshot', () => {
     });
   });
 
+  // 【補足】却下（DISMISSED）されたレビューには対応しないこと。
   it('does not act on a dismissed review', () => {
     const snap = buildSnapshot(
       pr({
@@ -1147,6 +1230,8 @@ describe('buildSnapshot', () => {
     expect(snap).toMatchObject({ action: 'wait', events: [] });
   });
 
+  // 【補足】解決済み（isResolved）スレッドは除外し、コード変更で古くなった（isOutdated）スレッドは
+  // outdated: true を付けて残すことを検証する。
   it('skips resolved threads and keeps outdated ones', () => {
     const snap = buildSnapshot(
       pr(
@@ -1162,6 +1247,7 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】本文のあるレビューだけを review イベントにし、本文が空・未提出・単なる承認は除くことを検証する。
   it('reports reviews with a body and skips empty, pending or approving ones', () => {
     const snap = buildSnapshot(
       pr({
@@ -1197,6 +1283,11 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】承認（APPROVED）レビューでも、後回しにした指摘を含むもの（`<!-- qwen-review-deferred -->` マーカー、
+  // 未完了タスク `- [ ]`、見出し「Deferred」など）は deferredOnly: true の review として報告することを検証する。
+  // 一方、コードブロック・インデント（コードとして扱われる）・引用内のマーカーやタスク、空のタスク、
+  // 単なる文章での「defer」は対象外。approvalHasDeferredChecklist() が remark（Markdown パーサー）で
+  // 構文解析して判定しているため、こうした境界例を網羅している。
   it('surfaces deferred checklists carried by APPROVED reviews while keeping plain approvals quiet', () => {
     const deferredBody =
       'Looks good overall.\n\n<!-- qwen-review-deferred -->\n\nDeferred under the convergence posture (round 2, not a blocker):\n\n- `src/foo.ts:12` [Suggestion] tidy helper';
@@ -1399,6 +1490,8 @@ describe('buildSnapshot', () => {
     expect(plainOnly.events).toEqual([]);
   });
 
+  // 【補足】GraphQL の各接続（チェック・スレッド・スレッド内コメント・レビュー・コメント）がページサイズで
+  // 打ち切られた場合、truncated にその名前が入ることを検証する（スキルが「読み切れていない」と判断できるように）。
   it('flags connections cut at the page size', () => {
     const data = pr();
     data.commits.nodes[0].commit.statusCheckRollup!.contexts.pageInfo.hasNextPage = true;
@@ -1421,6 +1514,9 @@ describe('buildSnapshot', () => {
     ]);
   });
 
+  // 【補足】ゲート（buildGateSnapshot）と準備済みモード（buildSnapshot）の独立性を検証する統合的なシナリオ。
+  // ゲートはカーソルで報告済みを管理するので同じ項目では再起動しないが、ユーザーが「Not now」で保留した項目は
+  // state.json 上は未対処のままなので、次にセッションが起きたとき buildSnapshot が新着と合わせて再提示できる。
   it('keeps surfacing deferred comments and checks after buildGateSnapshot advances the gate cursor', () => {
     const failedCheck = {
       __typename: 'CheckRun' as const,

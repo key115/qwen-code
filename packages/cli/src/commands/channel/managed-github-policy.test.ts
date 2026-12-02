@@ -23,7 +23,14 @@ import { parseChannelConfig } from './config-utils.js';
 // その出力と解析前の項目を実際のアダプターに渡す。
 // 第3回の設定値だけを見る groupPolicy の確認は、補われた値で === undefined が常に偽になり機能しなかった。
 // ここでは生の項目を使う修正を検証する。
+//
+// 【補足】このファイルの役割: マネージド GitHub チャネルのアクセス制御ポリシー（誰の Issue/PR コメントに反応するか）が、
+// 実際の config-utils.ts の parseChannelConfig() と実際の ManagedGithubAdapter（@qwen-code/channel-github）を
+// 組み合わせたときに正しく決まるかを検証する結合テスト。managed-github.test.ts はアダプターをモックにするので、
+// 解析層とアダプターの間の受け渡し（parsed と rawConfig の 2 つを渡す設計）はこちらで確認する。
 
+// 【補足】テストごとに一時ディレクトリを作り、QWEN_HOME（状態保存先）と各アダプターの cwd に使う。
+// afterEach で splice(0) により配列を空にしつつ全ディレクトリを削除する。
 const tempDirs: string[] = [];
 function tempCwd(): string {
   const dir = mkdtempSync(join(tmpdir(), 'managed-github-policy-'));
@@ -39,6 +46,8 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
 });
 
+// 【補足】解析済み設定（parsed）と解析前の生の設定（raw）から実際のアダプターを作る。
+// pollLoop: false でポーリングを開始させず、コンストラクターで計算されたポリシーだけを観察する。
 function adapterFor(
   parsed: Record<string, unknown>,
   raw: Record<string, unknown>,
@@ -59,6 +68,8 @@ function adapterFor(
 }
 
 describe('managed GitHub policy through the real parse layer', () => {
+  // 【補足】生の設定で groupPolicy: 'open' を指定したら、解析層が既定値を補った後でも
+  // アダプターの senderPolicy が open（誰のコメントにも反応）になることを検証する。
   it('honors groupPolicy open from a parseChannelConfig result', async () => {
     const raw = { type: 'github', token: 'ghp_x', groupPolicy: 'open' };
     const parsed = (await parseChannelConfig('gh', raw)) as Record<
@@ -72,6 +83,7 @@ describe('managed GitHub policy through the real parse layer', () => {
     expect(adapterFor(parsed, raw).policy.senderPolicy).toBe('open');
   });
 
+  // 【補足】allowedUsers だけを書いた設定は、許可リスト（allowlist）方式として alice を受け入れることを検証する。
   it('keeps an allowedUsers-only config admitting its senders', async () => {
     const raw = { type: 'github', token: 'ghp_x', allowedUsers: ['alice'] };
     const parsed = (await parseChannelConfig('gh', raw)) as Record<
@@ -83,6 +95,7 @@ describe('managed GitHub policy through the real parse layer', () => {
     expect(policy.allowedSenders).toEqual(['alice']);
   });
 
+  // 【補足】未知の groupPolicy（'bogus'）は既定値で黙って置き換えず、アダプター生成時に例外にすることを検証する。
   it('refuses an unknown groupPolicy from a parseChannelConfig result', async () => {
     const raw = { type: 'github', token: 'ghp_x', groupPolicy: 'bogus' };
     const parsed = (await parseChannelConfig('gh', raw)) as Record<
@@ -92,6 +105,7 @@ describe('managed GitHub policy through the real parse layer', () => {
     expect(() => adapterFor(parsed, raw)).toThrow(/groupPolicy must be one of/);
   });
 
+  // 【補足】Web Shell の設定エディターが保存する repoFilterMode: 'off'（リポジトリで絞り込まない）を受け付けることを検証する。
   it('starts a Web Shell off-mode repoFilter config without refusal', async () => {
     // The editor seeds repoFilterMode 'off' on save; it must not be refused.
     // エディターは保存時に repoFilterMode に off を入れる。

@@ -1,5 +1,11 @@
+// 【補足】このファイルの役割: Managed セッションの「独立 worktree（git worktree によるセッション専用の
+// 作業ディレクトリ）」機能の UI 文字列と、言語に応じて文字列を返す React フックを提供する。
+// 主な呼び出し元: ManagedSessionWorktrees.tsx（useManagedWorktreeText / useManagedWorktreeReason）。
+// 他のメッセージファイルと異なり i18n.tsx の共通辞書には登録せず、このファイル内で言語を切り替える。
 import { useI18n } from '../../i18n';
 
+// 【補足】英語版をキーの基準とする。`as const` を付けるとキーと値がリテラル型として固定され、
+// `keyof typeof EN` で「EN に存在するキー名のユニオン型」を取り出せる。
 const EN = {
   mode: 'Session files',
   current: 'Current directory',
@@ -47,6 +53,8 @@ const EN = {
   backgroundBusy: 'Wait for background tasks to finish before cleanup.',
 } as const;
 
+// 【補足】Record<keyof typeof EN, string> とすることで、各言語版に EN と同じキーが
+// 過不足なく揃っていることをコンパイル時に保証している（キーの欠落・余分は型エラーになる）。
 const ZH: Record<keyof typeof EN, string> = {
   mode: '会话文件',
   current: '当前目录',
@@ -178,6 +186,8 @@ const RU: Record<keyof typeof EN, string> = {
   backgroundBusy: 'Дождитесь завершения фоновых задач перед очисткой.',
 };
 
+// 【補足】サーバーが返す理由コード（snake_case）から表示用メッセージキーへの対応表。
+// 複数のコードが同じメッセージ（例: dirty, backgroundBusy）にまとめられている。
 const REASON_KEYS: Record<string, keyof typeof EN> = {
   workspace_busy: 'workspaceBusy',
   worktree_unsupported: 'unsupported',
@@ -194,6 +204,9 @@ const REASON_KEYS: Record<string, keyof typeof EN> = {
   worktree_operations_busy: 'backgroundBusy',
 };
 
+// 【補足】現在の UI 言語（useI18n の language）に対応する辞書を選び、キーから文字列を引く関数を返す。
+// zh-TW → 繁体字、zh-CN → 簡体字、ru → ロシア語、それ以外は英語。
+// React のフック（use で始まる関数）なので、コンポーネントの描画中にのみ呼べる。
 export function useManagedWorktreeText() {
   const { language } = useI18n();
   return (key: keyof typeof EN): string =>
@@ -206,6 +219,10 @@ export function useManagedWorktreeText() {
           : EN)[key];
 }
 
+// 【補足】理由コードを人間向けメッセージに変換する関数を返すフック。
+// 未知のコードは 'reasonUnavailable'（汎用メッセージ）にフォールバックし、コードがあれば
+// 末尾に `(code)` を付けて表示する（サポート時に原因を特定しやすくするため）。
+// Object.hasOwn でプロトタイプ由来のキー（'toString' など）を誤って拾わないようにしている。
 export function useManagedWorktreeReason() {
   const text = useManagedWorktreeText();
   return (code?: string | null): string => {

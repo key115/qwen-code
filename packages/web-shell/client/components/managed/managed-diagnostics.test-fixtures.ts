@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: セッション診断 API（ManagedDiagnosticsProvider）の応答サンプル集。
+// ManagedDiagnosticsPanel.test.tsx、use-managed-diagnostics.test.tsx、java-managed-agent-provider.test.ts、
+// managed-usage-stats.test.ts、e2e/managed-diagnostics.spec.ts などが共有する。
+// 生成スキーマ由来の型で注釈しているので、API の形が変わるとコンパイル時に検出できる。
 import type {
   ManagedDiagnosticAgentTrace,
   ManagedDiagnosticContextUsage,
@@ -5,6 +9,8 @@ import type {
   ManagedDiagnosticStats,
 } from './managed-agent-provider';
 
+// 【補足】全診断応答に共通する外枠（スキーマ版・セッション ID・読み取りリビジョン・可用性）。
+// `as const` で 1 や 'available' をリテラル型に固定し、スキーマのリテラル型と一致させている。
 const envelope = {
   schemaVersion: 1 as const,
   sessionId: 's1',
@@ -13,6 +19,8 @@ const envelope = {
   coverageReasons: [],
 };
 
+// 【補足】コンテキスト使用量の応答例。inputTokens は null（未計測）で、breakdown の推定内訳
+// （システムプロンプト・ツール定義・メッセージ等のトークン数）だけがある「推定値」ケース。
 export const diagnosticContext: ManagedDiagnosticContextUsage = {
   ...envelope,
   sourceSequence: '10',
@@ -45,6 +53,8 @@ export const diagnosticContext: ManagedDiagnosticContextUsage = {
   },
 };
 
+// 【補足】統計の集計単位（バケット）: リクエスト数、トークン数、TTFT（最初のトークンまでの時間）等。
+// bucket は 1 リクエスト成功のケース、emptyBucket はすべて 0 のケース。
 const bucket = {
   requests: { total: 1, success: 1, error: 0, cancelled: 0, interrupted: 0 },
   tokens: { prompt: 100, candidates: 10, total: 110, cached: 20, thoughts: 0 },
@@ -77,6 +87,7 @@ const emptyBucket = {
   backoffRetries: 0,
 };
 
+// 【補足】統計応答の例。main ソースだけに実績があり、hook/compression は空。モデル別内訳は 1 件。
 export const diagnosticStats: ManagedDiagnosticStats = {
   ...envelope,
   sourceSequence: '11',
@@ -102,6 +113,8 @@ export const diagnosticStats: ManagedDiagnosticStats = {
   },
 };
 
+// 【補足】リソース応答の例。ユーザー呼び出し専用のスキル 1 件と、最後の接続試行が失敗した
+// 履歴上の MCP サーバー 1 件（ツール一覧が stale）を含み、表示上の注意書きの検証に使える。
 export const diagnosticResources: ManagedDiagnosticResources = {
   ...envelope,
   configCoverage: 'complete',
@@ -144,6 +157,7 @@ export const diagnosticResources: ManagedDiagnosticResources = {
   ],
 };
 
+// 【補足】エージェントトレース（子セッション呼び出し）応答の例。直接呼び出し 1 件、次ページなし。
 export const diagnosticTrace: ManagedDiagnosticAgentTrace = {
   ...envelope,
   scope: 'direct-invocations',

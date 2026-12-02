@@ -81,6 +81,15 @@
 // ここでは0番で待ち受けて割り当て先を報告し、同居するレビューの衝突を避ける。
 // A/B の証拠は同じ手順で2つのツリーが送ったリクエスト列の差なので、両側を共通の JSONL で記録する。
 
+// 【補足】このファイルの役割: `qwen review mock-provider --log <jsonl> [--responder <module>] [--ttl 秒] [--out <json>]` の実装。
+// packages/cli/src/commands/review.ts でサブコマンドとして登録される。
+// 主な利用者は /review のレビューエージェントで、lib/agent-briefs.ts の指示文が「モックを起動し、PR ツリーと
+// base-tree の両方で製品（qwen CLI）を drive して、記録されたリクエスト列を比較せよ」と案内する。
+// 製品側は OpenAI 互換 API（/v1/chat/completions）か Anthropic API（/v1/messages）を呼ぶ LLM クライアントなので、
+// 本物の LLM の代わりにこのローカル HTTP サーバーへ向けることで、ネットワーク不要・決定的な応答で挙動を比較できる。
+// 構成: 応答の検証（replyProblem）→ ワイヤ形式への変換（chunksFor / completionFor / anthropicStream / anthropicMessage）
+// → HTTP サーバー（startMockProvider）→ yargs コマンド（mockProviderCommand）。
+
 import type { CommandModule } from 'yargs';
 import {
   createServer,
@@ -94,6 +103,9 @@ import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
 
 /** What a responder may ask this command to send back. */
 // 応答関数がこのコマンドに返送を依頼できる値。
+// 【補足】判別可能なユニオン型（discriminated union に近いもの）。どのキーを持つかで種類を判別する:
+//   { text } = テキスト応答 / { tool, args } = ツール呼び出し（Tool Calling）/ { status, body } = 任意の HTTP エラー応答など。
+// 呼び出し側では `'tool' in reply` のような in 演算子で絞り込む（型ガード）。Java の sealed interface + instanceof に近い。
 export type MockReply =
   | { text: string }
   | { tool: string; args?: unknown }
@@ -155,10 +167,12 @@ export interface MockRequest {
 // 実際に番号を使ったリクエストだけに応答関数を呼ぶので、ここで n が null にならないことを型で表す。
 export type RespondedRequest = MockRequest & { n: number };
 
+// 【補足】呼び出し元（レビューエージェント）が書く応答関数の型。同期で値を返しても、Promise を返してもよい。
 export type Responder = (
   req: RespondedRequest,
 ) => MockReply | Promise<MockReply>;
 
+// 【補足】起動後に標準出力（と --out）へ JSON で出すレポート。baseUrl を製品の API 接続先に設定して使う。
 export interface MockProviderReport {
   /** The port the OS gave us — never one this command or its caller chose. */
   // コマンドや呼び出し元で決めず、OS が割り当てたポート。
@@ -184,6 +198,7 @@ export function messagesText(body: Record<string, unknown> | null): string {
   return (msgs as unknown[]).map(one).join('\n');
 }
 
+// 【補足】OpenAI 形式の SSE（Server-Sent Events）1 イベントを作る。各イベントは「data: <JSON>」+ 空行で区切る。
 const enc = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
 
 /**
@@ -200,6 +215,18 @@ const enc = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
  * truncated body parses to different JSON, which would make the mock answer a
  * request the client never sent — a behaviour difference introduced by the
  * harness, which is the one thing it must never do.
+ *
+ * 日本語
+ * リクエスト本文の上限であり、記録に残す量の上限でもある。
+ *
+ * 以前はどちらにも上限がなかった。実測では 40 MiB の POST が丸ごとメモリに読み込まれて応答関数に渡され、
+ * さらに JSONL にリクエストとして 1 回、応答の記録内で 1 回の計 2 回書かれ、80 MiB のログになった。
+ * drive はちょうどこの危険のために 8 MiB のログ上限を設けたばかりで、ここはその隣にあるより大きな抜け穴だった。
+ * ディスクが埋まるのはレビューを実行しているマシン自身であり、build-test のディスク残量下限も実際に一度それが起きたために存在する。
+ *
+ * 上限を超えた本文は切り詰めずに 413 で拒否する。切り詰めた本文は別の JSON として解析され、
+ * クライアントが送っていないリクエストにモックが答えることになる。
+ * それは検証用の仕組み（ハーネス）が持ち込む挙動の差であり、決して起こしてはならない。
  */
 const BODY_MAX_BYTES = 4 * 1024 * 1024;
 /** How much of a request's text the record keeps. The evidence is the SHAPE. */
@@ -225,6 +252,8 @@ const RECORD_TEXT_MAX = 8 * 1024;
 // 通らなかった分岐から undefined が返ることなどがある。
 // 以前は undefined、null、文字列、数値でない status、循環参照のある args で何も応答せず、待機した製品を drive がタイムアウトと報告して、検証コード側の不具合が差分の挙動に見えてしまった。
 // 空のオブジェクトだと空の200応答になり、モデルが正当に何も返さなかった場合と区別できなかった。
+// 【補足】戻り値: 問題なしなら null、問題があればその説明文。startMockProvider() はこの文を Error にして 500 応答へ変換する。
+// 判定の優先順は status → tool → text（複数のキーを持つ場合は先に該当したもので判定される）。
 export function replyProblem(r: unknown): string | null {
   if (r === null || typeof r !== 'object')
     return `responder returned ${r === undefined ? 'undefined' : JSON.stringify(r)}; it must return {text} | {tool, args?} | {status, body?}`;
@@ -330,6 +359,12 @@ export function chunk(
 /** The chunk sequence for a reply — the half the caller should never write. */
 // 1つの応答を送るチャンクの並び。
 // 呼び出し元が書く必要のない部分。
+// 【補足】OpenAI ストリーミング応答の並び:
+//   1. role: 'assistant' を宣言する最初のチャンク
+//   2a. ツール呼び出しなら tool_calls を 1 チャンクで送り、finish_reason='tool_calls' で終了
+//   2b. テキストなら 40 文字ずつに分割した content チャンク群を送り、finish_reason='stop' で終了
+// （{status} 応答はここに来る前に HTTP ステータスとして返されるため、2b の空テキスト扱いになることは通常ない）
+// 終端の `data: [DONE]` は呼び出し側（startMockProvider）が付ける。
 export function chunksFor(reply: MockReply): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [
     chunk({ role: 'assistant', content: '' }),
@@ -424,6 +459,8 @@ function sseEvent(type: string, data: Record<string, unknown>): string {
 // OpenAI の終端 [DONE] は付けない。
 // Anthropic クライアントは message_stop を待つので、終端を取り違えると停止しない。
 // 記憶に頼ると特に誤りやすい違い。
+// 【補足】対応する製品側のパーサーは packages/core/src/core/anthropicContentGenerator/ 配下。
+// usage のトークン数はすべて 0 固定（課金やトークン管理の比較ではなく、リクエストの形を比較するための値）。
 export function anthropicStream(reply: MockReply): string {
   const usage = {
     input_tokens: 0,
@@ -556,8 +593,18 @@ export interface MockProviderArgs {
   ttl: number;
 }
 
+// 【補足】--responder 未指定時の既定応答（常に 'ok' というテキスト）。
 const DEFAULT_REPLY: MockReply = { text: 'ok' };
 
+// 【補足】モックサーバーを起動し、レポートと停止関数 close を返す。
+// respondOverride はテスト（mock-provider.test.ts）がモジュールファイルを介さず応答関数を直接注入するための引数。
+// 処理の流れ:
+//   1. 応答関数の決定（override → --responder モジュールの respond / default エクスポート → 既定応答）
+//      モジュールは動的 import（ESM の import()）で実行時に読み込む。Java のクラスローダーでの動的ロードに相当。
+//   2. ログファイルを空にして作成し、採番カウンタ n を 0 に初期化
+//   3. HTTP サーバーを作成（各リクエストはイベントコールバックで処理）
+//   4. 127.0.0.1 のポート 0 で listen し、OS が割り当てたポートを返す
+// ttl による自動停止はここではなく、mockProviderCommand の handler 側で行う。
 export async function startMockProvider(
   args: MockProviderArgs,
   respondOverride?: Responder,
@@ -584,6 +631,10 @@ export async function startMockProvider(
   const record = (entry: Record<string, unknown>) =>
     appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
 
+  // 【補足】Node.js の HTTP サーバーはリクエスト本文をストリームとして少しずつ渡す。
+  // 'data' イベントでチャンクを溜め（上限超過なら破棄して tooBig を立てる）、'end' イベントで本文全体を処理する。
+  // 1 リクエストの処理順: 413 判定 → JSON 解析 → 採番の要否（willAsk）と wire 判定 → 400 拒否判定
+  //   → /v1/models への固定応答 → 応答関数の呼び出しと検証（失敗は 500）→ 記録 → 形式別の送信。
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const parts: Buffer[] = [];
     let size = 0;
@@ -611,6 +662,8 @@ export async function startMockProvider(
         );
         return;
       }
+      // 【補足】イベントコールバック内で await を使うため、即時実行の async 関数で包む。
+      // `void` は「返り値の Promise を意図的に待たない」ことを示し、未処理 Promise の lint 警告を抑える。
       void (async () => {
         const raw = Buffer.concat(parts).toString('utf8');
         let body: Record<string, unknown> | null = null;
@@ -718,6 +771,9 @@ export async function startMockProvider(
           res.end(JSON.stringify(reply.body ?? {}));
           return;
         }
+        // 【補足】ここから先は正常応答。リクエストの stream フラグと wire で 4 通りに分かれる:
+        // ストリームなし → JSON 1 個（anthropicMessage / completionFor）、
+        // ストリームあり → text/event-stream で SSE を送る（anthropicStream / chunksFor + [DONE]）。
         if (!mreq.stream) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
@@ -772,6 +828,8 @@ export async function startMockProvider(
   };
 }
 
+// 【補足】yargs のコマンド定義。handler は「起動 → レポート出力 → ttl 秒待機 → close()」の順で動き、
+// ttl が尽きるまでプロセスは終了しない（エージェントはバックグラウンドで起動して使う想定）。
 export const mockProviderCommand: CommandModule = {
   command: 'mock-provider',
   describe:

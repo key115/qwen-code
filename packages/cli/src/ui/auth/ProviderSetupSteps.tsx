@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: プロバイダー接続ウィザードの各ステップ画面（Ink UI）を描画する。
+// 状態と操作は ./useProviderSetupFlow.ts の flow（ProviderSetupFlow）から受け取り、このファイルは表示とキー操作の配線を担う。
+// - 呼び出し元: ./AuthDialog.tsx（viewLevel が 'provider-setup' のとき <ProviderSetupSteps flow={setupFlow} />）。
+// - ステップ: protocol → wireApi → baseUrl → apiKey → models → advancedConfig → review（表示有無はプロバイダー定義次第）。
+// - models ステップでは、対応プロバイダーなら discoverProviderModels()（packages/core/src/providers/model-discovery.ts）で
+//   プロバイダーの /models API からモデル一覧を取得し、チェックボックス形式で選ばせる。
+// - formatModelOptionLabel などの一部ヘルパーは export され、テストや他の UI からも使われる。
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -27,7 +34,10 @@ import { normalizeModelIds } from './useAuth.js';
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+// ヘルパー
 
+// 【補足】画面下部の操作ヒント。NAV_HINT_SELECT は選択リスト用、NAV_HINT_INPUT はテキスト入力用。
+// 大文字の定数名だが中身は JSX を返す小さな関数コンポーネント（<NAV_HINT_SELECT /> として使う）。
 const NAV_HINT_SELECT = () => (
   <Box marginTop={1}>
     <Text color={theme?.text?.secondary}>
@@ -44,6 +54,8 @@ const NAV_HINT_INPUT = () => (
   </Box>
 );
 
+// 【補足】プロバイダーのドキュメント URL を解決する。リージョン等でベース URL ごとに URL が変わるプロバイダーでは
+// documentationUrl が関数になっているため、現在のベース URL を渡して求める。未定義なら undefined（リンク非表示）。
 function resolveDocumentationUrl(
   config: ProviderConfig,
   baseUrl: string,
@@ -57,7 +69,10 @@ function resolveDocumentationUrl(
 // ---------------------------------------------------------------------------
 // Step: Select BaseURL from options
 // ---------------------------------------------------------------------------
+// ステップ: 候補からベース URL を選ぶ
 
+// 【補足】プロバイダー定義の baseUrl が配列（リージョン別エンドポイントなど）のときの選択画面。
+// 各候補の説明欄に実際の URL を表示し、選択で flow.selectBaseUrl()、カーソル移動で位置を記憶する。
 function BaseUrlSelectStep({
   config,
   flow,
@@ -93,7 +108,10 @@ function BaseUrlSelectStep({
 // ---------------------------------------------------------------------------
 // Step: Free-form BaseURL input (custom provider)
 // ---------------------------------------------------------------------------
+// ステップ: ベース URL の自由入力（カスタムプロバイダー）
 
+// 【補足】ベース URL をテキスト入力させる画面。Enter で flow.submitBaseUrl() が検証し、問題なければ次へ進む。
+// プレースホルダーには選択中のプロトコルの既定エンドポイントを表示する（空のまま Enter するとその値が使われる）。
 function BaseUrlInputStep({
   flow,
   documentationUrl,
@@ -139,7 +157,10 @@ function BaseUrlInputStep({
 // ---------------------------------------------------------------------------
 // Step: API Key input
 // ---------------------------------------------------------------------------
+// ステップ: API キー入力
 
+// 【補足】API キーの入力画面。ドキュメント URL があればリンク表示する（API キーの取得方法の案内）。
+// 【補足】入力値は伏せ字にせずそのまま表示される（TextInput に mask 指定はない）。
 function ApiKeyStep({
   config,
   flow,
@@ -182,7 +203,13 @@ function ApiKeyStep({
 // ---------------------------------------------------------------------------
 // Step: Model IDs input
 // ---------------------------------------------------------------------------
+// ステップ: モデル ID 入力
 
+// 【補足】モデル選択 UI の定数:
+// - MODEL_DESCRIPTION_COLUMN: モデル ID を左寄せで埋める桁数（その右に詳細を並べて列を揃える）
+// - MODALITY_DISPLAY_ORDER: 対応入力形式の表示順
+// - フォーカス位置: -2 = 自由入力欄、-1 = 検索欄、0 以上 = モデル一覧の行番号
+// - MAX_MODELS_TO_SHOW: 一覧に同時表示する最大行数（それ以上はスクロール）
 const MODEL_DESCRIPTION_COLUMN = 28;
 const MODALITY_DISPLAY_ORDER = ['image', 'video', 'audio', 'pdf'] as const;
 export const MODEL_CUSTOM_INPUT_FOCUS_INDEX = -2;
@@ -195,8 +222,12 @@ export interface ModelOption {
   label: string;
 }
 
+// 【補足】一覧の出どころ。'provider' = プロバイダーの API から取得できた一覧、'fallback' = 取得失敗時の組み込み一覧。
 type ModelRecommendationSource = 'provider' | 'fallback';
 
+// 【補足】モデル一覧の 1 行の表示文字列を作る。
+// 例: 'qwen3-coder-plus            1,000,000 tokens, thinking, text/image'
+// （ID を 28 桁に揃え、コンテキスト長・thinking 対応・対応入力形式を続ける）
 export function formatModelOptionLabel(model: ModelSpec): string {
   const details: string[] = [];
   if (model.contextWindowSize) {
@@ -213,10 +244,12 @@ export function formatModelOptionLabel(model: ModelSpec): string {
   return `${model.id.padEnd(MODEL_DESCRIPTION_COLUMN)}${suffix}`;
 }
 
+// 【補足】検索欄の絞り込みに使う文字列（key・表示ラベル・値を連結して小文字化）。部分一致で検索する。
 export function modelOptionSearchText(item: ModelOption): string {
   return `${item.key} ${item.label} ${item.value}`.toLowerCase();
 }
 
+// 【補足】出現順を保ったまま重複を除く。
 function uniqueModelIds(ids: string[]): string[] {
   const seen = new Set<string>();
   const unique: string[] = [];
@@ -230,17 +263,21 @@ function uniqueModelIds(ids: string[]): string[] {
   return unique;
 }
 
+// 【補足】チェックしたモデルと自由入力欄のモデル ID を合わせて、送信するモデル ID 一覧を作る。
 function mergeModelIds(
   customModelIdsText: string,
   selectedRecommendationKeys: string[],
 ): string[] {
   // Checked recommendations lead: models[0] becomes the active model on first setup.
+  // チェックした推奨モデルを先頭に置く。初回設定では models[0] が使用中のモデルになるため。
   return uniqueModelIds([
     ...selectedRecommendationKeys,
     ...normalizeModelIds(customModelIdsText),
   ]);
 }
 
+// 【補足】チェック済みモデルの並び順を決める。組み込み（推奨）モデルを定義順で先に、その後に一覧の表示順で残りを並べる。
+// チェックの操作順に左右されず、安定した順序（=先頭モデルが予測可能）にするため。
 function orderSelectedModelKeys(
   selectedKeys: Iterable<string>,
   modelOptions: ModelOption[],
@@ -257,6 +294,8 @@ function orderSelectedModelKeys(
   ];
 }
 
+// 【補足】初期表示時にチェック済みにするモデルを求める: 候補 ID（builtInModelIds）のうち、
+// 現在の入力に含まれ、かつ一覧にも存在するもの。
 function getRecommendedSelections(
   selectedModelIds: string[],
   modelOptions: ModelOption[],
@@ -269,6 +308,7 @@ function getRecommendedSelections(
   );
 }
 
+// 【補足】入力中のモデル ID から、チェック済みのもの（一覧側で表現されるもの）を除いて自由入力欄の初期テキストにする。
 function getCustomModelIdsText(
   selectedModelIds: string[],
   selectedRecommendationKeys: string[],
@@ -279,6 +319,16 @@ function getCustomModelIdsText(
     .join(', ');
 }
 
+// 【補足】モデル ID の入力ステップ。表示モードは 2 種類:
+// A. 選択可能なモデル一覧がある場合: 自由入力欄 + 検索欄 + チェックボックス付きモデル一覧。
+//    フォーカスは 自由入力欄(-2) ↔ 検索欄(-1) ↔ 一覧(0..) を ↑↓ / Tab で移動し、Space でチェック、Enter で送信。
+//    送信時は「チェック済み + 自由入力」をマージした一覧を flow.submitModelIds() に渡す。
+// B. 一覧が無い場合: カンマ区切りのテキスト入力欄のみ（flow.state.modelIds を直接編集）。
+// props:
+// - models: 一覧に出すモデル（既定はプロバイダー定義の組み込みモデル）
+// - recommendationSource: 一覧の出どころ（表示文言が変わる）
+// - syncChangesToFlow: true なら編集のたびに flow 側のモデル ID を更新する。false（探索結果を表示する場合）は
+//   Enter 時にだけ確定する。
 function ModelIdsStep({
   config,
   flow,
@@ -314,6 +364,9 @@ function ModelIdsStep({
   const [focusedModelIndex, setFocusedModelIndex] = useState(
     MODEL_CUSTOM_INPUT_FOCUS_INDEX,
   );
+  // 【補足】useState に関数を渡すと初回レンダー時だけ実行される（遅延初期化: lazy initializer）。
+  // カスタムプロバイダーでプロバイダーから一覧を取得できた場合は、組み込み候補ではなく取得した全モデルを候補にして
+  // 既存の入力と一致するものをチェック済みにする。
   const [selectedRecommendationKeys, setSelectedRecommendationKeys] = useState(
     () =>
       getRecommendedSelections(
@@ -324,6 +377,9 @@ function ModelIdsStep({
           : builtInModelIds,
       ),
   );
+  // 【補足】自由入力欄の初期値。プロバイダーから一覧を取得した場合は、組み込みモデルのうちユーザーが明示的に
+  // 選んでいないもの（既定値として入っていただけのもの）を除外する。そうしないと、取得結果に無い組み込み既定 ID が
+  // 自由入力欄に紛れ込んでしまうため。
   const [customModelIdsText, setCustomModelIdsText] = useState(() =>
     getCustomModelIdsText(
       recommendationSource === 'provider'
@@ -346,6 +402,8 @@ function ModelIdsStep({
       modelOptionSearchText(item).includes(normalizedQuery),
     );
   }, [modelOptions, modelSearchQuery]);
+  // 【補足】一覧のスクロール位置。フォーカス行が表示範囲（MAX_MODELS_TO_SHOW 行）の最下段に来るように計算し、
+  // 0 〜（件数 − 表示行数）の範囲に収める。入力欄にフォーカスがある間は先頭から表示する。
   const recommendedScrollOffset =
     focusedModelIndex < 0
       ? 0
@@ -361,6 +419,8 @@ function ModelIdsStep({
     recommendedScrollOffset + MAX_MODELS_TO_SHOW,
   );
 
+  // 【補足】チェックや自由入力の変更を flow に伝える。syncChangesToFlow が false の場合は値を伝えず、
+  // 前回の送信エラー表示だけを消す。
   const syncModelIds = useCallback(
     (customText: string, recommendationKeys: string[]) => {
       if (syncChangesToFlow) {
@@ -370,6 +430,8 @@ function ModelIdsStep({
       } else {
         // Edits commit only on Enter here, but a stale submit error must
         // still clear on edit, as changeModelIds does on the synced path.
+        // この経路では編集は Enter 時にだけ確定するが、古い送信エラーは編集時に消す必要がある
+        // （同期する経路では changeModelIds が同じことをしている）。
         flow.clearModelIdsError();
       }
     },
@@ -390,6 +452,7 @@ function ModelIdsStep({
     [selectedRecommendationKeys, syncModelIds],
   );
 
+  // 【補足】絞り込み後の一覧の index 行のチェックを反転し、並び順を整えてから flow に同期する。
   const toggleRecommendationAtIndex = useCallback(
     (index: number) => {
       const item = filteredModelOptions[index];
@@ -421,6 +484,9 @@ function ModelIdsStep({
     ],
   );
 
+  // 【補足】一覧にフォーカスがあるときだけ有効なキー操作（入力欄にフォーカスがある間は各 TextInput が
+  // onUp / onDown / onTab で処理する）。Tab: 自由入力欄へ、↑: 上の行（先頭なら検索欄へ）、↓: 下の行、
+  // Space: チェック反転（key.sequence === ' ' は端末によって name が付かない場合への対策）、Enter: 送信。
   useKeypress(
     (key) => {
       if (focusedModelIndex < 0) {
@@ -459,6 +525,7 @@ function ModelIdsStep({
     { isActive: hasSelectableModels && focusedModelIndex >= 0 },
   );
 
+  // 【補足】表示モード A（一覧あり）。一覧の各行は、フォーカス中=成功色、チェック済み=アクセント色で描画する。
   if (hasSelectableModels) {
     return (
       <Box marginTop={1} flexDirection="column">
@@ -580,6 +647,7 @@ function ModelIdsStep({
     );
   }
 
+  // 【補足】表示モード B（一覧なし）。カスタムプロバイダーで一覧取得に失敗した場合は手入力を促す文言を出す。
   return (
     <Box marginTop={1} flexDirection="column">
       {recommendationSource === 'fallback' && config.uiGroup === 'custom' && (
@@ -615,6 +683,12 @@ function ModelIdsStep({
   );
 }
 
+// 【補足】モデル探索（discovery）付きのモデル ID ステップ。マウント時にプロバイダーの API からモデル一覧を取得し、
+// 取得中は「Loading models from provider…」を表示、取得後に ModelIdsStep（syncChangesToFlow=false）を描画する。
+// - 取得できれば source='provider'、失敗（null）なら組み込みモデルで source='fallback'。
+// - protocol はウィザードの状態から探索 API の形式（'anthropic' / 'openai-responses' / 'openai'）に変換する。
+// - カスタムプロバイダーでは maxRedirects: 0 でリダイレクトを追わない。【推測】ユーザー入力の任意 URL に API キーを
+//   付けて送るため、リダイレクト先へキーが漏れるのを防ぐ安全策。
 function DiscoveringModelIdsStep({
   config,
   flow,
@@ -635,6 +709,8 @@ function DiscoveringModelIdsStep({
         ? 'openai-responses'
         : 'openai';
 
+  // 【補足】非同期取得の後始末: クリーンアップで active=false にし、controller.abort() で HTTP リクエストを中断する。
+  // active フラグはアンマウント後や依存値（URL・キー等）変更後に古い結果で setSnapshot しないためのガード。
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
@@ -689,7 +765,11 @@ function DiscoveringModelIdsStep({
 // ---------------------------------------------------------------------------
 // Step: Advanced config
 // ---------------------------------------------------------------------------
+// ステップ: 高度な設定
 
+// 【補足】thinking・マルチモーダル入力・コンテキストウィンドウ長を設定する画面（表示のみ。キー操作は下の
+// ProviderSetupSteps 本体の useKeypress が処理する）。行番号は useProviderSetupFlow.ts の advancedOptionCount /
+// toggleFocusedAdvancedOption と対応している。
 function AdvancedConfigStep({
   flow,
 }: {
@@ -708,6 +788,7 @@ function AdvancedConfigStep({
   const checkmark = (v: boolean) => (v ? ICON.RADIO_FILLED : ICON.CIRCLE_EMPTY);
   const cursor = (index: number) => (focusedConfigIndex === index ? '›' : ' ');
 
+  // 【補足】コンテキストウィンドウ欄の行番号。マルチモーダルの 4 行（2〜5）が表示されるかどうかで変わる。
   const ctxIdx = modalityEnabled ? 6 : 2;
 
   return (
@@ -801,7 +882,10 @@ function AdvancedConfigStep({
 // ---------------------------------------------------------------------------
 // Step: Review JSON
 // ---------------------------------------------------------------------------
+// ステップ: JSON の確認
 
+// 【補足】settings.json に保存される JSON のプレビュー（API キーやヘッダー値は伏せ字）を表示する。
+// 計画作成に失敗した場合は JSON の代わりにエラー文を表示する。Enter で保存（本体の useKeypress → flow.submit()）。
 function ReviewStep({ flow }: { flow: ProviderSetupFlow }): React.JSX.Element {
   return (
     <Box marginTop={1} flexDirection="column">
@@ -829,7 +913,9 @@ function ReviewStep({ flow }: { flow: ProviderSetupFlow }): React.JSX.Element {
 // ---------------------------------------------------------------------------
 // Protocol options
 // ---------------------------------------------------------------------------
+// プロトコルの選択肢
 
+// 【補足】protocol ステップの全選択肢。実際にはプロバイダーの protocolOptions に含まれるものだけを表示する。
 const PROTOCOL_ITEMS = [
   {
     key: AuthType.USE_OPENAI,
@@ -857,17 +943,20 @@ const PROTOCOL_ITEMS = [
 // ---------------------------------------------------------------------------
 // Main component
 // ---------------------------------------------------------------------------
+// メインコンポーネント
 
 export interface ProviderSetupStepsProps {
   flow: ProviderSetupFlow;
 }
 
+// 【補足】現在のステップに応じて上記の各ステップ画面を出し分ける。プロバイダー未選択・ステップ無しなら何も描画しない。
 export function ProviderSetupSteps({
   flow,
 }: ProviderSetupStepsProps): React.JSX.Element | null {
   const { provider, step } = flow.state;
 
   // Keyboard handling for steps that need it (advancedConfig, review)
+  // キー操作が必要なステップ（advancedConfig, review）のキーボード処理
   useKeypress(
     (key) => {
       if (step === 'advancedConfig') {
@@ -875,6 +964,11 @@ export function ProviderSetupSteps({
         // active. Restrict the focus-row navigation to unambiguous shortcuts —
         // arrow keys and the readline-style Ctrl+P/Ctrl+N — so typing a letter
         // into the context-window field never simultaneously moves the focus.
+        //
+        // 日本語
+        // コンテキストウィンドウの行には条件付きで有効になる TextInput が埋め込まれている。フォーカス行の移動は
+        // 紛れのないショートカット（矢印キーと readline 風の Ctrl+P / Ctrl+N）に限定し、コンテキストウィンドウ欄に
+        // 文字を入力したときに同時にフォーカスが動いてしまうことがないようにする。
         const isFocusUp = key.name === 'up' || (key.ctrl && key.name === 'p');
         const isFocusDown =
           key.name === 'down' || (key.ctrl && key.name === 'n');
@@ -903,9 +997,12 @@ export function ProviderSetupSteps({
     { isActive: step === 'advancedConfig' || step === 'review' },
   );
 
+  // 【補足】useKeypress などのフック呼び出しは、この早期 return より前に置く必要がある
+  // （React のフックは毎レンダー同じ順序・回数で呼ばれなければならないため）。
   if (!provider || !step) return null;
 
   switch (step) {
+    // 【補足】protocol: プロバイダーが許すプロトコルだけを選択肢にし、現在の選択位置を初期カーソルにする。
     case 'protocol': {
       const protocolOpts = provider.protocolOptions ?? [provider.protocol];
       const items = PROTOCOL_ITEMS.filter((p) =>
@@ -929,6 +1026,7 @@ export function ProviderSetupSteps({
       );
     }
 
+    // 【補足】wireApi: OpenAI 互換の通信方式（Chat Completions / Responses）を選ぶ。
     case 'wireApi':
       return (
         <>
@@ -976,6 +1074,8 @@ export function ProviderSetupSteps({
     case 'apiKey':
       return <ApiKeyStep config={provider} flow={flow} />;
 
+    // 【補足】models: プロバイダーがモデル探索に対応しているか、OpenAI / Anthropic 互換のカスタムプロバイダーなら
+    // API から一覧を取得する画面を、それ以外は組み込み一覧（または手入力）の画面を出す。
     case 'models':
       if (
         provider.supportsModelDiscovery ||

@@ -113,7 +113,7 @@ export function parseHostedAgentDefinition(
   return result;
 }
 
-// 【補足】保存済みと要求された定義が同一エージェント・同一リビジョンかを比べる。`?.` を使うので
+// 【補足】保存済みと要求された定義の同一性（agentId・revision・digest の 3 つ）が一致するかを比べる。`?.` を使うので
 // 両方 undefined（定義なし同士）でも true になる。片方だけ undefined なら false。
 export function sameHostedAgentDefinition(
   saved: HostedAgentDefinition | undefined,

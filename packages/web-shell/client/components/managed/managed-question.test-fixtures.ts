@@ -1,5 +1,11 @@
 import type { ManagedAgentPendingQuestionAction } from './managed-agent-provider';
 
+// 【補足】このファイルの役割: 質問アクション（ManagedAgentPendingQuestionAction）のテスト用サンプルを返す。
+// managed-question-response.test.ts、use-managed-actions.test.tsx、use-managed-chat-controller.test.tsx、
+// ManagedSessionsPage.test.tsx、java-managed-agent-provider.test.ts で共有される。
+// 単一選択の質問 q1 と複数選択の質問 q2 の 2 問を含む。q1 の 2 つの選択肢はラベルが同一（'Same, label'）で
+// 説明だけが異なり、q2 のラベルにはカンマを含む。これにより「ラベルではなく ID で識別しているか」
+// 「カンマ区切り表示で誤分割しないか」を検証できる。expiresAt は現在時刻 + 10 分で期限切れにならない。
 export function pendingQuestion(): ManagedAgentPendingQuestionAction {
   return {
     kind: 'question',
@@ -23,6 +29,7 @@ export function pendingQuestion(): ManagedAgentPendingQuestionAction {
           { id: 'q1o2', label: 'Same, label', description: 'Second library' },
         ],
       },
+      // 【補足】2 問目は複数選択（multiple: true）の質問。
       {
         id: 'q2',
         prompt: 'Choose the features',

@@ -13,9 +13,16 @@ import {
 } from '@qwen-code/qwen-code-core';
 import type { CommandContext } from '../ui/commands/types.js';
 
+// 【補足】このファイルの役割: `/about paths` コマンドで、現在のセッションに関するファイルの場所
+// （セッション ID、トランスクリプト、デバッグログ、プランファイル、OpenAI ログ）を収集・整形して表示する。
+// 主な呼び出し元: packages/cli/src/ui/commands/aboutCommand.ts の paths サブコマンド。
+// OPENAI_LOG_SCAN_LIMIT は、OpenAI ログディレクトリから中身を読んで照合するファイル数の上限（新しい順に 100 件）。
+// ログが大量にあってもコマンドが遅くならないようにするため。
 const debugLogger = createDebugLogger('SESSION_PATHS');
 const OPENAI_LOG_SCAN_LIMIT = 100;
 
+// 【補足】表示用データ構造: SessionPathInfo（全体）→ SessionPathSection（見出し付きのまとまり）→
+// SessionPathEntry（「ラベル: 値」の 1 行）。
 export interface SessionPathEntry {
   label: string;
   value: string;
@@ -30,6 +37,12 @@ export interface SessionPathInfo {
   sections: SessionPathSection[];
 }
 
+// 【補足】CommandContext（スラッシュコマンド実行時に渡される文脈。設定やセッション統計を含む）から
+// 各ファイルのパスを集める。
+// - セッション ID は config → セッション統計 → 'unknown' の順に決める（`||` は空文字も偽として次に進む）
+// - デバッグログは debug モード時のみ、プランファイルは実際に存在する場合のみ表示する
+// - OpenAI ログ（API リクエスト/レスポンスの記録）が有効な場合、このセッションの最新ログファイルを探す
+// `...(cond ? [x] : [])` は条件付きで配列要素を追加するためのスプレッド構文の定番パターン。
 export async function collectSessionPathInfo(
   context: CommandContext,
 ): Promise<SessionPathInfo> {
@@ -89,6 +102,7 @@ export async function collectSessionPathInfo(
   };
 }
 
+// 【補足】セクションごとに「タイトル:」と「  ラベル: 値」を並べたテキストにする（セクション間は空行）。
 export function formatSessionPathInfo(info: SessionPathInfo): string {
   const lines: string[] = [];
   for (const [index, section] of info.sections.entries()) {
@@ -103,6 +117,9 @@ export function formatSessionPathInfo(info: SessionPathInfo): string {
   return lines.join('\n');
 }
 
+// 【補足】ログディレクトリの openai-*.json を新しい順に読み、context.sessionId（または promptId）が
+// このセッションと一致する最初のファイルを返す。壊れた JSON（SyntaxError）や途中で消えたファイル（ENOENT）は
+// 黙って飛ばし、それ以外のエラーはデバッグログに警告を出して次へ進む。
 async function findLatestOpenAILogForSession(
   logDir: string,
   sessionId: string,
@@ -130,6 +147,8 @@ async function findLatestOpenAILogForSession(
   return undefined;
 }
 
+// 【補足】ディレクトリ直下のファイルのうち predicate に合うものを、名前の降順（ファイル名が
+// `openai-<時刻>-<ID>.json` 形式のため実質的に新しい順。packages/core/src/utils/openaiLogger.ts 参照）で最大 OPENAI_LOG_SCAN_LIMIT 件返す。ディレクトリが無ければ空配列。
 async function listLogFiles(
   dir: string,
   predicate: (name: string) => boolean,
@@ -152,6 +171,8 @@ async function listLogFiles(
   }
 }
 
+// 【補足】降順に並んだ files に file を挿入し、上限件数を超えた末尾（最も古いもの）を捨てる。
+// 全件をソートせずに「上位 N 件」だけを保持するための挿入ソート。
 function insertRecentFile(files: string[], file: string): void {
   const insertAt = files.findIndex((existing) => file > existing);
   if (insertAt === -1) {
@@ -176,6 +197,8 @@ async function pathExists(filePath: string): Promise<boolean> {
   }
 }
 
+// 【補足】JSON を unknown として受け取り、typeof で段階的に型を絞り込んで（型ガード）から
+// context.sessionId / context.promptId を比較する。外部ファイル由来のデータを安全に扱うための書き方。
 function hasContextSessionId(value: unknown, sessionId: string): boolean {
   if (!value || typeof value !== 'object') {
     return false;

@@ -12,6 +12,17 @@ import { simpleGit } from 'simple-git';
 import type { SimpleGit, SimpleGitFactory, SimpleGitOptions } from 'simple-git';
 import { createExtensionGitClient } from './extension-git-client.js';
 
+// 【補足】このファイルの役割: 拡張機能を Git から取得する際の simple-git クライアントを安全な設定で生成する
+// packages/core/src/extension/extension-git-client.ts の createExtensionGitClient() の単体テスト。
+// 本番では packages/core/src/extension/github.ts から呼ばれる。主な検証観点:
+//   1. 認証付き操作は安全な HTTPS URL に限る（引数注入・URL 内ユーザー情報・改行などを拒否）
+//   2. simple-git v4 の安全ガード（unsafe 設定キーの誤検知）を、製品が生成したキーの分だけ解除する
+//   3. 子プロセス git の環境変数を許可リスト方式で制限し、周囲の秘密（GITHUB_TOKEN 等）や
+//      ユーザーの git 設定を持ち込まない。端末プロンプトも禁止する（#13447 のハング対策）
+// 前半のテストは実際に `git --version` を起動し、後半は偽の SimpleGit で渡された環境変数を観察する。
+
+// 【補足】実際の simple-git を使うファクトリ。CI（.github/workflows/qwen-triage.yml 等）では PATH 上の git が
+// プロキシ用ラッパースクリプトに置き換えられているため、QWEN_CI_REAL_GIT があれば本物の git バイナリを使う。
 const realSimpleGit = ((
   baseDir: string,
   options?: Partial<SimpleGitOptions>,
@@ -32,6 +43,8 @@ describe('createExtensionGitClient', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】接続先 IP の固定（http.curloptResolve）や protocol.allow などのネットワーク設定と認証を
+  // 組み合わせても、simple-git の安全ガードに弾かれず git プロセスが実際に起動する（outputHandler が呼ばれる）ことを確認する。
   it('runs authenticated Git commands with pinned network config', async () => {
     let spawned = false;
     const git = createExtensionGitClient(realSimpleGit, {
@@ -57,6 +70,7 @@ describe('createExtensionGitClient', () => {
     expect(spawned).toBe(true);
   });
 
+  // 【補足】ネットワーク設定なし・認証ありの組み合わせでも git が起動できることを確認する。
   it('runs authenticated Git commands without pinned network config', async () => {
     let spawned = false;
     const git = createExtensionGitClient(realSimpleGit, {
@@ -74,6 +88,10 @@ describe('createExtensionGitClient', () => {
     expect(spawned).toBe(true);
   });
 
+  // 【補足】認証情報を付けてはいけない URL の拒否を検証する（パラメータ化テスト）。
+  //   - 平文 http（認証ヘッダーが盗聴される）
+  //   - '--upload-pack=...'（git のオプションとして解釈される引数注入）
+  //   - バックスラッシュでホストを偽装する URL、URL 内のユーザー:パスワード、末尾の改行
   it.each([
     'http://git.example.com/owner/repo.git',
     '--upload-pack=attacker-command',
@@ -94,6 +112,9 @@ describe('createExtensionGitClient', () => {
     );
   });
 
+  // 【補足】URL に 'alias' や 'credential.helper' などの文字列が含まれていると、simple-git の
+  // アンカー無しの危険キー検出が、製品が生成する `http.<URL>.extraHeader` キーを誤検知（偽陽性）する。
+  // 該当カテゴリだけを解除しているので、こうした URL でも git が起動できることを確認する。
   it.each([
     ['alias', 'https://github.com/owner/alias-service.git'],
     [
@@ -103,6 +124,11 @@ describe('createExtensionGitClient', () => {
     // argv-parser 3.0.0 added these unanchored matchers; a URL containing one
     // would fail the credentialed client pre-spawn unless the category is
     // enabled for the product-generated extraHeader key.
+    //
+    // 日本語
+    // argv-parser 3.0.0 で以下のアンカー無しマッチャーが追加された。URL にこれらのいずれかが含まれると、
+    // 製品側で生成した extraHeader キーに対してそのカテゴリを有効にしない限り、
+    // 認証付きクライアントは git 起動前に失敗してしまう。
     ['include path', 'https://git.example.com/owner/include.path/repo.git'],
     ['includeif', 'https://git.example.com/owner/includeif.x/repo.git'],
     ['includeif without a dot', 'https://git.example.com/owner/includeifx'],
@@ -153,6 +179,8 @@ describe('createExtensionGitClient', () => {
     },
   );
 
+  // 【補足】誤検知の解除が広がりすぎていないことの検証。URL が 'alias' を含むため alias カテゴリは
+  // 解除されるが、無関係な credential.helper の `-c` 指定は引き続き拒否され、git は起動しない。
   it('does not allow unrelated unsafe config for a URL false positive', async () => {
     let spawned = false;
     const git = createExtensionGitClient(realSimpleGit, {
@@ -172,6 +200,9 @@ describe('createExtensionGitClient', () => {
     expect(spawned).toBe(false);
   });
 
+  // 【補足】親プロセスに GIT_CONFIG_COUNT 系の環境変数（外部の Authorization ヘッダー）があっても、
+  // 匿名の public 操作では制限環境に置き換わるため引き継がれず、simple-git の安全ガードにも
+  // 弾かれずに git が起動することを確認する。vi.stubEnv の変更は afterEach の unstubAllEnvs で戻る。
   it('does not inherit Git config count for anonymous public commands', async () => {
     vi.stubEnv('GIT_CONFIG_COUNT', '1');
     vi.stubEnv('GIT_CONFIG_KEY_0', 'http.extraHeader');
@@ -189,6 +220,10 @@ describe('createExtensionGitClient', () => {
     expect(spawned).toBe(true);
   });
 
+  // 【補足】偽の SimpleGit（env() に渡された環境を記録するだけ）を使い、制限環境に
+  // GITHUB_TOKEN・gh_token・AWS_SECRET_ACCESS_KEY などの周囲の秘密が含まれないことを確認する。
+  // 認証ありの場合は対象 URL 専用の extraHeader キーが GIT_CONFIG_KEY_0 に設定される。
+  // `as unknown as SimpleGit` は、必要なメソッドだけ持つ偽オブジェクトを型上 SimpleGit として扱うための変換。
   it('does not inherit ambient secrets into restricted environments', () => {
     vi.stubEnv('GITHUB_TOKEN', 'ambient-github-token');
     vi.stubEnv('gh_token', 'ambient-gh-token');
@@ -235,6 +270,16 @@ describe('createExtensionGitClient', () => {
   // there is no non-interactive fallback left. Pin the same guard the rest of
   // the repo pins (review/lib/git.ts, review-worktree-lease.ts,
   // team-memory-sync.ts, ssh-workspace-script.ts) so it fails fast instead.
+  //
+  // 日本語
+  // #13447 の回帰テスト: Git ソースに認証が必要な拡張機能を読み込むと、毎回の起動がハングしていた。
+  // Git は認証プロンプトを /dev/tty から読むが、Ink の TUI が既に raw モードで握っているため、
+  // プロンプトには答えることも閉じることもできず、上流でキャンセルするものも無い。
+  // GIT_CONFIG_GLOBAL=/dev/null によりユーザーの認証ヘルパーも外れるので、非対話の代替手段も残らない。
+  // リポジトリの他の箇所（review/lib/git.ts、review-worktree-lease.ts、team-memory-sync.ts、
+  // ssh-workspace-script.ts）と同じガード（GIT_TERMINAL_PROMPT=0）を固定し、ハングせず即座に失敗させる。
+  // 【補足】あわせて PATH/TMPDIR が親から引き継がれること、認証ありでは GIT_CONFIG_VALUE_0 に
+  // `Authorization: Basic base64(user:token)` が入ることも検証している。
   it('disables terminal credential prompts in restricted environments', () => {
     vi.stubEnv('PATH', '/stubbed/bin');
     vi.stubEnv('TMPDIR', '/stubbed/tmp');
@@ -264,6 +309,7 @@ describe('createExtensionGitClient', () => {
     for (const environment of environments) {
       expect(environment).toHaveProperty('GIT_TERMINAL_PROMPT', '0');
       // The rest of the allowlist must be unchanged by adding the guard.
+      // ガードを追加しても、許可リストの他の項目は変わっていないこと。
       expect(environment).toHaveProperty('GIT_CONFIG_NOSYSTEM', '1');
       expect(environment).toHaveProperty('GIT_CONFIG_GLOBAL', '/dev/null');
       expect(environment).toHaveProperty('PATH', '/stubbed/bin');
@@ -280,6 +326,13 @@ describe('createExtensionGitClient', () => {
     // v4 throws when the task env names a guarded key the client did not opt
     // into, so a key added to the environment without reaching the allow list
     // fails every credentialed or public install before git spawns.
+    //
+    // 日本語
+    // simple-git v4 は、クライアントが明示許可していない保護対象キーがタスクの環境変数にあると例外を投げる。
+    // そのため、環境にキーを追加したのに許可リストへ反映されていないと、認証付き/public のインストールが
+    // すべて git 起動前に失敗する。
+    // 【補足】ファクトリに渡された options.allowEnvironment を記録し、制限環境中のすべての GIT_* キーが
+    // 含まれていることを確認する。
     const allowlists: string[][] = [];
     const environments: Array<Record<string, string>> = [];
     const fakeGit = {

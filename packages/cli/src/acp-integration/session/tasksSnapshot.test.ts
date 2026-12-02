@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./tasksSnapshot.ts の単体テスト。
+// セッションのバックグラウンドタスク（サブエージェント・シェル・モニター・ワークフロー・スケジュール済みタスク）を
+// ACP / serve デーモンの状態取得 API 用 JSON（@qwen-code/acp-bridge/status の型）へ変換する処理を検証する。
+// - buildSessionAgentsStatus: メモリ上のレジストリに加え、ディスク上のサイドカー（agent-<id>.meta.json）も
+//   読む非同期処理。キャッシュ（ディレクトリ mtime とファイル内容の署名で無効化）の正しさが主な観点。
+// - buildSessionTasksStatus: メモリ上の各レジストリから現在のタスク一覧を作る処理。
+// 本体の呼び出し元は acpAgent.ts の同名 private メソッド（状態取得の拡張メソッド）。
+// Config は必要なメソッドだけを持つ偽オブジェクト（configWith）で代用し、実際の一時ディレクトリにファイルを書いて検証する。
 import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -22,6 +30,8 @@ import {
 } from './tasksSnapshot.js';
 import type { ServeSessionAgentTaskStatus } from '@qwen-code/acp-bridge/status';
 
+// 【補足】実行中のサブエージェントタスクを作るファクトリ。overrides で一部のフィールドだけ上書きできる
+// （`Partial<T>` は全プロパティを省略可能にする TypeScript のユーティリティ型）。
 function agentTask(overrides: Partial<AgentTask> = {}): AgentTask {
   return {
     kind: 'agent',
@@ -38,6 +48,9 @@ function agentTask(overrides: Partial<AgentTask> = {}): AgentTask {
   } as AgentTask;
 }
 
+// 【補足】tasksSnapshot.ts が参照する Config のメソッドだけを実装した偽オブジェクト。
+// agents はバックグラウンドタスクレジストリ、workflows はワークフロー実行レジストリの中身になり、
+// projectDir はサイドカー（subagents/<sessionId>/）を探すプロジェクトディレクトリになる。
 function configWith(
   agents: AgentTask[],
   workflows: WorkflowTask[] = [],
@@ -53,6 +66,11 @@ function configWith(
 }
 
 describe('buildSessionAgentsStatus', () => {
+  // 【補足】ディスク上のサイドカーとメモリ上のライブなエントリを id でマージすることを検証する。
+  // - 'live' はライブ側が優先（サイドカーの failed ではなく running / 'live entry'）
+  // - バックグラウンドで running のまま保存された 'background-running' は、今は誰も動かしていないので paused 扱い
+  // - フォアグラウンドで running のもの、status 欠落、別セッション（wrong-parent）のものは除外
+  // - 保存済み 'stored' の outputFile はサイドカーと同じディレクトリの agent-stored.jsonl になる
   it('merges persisted agents with live registry entries by id', async () => {
     const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-status-'));
     const sessionDir = path.join(projectDir, 'subagents', 'session-1');
@@ -122,6 +140,8 @@ describe('buildSessionAgentsStatus', () => {
     }
   });
 
+  // 【補足】終了済み（terminal）サイドカーは最新 32 件（MAX_RETAINED_TERMINAL_AGENTS）だけ残し、
+  // lastUpdatedAt が最も古い agent-0 が捨てられることを検証する。応答サイズの肥大化を防ぐ上限。
   it('retains only the newest terminal sidecars', async () => {
     const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-status-'));
     const sessionDir = path.join(projectDir, 'subagents', 'session-1');
@@ -158,6 +178,9 @@ describe('buildSessionAgentsStatus', () => {
     }
   });
 
+  // 【補足】キャッシュ無効化の検証: ファイルの上書きではディレクトリの mtime は変わらない
+  // （expect でそれを明示的に確認している）。それでもファイル内容の変化を検知して
+  // paused → completed に更新されること。ディレクトリ mtime だけでキャッシュ判定すると古い状態を返してしまう。
   it('refreshes a cached sidecar after an in-place status update', async () => {
     const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-status-'));
     const sessionDir = path.join(projectDir, 'subagents', 'session-1');
@@ -205,6 +228,8 @@ describe('buildSessionAgentsStatus', () => {
     }
   });
 
+  // 【補足】一時的な読み込み失敗（EMFILE: 開いているファイルが多すぎる）を vi.spyOn で 1 回だけ発生させ、
+  // その失敗結果（空一覧）がキャッシュされず、次回呼び出しで正しく読めることを検証する。
   it('does not cache a transient sidecar read failure', async () => {
     const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-status-'));
     const sessionDir = path.join(projectDir, 'subagents', 'session-1');
@@ -246,6 +271,8 @@ describe('buildSessionAgentsStatus', () => {
     }
   });
 
+  // 【補足】書きかけ等で壊れた JSON（'{'）のサイドカーを「無効」としてキャッシュしないこと。
+  // ディレクトリ mtime が変わらない上書き修復でも、次回は 'repaired' が一覧に現れる。
   it('does not cache an invalid sidecar', async () => {
     const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-status-'));
     const sessionDir = path.join(projectDir, 'subagents', 'session-1');
@@ -294,6 +321,9 @@ describe('buildSessionAgentsStatus', () => {
     }
   });
 
+  // 【補足】セッション ID はファイル名用にサニタイズされるため、'feat.x' と 'feat_x' は同じディレクトリ
+  // （subagents/feat_x）に対応してしまう。キャッシュキーにセッション ID 自体も含め、さらに
+  // parentSessionId を照合することで、別セッションのサイドカーが混ざらないことを検証する。
   it('does not share cached sidecars between colliding session directories', async () => {
     const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-status-'));
     const sessionDir = path.join(projectDir, 'subagents', 'feat_x');
@@ -334,6 +364,9 @@ describe('buildSessionAgentsStatus', () => {
     }
   });
 
+  // 【補足】一時停止（paused）扱いのエージェントの実行時間（runtimeMs）は、現在時刻ではなく
+  // 最終更新時刻（lastUpdatedAt）までで固定されること。第 3 引数の now を 1 分後に進めても、
+  // キャッシュ経由の 2 回目も 1,000ms のまま（止まっているのに時間が増え続ける表示を防ぐ）。
   it('freezes a persisted paused agent duration at its last update', async () => {
     const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-status-'));
     const sessionDir = path.join(projectDir, 'subagents', 'session-1');
@@ -378,6 +411,7 @@ describe('buildSessionAgentsStatus', () => {
     }
   });
 
+  // 【補足】paused のサイドカーにも終了済みと同様に 32 件の上限がかかることを検証する。
   it('retains only the newest paused sidecars', async () => {
     const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-status-'));
     const sessionDir = path.join(projectDir, 'subagents', 'session-1');
@@ -415,6 +449,8 @@ describe('buildSessionAgentsStatus', () => {
   });
 });
 
+// 【補足】ディスクに保存済みのワークフロー実行（失敗で終了した 'wf_saved'）のスナップショットを作るファクトリ。
+// buildSessionTasksStatus の第 4 引数（履歴として渡す保存済みスナップショット）に使う。
 function workflowSnapshot(
   overrides: Partial<WorkflowSnapshot> = {},
 ): WorkflowSnapshot {
@@ -455,6 +491,10 @@ function workflowSnapshot(
   };
 }
 
+// 【補足】モニタータスク 1 件だけを登録した Config で buildSessionTasksStatus を実行し、
+// monitor 種別のエントリを取り出すヘルパー。戻り値型の `Extract<..., { kind: 'monitor' }>` は、
+// 判別可能ユニオン（discriminated union）から kind が 'monitor' のメンバー型だけを取り出す型演算
+// （Java の instanceof による絞り込みを型レベルで行うイメージ）。
 function serializedMonitor(
   monitor: MonitorTask,
 ): Extract<
@@ -475,6 +515,9 @@ function serializedMonitor(
   >;
 }
 
+// 【補足】エージェントタスクをシリアライズし、agent 種別だけを返すヘルパー。
+// filter のコールバック `(t): t is ServeSessionAgentTaskStatus => ...` は型ガード（type predicate）で、
+// 戻り値の配列型を絞り込むために使う。
 function serializedAgents(agents: AgentTask[]): ServeSessionAgentTaskStatus[] {
   const snapshot = buildSessionTasksStatus(
     'session-1',
@@ -486,7 +529,10 @@ function serializedAgents(agents: AgentTask[]): ServeSessionAgentTaskStatus[] {
   );
 }
 
+// 【補足】エージェントの系譜（lineage: 親エージェント ID・親の名前・入れ子の深さ）のシリアライズを検証する。
+// クライアントがサブエージェントの入れ子構造をツリー表示するために使う情報。
 describe('buildSessionTasksStatus agent lineage', () => {
+  // 【補足】入れ子のエージェント（子）には parentAgentId / parentName / depth が載り、トップレベルには載らない。
   it('carries parentAgentId, parentName and depth for a nested agent', () => {
     const [parent, child] = serializedAgents([
       agentTask({ id: 'parent-1', agentId: 'parent-1' }),
@@ -505,11 +551,13 @@ describe('buildSessionTasksStatus agent lineage', () => {
     expect(child.depth).toBe(1);
   });
 
+  // 【補足】null（トップレベル起動）はキー自体を出さない（`'key' in obj` で存在しないことを確認）。
   it('normalizes a null parentAgentId (top-level launch) to absent', () => {
     const [task] = serializedAgents([agentTask({ parentAgentId: null })]);
     expect('parentAgentId' in task).toBe(false);
   });
 
+  // 【補足】系譜情報を持たない旧エントリでは、系譜のキーを一切出さない（undefined キーを含めない）。
   it('omits all lineage keys for legacy entries without them', () => {
     const [task] = serializedAgents([agentTask()]);
     expect('parentAgentId' in task).toBe(false);
@@ -517,6 +565,8 @@ describe('buildSessionTasksStatus agent lineage', () => {
     expect('depth' in task).toBe(false);
   });
 
+  // 【補足】depth: 0 は falsy だが「欠落」ではないので落とさずに出力すること
+  // （`if (depth)` のような判定で 0 を捨てるバグを防ぐ回帰テスト）。
   it('serializes depth 0 explicitly rather than dropping it', () => {
     const [task] = serializedAgents([
       agentTask({ parentAgentId: null, depth: 0 }),
@@ -524,12 +574,14 @@ describe('buildSessionTasksStatus agent lineage', () => {
     expect(task.depth).toBe(0);
   });
 
+  // 【補足】エージェントを起動したツール呼び出しの ID（toolUseId）を出し、クライアントがツール呼び出しと対応付けられるようにする。
   it('exposes the parent tool call that launched an agent', () => {
     const [task] = serializedAgents([agentTask({ toolUseId: 'call-1' })]);
     expect(task.toolUseId).toBe('call-1');
   });
 });
 
+// 【補足】モニタータスク（ログ監視などのバックグラウンド監視）とツール呼び出しの対応付けを検証する。
 describe('buildSessionTasksStatus monitor correlation', () => {
   it('exposes the tool call that launched a monitor', () => {
     const task = serializedMonitor({
@@ -549,7 +601,11 @@ describe('buildSessionTasksStatus monitor correlation', () => {
   });
 });
 
+// 【補足】ワークフロー実行（フェーズ・ディスパッチ・呼び出しのグラフ）のシリアライズを検証する。
+// ライブ（実行中レジストリ）と保存済み履歴（第 4 引数）の両方を扱い、includeWorkflows で出力を切り替える。
 describe('buildSessionTasksStatus workflow graph', () => {
+  // 【補足】別のチャットから閲覧したプロジェクト履歴では、元の所有セッション（parentSessionId）を保持する。
+  // parentSessionId を持たない旧スナップショットではプロパティ自体を出さない。
   it('preserves the owner of project history viewed from another chat', () => {
     const source = { ...workflowSnapshot(), parentSessionId: 'original-chat' };
     const result = buildSessionTasksStatus(
@@ -570,6 +626,9 @@ describe('buildSessionTasksStatus workflow graph', () => {
     expect(legacy.tasks[0]).not.toHaveProperty('parentSessionId');
   });
 
+  // 【補足】履歴スナップショットの相関情報（toolUseId・sourceRef・workflowCalls・dispatches の stepId 等）が
+  // 出力に引き継がれ、かつ元オブジェクトとは別インスタンス（not.toBe）＝コピーであることを検証する。
+  // 内部状態を外部へ参照共有すると、後でクライアント向けデータが書き換わる危険があるため。
   it('preserves independent correlation records in historical task snapshots', () => {
     const source = workflowSnapshot({
       toolUseId: 'exact-tool-call',
@@ -622,6 +681,8 @@ describe('buildSessionTasksStatus workflow graph', () => {
     expect(entry?.dispatches[0]).not.toBe(source.dispatches?.[0]);
   });
 
+  // 【補足】ワークフロー定義（meta.phases）で宣言されたフェーズを plannedPhases として出す。
+  // 出すのは title と detail だけで、model など内部向けの項目は除く。meta.phases が無ければキー自体を出さない。
   it('carries the declared phases of live and saved runs, title and detail only', () => {
     const meta = {
       name: 'review-and-fix',
@@ -685,6 +746,7 @@ describe('buildSessionTasksStatus workflow graph', () => {
     ).not.toHaveProperty('plannedPhases');
   });
 
+  // 【補足】includeWorkflows を指定しない呼び出し元にはワークフローを含めない（オプトイン方式）。
   it('omits workflow tasks unless the caller opts in', () => {
     const snapshot = buildSessionTasksStatus(
       'session-1',
@@ -696,6 +758,10 @@ describe('buildSessionTasksStatus workflow graph', () => {
     expect(snapshot.tasks).toEqual([]);
   });
 
+  // 【補足】実行中ワークフローのグラフ全体（フェーズ訪問 phaseVisits・ディスパッチの依存関係 dependsOn・
+  // 承認待ち pendingApprovals・イベント）をシリアライズできることを検証する。
+  // meta がまだ無い（スクリプトがメタデータを宣言する前）場合は、保存名 workflowName を label に使う。
+  // abortController や perPhaseTokens（Map）など内部専用の値は出力に含めない前提【推測】。
   it('uses the saved name before metadata is available and exposes the workflow graph', () => {
     const workflow = {
       kind: 'workflow',
@@ -854,6 +920,8 @@ describe('buildSessionTasksStatus workflow graph', () => {
     });
   });
 
+  // 【補足】保存済みのワークフロー実行を isHistorical: true の読み取り専用履歴として復元する。
+  // runtimeMs は endTime - startTime（1,000 - 500 = 500）で計算される。
   it('restores persisted workflow runs as read-only task history', () => {
     const snapshot = buildSessionTasksStatus(
       'session-1',
@@ -897,6 +965,15 @@ describe('buildSessionTasksStatus workflow graph', () => {
 
   // A host decides before asking whether a history entry can be restarted;
   // the args themselves stay on disk, since they can be large.
+  //
+  // 日本語
+  // ホストは、履歴エントリを再実行できるかを（問い合わせる前に）判断する。
+  // 引数（args）自体は大きくなりうるのでディスクに残し、送信しない。
+  // 【補足】4 パターンを検証する:
+  // - wf_kept: 引数を記録済み → 再実行可能。args そのものは送らない
+  // - wf_none: 引数なしで記録済み → 再実行可能
+  // - wf_omitted: 大きすぎる等で省略された → argsOmitted（理由）と argsUnavailable（結論）の両方
+  // - wf_legacy: 引数保存導入前の記録 → 有無を判断できないので argsUnavailable のみ
   it('says when a history entry could not keep its args, and never carries the args', () => {
     const { tasks } = buildSessionTasksStatus(
       'session-1',
@@ -911,6 +988,7 @@ describe('buildSessionTasksStatus workflow graph', () => {
         workflowSnapshot({ runId: 'wf_none', argsRecorded: true }),
         workflowSnapshot({ runId: 'wf_omitted', argsOmitted: true }),
         // Written before args were kept: it cannot say whether there were any.
+        // 引数を保存するようになる前に書かれた記録: 引数があったかどうかを判断できない。
         workflowSnapshot({ runId: 'wf_legacy' }),
       ],
       { includeWorkflows: true },
@@ -922,6 +1000,7 @@ describe('buildSessionTasksStatus workflow graph', () => {
     expect(at('wf_kept')).not.toHaveProperty('argsUnavailable');
     expect(at('wf_none')).not.toHaveProperty('argsUnavailable');
     // `argsOmitted` stays as the reason; `argsUnavailable` is the answer.
+    // `argsOmitted` は理由として残し、`argsUnavailable` が（再実行できるかへの）答えとなる。
     expect(at('wf_omitted')).toMatchObject({
       id: 'wf_omitted',
       argsOmitted: true,
@@ -935,6 +1014,13 @@ describe('buildSessionTasksStatus workflow graph', () => {
   // The other end of the contract `acpAgent.test.ts` pins: the daemon
   // refuses on `snapshotArgsUnavailable`, and what a client sees has to be
   // that same answer rather than a second spelling of the question.
+  //
+  // 日本語
+  // `acpAgent.test.ts` が固定している契約のもう一方の端。デーモンは `snapshotArgsUnavailable` を
+  // 根拠に（再実行を）拒否するので、クライアントが目にする値も同じ判定結果でなければならず、
+  // 同じ問いを別の書き方で再実装したものであってはならない。
+  // 【補足】各スナップショットについて、出力の argsUnavailable と core の snapshotArgsUnavailable() の結果が
+  // 一致することをループで確認する（判定ロジックの二重実装による食い違いを防ぐ）。
   it('puts the daemon-side predicate on the wire, computed rather than restated', () => {
     const snapshots = [
       workflowSnapshot({ runId: 'wf_a', args: { q: 1 }, argsRecorded: true }),
@@ -962,6 +1048,8 @@ describe('buildSessionTasksStatus workflow graph', () => {
     }
   });
 
+  // 【補足】同じ runId がメモリ上（ライブ）と保存済み履歴の両方にある場合、ライブ側を優先して 1 件にまとめ、
+  // isHistorical を付けないことを検証する（重複表示と古い値の表示を防ぐ）。
   it('prefers the in-memory workflow task over a persisted duplicate', () => {
     const workflow = {
       kind: 'workflow',
@@ -1013,6 +1101,10 @@ describe('buildSessionTasksStatus workflow graph', () => {
     expect(workflows[0]).not.toHaveProperty('isHistorical');
   });
 
+  // 【補足】スケジュール済みタスク（scheduledTasks）の検証。セッションスコープの cron ジョブと
+  // ウェイクアップ（'@wakeup': 指定時刻に 1 回だけ起こす予約）を含め、永続（durable）ジョブは除外する。
+  // - cron の nextRunAt は cron 式から計算（ここでは */5 で 08:00 ちょうど = now）
+  // - wakeup の nextRunAt は fireAtMs、expiresAt が Infinity なら null に正規化（JSON は Infinity を表せないため）
   it('includes active session-scoped cron jobs and wakeups while excluding durable jobs', () => {
     const now = Date.parse('2026-06-01T08:00:00Z');
     const cfg = {
@@ -1084,6 +1176,8 @@ describe('buildSessionTasksStatus workflow graph', () => {
     });
   });
 
+  // 【補足】cron 機能が無効なら、スケジューラにジョブが残っていても scheduledTasks を空配列で返す。
+  // undefined ではなく空配列にすることで、クライアントは「無い」と確定的に判断できる（authoritative）。
   it('returns an authoritative empty scheduledTasks snapshot when cron is disabled', () => {
     const cfg = {
       ...configWith([]),
@@ -1108,6 +1202,8 @@ describe('buildSessionTasksStatus workflow graph', () => {
     expect(snapshot.scheduledTasks).toEqual([]);
   });
 
+  // 【補足】スケジューラ自体が停止（disabled: true）していれば、待機中の cron を enabled: false として示す
+  // （一覧には出すが、実行されないことをクライアントに伝える）。
   it('marks a scheduler-disabled pending cron as not enabled', () => {
     const cfg = {
       ...configWith([]),

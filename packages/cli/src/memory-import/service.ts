@@ -169,7 +169,7 @@ const exists = async (file: string) =>
 
 // Reject symlinked runtime state before reading or publishing private sources.
 // 非公開のソースを読み書き・公開する前に、シンボリックリンクになっているランタイム状態を拒否する。
-// 【補足】anchor（通常はランタイムベースディレクトリ）から directory までの各階層を順に、
+// 【補足】anchor（このファイル内の呼び出しでは常にランタイムベースディレクトリ this.base）から directory までの各階層を順に、
 // 権限 0o700（所有者のみ）で作成（既存なら EEXIST を無視）し、実ディレクトリかつ非シンボリックリンク
 // であることを確認する。directory が anchor の外を指す場合はパス脱出として拒否するため、
 // メモリールート（imported/）もランタイムベース配下にある前提で呼ばれている。
@@ -774,7 +774,7 @@ export class MemoryImportService {
   //   1. task.json / source.json を読み、queued/running 以外なら終了
   //   2. 古い形式のタスクに usage/budget を補完（`??=` は null/undefined のときだけ代入する演算子）
   //   3. セクションをバッチ順（packMemoryImportSections）に並べ、pending の項目ごとに importSection() を実行
-  //      - 各項目の前後で cancel.json を確認し、キャンセルならループを抜ける
+  //      - 各項目の処理前と公開直前（assertCommit コールバック）で cancel.json を確認し、キャンセルならループを抜ける
   //      - 失敗したら failed にし、予算/コンテキスト以外のエラーは汎用メッセージに置き換える
   //      - 1 項目ごとに task.json を保存（途中で落ちても進捗が残る）
   //   4. 最終状態を cancelled / partial / completed のいずれかに決めて保存
@@ -965,7 +965,8 @@ export class MemoryImportService {
           );
       } catch (error) {
         // 【補足】キャンセル以外の失敗では、同じバッチの全項目を failed にする（1 回の呼び出しを共有しているため）。
-        // ただし実際の status は呼び出し元 run() の catch でも上書きされる。
+        // 処理中の項目は呼び出し元 run() の catch で改めて failed と理由が設定され、同じバッチの他項目は
+        // failed のまま（pending ではないので）run() のループで飛ばされ、retry 待ちになる。
         if (!signal.aborted)
           for (const item of task.items)
             if (batch.some((section) => section.id === item.id)) {

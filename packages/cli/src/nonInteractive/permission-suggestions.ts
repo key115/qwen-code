@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: ツール実行の確認詳細（confirmationDetails）から、SDK クライアントや
 // TUI に提示する「許可 / 拒否 / 変更内容の確認」の選択肢（PermissionSuggestion の配列）を組み立てる。
 // 主な呼び出し元: packages/cli/src/nonInteractive/control/controllers/permissionController.ts
-// （can_use_tool 制御リクエスト送信時）、packages/cli/src/ui/opentui/live-session.ts。
+// （can_use_tool 制御リクエスト送信時）、packages/cli/src/ui/AppContainer.tsx、packages/cli/src/ui/opentui/live-session.ts。
 // confirmationDetails の type（exec / edit / plan / mcp / info）ごとにラベルと説明文を切り替える。
 import type { PermissionSuggestion } from './types.js';
 

@@ -23,8 +23,9 @@ import { computeSessionStats } from '../utils/computeStats.js';
 import { flattenModelsBySource } from '../utils/modelsBySource.js';
 import { t } from '../../i18n/index.js';
 
-// 【補足】このファイルの役割: `/stats`（引数なし）や終了時サマリーで表示される
+// 【補足】このファイルの役割: 終了時サマリーや 'stats' 型の履歴項目として表示される
 // 「セッション統計」パネル（Ink コンポーネント）を描画する。
+// （対話モードの `/stats`（引数なし）は統計ダイアログ StatsDialog.tsx を開くので、このパネルではない。）
 // - 呼び出し元: packages/cli/src/ui/components/HistoryItemDisplay.tsx（履歴項目 type === 'stats'）、
 //   packages/cli/src/ui/components/SessionSummaryDisplay.tsx（終了時 /quit のサマリー、title 付き）。
 // - データ源: SessionContext の useSessionStats()（API・ツール・ファイル変更のメトリクス）を読み、
@@ -36,19 +37,22 @@ import { t } from '../../i18n/index.js';
 // A more flexible and powerful StatRow component
 //
 // 日本語
-// 統計値をさまざまな形式で表示する StatRow コンポーネント。
+// より柔軟で強力な StatRow コンポーネント。
+// 【補足】左にラベル（固定幅）、右に任意の値（children）を並べる 1 行。
 interface StatRowProps {
   title: string;
   children: React.ReactNode; // Use children to allow for complex, colored values（色分けしたり複数要素を組み合わせたりした値を表示できるよう、children で受け取る。）
 }
 
+// 【補足】JSX 内の既存コメントの訳: 「ラベル欄を固定幅にして、値の開始位置をそろえる余白（gutter）を作る」
+// 「修正: children を残り幅いっぱいに伸びる Box で包む」。
 const StatRow: React.FC<StatRowProps> = ({ title, children }) => (
   <Box>
-    {/* Fixed width for the label creates a clean "gutter" for alignment （ラベル欄の幅を固定し、各行の値の開始位置をそろえる。） */}
+    {/* Fixed width for the label creates a clean "gutter" for alignment */}
     <Box width={28}>
       <Text color={theme.text.link}>{title}</Text>
     </Box>
-    {/* FIX: Wrap children in a Box that can grow to fill remaining space （修正: children を残り幅いっぱいに伸びる Box で包む。） */}
+    {/* FIX: Wrap children in a Box that can grow to fill remaining space */}
     <Box flexGrow={1}>{children}</Box>
   </Box>
 );
@@ -56,19 +60,21 @@ const StatRow: React.FC<StatRowProps> = ({ title, children }) => (
 // A SubStatRow for indented, secondary information
 //
 // 日本語
-// 補足の統計を字下げして表示する SubStatRow。
+// 字下げして副次的な情報を表示する SubStatRow。
 interface SubStatRowProps {
   title: string;
   children: React.ReactNode;
 }
 
+// 【補足】JSX 内の既存コメントの訳: 「先頭の『» 』の分だけ幅を調整する（28 - 2 = 26）」
+// 「修正: ここにも同じ flexGrow の修正を適用する」。
 const SubStatRow: React.FC<SubStatRowProps> = ({ title, children }) => (
   <Box paddingLeft={2}>
-    {/* Adjust width for the "» " prefix （先頭に付く「» 」の幅を考慮する。） */}
+    {/* Adjust width for the "» " prefix */}
     <Box width={26}>
       <Text color={theme.text.secondary}>» {title}</Text>
     </Box>
-    {/* FIX: Apply the same flexGrow fix here （修正: ここにも同じ flexGrow の修正を適用する。） */}
+    {/* FIX: Apply the same flexGrow fix here */}
     <Box flexGrow={1}>{children}</Box>
   </Box>
 );
@@ -115,9 +121,10 @@ const ModelUsageTable: React.FC<{
   // リクエスト数 0 のモデルは除外される。1 要素 = 表の 1 行になる。
   const entries = flattenModelsBySource(models);
 
+  // 【補足】JSX 内の既存コメントの訳: Header = 見出し行、Divider = 区切り線、Rows = データ行。
   return (
     <Box flexDirection="column" marginTop={1}>
-      {/* Header （見出し行） */}
+      {/* Header */}
       <Box>
         <Box width={nameWidth}>
           <Text bold color={theme.text.primary}>
@@ -140,7 +147,7 @@ const ModelUsageTable: React.FC<{
           </Text>
         </Box>
       </Box>
-      {/* Divider （区切り線） */}
+      {/* Divider */}
       <Box
         borderStyle="round"
         borderBottom={true}
@@ -151,7 +158,7 @@ const ModelUsageTable: React.FC<{
         width={nameWidth + requestsWidth + inputTokensWidth + outputTokensWidth}
       ></Box>
 
-      {/* Rows （データ行） */}
+      {/* Rows */}
       {entries.map(({ key, label, metrics }) => (
         <Box key={key}>
           <Box width={nameWidth}>

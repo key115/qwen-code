@@ -109,8 +109,9 @@ export class WsStream implements TransportStream {
   //   3. ws.send のコールバックでエラー無しなら 'delivered'、エラーなら 'outcome_unknown' として close。
   //   4. 送信中に close() されたら activeSendClosers 経由で 'outcome_unknown' に決着させる。
   //   5. ws.send 自体が同期例外を投げたら 'failed'。チェーン側で検知して close + ログ出力する。
-  // `settled` フラグで Promise を二重に解決しないようにしている（resolve は 2 回目以降無視されるが、
-  // activeSendClosers からの削除を 1 回に限定する目的もある）。
+  // `settled` フラグで、送信コールバックと close() 経由の決着のうち最初の 1 回だけを有効にする
+  // （例: close() で 'outcome_unknown' に決着した後に送信コールバックが遅れて呼ばれても、結果も
+  // activeSendClosers の後片付けも 1 回目のまま）。
   private enqueueSend(
     data: string | Buffer,
     options?: { binary: boolean },

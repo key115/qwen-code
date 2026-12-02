@@ -12,6 +12,19 @@ import { classifyRetryError } from '../../utils/retryErrorClassification.js';
 import { APIConnectionTimeoutError } from 'openai';
 import { AuthType } from '../../utils/auth-type.js';
 
+// 【補足】このファイルの役割: ./errorHandler.ts の EnhancedErrorHandler の単体テスト。
+// EnhancedErrorHandler は ./openaiContentGenerator.ts で生成され、./pipeline.ts の
+// ContentGenerationPipeline.handleError() から呼ばれて、OpenAI 互換 API のエラーを
+// 「ログ出力 → 必要なら整形・包み直し → 再スロー」する。ここでは主に次を検証する:
+// - タイムアウト判定（文言・code・type）とヒント付きメッセージへの包み直し
+// - 包み直し後もリトライ分類（classifyRetryError）が正しく働くこと（cause/code/status の保持）
+// - プロキシ認証情報の伏字化（redact）、Qwen サブスクリプション時のゲートウェイメッセージ優先
+// - デバッグログに出す診断情報（リクエスト本文を含まないこと）
+// handle() は戻り値型 never（必ず throw）なので、各テストは toThrow か try/catch で結果を受け取る。
+
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される値を作るための仕組み。
+// vi.mock() はファイル先頭に巻き上げ（hoist）られるため、通常の const をファクトリ内で参照できない。
+// ここではデバッグロガーの error() を差し替え、どんな引数でログが出たかを検証できるようにしている。
 const debugLoggerSpy = vi.hoisted(() => ({
   error: vi.fn(),
 }));
@@ -28,6 +41,8 @@ describe('EnhancedErrorHandler', () => {
   let mockContext: RequestContext;
   let mockRequest: GenerateContentParameters;
 
+  // 【補足】Date.now() を固定値に差し替え、startTime を 5 秒前にしておく。これで
+  // 「Request timeout after 5s」や durationMs: 5000 のような所要時間の検証が決定的になる。
   beforeEach(() => {
     debugLoggerSpy.error.mockReset();
     vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
@@ -60,7 +75,12 @@ describe('EnhancedErrorHandler', () => {
     });
   });
 
+  // 【補足】handle() の主要な振る舞いをまとめて検証するグループ。
   describe('handle method', () => {
+    // 【補足】Qwen サブスクリプションのストリーム中エラーで HTTP ステータスが無い場合でも、
+    // 'upstream_timeout' はタイムアウトとして包み直され、code: 'ETIMEDOUT' が付いて
+    // リトライ可能（retryable）と分類されることを確認する。ステータスが無いのでゲートウェイ
+    // メッセージ優先の分岐（status >= 400 が条件）には入らない点がポイント。
     it('preserves retryable timeout markers for statusless subscription stream errors', () => {
       const error = Object.assign(new Error('upstream timed out'), {
         code: 'upstream_timeout',
@@ -79,6 +99,9 @@ describe('EnhancedErrorHandler', () => {
       }
       expect.fail('Expected timeout error');
     });
+    // 【補足】サブスクリプションで 503 が返り、ゲートウェイ詳細（error.error.message）がある場合は、
+    // 文言に "timeout" が含まれていてもタイムアウト扱いの包み直しをせず、ゲートウェイの文言を
+    // そのまま message に採用し、status/code/retryable などリトライ判定用の情報を壊さないことを確認する。
     it('keeps subscription backend timeout wording and retry fields intact', () => {
       const error = Object.assign(new Error('503 upstream timeout'), {
         status: 503,
@@ -100,6 +123,8 @@ describe('EnhancedErrorHandler', () => {
       expect(error.code).toBe('service_unavailable');
       expect(error.error.retryable).toBe(true);
     });
+    // 【補足】この beforeEach は describe 内の位置に関係なく、このグループの全 it の前に実行される
+    // （上の 2 件は独自の handler を作るので影響を受けない）。
     beforeEach(() => {
       errorHandler = new EnhancedErrorHandler();
     });
@@ -112,6 +137,9 @@ describe('EnhancedErrorHandler', () => {
       }).toThrow(originalError);
     });
 
+    // 【補足】SSE 形式のエラーメッセージ（event:error / :HTTP_STATUS/429 / data:{...}）から
+    // ステータス・プロバイダーのエラーコード・リクエスト ID を解析し、構造化された診断情報として
+    // ログに出すこと、そしてプロンプト本文（'test prompt'）がログに漏れないことを確認する。
     it('logs structured API diagnostics without request contents', () => {
       const apiError = Object.assign(
         new Error(
@@ -143,6 +171,7 @@ describe('EnhancedErrorHandler', () => {
       );
     });
 
+    // 【補足】リクエスト ID の候補が複数ある場合、SDK が付けるトップレベルの requestID を最優先する。
     it('prefers top-level request ids before parsed provider details', () => {
       const apiError = Object.assign(new Error('API failure'), {
         requestID: 'req-top-level',
@@ -165,6 +194,7 @@ describe('EnhancedErrorHandler', () => {
       );
     });
 
+    // 【補足】空文字の ID は「無い」とみなし、次の候補（response_id）にフォールバックする。
     it('skips empty request ids and falls back to later request id fields', () => {
       const apiError = Object.assign(new Error('API failure'), {
         requestID: '',
@@ -185,6 +215,8 @@ describe('EnhancedErrorHandler', () => {
       );
     });
 
+    // 【補足】error: null のような不完全なオブジェクトでも、詳細解析で落ちずに元のオブジェクトを
+    // そのまま（同一参照で）投げ直すことを確認する。
     it('throws the original error when provider details have a null error object', () => {
       const apiError = { error: null, message: 'API failure' };
       let thrown: unknown;
@@ -206,6 +238,9 @@ describe('EnhancedErrorHandler', () => {
       }).toThrow(/Request timeout after 5s.*Troubleshooting tips:/s);
     });
 
+    // 【補足】タイムアウトを包み直した新しい Error でも、cause に元エラー（伏字化済み）が残り、
+    // code: 'ETIMEDOUT' を手掛かりにトランスポート層のリトライ可能エラーと分類されることを確認する。
+    // 包み直しで情報が消えるとリトライ判定が働かず、一時的な通信障害で即失敗してしまう。
     it('preserves transport metadata when enhancing timeout errors', () => {
       const timeoutError = Object.assign(
         new Error('socket timed out via token@proxy.local:8080'),
@@ -235,6 +270,8 @@ describe('EnhancedErrorHandler', () => {
       });
     });
 
+    // 【補足】status: 400 を持つエラーは、文言がタイムアウトでも HTTP のクライアントエラーとして
+    // 即失敗（fail-fast）に分類されるべき。包み直し時に status をラッパーへ引き継ぐことを確認する。
     it('keeps an HTTP client status authoritative on enhanced timeouts', () => {
       const timeoutError = Object.assign(new Error('socket timed out'), {
         code: 'ETIMEDOUT',
@@ -259,6 +296,10 @@ describe('EnhancedErrorHandler', () => {
     it('marks the SDK bare connection timeout as retryable transport', () => {
       // The OpenAI SDK throws APIConnectionTimeoutError bare — no code,
       // status, or cause — once its internal retries are exhausted.
+      // OpenAI SDK は内部リトライを使い切ると、APIConnectionTimeoutError を素のまま
+      // （code も status も cause も無い状態で）投げる。
+      // 【補足】そのため errorHandler.ts 側で包み直したラッパーに code: 'ETIMEDOUT' を付け、
+      // リトライ可能なトランスポートエラーとして扱えるようにしている。
       const bareTimeout = new APIConnectionTimeoutError();
       let thrown: unknown;
 
@@ -280,6 +321,8 @@ describe('EnhancedErrorHandler', () => {
       });
     });
 
+    // 【補足】Object.freeze された（書き換え不可の）エラーは伏字化の際に複製される。その場合、
+    // cause には生の元エラーではなく伏字化済みの複製を付けることを確認する（認証情報の漏えい防止）。
     it('attaches the redacted clone, not the raw original, when redaction clones', () => {
       const original = Object.freeze(
         Object.assign(
@@ -328,6 +371,8 @@ describe('EnhancedErrorHandler', () => {
       );
     });
 
+    // 【補足】以下 2 件: エラーメッセージ中のプロキシ認証情報（user:pass@ や token@）を
+    // <redacted> に置き換えてから投げることを確認する。元の Error オブジェクトも書き換えられる。
     it('should redact proxy credentials before throwing request-time errors', () => {
       const proxyError = new Error(
         'connect ECONNREFUSED token@proxy.local:8080',
@@ -360,6 +405,8 @@ describe('EnhancedErrorHandler', () => {
     });
   });
 
+  // 【補足】ログ抑制の判定がコンストラクタで渡したコールバックに委譲されることを確認する。
+  // 実運用では OpenAIContentGenerator がユーザー起点のキャンセル時にログを抑制するために使う。
   describe('shouldSuppressErrorLogging method', () => {
     it('should return false by default', () => {
       errorHandler = new EnhancedErrorHandler();
@@ -388,6 +435,8 @@ describe('EnhancedErrorHandler', () => {
     });
   });
 
+  // 【補足】isTimeoutError() のヒューリスティック（メッセージの部分一致・code・type）を
+  // パラメータ化テスト（配列 + forEach で it を量産）で網羅的に確認する。
   describe('timeout error detection', () => {
     beforeEach(() => {
       errorHandler = new EnhancedErrorHandler();
@@ -450,6 +499,8 @@ describe('EnhancedErrorHandler', () => {
     });
   });
 
+  // 【補足】buildErrorMessage() の出力（タイムアウト時の定型文・経過秒数、それ以外は元メッセージ、
+  // cause の連結）を確認する。
   describe('error message building', () => {
     beforeEach(() => {
       errorHandler = new EnhancedErrorHandler();
@@ -499,11 +550,13 @@ describe('EnhancedErrorHandler', () => {
 
       expect(() => {
         errorHandler.handle(objectError, mockContext, mockRequest);
-      }).toThrow(); // Non-timeout errors are thrown as-is
+      }).toThrow(); // Non-timeout errors are thrown as-is （タイムアウト以外のエラーはそのまま投げられる）
     });
 
     it('should convert non-Error objects to strings for timeout errors', () => {
       // Create an object that will be detected as timeout error
+      // タイムアウトエラーとして検出されるオブジェクトを作る
+      // 【補足】Error でないため isTimeoutError() は String(error)（= toString() の結果）を見る。
       const objectTimeoutError = {
         toString: () => 'Connection timeout error',
         message: 'timeout occurred',
@@ -553,10 +606,12 @@ describe('EnhancedErrorHandler', () => {
       errorHandler = new EnhancedErrorHandler();
 
       // Check that the class implements the interface methods
+      // クラスがインターフェースのメソッドを実装していることを確認する
       expect(typeof errorHandler.handle).toBe('function');
       expect(typeof errorHandler.shouldSuppressErrorLogging).toBe('function');
 
       // Check method signatures by calling them
+      // 実際に呼び出してメソッドのシグネチャを確認する
       expect(() => {
         errorHandler.handle(new Error('test'), mockContext, mockRequest);
       }).toThrow();
@@ -567,6 +622,8 @@ describe('EnhancedErrorHandler', () => {
     });
   });
 
+  // 【補足】経過時間 0 / 負数（startTime が未来）/ 非常に大きい値、空や空白だけのメッセージなどの
+  // 境界値でも例外にならず期待どおりのメッセージになることを確認する。
   describe('edge cases', () => {
     beforeEach(() => {
       errorHandler = new EnhancedErrorHandler();

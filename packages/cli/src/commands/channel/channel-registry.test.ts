@@ -6,6 +6,19 @@ import {
   supportedChannelCatalog,
 } from './channel-registry.js';
 
+// 【補足】このファイルの役割: channel-registry.ts の単体テスト。主に次の 3 点を検証する。
+//   1. registerPlugin() 時の管理用メタデータ（management: Web UI の設定フォーム定義）の検証と、
+//      不正なときに「管理機能だけ外してチャネル本体は登録する」フェイルクローズ動作
+//   2. supportedChannelCatalog() が Web UI / SDK 向けに返すカタログの形（共通フィールドの自動補完、
+//      送信専用チャネルの配信先メタデータ、旧来の形の互換性）
+//   3. 実際の組み込みチャネル（telegram, dingtalk, github など）が公開するフィールド定義
+// レジストリはモジュールスコープの Map でテスト間で共有されるため、各テストは 'valid-…' / 'invalid-…' の
+// 一意な channelType を使い、最後のテストではそれらを除外して組み込みチャネルだけを見る。
+// カタログの利用者は packages/cli/src/serve/routes/workspace-channel-management.ts（デーモンの管理 API）。
+
+// 【補足】management.fields に任意の（不正な）値を入れたテスト用プラグインを作るヘルパー。
+// `as unknown as ChannelPlugin` は型検査を意図的に回避する二段キャスト（Java の (Object) を経由したキャスト相当）で、
+// 型上は書けない不正値を渡して実行時検証を試すために使う。
 function invalidPlugin(
   type: string,
   fields: readonly unknown[],
@@ -21,6 +34,9 @@ function invalidPlugin(
 }
 
 describe('channel registry', () => {
+  // 【補足】送信専用（outboundOnly）チャネルは会話を受信しないため、privatePolicy などの共通アクセス制御
+  // フィールドを補わず、プラグイン定義のフィールドだけを公開することを検証する。
+  // 既定の配信先（defaultDeliveryTarget）はコピーして返す（toBe でない＝元オブジェクトを外部に漏らさない）。
   it('publishes an outbound destination without injecting conversation controls', async () => {
     const plugin: ChannelPlugin = {
       channelType: 'valid-outbound-only',
@@ -67,6 +83,8 @@ describe('channel registry', () => {
     expect(entry?.defaultDeliveryTarget).not.toBe(plugin.defaultDeliveryTarget);
   });
 
+  // 【補足】配信先メタデータを持たないチャネルでは outboundOnly / defaultDeliveryTarget のキー自体を
+  // 出力しない（undefined を含めない）ことを検証する。古いクライアントが期待する形を保つため。
   it('keeps the legacy catalog shape when delivery metadata is omitted', async () => {
     const entry = (await supportedChannelCatalog()).find(
       (candidate) => candidate.type === 'dingtalk',
@@ -83,6 +101,9 @@ describe('channel registry', () => {
     );
   });
 
+  // 【補足】配信先 ID の上限ちょうど（2048 文字 = MAX_CHANNEL_DELIVERY_TARGET_ID_LENGTH）と、
+  // 前後に空白を含む ID は有効として受け付け、値も変更しないことを検証する。
+  // it.each は表形式のパラメータ化テスト（JUnit の @ParameterizedTest 相当）で、$name がテスト名に展開される。
   it.each([
     { name: 'length-boundary', id: 'x'.repeat(2048) },
     { name: 'surrounding-whitespace', id: ' default ' },
@@ -102,6 +123,10 @@ describe('channel registry', () => {
     });
   });
 
+  // 【補足】配信先メタデータの不正パターン（真偽値でない outboundOnly、null/配列の配信先、未知の type、
+  // 空白だけの ID、上限超過、URL そのものを ID にしたもの（Webhook のトークンが漏れる）、数値のラベル、
+  // 認証情報らしき余分なキー）では、管理機能と配信ヒントをすべて外して登録することを検証する。
+  // URL や秘密情報が Web UI に公開されるのを防ぐセキュリティ上の検証でもある。
   it.each([
     { name: 'outbound-flag', metadata: { outboundOnly: 'true' } },
     { name: 'null-target', metadata: { defaultDeliveryTarget: null } },
@@ -172,6 +197,8 @@ describe('channel registry', () => {
     }
   });
 
+  // 【補足】配信先メタデータ自体は正しくても、フィールド定義など他の管理用メタデータが不正なら
+  // outboundOnly / defaultDeliveryTarget も一緒に外すことを検証する（部分的に公開しない）。
   it('strips delivery hints when other management metadata is invalid', async () => {
     const plugin: ChannelPlugin = {
       ...invalidPlugin('invalid-outbound-management', [
@@ -199,6 +226,8 @@ describe('channel registry', () => {
     }
   });
 
+  // 【補足】supportsOutputMode: true を宣言したプラグインにだけ、共通の outputMode フィールド
+  // （per_task / per_response / per_turn、既定 per_turn）が 1 つだけ補われることを検証する。
   it('adds the shared output descriptor only when a plugin opts in', async () => {
     registerPlugin({
       channelType: 'valid-output-mode',
@@ -225,6 +254,8 @@ describe('channel registry', () => {
     expect(fields?.[0]?.default).toBe('per_turn');
   });
 
+  // 【補足】プラグインが自前で sessionScope フィールドを宣言した場合は共通フィールドを重複して補わず、
+  // 既定値には実行時の defaultSessionScope（ここでは thread）を入れることを検証する。
   it('publishes a plugin session-scope descriptor once with its runtime default', async () => {
     registerPlugin({
       channelType: 'valid-custom-session-scope',
@@ -261,6 +292,8 @@ describe('channel registry', () => {
     });
   });
 
+  // 【補足】defaultSessionScope が許可された値（user / thread / chat_thread / single）以外なら管理機能を外す。
+  // `as never` はどんな型にも代入できる never 型へのキャストで、型検査を通して不正値を渡すための手段。
   it('strips management for an invalid runtime session-scope default', async () => {
     registerPlugin({
       channelType: 'invalid-session-scope-default',
@@ -277,6 +310,11 @@ describe('channel registry', () => {
     );
   });
 
+  // 【補足】フィールド定義の不正パターンを網羅した表。各ケースについて、標準エラーに期待どおりの理由が出て、
+  // 管理機能だけが外され（manageable: false, fields: []）、createChannel は保持されることを検証する。
+  // 主な分類: 共通フィールドの自前宣言、入れ子での secret / 環境変数参照、必須の object、予約キー
+  // （__proto__ などプロトタイプ汚染の恐れがある名前と "type"）、enum の選択肢、数値の範囲指定、
+  // ラベル・説明・既定値の型、object の properties、キーの重複。
   it.each([
     {
       type: 'invalid-output-mode-descriptor',
@@ -810,6 +848,9 @@ describe('channel registry', () => {
     },
   );
 
+  // 【補足】QR コードログイン（qrLogin）の宣言が不正（null、オブジェクトでない、start がない、関数でない）でも
+  // 登録時に例外を投げず、管理機能を外すだけで済ませることを検証する。
+  // %s は配列形式の it.each で 1 番目の要素がテスト名に入るプレースホルダー。
   it.each([
     ['null', null],
     ['a non-object', 'qr'],
@@ -843,6 +884,7 @@ describe('channel registry', () => {
     },
   );
 
+  // 【補足】start が関数の正しい qrLogin なら管理機能を残し、カタログで supportsQrLogin: true になることを検証する。
   it('keeps management when qrLogin declares a start function', async () => {
     const plugin = {
       channelType: 'valid-qr-login',
@@ -862,6 +904,7 @@ describe('channel registry', () => {
     expect(entry?.supportsQrLogin).toBe(true);
   });
 
+  // 【補足】management に fields 配列がない場合も、チャネル本体は登録し管理機能だけを外すことを検証する。
   it('registers a plugin whose management descriptor lacks a fields array without management metadata', async () => {
     const plugin = {
       channelType: 'invalid-missing-fields-array',
@@ -899,6 +942,7 @@ describe('channel registry', () => {
     });
   });
 
+  // 【補足】validateConfig（設定保存前の追加検証フック）が関数でなければ管理機能を外すことを検証する。
   it('registers a plugin whose validateConfig is not a function without management metadata', async () => {
     const plugin = {
       channelType: 'invalid-validate-config',
@@ -939,6 +983,8 @@ describe('channel registry', () => {
     });
   });
 
+  // 【補足】validateConfig は同期関数でなければならない。async 関数は Promise を返すため、
+  // 呼び出し側で検証結果を同期的に得られず、検証をすり抜ける恐れがある。そのため拒否されることを検証する。
   it('registers a plugin whose validateConfig is async without management metadata', async () => {
     const plugin = {
       channelType: 'invalid-async-validate-config',
@@ -979,6 +1025,9 @@ describe('channel registry', () => {
     });
   });
 
+  // 【補足】Object.create(null) で作ったプロトタイプのないプラグインでも、管理機能を外したコピーは
+  // Object.prototype を継承する（toString などが使える）ことを検証する。
+  // コピー作成時の `Object.getPrototypeOf(plugin) ?? Object.prototype` のフォールバック経路の確認。
   it('registers a null-prototype plugin without management metadata and keeps Object.prototype behavior', async () => {
     const plugin = Object.assign(Object.create(null), {
       channelType: 'invalid-null-prototype-plugin',
@@ -1015,6 +1064,9 @@ describe('channel registry', () => {
     expect(registered?.createChannel).toBe(plugin.createChannel);
   });
 
+  // 【補足】management がクラスの getter（setter なし）で定義されていると、単純な代入では上書きできない。
+  // registry 側が defineProperty でコピー上に undefined の値を定義して隠すことで、
+  // 例外なく管理機能を外せることを検証する。
   it('registers a plugin whose management is a getter-only accessor without management metadata', async () => {
     class GetterManagementPlugin {
       channelType = 'invalid-getter-management';
@@ -1053,6 +1105,9 @@ describe('channel registry', () => {
     expect(registered?.createChannel).toBe(plugin.createChannel);
   });
 
+  // 【補足】object フィールドは required: true を禁止しているが、明示的な required: false は許可されることを検証する。
+  // 正常なプラグインはコピーされず元のオブジェクトがそのまま登録される（toBe(plugin)）。
+  // あわせて共通の sessionScope フィールドに 4 択と実行時の既定値 thread が入ることも確認する。
   it('registers an object field declaring required: false with management intact', async () => {
     const plugin: ChannelPlugin = {
       channelType: 'valid-optional-required-object',
@@ -1103,6 +1158,7 @@ describe('channel registry', () => {
     });
   });
 
+  // 【補足】minimum と maximum が同じ（有効値がちょうど 1 つ）の数値フィールドを有効として受け付けることを検証する。
   it('registers a single-value interval whose maximum equals its inclusive floor', async () => {
     // The inclusive clause must stay strict `<`. Copying the exclusive
     // sibling's `<=` one line above would refuse a field with exactly one
@@ -1148,6 +1204,14 @@ describe('channel registry', () => {
     ).toMatchObject({ minimum: 5, maximum: 5 });
   });
 
+  // 【補足】実際の組み込みチャネルのカタログを総合的に固定するテスト。検証内容:
+  //   - 組み込みチャネルの一覧と順序、telegram だけが管理不可（Web UI から設定できない）であること
+  //   - outputMode を持つのは dingtalk だけ、weixin の groupPolicy は disabled のみ、weixin に baseUrl がないこと
+  //   - 受信チャネルの instructions が 1 つで複数行入力になっていること
+  //   - Webhook 系（dingtalk / feishu / wecom / generic）は送信専用で、秘密情報を secret 種別・環境変数参照可で公開すること
+  //   - dingtalk / wecom / feishu と github / gitlab のアクセス制御・セッション範囲の既定値
+  //   - カタログを JSON 化しても関数（createChannel）が含まれないこと
+  // テスト内で登録した 'valid-' / 'invalid-' 系のプラグインは除外してから比較する。
   it('only marks the manually configurable built-in types as manageable', async () => {
     const catalog = await supportedChannelCatalog();
     const builtinCatalog = catalog.filter(
@@ -1331,6 +1395,9 @@ describe('channel registry', () => {
         kind: 'boolean',
       }),
     ]);
+    // 【補足】会話型の IM チャネルでは、共通のアクセス制御 4 択（既定: DM は pairing）と、
+    // ユーザー単位のセッション（sessionScope 既定 user）が補われていることを確認する。
+    // `as const` は配列をリテラル型のタプルとして扱わせる指定（要素型が string でなく 'dingtalk' 等になる）。
     for (const type of ['dingtalk', 'wecom', 'feishu'] as const) {
       const fields = catalog.find((entry) => entry.type === type)?.fields;
       expect(fields).not.toContainEqual(
@@ -1372,6 +1439,8 @@ describe('channel registry', () => {
         ],
       });
     }
+    // 【補足】GitHub / GitLab は自前でアクセス制御とセッション範囲を宣言するため、
+    // 共通フィールドと重複せずに 1 つずつだけ存在し、セッション範囲の既定が chat_thread（Issue/PR 単位）であることを確認する。
     for (const type of ['github', 'gitlab'] as const) {
       const fields = catalog.find((entry) => entry.type === type)?.fields;
       expect(fields).not.toContainEqual(
@@ -1455,6 +1524,7 @@ describe('channel registry', () => {
         required: true,
       }),
     );
+    // 【補足】GitHub はローカルの gh CLI の認証（useLocalGh）でも動くため、token は必須ではない。
     const githubFields = catalog.find(
       (entry) => entry.type === 'github',
     )?.fields;

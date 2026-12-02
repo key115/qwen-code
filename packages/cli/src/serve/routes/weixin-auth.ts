@@ -11,7 +11,8 @@
 // 1. POST /auth/weixin/flows: 上流（WeChat 側 API）で QR コードを発行し、フロー ID・QR の URL・表示用 QR 文字列を返す
 // 2. クライアントは GET /auth/weixin/flows/:id をポーリング。状態は waiting → scanned → ready / expired / error
 // 3. ログイン成功時はトークンを account.json に保存（トークン自体は応答に含めない）
-// 4. DELETE でフロー中止、POST /auth/weixin/revoke でアカウント削除
+// 4. DELETE でフロー中止、POST /auth/weixin/revoke で全フロー中止とアカウント削除
+// このほか GET /auth/weixin で現在のアカウント状態（設定済みか・userId 等）を返す。
 // 構造は subscription-auth.ts（Qwen サブスクリプションのデバイス認可）とよく似ているが、放置されたフローを
 // 回収する watchdog を持つ点が異なる。ログイン処理本体は packages/channels/weixin（@qwen-code/channel-weixin）。
 // 登録元: packages/cli/src/serve/server.ts の registerWeixinAuthRoutes(app, mutate)。
@@ -162,7 +163,8 @@ export function registerWeixinAuthRoutes(
   const flows = new Map<string, WeixinFlow>();
   let disposed = false;
 
-  // 【補足】停止（dispose）後はフロー系ルートを 404 にするミドルウェア。
+  // 【補足】停止（dispose）後はフロー系ルートと revoke を 404 にするミドルウェア
+  // （GET /auth/weixin はこれを通さず、停止後は enabled: false を返す）。
   const allowed: RequestHandler = (_req, res, next) => {
     if (disposed) {
       res.status(404).json({ code: 'weixin_unavailable' });
@@ -171,6 +173,7 @@ export function registerWeixinAuthRoutes(
     next();
   };
 
+  // 【補足】フローを中止して破棄する（上流ポーリングを abort し、保持タイマーと watchdog を解除）。
   const cancel = (id: string) => {
     const flow = flows.get(id);
     if (!flow) return;

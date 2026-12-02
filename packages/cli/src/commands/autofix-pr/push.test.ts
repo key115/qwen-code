@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: push.ts の runPush()（`qwen autofix-pr push`）と補助関数
+// leaseRejected() / remoteHeadMoved() のテスト。モックではなく本物の git を使い、一時ディレクトリに
+// ベアリポジトリ（remote.git、GitHub 側の代役）と利用者のクローン（repo）、監視用の作業ツリーを作って検証する。
+// GitHub への問い合わせ（gh pr view / gh repo view）だけはモックし、live（PR の現在情報）と defaultBranch を返す。
+// 主な観点:
+// - 既知の先端からの早送り（fast-forward）だけをプッシュし、--force-with-lease で他者のプッシュを上書きしない（→ resync）
+// - lastPush（スレッド解決を許すためのプッシュ受領記録）を開始時の --snapshot-round にだけひも付ける
+// - 未コミット変更・履歴の書き換え・既定ブランチ・上限回数・pre-push フックの拒否・状態ファイル改ざん・シンボリックリンク等の拒否
+// - in-place 監視（利用者自身のクローンで直接作業するモード）での挙動
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
@@ -26,6 +35,9 @@ const ghMock = vi.hoisted(() => ({
   // PR の先端側リポジトリをどのリモートが提供するか指定する。
   matched: vi.fn((): string[] => ['origin']),
 }));
+// 【補足】remote-match.js は「GitHub 上のリポジトリに対応する git リモート」を URL から照合するモジュール。
+// テストのリモートはローカルパスで照合できないため、matchRemotes だけを差し替えて ghMock.matched() の結果を返す。
+// gh.js は gh 呼び出しのみ差し替え、ホスト設定と認証確認は何もしない関数にする（ネットワークに出ない）。
 vi.mock('../review/lib/remote-match.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../review/lib/remote-match.js')>()),
   matchRemotes: () => ({ matched: ghMock.matched() }),
@@ -72,6 +84,11 @@ describe('runPush (real git, bare remote)', () => {
   };
   let defaultBranch: string;
 
+  // 【補足】テスト用の小さなヘルパー群:
+  // - run(): 指定ディレクトリで git を実行し、出力をトリムして返す
+  // - commitIn(): ファイルを 1 つ作ってコミットし、その SHA を返す
+  // - remoteFeat(): ベアリポジトリ上の feat ブランチの SHA（実際にプッシュされたかの確認用）
+  // - state(): 状態ファイルの現在値
   const run = (cwd: string, ...args: string[]) =>
     execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
   const commitIn = (cwd: string, file: string) => {
@@ -83,6 +100,11 @@ describe('runPush (real git, bare remote)', () => {
   const remoteFeat = () => run(remote, 'rev-parse', 'refs/heads/feat');
   const state = () => readState(paths.statePath)!;
 
+  // 【補足】前提状態の構築手順:
+  // 1. ベアリポジトリ remote.git と利用者のクローン repo を作り、main と feat（PR ブランチ）をプッシュする
+  // 2. repo の .qwen/tmp 配下に監視用ブランチ（paths.branch）の作業ツリーを featSha から作る
+  // 3. lastKnownHeadSha = featSha の状態ファイルとアンカー（writeAnchor: PR とクローンの対応記録）を書く
+  // 4. gh モックは `gh pr …` には live の JSON、それ以外（既定ブランチの問い合わせ）には defaultBranch を返す
   beforeEach(() => {
     base = realpathSync(mkdtempSync(join(tmpdir(), 'autofix-push-')));
     remote = join(base, 'remote.git');
@@ -162,6 +184,10 @@ describe('runPush (real git, bare remote)', () => {
     rmSync(base, { recursive: true, force: true });
   });
 
+  // 【補足】正常系: 修正コミットをプッシュし、状態に新しい先端・pushedShas・pushCount を記録する。
+  // lastPush（このプッシュでスレッド解決してよいことの証拠）は、--snapshot-round が現在の snapshot.json の
+  // roundId と一致するときだけ記録する。省略時や不一致時は fail-closed（安全側）で記録しない。
+  // 不正な形式の round id（`--bad`）は入力エラーにする。
   it('pushes a fast-forward of the known head and records lastPush only when --snapshot-round matches the active snapshot', () => {
     writeFileSync(
       paths.snapshotPath,
@@ -208,6 +234,8 @@ describe('runPush (real git, bare remote)', () => {
     );
   });
 
+  // 【補足】競合状態（race condition）の検証: pre-push フックの実行中に snapshot.json が別ラウンドに置き換わっても、
+  // lastPush はプッシュを開始したラウンド（round-1）にひも付く。照合はプッシュ前に済ませておく必要があることを示す。
   it('binds lastPush to the initiating --snapshot-round even if snapshot.json is replaced during a pre-push hook', () => {
     writeFileSync(
       paths.snapshotPath,
@@ -239,6 +267,7 @@ describe('runPush (real git, bare remote)', () => {
     });
   });
 
+  // 【補足】新しいコミットがなければ pushed: false を返し、GitHub への問い合わせもしない（無駄な API 呼び出しの回避）。
   it('has nothing to push while HEAD is the PR head, and asks GitHub nothing', () => {
     expect(runPush(7)).toEqual({
       pushed: false,
@@ -247,6 +276,7 @@ describe('runPush (real git, bare remote)', () => {
     expect(ghMock.gh).not.toHaveBeenCalled();
   });
 
+  // 【補足】未追跡ファイルを含む未コミットの変更があれば worktree_dirty で拒否し、リモートは変わらない。
   it('refuses uncommitted changes, untracked files included', () => {
     commitIn(paths.worktreePath, 'fix.txt');
     writeFileSync(join(paths.worktreePath, 'stray.txt'), 'x');
@@ -256,6 +286,7 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(featSha);
   });
 
+  // 【補足】HEAD が PR 先端の子孫でない（履歴を書き換えた）場合は GitHub に問い合わせる前に拒否する。
   it('refuses a HEAD that does not build on the PR head', () => {
     run(paths.worktreePath, 'reset', '-q', '--hard', 'main');
     commitIn(paths.worktreePath, 'rewrite.txt');
@@ -264,6 +295,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(ghMock.gh).not.toHaveBeenCalled();
   });
 
+  // 【補足】監視が知らない間に他者が feat にプッシュしていたら、リースが失敗して action: 'resync' を返し、
+  // 他者のコミットを上書きせず、状態の既知先端・pushedShas も変えないことを確認する。
   it('turns a push someone else made meanwhile into resync and overwrites nothing', () => {
     run(repo, 'switch', '-q', 'feat');
     const theirs = commitIn(repo, 'theirs.txt');
@@ -278,6 +311,8 @@ describe('runPush (real git, bare remote)', () => {
     });
   });
 
+  // 【補足】作成者がブランチを巻き戻した（force push で親へ戻した）場合、修正コミットはリモートの新しい先端の
+  // 子孫なので「早送り」としては通ってしまう。リース（--force-with-lease）があるからこそ拒否できることを確認する。
   it('lets the lease, not fast-forwarding alone, keep an author rollback from being undone', () => {
     // The watch's fix builds on featSha; the author resets the branch to its
     // parent. Without the lease the push would fast-forward the remote and
@@ -292,6 +327,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).not.toBe(fix);
   });
 
+  // 【補足】remoteHeadMoved() は git の出力文言（ロケールで変わりうる）に頼らず、リモートのブランチ先端を
+  // 直接読んで「既知の先端から動いたか」を判定することを確認する。
   it('reads a lease the remote no longer holds from the remote, whatever language git prints in', () => {
     // A localized git could print the porcelain summary in another
     // language; the remote's own head says the same thing.
@@ -309,6 +346,8 @@ describe('runPush (real git, bare remote)', () => {
     );
   });
 
+  // 【補足】リモートの reference-transaction フックで、参照更新の確定（committed）直後に受信側プロセスを kill し、
+  // 応答が失われた状況を作る。git push 自体は失敗しても、リモートが実際に受け取っていれば成功として記録することを確認する。
   it('records a push the remote took although its answer was lost', () => {
     // The remote dies right after the ref update commits.
     // リモート側で参照の更新が確定した直後に接続が切れる場合。
@@ -324,6 +363,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(state()).toMatchObject({ lastKnownHeadSha: fix, pushedShas: [fix] });
   });
 
+  // 【補足】作業ツリーの HEAD が他者のプッシュ済みコミットと同じでも、それを監視自身のプッシュとして数えない
+  // （pushedShas / pushCount に入れない）。自分のプッシュと誤認すると外部プッシュの検出が狂うため。
   it('does not count as its own push a commit someone else pushed already', () => {
     // Someone pushed X on top of the known head; the worktree was moved to X.
     // 別の人が既知の先端に X を重ねてプッシュし、作業ツリーも X に移動した。
@@ -337,6 +378,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(state().pushCount).toBeUndefined();
   });
 
+  // 【補足】プッシュ時点で GitHub に既定ブランチを問い合わせ、PR ブランチが既定ブランチなら拒否する。
+  // ただしフォークからの PR（isCrossRepository）の同名ブランチはベースリポジトリの既定ブランチではないので許可する。
   it('never pushes to the default branch, asked at push time', () => {
     commitIn(paths.worktreePath, 'fix.txt');
     defaultBranch = 'feat';
@@ -351,6 +394,7 @@ describe('runPush (real git, bare remote)', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】マージ済み PR にはプッシュせず action: 'stop'（監視終了）を返す。
   it('stops instead of pushing to a PR that was merged or closed', () => {
     commitIn(paths.worktreePath, 'fix.txt');
     live.state = 'MERGED';
@@ -362,6 +406,7 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(featSha);
   });
 
+  // 【補足】プッシュ回数が上限 MAX_PUSHES に達したら、GitHub にも問い合わせず stop を返す（暴走防止）。
   it('stops once the watch has used its pushes', () => {
     commitIn(paths.worktreePath, 'fix.txt');
     writeState(paths.statePath, { ...state(), pushCount: MAX_PUSHES });
@@ -370,6 +415,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(ghMock.gh).not.toHaveBeenCalled();
   });
 
+  // 【補足】pre-push フックは迂回せず実行し、フックが拒否したら push_failed（人の対応が必要）として
+  // フックの出力を含むメッセージで拒否する。pushCount は増えない。
   it('runs pre-push hooks and reports their refusal', () => {
     // Named in the repository's own config, so a global `core.hooksPath` on
     // the machine running the test does not replace it.
@@ -386,6 +433,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(state().pushCount).toBeUndefined();
   });
 
+  // 【補足】TOCTOU（検査と使用の時間差）対策: 検査した SHA そのものをプッシュするので、GitHub への問い合わせ中に
+  // 作業ツリーの HEAD が別の（履歴外の）コミットへ動いても、検査済みのコミットがプッシュされることを確認する。
   it('pushes the commit it checked, even if HEAD moves while GitHub is asked', () => {
     const fix = commitIn(paths.worktreePath, 'fix.txt');
     ghMock.gh.mockImplementation((...args: string[]) => {
@@ -402,6 +451,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(fix);
   });
 
+  // 【補足】状態ファイルの headRefName や pushTarget が書き換えられていても、GitHub が返す head ブランチと
+  // リモート照合の結果を正とし、食い違えば拒否する（状態ファイル改ざんでプッシュ先を変えさせない）。
   it('pushes only the branch and destination GitHub and the remotes name, not an edited state file', () => {
     commitIn(paths.worktreePath, 'fix.txt');
     writeState(paths.statePath, { ...state(), headRefName: 'main' });
@@ -415,6 +466,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(featSha);
   });
 
+  // 【補足】セキュリティ: `--upload-pack=…` や `-o…` のように `-` で始まる値が git の引数に渡ると
+  // オプションとして解釈され任意コマンド実行につながりうるため、状態ファイルの値を検証して拒否する。
   it('refuses a state file whose values would reach git as options', () => {
     const valid = state();
     writeState(paths.statePath, {
@@ -428,6 +481,7 @@ describe('runPush (real git, bare remote)', () => {
     expect(() => runPush(7)).toThrow(/invalid pushTarget/);
   });
 
+  // 【補足】置き換えられた古いタスク（--task が状態の watch.task と異なる）のラウンドからはプッシュしない。
   it('pushes nothing for a round its task no longer drives', () => {
     writeState(paths.statePath, {
       ...state(),
@@ -436,6 +490,7 @@ describe('runPush (real git, bare remote)', () => {
     expect(() => runPush(7, 'aaaaaaaaaaaa')).toThrow(/no longer drives/);
   });
 
+  // 【補足】cleanup で終了（作業ツリーは保持）した監視ではプッシュしない。
   it('pushes nothing for a watch cleanup ended, whose work it kept', () => {
     writeState(paths.statePath, {
       ...state(),
@@ -444,6 +499,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(() => runPush(7)).toThrow(/watch was stopped/);
   });
 
+  // 【補足】作業ツリーで利用者が別ブランチ（mine）に切り替えて作業していたら worktree_dirty で拒否する。
+  // 作業ツリーの場所がシンボリックリンクに差し替えられていても拒否する（別の場所のコミットを送らせない）。
   it('refuses a worktree on another branch, or a symlink in its place', () => {
     run(repo, 'branch', 'mine', featSha);
     run(paths.worktreePath, 'switch', '-q', 'mine');
@@ -473,6 +530,8 @@ describe('runPush (real git, bare remote)', () => {
     chmodSync(hook, 0o755);
   };
 
+  // 【補足】pre-push フックが 2 MiB の出力をしても、子プロセス出力のバッファ上限（execFileSync の maxBuffer）で
+  // プッシュが失敗しないことを確認する。
   it('pushes when a pre-push hook prints more than a megabyte', () => {
     prePushHook('head -c 2097152 /dev/zero | tr "\\000" x >&2\nexit 0\n');
     const fix = commitIn(paths.worktreePath, 'fix.txt');
@@ -480,6 +539,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(fix);
   });
 
+  // 【補足】フック実行中に他者のプッシュがあり、かつフックが拒否した場合、git の出力には "stale info"（リース失敗）が
+  // 現れない。それでもリモートの先端を直接読んで外部プッシュを検出し、push_failed ではなく resync を返すことを確認する。
   it('reads a lease lost while a pre-push hook refused from the remote, with no "stale info" to read', () => {
     run(repo, 'switch', '-q', 'feat');
     const theirs = commitIn(repo, 'theirs.txt');
@@ -495,6 +556,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(theirs);
   });
 
+  // 【補足】作業ツリーの場所がただのディレクトリ（git 作業ツリーではない）になっていると、git は親のクローン（repo）を
+  // 見てしまう。利用者がそこで監視用ブランチに作業を積んでいても、それをプッシュせず拒否することを確認する。
   it('refuses a plain directory in place of the worktree, whatever the enclosing clone has checked out', () => {
     run(repo, 'worktree', 'remove', '--force', paths.worktreePath);
     mkdirSync(paths.worktreePath);
@@ -507,6 +570,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(featSha);
   });
 
+  // 【補足】作業ツリーの親ディレクトリ（.qwen/tmp）が別クローンへのシンボリックリンクになっている場合、
+  // 別クローンの未プッシュ作業を送ってしまわないよう拒否し、そちらの作業ツリーも変更しないことを確認する。
   it('refuses a worktree reached through a symlinked directory above it', () => {
     // Another clone watching the same PR, with unpushed work of its own.
     // 同じ PR を監視している別のクローンには、まだプッシュしていない独自の作業がある。
@@ -539,6 +604,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(run(otherWorktree, 'rev-parse', 'HEAD')).toBe(theirWork);
   });
 
+  // 【補足】PR のベースブランチが変更されていれば GitHub の現在値（release/2.0）を状態に記録する。
+  // `;` を含むなどコマンドに安全に埋め込めない名前は拒否し、プッシュも記録の更新もしない。
   it('records the base GitHub names now, and refuses one a command cannot carry', () => {
     live.baseRefName = 'release/2.0';
     const fix = commitIn(paths.worktreePath, 'fix.txt');
@@ -551,6 +618,7 @@ describe('runPush (real git, bare remote)', () => {
     expect(state().baseRefName).toBe('release/2.0');
   });
 
+  // 【補足】push.followTags が有効な設定でも、ブランチだけをプッシュしローカルのタグは送らないことを確認する。
   it('pushes the one branch, never the tags its commit reaches', () => {
     run(repo, 'config', 'push.followTags', 'true');
     const fix = commitIn(paths.worktreePath, 'fix.txt');
@@ -559,9 +627,12 @@ describe('runPush (real git, bare remote)', () => {
     expect(run(remote, 'tag', '--list')).toBe('');
   });
 
+  // 【補足】.git/info/grafts（古い git の「親コミットを偽装する」仕組み）で親子関係を偽った孤立コミットを、
+  // 早送りと誤判定せず拒否することを確認する。grafts を信じると作成者の履歴を消すプッシュが通ってしまう。
   it('refuses a commit that only a graft file says builds on the PR head', () => {
     // An orphan that drops the author's history, grafted onto the known
     // head in the clone's common directory.
+    // 作成者の履歴を捨てた孤立（orphan）コミットを、クローン共通ディレクトリの grafts で既知の先端に接ぎ木する。
     run(paths.worktreePath, 'checkout', '-q', '--orphan', 'tmp-orphan');
     run(paths.worktreePath, 'commit', '-q', '--allow-empty', '-m', 'orphan');
     const orphan = run(paths.worktreePath, 'rev-parse', 'HEAD');
@@ -575,9 +646,13 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(featSha);
   });
 
+  // 【補足】`git ls-remote <remote> refs/heads/feat` は末尾一致でも一覧に出すため、`a/refs/heads/feat` という
+  // 紛らわしいブランチを先に返しうる。サーバーがプッシュを拒否したとき、その偽ブランチを見て「外部プッシュ」と
+  // 誤判定せず、本物の feat を読んで拒否理由（protected branch）を報告することを確認する。
   it('reads the remote branch itself, not one whose name ends like it', () => {
     // A branch named so that `ls-remote … refs/heads/feat` lists it first,
     // at an older commit, while the server refuses the push.
+    // `ls-remote … refs/heads/feat` で先に一覧される名前のブランチを古いコミットに作り、サーバーはプッシュを拒否する。
     run(
       remote,
       'update-ref',
@@ -592,6 +667,9 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(featSha);
   });
 
+  // 【補足】プッシュ時は危険な GIT_* 環境変数を取り除く（worktree.ts の networkGitEnv()）が、利用者の
+  // GIT_SSH_COMMAND は引き継ぎ、SSH リモートへ到達できることを確認する。
+  // 偽の ssh は最後の引数（git-receive-pack コマンド）をローカルで実行するだけのスクリプト。
   it("reaches the remote with the user's own ssh command", () => {
     // An ssh remote, served through an ssh command of the user's that runs
     // the git command it is handed locally.
@@ -612,6 +690,7 @@ describe('runPush (real git, bare remote)', () => {
     }
   });
 
+  // 【補足】監視を所有するセッション以外からはプッシュできない。
   it('refuses a watch owned by another session', () => {
     commitIn(paths.worktreePath, 'fix.txt');
     process.env['QWEN_CODE_SESSION_ID'] = 'session-b';
@@ -619,6 +698,8 @@ describe('runPush (real git, bare remote)', () => {
     expect(remoteFeat()).toBe(featSha);
   });
 
+  // 【補足】in-place モード: 別の作業ツリーを作らず、利用者のクローン（repo）の feat ブランチ上で直接修正・プッシュする。
+  // 外側の beforeEach で作った作業ツリーを消し、状態を inPlace: true / worktreePath: repo に書き換えて検証する。
   describe('in place', () => {
     beforeEach(() => {
       // Turn the fixture's watch into an in-place one on repo itself.
@@ -634,6 +715,7 @@ describe('runPush (real git, bare remote)', () => {
       });
     });
 
+    // 【補足】利用者自身のコミットもリース付きでプッシュし、.qwen/tmp 内の監視ファイルは未コミット変更とみなさない。
     it("pushes the user's commits along, under the lease", () => {
       // The watch's own files under .qwen/tmp are not uncommitted work.
       // .qwen/tmp にある監視自身のファイルは利用者の未コミット作業には含めない。
@@ -643,6 +725,7 @@ describe('runPush (real git, bare remote)', () => {
       expect(state().lastKnownHeadSha).toBe(mine);
     });
 
+    // 【補足】利用者の未コミット変更があれば in-place でも拒否する。
     it('refuses uncommitted changes of the user', () => {
       commitIn(repo, 'mine.txt');
       writeFileSync(join(repo, 'dirty.txt'), 'x');
@@ -650,6 +733,7 @@ describe('runPush (real git, bare remote)', () => {
       expect(remoteFeat()).toBe(featSha);
     });
 
+    // 【補足】別クローンから他者がプッシュしていれば、in-place でも上書きせず resync を返す。
     it('answers resync when someone else pushed', () => {
       const other = join(base, 'other');
       run(base, 'clone', '-q', remote, other);
@@ -666,6 +750,8 @@ describe('runPush (real git, bare remote)', () => {
 });
 
 describe('leaseRejected', () => {
+  // 【補足】`git push --porcelain` の出力から、リース失敗（`[rejected] (stale info)`）だけを true と判定する。
+  // サーバー側フックの拒否（`[remote rejected]`）や成功行は false。
   it('reads a stale lease from the porcelain output only', () => {
     expect(
       leaseRejected(

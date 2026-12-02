@@ -60,14 +60,14 @@ export const MCPHealthPill: React.FC = () => {
   const snapshot = useMCPHealth();
   const label = getPillLabel(snapshot);
   if (!label) return null;
+  // 【補足】JSX 内コメントの訳: すべてのノードを切り詰め表示（truncate）にする。このピルはフッターの
+  // 縮小可能なヒント行を共有しており、既定の折り返し（wrap）の子要素があると、キュー件数バッジが行を
+  // 圧迫したときにターン途中でフッターの高さが伸びてしまう（#8667）。
   return (
     <>
       {/* Truncate every node: the pill shares the footer's shrinkable hint
           row, where a default-wrap child grows the footer mid-turn once the
-          queued-count badge squeezes the row (#8667).
-          （訳）すべてのノードを切り詰め表示（truncate）にする: このピルはフッターの縮小可能な
-          ヒント行を共有しており、既定の折り返し（wrap）の子要素があると、キュー件数バッジが行を
-          圧迫したときにターン途中でフッターの高さが伸びてしまう（#8667）。 */}
+          queued-count badge squeezes the row (#8667). */}
       <Text color={theme.text.secondary} wrap="truncate">
         {' · '}
       </Text>

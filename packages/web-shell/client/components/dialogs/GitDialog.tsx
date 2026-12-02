@@ -32,8 +32,20 @@ import { GitWorktreesContent } from './GitWorktreesDialog';
 import { AutofixPrActionButton } from '../autofixPr/AutofixPrActionButton';
 import styles from './GitDialog.module.css';
 
+// 【補足】このファイルの役割: Web Shell の Git ダイアログ本体。App.tsx から開かれ、タブで
+// 「差分（GitDiffDialog.tsx）/ 履歴（GitLogDialog.tsx）/ GitHub PR（GitHubPrsDialog.tsx）/
+// ワークツリー（GitWorktreesDialog.tsx）」を切り替える。initialView='commit' で開いた場合は
+// 差分表示の下にコミット用パネルが付き、次の機能を提供する:
+//   1. セッションへの「ついで質問」（btwSession、本会話に影響しないサイドクエリ）で LLM にコミットメッセージを生成させる
+//   2. コミット / コミット＋プッシュ（デーモンの workspaceGitCommit / workspaceGitPush）
+//   3. PR 作成フォーム: ベースブランチの解決、LLM による PR タイトル・本文の生成、gh 経由の PR 作成、
+//      作成した PR を現在セッションのメタデータに紐付け（サイドバーのバッジ・検索用）
+// PR / ワークツリーのタブは、デーモンが該当機能（capabilities.features）を公開している場合だけ表示する。
+
+// 【補足】ダイアログの表示モード。'commit' はタブではなく「差分タブ + コミットパネル」のモード。
 export type GitDialogView = 'diff' | 'log' | 'prs' | 'worktrees' | 'commit';
 
+// 【補足】デーモンの機能フラグ名。古いデーモンでは未対応のため、対応時のみタブを出す。
 const GITHUB_PRS_FEATURE = 'workspace_github_prs';
 const GIT_WORKTREES_FEATURE = 'workspace_git_worktrees';
 
@@ -45,13 +57,15 @@ const TITLE_KEYS: Record<GitDialogView, string> = {
   commit: 'gitCommit.title',
 };
 
-/** Tabs visible in the tab bar — commit is a mode, not a regular tab. */
+/** Tabs visible in the tab bar — commit is a mode, not a regular tab. （タブバーに表示するタブ。commit は通常のタブではなくモード） */
+// 【補足】Exclude<T, U> はユニオン型 T から U を除いた型を作る TypeScript の組み込みユーティリティ型。
 const TAB_VIEWS: Exclude<GitDialogView, 'commit'>[] = [
   'diff',
   'log',
   'prs',
   'worktrees',
 ];
+// 【補足】LLM へ渡すファイル変更一覧の最大文字数。超えた分は「…and N more files」に省略し、プロンプト肥大化を防ぐ。
 const MAX_SUMMARY_CHARS = 3500;
 
 export function GitDialog({
@@ -72,15 +86,16 @@ export function GitDialog({
     cwd: string,
     forceCreate?: boolean,
   ) => Promise<string | undefined>;
-  /** Worktrees tab: switch to a session that lives in a worktree. */
+  /** Worktrees tab: switch to a session that lives in a worktree. （ワークツリータブ: ワークツリー内のセッションへ切り替える） */
   onOpenSession?: (sessionId: string) => void;
-  /** Worktrees tab: start a new session in a fresh worktree. */
+  /** Worktrees tab: start a new session in a fresh worktree. （ワークツリータブ: 新しいワークツリーで新規セッションを開始する） */
   onNewWorktreeSession?: () => void;
   onClose: () => void;
 }) {
   const { t } = useI18n();
   const openExternalLink = useExternalLinkOpener();
   const { client, capabilities } = useWorkspace();
+  // 【補足】gitCwd（セッション固有の作業ディレクトリ）を指定した場合だけ、デーモンへセッション ID も渡す。
   const gitSessionId = gitCwd ? sessionId : undefined;
   const prsSupported =
     capabilities?.features?.includes(GITHUB_PRS_FEATURE) === true;
@@ -127,12 +142,17 @@ export function GitDialog({
   // Reset only when the prop actually changes — an unconditional render-body
   // sync would clobber the fresh id the dialog resolves for its own side
   // queries (commit-message generation) before the PR binding reads it.
+  // prop が実際に変わったときだけリセットする — レンダー本体で毎回同期すると、ダイアログが自身の
+  // サイドクエリ（コミットメッセージ生成）用に解決した新しい ID を、PR の紐付けが読む前に上書きしてしまう。
   useEffect(() => {
     sessionIdRef.current = sessionId;
   }, [sessionId]);
 
   // btwSession with automatic retry: if the resolved session is stale
   // (daemon restarted, session evicted), force-create a new one and retry.
+  // 自動リトライ付きの btwSession: 解決したセッションが古い（デーモン再起動、セッション退避）場合は
+  // 新しいセッションを強制作成して再試行する。
+  // 【補足】エラーメッセージに "no session" を含む場合だけリトライ対象とし、それ以外のエラーはそのまま投げ直す。
   const btwWithRetry = useCallback(
     async (sid: string, prompt: string, signal: AbortSignal) => {
       try {
@@ -143,6 +163,8 @@ export function GitDialog({
           // Session is stale — force-create via the workspace resolver.
           // The resolver's listWorkspaceSessions path returned a dead id;
           // calling createSession directly guarantees a live session.
+          // セッションが古い — ワークスペースのリゾルバー経由で強制作成する。リゾルバーの
+          // listWorkspaceSessions 経路が死んだ ID を返したため、createSession を直接呼んで生きたセッションを保証する。
           const fresh = await resolveSessionRef.current(
             gitCwd ?? workspaceCwd,
             true,
@@ -160,11 +182,17 @@ export function GitDialog({
   const btwWithRetryRef = useRef(btwWithRetry);
   btwWithRetryRef.current = btwWithRetry;
 
+  // 【補足】初回マウント時に commit モードで開かれたかを固定値として保持する（useRef の初期値は初回のみ評価）。
+  // true のときだけ「コミット」タブを表示する。
   const startedInCommit = useRef(initialView === 'commit').current;
   const isCommit = view === 'commit';
   const effectiveTab = isCommit ? 'diff' : view;
 
   // Auto-generate commit message via session side-query when commit view opens.
+  // コミットビューが開いたら、セッションへのサイドクエリでコミットメッセージを自動生成する。
+  // 【補足】手順: (1) セッション ID を解決 → (2) 変更ファイル一覧を取得 → (3) 「状態: パス (+追加 -削除)」形式の
+  // 要約を作り MAX_SUMMARY_CHARS で切り詰め → (4) btwSession で LLM に問い合わせ、回答をテキストエリアに入れる。
+  // AbortController で、ビュー切替やアンマウント時に進行中の処理結果を捨てる（クリーンアップで abort()）。
   useEffect(() => {
     if (!isCommit) return;
     const abort = new AbortController();
@@ -241,6 +269,7 @@ export function GitDialog({
   }, [isCommit, client, workspaceCwd, gitCwd, gitSessionId]);
 
   // Clamp if the PR tab vanishes mid-session.
+  // セッション途中で PR タブが消えた場合は差分タブに戻す（範囲内に収める）。
   const clampedTab = tabViews.includes(
     effectiveTab as (typeof tabViews)[number],
   )
@@ -257,11 +286,14 @@ export function GitDialog({
     document.getElementById(`git-dialog-tab-${next}`)?.focus();
   };
 
+  // 【補足】WAI-ARIA のタブパターンに沿ったキーボード操作（左右矢印で循環移動、Home/End で先頭/末尾）。
   const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (isCommit) {
       // Commit is the rightmost tab. Arrow keys and Home move into the regular
       // tabs so keyboard users aren't trapped on the commit tab; End stays put
       // because commit is already the last tab.
+      // コミットは一番右のタブ。矢印キーと Home で通常タブへ移動できるようにし、キーボード利用者が
+      // コミットタブに閉じ込められないようにする。End はそのまま（コミットが既に最後のタブのため）。
       if (event.key === 'ArrowLeft') {
         event.preventDefault();
         selectAndFocus(tabViews[tabViews.length - 1]);
@@ -293,6 +325,8 @@ export function GitDialog({
     }
   };
 
+  // 【補足】コミット実行。{ all: true } で変更をすべてステージしてコミットし、andPush なら続けて
+  // 上流設定付き（setUpstream）でプッシュする。プッシュだけ失敗した場合は「コミットは成功、プッシュ失敗」として表示する。
   const doCommit = useCallback(
     async (andPush: boolean) => {
       if (commitBusy || prBusy || !commitMsg.trim()) return;
@@ -356,6 +390,9 @@ export function GitDialog({
     ],
   );
 
+  // 【補足】PR のベースブランチ選択用にブランチ一覧を取得する。リモートブランチは "origin/main" の
+  // 先頭部分（リモート名）でグループ化する。HEAD のブランチに上流があるかを prHeadInfoRef に記録し、
+  // PR 作成前に「先にプッシュが必要」かの判定に使う。
   const loadPrBranches = useCallback(() => {
     const ws = client.workspaceByCwd(workspaceCwd);
     setPrBranchesError(false);
@@ -387,11 +424,13 @@ export function GitDialog({
   }, [client, workspaceCwd, gitCwd, gitSessionId]);
 
   // Auto-fill PR form when it opens.
+  // PR フォームが開いたら自動入力する。
   useEffect(() => {
     if (!prFormOpen || !isCommit) return;
     const ws = client.workspaceByCwd(workspaceCwd);
 
     // Fetch branch list for the target-branch dropdown (independent).
+    // 対象ブランチのドロップダウン用にブランチ一覧を取得する（他の処理とは独立）。
     loadPrBranches();
 
     setPrStatus(null);
@@ -399,6 +438,10 @@ export function GitDialog({
     const abort = new AbortController();
 
     // Resolve base branch, session, then generate — all chained.
+    // ベースブランチとセッションを解決してから生成する — すべてチェーンでつなぐ。
+    // 【補足】Promise.all で既定ブランチ取得とセッション解決を並行実行する。セッションがなければ
+    // LLM 生成をあきらめ、現在のブランチ名をタイトルの初期値にする。セッションがあれば
+    // `${base}..HEAD` のコミット履歴と未コミット差分を集めて PR 用プロンプトを組み立てる。
     const baseBranchPromise = ws
       .workspaceGitHubDefaultBranch()
       .then((r) => r.branch)
@@ -437,6 +480,8 @@ export function GitDialog({
             // The base ref didn't resolve locally (e.g. a stale or missing
             // default branch) — surface it instead of generating from an
             // empty range and emitting a misleading "(no commits)".
+            // ベース ref がローカルで解決できなかった（例: 古い/存在しない既定ブランチ）— 空の範囲から生成して
+            // 誤解を招く "(no commits)" を出すのではなく、その旨を表示する。
             setPrStatus({
               msg: t('gitCommit.prLogUnavailable'),
               type: 'error',
@@ -444,6 +489,9 @@ export function GitDialog({
             return;
           }
           // Build context from branch commits + uncommitted changes.
+          // ブランチのコミット + 未コミットの変更からコンテキストを組み立てる。
+          // 【補足】下の prompt はリポジトリの PR テンプレート（.github/pull_request_template.md）に沿った本文を
+          // LLM に生成させる指示。回答の 1 行目をタイトル、残りを本文として分割する。
           const commitSummary =
             log.entries.length > 0
               ? log.entries
@@ -550,6 +598,9 @@ export function GitDialog({
     loadPrBranches,
   ]);
 
+  // 【補足】PR 作成。上流のないブランチはエラーにし（先にプッシュが必要）、デーモンの
+  // workspaceGitHubCreatePullRequest()（内部で gh pr create）を呼ぶ。成功したらフォームを閉じ、
+  // PR をセッションに紐付ける（失敗しても警告のみ）。
   const doCreatePr = useCallback(async () => {
     if (!prTitle.trim() || prGenerating || prBusy) return;
     setPrBusy(true);
@@ -564,6 +615,10 @@ export function GitDialog({
       // Strip a known remote prefix for `gh pr create --base`
       // (origin/main → main), but leave local branch names — which may
       // themselves contain "/" — untouched.
+      // `gh pr create --base` 用に既知のリモート接頭辞を取り除く（origin/main → main）。ただし
+      // ローカルブランチ名（それ自体が "/" を含むことがある）はそのままにする。
+      // 【補足】【推測】長いリモート名から順に照合するのは、リモート名自体が "/" を含む場合
+      // （例: "team" と "team/fork"）に、より具体的な（長い）名前を優先するため。
       const trimmedBase = prBase.trim();
       const remotePrefix = (prBranches?.remotes ?? [])
         .map(([name]) => name)
@@ -595,9 +650,15 @@ export function GitDialog({
       // open), the PR simply stays unbound. A session from another
       // workspace is rejected by the daemon route's workspace-conflict
       // check and surfaces here as a warning only.
+      // PR を現在のセッションに紐付け、サイドバーで PR 番号によるバッジ表示・セッション検索をできるようにする。
+      // ベストエフォート: 紐付けの失敗で PR 作成の成功を覆い隠してはならない。紐付けがセッションを作ることは
+      // ない — ダイアログにセッション文脈がない（ワークスペース単位で開いた）場合、PR は紐付けないまま。
+      // 別ワークスペースのセッションはデーモンのルートのワークスペース競合チェックで拒否され、ここでは警告になるだけ。
       if (typeof result.number === 'number' && result.url) {
         // Newly created → the snapshot starts open; the daemon's refresh
         // timer advances it to merged/closed.
+        // 作成直後なのでスナップショットは open から始まる。デーモンの更新タイマーが merged/closed へ進める。
+        // 【補足】`as const` でリテラル型 'open' に固定する（付けないと string 型に広がる）。
         const pr = {
           number: result.number,
           url: result.url,
@@ -635,6 +696,8 @@ export function GitDialog({
     t,
   ]);
 
+  // 【補足】描画構成: タブバー → タブパネル（commit モードでは差分を表示）→ commit モード時のみコミットパネル
+  // （メッセージ入力、Ctrl/⌘+Enter でコミット、PR 作成フォーム、結果表示と自動修正ボタン）。
   return (
     <DialogShell
       title={t(TITLE_KEYS[isCommit ? 'commit' : clampedTab])}
@@ -900,11 +963,14 @@ export function GitDialog({
   );
 }
 
+// 【補足】ブランチ一覧の型。remotes は [リモート名, ブランチ名配列] のタプル配列。null は未取得/取得失敗。
 type BranchList = {
   local: string[];
   remotes: [string, string[]][];
 } | null;
 
+// 【補足】PR のベースブランチを選ぶドロップダウン（Popover）。検索欄で絞り込み、リモートごとのグループと
+// ローカルブランチを並べる。表示時はリモート名の接頭辞（"origin/"）を省く。
 function BranchSelect({
   value,
   onChange,

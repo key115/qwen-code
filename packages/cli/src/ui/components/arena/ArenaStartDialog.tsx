@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - `/arena start` で開く「モデル選択」ダイアログ。Arena で競わせるモデルを複数選ばせる。
+// - 呼び出し元: ../DialogManager.tsx（uiState.activeArenaDialog === 'start'）。確定すると
+//   onConfirm 経由で uiActions.handleArenaModelsSelected() に `authType:modelId` 形式の配列を渡す
+//   （ink 版では入力欄にコマンドを埋めるだけで送信はしない。ui/opentui/dialogs-arena.tsx の説明参照）。
+// - Space で選択切り替え、Enter で確定、Esc で閉じる（MultiSelect と useKeypress）。
+
 import type React from 'react';
 import { useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -20,6 +27,7 @@ interface ArenaStartDialogProps {
   onConfirm: (selectedModels: string[]) => void;
 }
 
+// 【補足】モデルが 2 つしか無いときに案内する、modelProviders 設定のドキュメント URL。
 const MODEL_PROVIDERS_DOCUMENTATION_URL =
   'https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/#modelproviders';
 
@@ -31,6 +39,9 @@ export function ArenaStartDialog({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
 
+  // 【補足】選択肢の生成: 設定済みの全モデルから、ランタイム専用モデルと画像専用モデルを除外する。
+  // 値は `authType:modelId` 形式（同じ ID でも認証方式が違えば別のモデルとして扱う）。
+  // qwen-oauth のモデルは Arena 非対応のため、表示はするが disabled（選択不可）にする。
   const modelItems = useMemo(() => {
     const allModels = config.getAllConfiguredModels();
     const selectableModels = allModels.filter(
@@ -48,6 +59,8 @@ export function ArenaStartDialog({
       };
     });
   }, [config]);
+  // 【補足】案内表示の条件: 選択可能なモデルが 2 未満なら「最低 2 つ必要」の警告、
+  // ちょうど 2 つならドキュメント URL を示して追加を促すヒントを出す。
   const hasDisabledQwenOauth = modelItems.some((item) => item.disabled);
   const selectableModelCount = modelItems.filter(
     (item) => !item.disabled,
@@ -65,6 +78,7 @@ export function ArenaStartDialog({
     { isActive: true },
   );
 
+  // 【補足】確定時の検証。2 つ未満ならエラーメッセージを出してダイアログを開いたままにする。
   const handleConfirm = (values: string[]) => {
     if (values.length < 2) {
       setErrorMessage(

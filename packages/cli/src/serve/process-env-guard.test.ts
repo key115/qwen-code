@@ -4,12 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: serve 層（packages/cli/src/serve）と acp-bridge（packages/acp-bridge/src）の
+// 本番コードにおける `process.env` の直接アクセスを、TypeScript コンパイラ API で静的に洗い出し、
+// 「理由を書いて許可されたもの」以外を禁止するガード（アーキテクチャテスト）。
+// デーモンは複数ワークスペースを同時に扱い、ワークスペースごとの環境変数はオーバーレイ（環境引数）で
+// 渡される。そこでプロセス全体の process.env を直接読むと、別ワークスペースの設定を誤って使ったり、
+// オーバーレイを素通りしたりする。そのため例外はプロセス単位で正しいものに限り、ファイルごとに
+// 理由（reason）とアクセス種別ごとの回数（accesses）を allowedProcessEnvAccesses に登録する。
+// 新しいアクセスを追加・変更したら、このテストが失敗するので、ここに理由付きで登録し直す必要がある。
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
+// 【補足】このテストファイル（packages/cli/src/serve/）から 4 階層上がったリポジトリのルート。
+// ESM では __dirname が無いため import.meta.url から求める。
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -18,16 +28,22 @@ const repoRoot = path.resolve(
   '..',
 );
 
+// 【補足】走査対象のディレクトリ（serve 層と acp-bridge のソース）。
 const scannedRoots = [
   path.join(repoRoot, 'packages', 'cli', 'src', 'serve'),
   path.join(repoRoot, 'packages', 'acp-bridge', 'src'),
 ];
 
+// 【補足】許可 1 件分: 理由と、アクセス種別ごとの出現回数。種別のキーは次の 3 形式:
+// - `key:NAME`: process.env.NAME / process.env['NAME'] のような固定キーの読み書き
+// - `computed:式`: process.env[変数や式] のような計算キー（式のソース文字列がそのままキーになる）
+// - `whole`: process.env オブジェクト全体を使う（コピーや子プロセスへの受け渡しなど）
 interface ProcessEnvAllowance {
   readonly reason: string;
   readonly accesses: Readonly<Record<string, number>>;
 }
 
+// 【補足】OS ごとのパス区切りの違い（Windows の `\`）を吸収するため、ファイルパスを正規化した Map にする。
 function normalizeAllowances(
   entries: ReadonlyArray<readonly [string, ProcessEnvAllowance]>,
 ): ReadonlyMap<string, ProcessEnvAllowance> {
@@ -36,7 +52,9 @@ function normalizeAllowances(
   );
 }
 
+// 【補足】許可リスト本体（リポジトリルートからの相対パス → 許可内容）。各エントリの前の【補足】は reason の要約。
 const allowedProcessEnvAccesses = normalizeAllowances([
+  // 【補足】旧来のメモリパス上書き（プロセス全体の値）は、ランタイムのオーバーレイで消しても本体のメモリ読み取りが使ってしまうため、インポート時に拒否する目的で読む。
   [
     'packages/cli/src/serve/memory-import.ts',
     {
@@ -47,6 +65,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】Hosted のライフサイクル v2 プロファイル・プールのインスタンス ID・work-poll の有効化は、デーモン契約の作成時に固定されるプロセス単位のデプロイ契約。
   [
     'packages/cli/src/serve/hosted-harness-contract.ts',
     {
@@ -59,6 +78,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】Hosted の work-poll 起動チェックが、work URL・インスタンス ID・常駐セッション上限を起動ごとに 1 回読む。
   [
     'packages/cli/src/serve/hosted-harness-profile.ts',
     {
@@ -71,6 +91,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】ループ機能の有効化ゲートは Harness 起動時に固定されるプロセス単位の契約（既定オフ）。発火時にユーザーの loop.md を探すため QWEN_HOME も読む。
   [
     'packages/cli/src/serve/hosted-loop-session.ts',
     {
@@ -82,6 +103,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】E2E 用の障害注入（load 応答を 1 回だけ失わせる）。テスト専用で、登録ごとに 1 回読み 1 回だけ発火する。
   [
     'packages/cli/src/serve/hosted-harness-session/session-open.ts',
     {
@@ -92,6 +114,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】E2E 用に、アイドル停止までの時間を本番値より短くする設定。本番定数より小さい値のみ受け付ける。
   [
     'packages/cli/src/serve/hosted-harness-session/session-suspension.ts',
     {
@@ -102,6 +125,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】E2E 用の障害注入（ストリーム完了の永続化後・アシスタント出力のコミット前でクラッシュさせる）。テスト専用。
   [
     'packages/cli/src/serve/hosted-harness-session/turn.ts',
     {
@@ -112,6 +136,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】E2E 用の障害注入（兄弟ツールの承認待ちで保留させる）。本番では設定されない。
   [
     'packages/cli/src/serve/hosted-workspace-tool-turn.ts',
     {
@@ -122,6 +147,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】オフライン移行ワーカーが、デプロイ側で決まる QWEN_HOME とファイル履歴ボリュームを固定するために読む。
   [
     'packages/cli/src/serve/workspace-recovery-worker.ts',
     {
@@ -130,6 +156,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:QWEN_HOME': 2 },
     },
   ],
+  // 【補足】git clone の子プロセス用に、リポジトリ位置やホスト設定に関わる変数を除いた環境のコピーを作り、Windows の taskkill パスを OS ルートから求める。
   [
     'packages/cli/src/serve/workspace-git-clone.ts',
     {
@@ -138,6 +165,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1, 'key:SystemRoot': 1 },
     },
   ],
+  // 【補足】ACP Bridge のデバッグスイッチはプロセス単位。
   [
     'packages/acp-bridge/src/session-control-plane.ts',
     {
@@ -145,6 +173,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:QWEN_SERVE_DEBUG': 1 },
     },
   ],
+  // 【補足】Windows のプロセスツリー終了で、信頼できる System32 の taskkill パスを OS ルートから求める。
   [
     'packages/acp-bridge/src/process-registry.ts',
     {
@@ -153,6 +182,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:SystemRoot': 1 },
     },
   ],
+  // 【補足】単体でのチャネル起動に、プロセス環境を使う互換フォールバックを残している。
   [
     'packages/acp-bridge/src/spawnChannel.ts',
     {
@@ -161,6 +191,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】コンテナサンドボックス内で動いているか（SANDBOX）はプロセス単位で、Windows 形式のホストパスをバインドマウント先へ対応付けるのに使う。
   [
     'packages/acp-bridge/src/workspacePaths.ts',
     {
@@ -172,6 +203,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:SANDBOX': 1 },
     },
   ],
+  // 【補足】組み込み利用の呼び出し元が環境引数を省略できるようにするため。
   [
     'packages/cli/src/serve/acp-http-enabled.ts',
     {
@@ -180,6 +212,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】組み込みの ACP マウントが環境引数を省略できるようにするため。
   [
     'packages/cli/src/serve/acp-http/index.ts',
     {
@@ -188,6 +221,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】プロセス全体で 1 つのチャネル監督が、子ワーカー用の基本環境を必要とする。
   [
     'packages/cli/src/serve/channel-worker-supervisor.ts',
     {
@@ -196,6 +230,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】デーモンのログ・ランタイムの場所はプロセス単位。
   [
     'packages/cli/src/serve/daemon-logger.ts',
     {
@@ -206,6 +241,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】組み込み利用の呼び出し元が環境引数を省略できるようにするため。
   [
     'packages/cli/src/serve/daemon-discovery.ts',
     {
@@ -214,6 +250,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】serve のデバッグログはプロセス単位。
   [
     'packages/cli/src/serve/debug-mode.ts',
     {
@@ -221,6 +258,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:QWEN_SERVE_DEBUG': 1 },
     },
   ],
+  // 【補足】ワークスペースのオーバーレイを適用する前に、デーモン自身のプロセス環境のスナップショットを取る。
   [
     'packages/cli/src/serve/env-snapshot.ts',
     {
@@ -229,6 +267,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】高速起動経路の設定が、デーモン起動時の互換状態を初期化する。
   [
     'packages/cli/src/serve/fast-path-settings.ts',
     {
@@ -244,6 +283,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】高速起動経路のエントリポイントがプロセスレベルのデーモン既定値を初期化する。
   [
     'packages/cli/src/serve/fast-path.ts',
     {
@@ -252,6 +292,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 2 },
     },
   ],
+  // 【補足】ファイルシステム監査ログのパス秘匿（redaction）はデーモン全体のログ方針。
   [
     'packages/cli/src/serve/fs/audit.ts',
     {
@@ -259,6 +300,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:QWEN_AUDIT_RAW_PATHS': 1 },
     },
   ],
+  // 【補足】ローカルで開く機能の可用性はプロセス単位のホストセッション状態（SSH・ディスプレイ・端末）で判定する。Windows の端末起動はデーモン環境を継承し、変数 1 つで対象ディレクトリを渡す。
   [
     'packages/cli/src/serve/local-path-open.ts',
     {
@@ -272,6 +314,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 4 },
     },
   ],
+  // 【補足】Managed Runtime の起動時に、デプロイ所有の MCP / Hook マニフェストとプロセス隔離用 cgroup ルートをプロセス環境から選ぶ。拡張機能・Shell の子プロセスには許可リストの変数だけをコピーする。
   [
     'packages/cli/src/serve/managed-context-worker.ts',
     {
@@ -285,6 +328,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】Kubernetes の Downward API が、専用ファイルワーカーに Pod の識別情報を渡す（起動時に固定）。
   [
     'packages/cli/src/serve/managed-csi-file-worker.ts',
     {
@@ -297,6 +341,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】Kubernetes の Downward API が、CSI ワーカーに現在の Pod の識別情報を渡す（登録時に取得）。
   [
     'packages/cli/src/serve/managed-csi-worker.ts',
     {
@@ -309,6 +354,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】Hook コマンドが実行ファイル探索・OS 起動にホストの PATH / SystemRoot を、プロセスツリー隔離に cgroup ルートを使う。HOME 等は検証済みのセッションディレクトリから設定する。
   [
     'packages/cli/src/serve/managed-hook-runtime.ts',
     {
@@ -322,6 +368,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】フォアグラウンドの Managed ランチャーが、ワークスペースが存在する前にデプロイ側の設定からランタイムと Java を解決する。
   [
     'packages/cli/src/serve/managed-local-runtime.ts',
     {
@@ -334,6 +381,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】フォアグラウンドの Managed ランチャーが、自分のデプロイ環境から Java と Hosted Harness プロセスを起動する。
   [
     'packages/cli/src/serve/managed-local-serve.ts',
     {
@@ -342,6 +390,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 2 },
     },
   ],
+  // 【補足】MCP の stdio 子プロセスが実行ファイル探索・OS 起動にホストの PATH / SystemRoot を使う。それ以外の環境は検証済みの定義から作る。
   [
     'packages/cli/src/serve/managed-mcp-runtime.ts',
     {
@@ -350,6 +399,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:PATH': 1, 'key:SystemRoot': 2, whole: 1 },
     },
   ],
+  // 【補足】一度きりの SSH ブートストラップが、資格情報や Node ローダーの上書きを除いた固定の許可リストだけをワーカーへコピーする。
   [
     'packages/cli/src/serve/managed-runtime-bootstrap.ts',
     {
@@ -358,6 +408,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'computed:key': 2 },
     },
   ],
+  // 【補足】専用 SSH ワーカーが、起動専用の QWEN_MANAGED 変数と Node ローダーの上書きを、ツール実行前に取り除く。
   [
     'packages/cli/src/serve/managed-runtime-ssh-worker.ts',
     {
@@ -366,6 +417,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'computed:key': 1, whole: 1 },
     },
   ],
+  // 【補足】Runtime ワーカーが自分の起動専用のローダー変数を消して実行コマンドに継承させず、PTY を作る端末ホストに環境を渡す。バックグラウンド観測のゲートも読む。
   [
     'packages/cli/src/serve/managed-runtime-attestation-worker.ts',
     {
@@ -374,6 +426,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:QWEN_MANAGED_RUNTIME_OBSERVATION': 1, whole: 2 },
     },
   ],
+  // 【補足】セッションエージェントがユーザー自身の Claude Code CLI を子プロセスとして動かすので、デーモンの環境を継承する（入れ子のマーカーは除去）。
   [
     'packages/cli/src/serve/session-agents/adapters/claude-cli.ts',
     {
@@ -382,6 +435,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】セッションエージェントがユーザー自身の Codex CLI を子プロセスとして動かすので、デーモンの環境（CODEX_HOME・認証）を継承する。
   [
     'packages/cli/src/serve/session-agents/adapters/codex-app-server.ts',
     {
@@ -390,6 +444,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】どのエージェント CLI がインストールされているかを、プロセスの PATH と QWEN_AGENT_*_PATH 上書きで調べる。
   [
     'packages/cli/src/serve/session-agents/program-probe.ts',
     {
@@ -398,6 +453,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 2 },
     },
   ],
+  // 【補足】session_send の MCP 子プロセスがこの CLI を再実行するので、プロセス単位のエントリポイントを読む。
   [
     'packages/cli/src/serve/session-agents/orchestrator.ts',
     {
@@ -406,6 +462,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:QWEN_CLI_ENTRY': 1 },
     },
   ],
+  // 【補足】ワーカーが Shell のプロセスグループを記録する台帳のパスを起動環境から 1 回読み、自分のコマンドに継承させないよう消す。ps のロケール固定や Windows の taskkill 解決にも使う。
   [
     'packages/cli/src/serve/managed-runtime-ledger.ts',
     {
@@ -419,6 +476,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】Managed セッションのホストが、自分の CLI エントリとプロセス環境から Runtime ワーカーを起動する。
   [
     'packages/cli/src/serve/managed-runtime-session-worker.ts',
     {
@@ -427,6 +485,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:QWEN_CLI_ENTRY': 1, whole: 3 },
     },
   ],
+  // 【補足】バックグラウンド Shell の環境に、PATH・HOME・ロケール等の固定許可リストだけをコピーする（秘密情報は名前指定でもコピーしない）。
   [
     'packages/cli/src/serve/managed-runtime-tool-executor.ts',
     {
@@ -435,6 +494,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'computed:key': 1 },
     },
   ],
+  // 【補足】ピッカーの可用性はプロセス単位のホストセッション状態で判定するので、組み込み利用の呼び出し元は環境引数を省略できる。
   [
     'packages/cli/src/serve/native-directory-picker.ts',
     {
@@ -445,6 +505,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】証明書ローダーのオラクル子プロセスが、チャネルワーカーと同じ OpenSSL 設定になるようデーモン環境を継承する（NODE_OPTIONS は除去）。
   [
     'packages/cli/src/serve/pem-certificate-blocks.ts',
     {
@@ -453,6 +514,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】serve のエントリポイントはデーモン起動・機能フラグ・子プロセス既定値などを担う。NODE_EXTRA_CA_CERTS は Node 自身が読み込んだ信頼ストアと同じ値を使うため意図的にプロセス環境から 1 回だけ読む。QWEN_CODE_MANAGED_RUNTIME は参照カウント付きで設定・復元するため 4 回のアクセスがある。
   [
     'packages/cli/src/serve/run-qwen-serve.ts',
     {
@@ -493,6 +555,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】デーモンのトークンはプロセス単位の QWEN_SERVER_TOKEN を既定にし、リモートバインド時の生成判定で「未設定」と「明示的な空」を区別するためにも読む。
   [
     'packages/cli/src/serve/serve-token.ts',
     {
@@ -503,6 +566,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'computed:QWEN_SERVER_TOKEN_ENV': 2 },
     },
   ],
+  // 【補足】セッション添付ファイルの保存先ルートは、Bridge 構築時に 1 回読むプロセス単位の設定。
   [
     'packages/cli/src/serve/session-attachments-root.ts',
     {
@@ -511,6 +575,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'computed:SESSION_ATTACHMENTS_ROOT_ENV': 1 },
     },
   ],
+  // 【補足】サンドボックス起動処理が子プロセスの環境を組み立てる（プロバイダーキー・プロキシ・デバッグ設定の転送、SANDBOX_* 制御変数の読み取り）。#9146 の移動で serve/ 配下に入った。
   [
     'packages/cli/src/serve/sandbox.ts',
     {
@@ -571,6 +636,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】プロセス全体のアップデーターが、実行中のランチャーと npm インストールの印を記録する。
   [
     'packages/cli/src/serve/routes/daemon-update.ts',
     {
@@ -582,6 +648,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】デーモン全体の利用統計オプトアウトは運用者のプロセス単位の決定で、全ワークスペースに適用する必要がある。
   [
     'packages/cli/src/serve/routes/workspace-extensions-controller.ts',
     {
@@ -592,6 +659,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:QWEN_USAGE_STATISTICS_ENABLED': 2 },
     },
   ],
+  // 【補足】git のエラー秘匿処理が、git が表示する設定パスに名前を付けるため、デーモン自身の HOME / XDG_CONFIG_HOME を使う。
   [
     'packages/cli/src/serve/routes/workspace-git-branches.ts',
     {
@@ -601,6 +669,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:HOME': 1, 'key:XDG_CONFIG_HOME': 1 },
     },
   ],
+  // 【補足】組み込みサーバー構築の互換フォールバックと、新規ファイルモード方針の既定値にプロセス環境を使う。
   [
     'packages/cli/src/serve/server/fs-factory.ts',
     {
@@ -610,6 +679,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'computed:IDE_WORKSPACE_PATH_ENV_VAR': 1, whole: 1 },
     },
   ],
+  // 【補足】組み込みサーバー構築の互換フォールバック。コラボレーション機能のオプトインはセッションが所有しない処理を制御するため起動時に 1 回読む。Hosted のプール設定も 1 回取得する。
   [
     'packages/cli/src/serve/server.ts',
     {
@@ -627,6 +697,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       },
     },
   ],
+  // 【補足】組み込み利用での機能検出の既定値としてデーモンのプロセス環境を使う。
   [
     'packages/cli/src/serve/server/serve-features.ts',
     {
@@ -635,6 +706,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】PR 状態の更新間隔はプロセス単位の運用者スイッチ。
   [
     'packages/cli/src/serve/server/session-pr-refresh.ts',
     {
@@ -645,6 +717,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】PR 監視はデーモン自身の gh 設定（ログイン情報）を使うので、その設定ディレクトリの優先順位はプロセス単位。
   [
     'packages/cli/src/serve/server/pr-watch-deps.ts',
     {
@@ -656,6 +729,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { whole: 1 },
     },
   ],
+  // 【補足】Live Host の診断はデーモンプロセス全体で有効化する。
   [
     'packages/cli/src/serve/live/live-host-coordinator.ts',
     {
@@ -663,6 +737,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
       accesses: { 'key:QWEN_LIVE_DIAGNOSTICS': 1 },
     },
   ],
+  // 【補足】Live 音声の診断の有効化と出力先はデーモンプロセス全体の設定。
   [
     'packages/cli/src/serve/live/live-session-coordinator.ts',
     {
@@ -676,6 +751,7 @@ const allowedProcessEnvAccesses = normalizeAllowances([
   ],
 ]);
 
+// 【補足】ディレクトリを再帰的にたどり、.ts / .tsx ファイルをすべて列挙する。
 function listTypeScriptFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -689,6 +765,13 @@ function listTypeScriptFiles(dir: string): string[] {
   return out;
 }
 
+// 【補足】ソースを TypeScript の AST（抽象構文木）に解析し、`process.env` / `process['env']` の出現を
+// 見つけるたびに、その親ノードの形でアクセス種別を判定して数える:
+// 1. 親が要素アクセス `process.env[...]` → 引数が文字列リテラルなら key:、それ以外は computed:
+// 2. 親がプロパティアクセス `process.env.X` → key:X
+// 3. それ以外（代入・引数渡し・スプレッドなど） → whole
+// 結果はキーでソートしたオブジェクトとして返す（比較を安定させるため）。
+// 正規表現ではなく AST を使うのは、文字列やコメント中の "process.env" を誤検出しないため【推測】。
 function findProcessEnvAccesses(
   file: string,
   source: string,
@@ -742,6 +825,7 @@ function findProcessEnvAccesses(
 }
 
 describe('serve process.env guard', () => {
+  // 【補足】検出器自体のテスト: ドット記法・要素アクセス・混在・全体参照をそれぞれ正しく分類できること。
   it('detects dot and element process.env access expressions', () => {
     expect(
       findProcessEnvAccesses(
@@ -761,6 +845,7 @@ describe('serve process.env guard', () => {
     });
   });
 
+  // 【補足】計算キー（変数やテンプレートリテラル）は computed: ＋式のソース文字列で記録されること。
   it('detects computed process.env access expressions', () => {
     expect(
       findProcessEnvAccesses(
@@ -775,6 +860,10 @@ describe('serve process.env guard', () => {
     });
   });
 
+  // 【補足】本命のガード: 走査対象の全本番ファイル（テストファイルは除外）で見つかったアクセスと、
+  // 許可リストの宣言を、ファイル単位で完全一致比較する。どちらか一方にしか無いファイルや回数の違いは
+  // すべて不一致として列挙され、失敗メッセージに見つかった値・期待値・理由が表示される。
+  // 許可リストに残っているのに実際のアクセスが無くなった場合も失敗するので、リストが古くならない。
   it('allows only documented process-scoped process.env expressions', () => {
     const actual = new Map<string, Readonly<Record<string, number>>>();
     for (const root of scannedRoots) {

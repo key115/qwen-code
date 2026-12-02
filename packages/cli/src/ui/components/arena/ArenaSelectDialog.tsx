@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - `/arena select` で開く「勝者選択」ダイアログ。Arena で並行に作業した各エージェントの結果を
+//   一覧し、選んだエージェントの変更をメインの作業ディレクトリへ適用する。
+// - 呼び出し元: ../DialogManager.tsx（uiState.activeArenaDialog === 'select' かつ
+//   config.getArenaManager() が存在するとき）。
+// - 主な操作: ↑/↓ で選択、Enter で適用（onSelect）、p で簡易プレビュー、d で詳細 diff、
+//   x で全結果を破棄（onDiscard）、Esc で閉じる。
+// - 結果はチャット履歴へ info / error メッセージとして追加し、可能ならチャット記録にも残す。
+
 import type React from 'react';
 import { useCallback, useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -33,6 +42,8 @@ export function ArenaSelectDialog({
   addItem,
   closeArenaDialog,
 }: ArenaSelectDialogProps): React.JSX.Element {
+  // 【補足】結果メッセージを履歴に追加し、チャット記録サービス（ChatRecordingService）にも
+  // `/arena select` の結果として記録する。記録は失敗しても UI 操作を妨げないよう例外を握りつぶす。
   const pushMessage = useCallback(
     (result: { messageType: 'info' | 'error'; content: string }) => {
       const item: HistoryItemWithoutId = {
@@ -51,11 +62,17 @@ export function ArenaSelectDialog({
         });
       } catch {
         // Best-effort recording
+        // （記録はベストエフォート。失敗しても無視する）
       }
     },
     [addItem, config],
   );
 
+  // 【補足】勝者を選んだときの処理（async 関数。完了を待たずに UI は先にダイアログを閉じる）:
+  //   1. ダイアログを閉じ、ArenaManager を取り直す（既に後片付け済みならエラー表示して終了）。
+  //   2. applyAgentResult() でそのエージェントの変更をメインの作業ディレクトリへ適用する。
+  //   3. 成功したら cleanupArenaRuntime(true) で worktree などの Arena 資源を強制的に片付ける。
+  //      片付けの失敗は警告として表示するだけで、適用自体は成功扱い。
   const onSelect = useCallback(
     async (agentId: string) => {
       closeArenaDialog();
@@ -102,6 +119,7 @@ export function ArenaSelectDialog({
     [closeArenaDialog, config, pushMessage],
   );
 
+  // 【補足】x キー: どの結果も適用せず、Arena の結果と worktree をすべて破棄する。
   const onDiscard = useCallback(async () => {
     closeArenaDialog();
     const mgr = config.getArenaManager();
@@ -131,6 +149,9 @@ export function ArenaSelectDialog({
     }
   }, [closeArenaDialog, config, pushMessage]);
 
+  // 【補足】選択肢の初期値は、最初の「成功」状態（IDLE か COMPLETED、isSuccessStatus()）の
+  // エージェント。失敗・中止したエージェントは disabled にして選べないようにする。
+  // selectedAgentId はハイライト中のエージェントで、プレビューと詳細 diff の対象になる。
   const result = manager.getResult();
   const agents = manager.getAgentStates();
   const firstSelectableAgentId = agents.find((agent) =>
@@ -154,6 +175,9 @@ export function ArenaSelectDialog({
         const tokens = agent.stats.outputTokens.toLocaleString();
 
         // Build diff summary from cached result if available
+        // （キャッシュ済みの結果があれば、そこから差分の要約を組み立てる）
+        // 【補足】diffSummary があればそれを使い、無ければ生の diff の +/- 行を数える
+        // （ArenaCards.tsx の getDiffStats() と同じ規則）。modifiedFiles があればファイル数はそちらを優先。
         let diffAdditions = 0;
         let diffDeletions = 0;
         let fileCount = 0;
@@ -179,9 +203,11 @@ export function ArenaSelectDialog({
         }
 
         // Title: full model name (not truncated)
+        // （タイトル: 省略しない完全なモデル名）
         const title = <Text>{label}</Text>;
 
         // Description: status, time, tokens, changes (unified with Arena Complete columns)
+        // （説明: ステータス・所要時間・トークン数・変更量。Arena 完了カードの列と揃えている）
         const description = (
           <Text>
             <Text color={statusInfo.color}>{statusInfo.text}</Text>
@@ -218,6 +244,7 @@ export function ArenaSelectDialog({
     [agents, result],
   );
 
+  // 【補足】ダイアログ全体のショートカットキー。Ctrl / Meta 修飾付きの p・d・x は無視する。
   useKeypress(
     (key) => {
       if (key.name === 'escape') {
@@ -237,6 +264,10 @@ export function ArenaSelectDialog({
   );
 
   const task = result?.task || '';
+
+  // 【補足】描画: タイトル（下の JSX コメント「Neutral title color (not green)」＝成功色の緑ではなく
+  // 中立色）、タスク（60 文字を超えたら 59 文字＋「…」に切り詰め）、選択リスト、
+  // p / d で切り替わるプレビュー・詳細 diff、操作ヒントの順に表示する。
 
   return (
     <Box
@@ -299,6 +330,7 @@ export function ArenaSelectDialog({
   );
 }
 
+// 【補足】p キーで表示する簡易プレビュー。アプローチ要約・主な変更ファイル・指標（トークン数・時間・ツール数）。
 function ArenaAgentPreview({
   result,
 }: {
@@ -334,6 +366,7 @@ function ArenaAgentPreview({
   );
 }
 
+// 【補足】d キーで表示する詳細 diff。行ごとに色分けして表示する（長すぎる場合は切り詰め）。
 function ArenaAgentDetailedDiff({
   result,
 }: {
@@ -362,6 +395,8 @@ function ArenaAgentDetailedDiff({
   );
 }
 
+// 【補足】ファイル一覧を最大 6 件までカンマ区切りで返し、超過分は「, +N more」とする。
+// ArenaCards.tsx にも同名の関数があるが、こちらは上限 6 件のファイル内ローカル版。
 function formatFileList(files: string[]): string {
   if (files.length === 0) {
     return 'none';
@@ -374,6 +409,7 @@ function formatFileList(files: string[]): string {
   return `${visible.join(', ')}${suffix}`;
 }
 
+// 【補足】表示する diff 行。端末が埋まらないよう 180 行で打ち切り、残り行数を末尾に表示する。
 function getVisibleDiffLines(diff: string | undefined): string[] {
   if (!diff) {
     return [];
@@ -389,6 +425,8 @@ function getVisibleDiffLines(diff: string | undefined): string[] {
   ];
 }
 
+// 【補足】diff の 1 行の色: 追加行は成功色、削除行はエラー色、ヘッダー類（diff --git / @@ / --- / +++）は
+// アクセント色、それ以外（文脈行）は副次色。`+++` / `---` を先に除外しないと追加・削除と誤判定する。
 function getDiffLineColor(line: string): string {
   if (line.startsWith('+') && !line.startsWith('+++')) {
     return theme.status.success;

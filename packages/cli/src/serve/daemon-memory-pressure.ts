@@ -12,7 +12,8 @@ import { getHeapStatistics } from 'node:v8';
 // V8 ヒープ使用量 ÷ V8 ヒープ上限の 2 つの比率を計算し、悪い方を報告する。
 // 呼び出し元: packages/cli/src/serve/daemon-status.ts（computeDaemonMemoryPressure を使い、
 // デーモンのステータス API のレスポンスに memory pressure を載せる）。
-// 計測値そのものは daemon-metrics-ring.ts のサンプラーなどが集めたものが渡される。
+// 入力値は daemon-status.ts 側で process.memoryUsage()（rss/heapUsed）とメモリ予算の
+// availableMemoryMb（バイトに換算）から作られて渡される。
 
 /**
  * Thresholds mirror `MemoryPressureMonitor` in core

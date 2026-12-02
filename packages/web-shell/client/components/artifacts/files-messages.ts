@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: ワークスペースのファイルブラウザー（Files パネル）の UI 文言辞書。
+// 英語（EN）・簡体字中国語（ZH）・ロシア語（RU）の 3 言語分を、同じキーで定義する。
+// client/i18n.tsx（EN）、client/i18n-zh-cn.ts（ZH）、client/i18n-ru.ts（RU）がそれぞれ取り込んで
+// 全体の翻訳テーブルにマージする。キーは 'files.xxx' 形式で、UI 側は t('files.delete') のように参照する。
+// transcript（読み取り専用ログ）ビルドでは vite.lib.config.ts の設定で files-messages.transcript-stub.ts
+// （空オブジェクト）に差し替えられ、`/export html` の出力サイズを抑える。
 export const FILES_MESSAGES_EN = {
   'files.delete': 'Delete file',
   'files.deleteTitle': 'Delete file?',
@@ -37,6 +43,7 @@ export const FILES_MESSAGES_EN = {
     'This file exceeds the 4 MiB source preview limit. Use Download in the file menu to read it locally.',
 };
 
+// 【補足】簡体字中国語版。キー集合は EN と一致させる必要がある（欠けると英語やキー名が表示される）。
 export const FILES_MESSAGES_ZH = {
   'files.delete': '删除文件',
   'files.deleteTitle': '删除文件？',
@@ -75,6 +82,7 @@ export const FILES_MESSAGES_ZH = {
     '文件超过 4 MiB 源码预览上限，请通过文件菜单下载后在本地查看。',
 };
 
+// 【補足】ロシア語版。こちらもキー集合を EN と揃える。
 export const FILES_MESSAGES_RU = {
   'files.delete': 'Удалить файл',
   'files.deleteTitle': 'Удалить файл?',

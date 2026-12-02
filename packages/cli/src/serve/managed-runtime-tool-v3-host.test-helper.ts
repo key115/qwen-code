@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-runtime-tool-v3-routes.test.ts から子プロセスとして fork される
+// テスト用ワーカーホスト（テストファイルではなく補助スクリプト）。
+// 親から IPC メッセージ { root, crashBeforeReceipt } を受け取ると、root 配下に本物の管理セッション
+// （managed session）・リソースストア・ツール結果セグメントストアを構築し、Tool v3 ルートを持つ
+// HTTP サーバーを起動して、100 MiB を stdout に書くシェルコマンドを /v3/execute で実行させる。
+// - crashBeforeReceipt=false: 結果がコミットされたことを確認し、manifest の識別情報と受領（receipt）の
+//   シーケンス番号を親へ process.send() で返して終了する。親はプロセス終了後に再読できるかを検証する。
+// - crashBeforeReceipt=true: 結果を受け入れる直前（accept）に自分自身を SIGKILL し、
+//   「受領記録の前にホストが死んだ」状況を再現する。
+
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -32,6 +42,9 @@ const sessionKey = {
   workspaceId: 'workspace-a',
   sessionId: 'session-a',
 };
+// 【補足】子シェルで実行する Node スクリプト。1 MiB のバッファ（0x91 で埋める）を 100 回 stdout に書き、
+// 合計 100 MiB を出力する。write() が false を返したら 'drain' を待つ（バックプレッシャー対応）。
+// command はこれを `node -e "..."` 形式の 1 行に整形したもので、argsDigest はその引数 JSON の SHA-256。
 const script = `
   const { once } = require('node:events');
   (async () => {
@@ -46,6 +59,14 @@ const argsDigest = createHash('sha256')
   .update(JSON.stringify({ command }))
   .digest('hex');
 
+// 【補足】ホスト本体。手順:
+// 1. 書き込みリース（lease）を取得し、リソースストア・結果セグメントストア・管理セッションを開く。
+// 2. ハーネスを実行可能にし、turn-a を完了扱いでコミットして次ターン待ちのチェックポイントを作る。
+// 3. tool.intent イベントを追記し、commitAwaitRuntime() でランタイム側のツール実行待ち状態にする。
+// 4. LocalShellResultSession をパブリッシャーとして ManagedToolExecutor を作り、v3 ルートを登録した
+//    HTTP サーバーを 127.0.0.1 のランダムポートで起動する。
+// 5. /v3/execute を呼び、settled・success・capture complete・committed であることを確認する。
+// 6. manifest とトランスクリプト中の tool.receipt を読み、各種リソースを閉じて結果を返す。
 async function run(root: string, crashBeforeReceipt: boolean) {
   const runtimeBaseDir = path.join(root, 'runtime');
   const transcriptPath = path.join(runtimeBaseDir, 'chats', 'session-a.jsonl');
@@ -189,6 +210,8 @@ async function run(root: string, crashBeforeReceipt: boolean) {
     attemptId: 'attempt-a',
     routeRef: await resources.publish('managed-route', Buffer.from('{}')),
   });
+  // 【補足】crashBeforeReceipt のときは prepare だけ本物に委ね、accept で SIGKILL する偽パブリッシャーを
+  // 渡す（出力の封印後・受領記録前のクラッシュを再現するため）。
   const publisher = new LocalShellResultSession(
     session,
     store,
@@ -302,6 +325,9 @@ async function run(root: string, crashBeforeReceipt: boolean) {
   };
 }
 
+// 【補足】親プロセスからの最初の IPC メッセージで起動する。成功時は { status: 'ok', ... }、失敗時は
+// { status: 'error', message } を送り、送信完了コールバックで終了コード 0/1 で終了する。
+// `process.send?.(...)` の `?.` はオプショナルチェーン（IPC チャネルが無ければ何もしない）。
 process.once('message', (message: unknown) => {
   const request = message as { root?: unknown; crashBeforeReceipt?: unknown };
   const root = request?.root;

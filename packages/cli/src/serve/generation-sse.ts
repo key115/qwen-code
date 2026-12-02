@@ -32,7 +32,7 @@ export function formatGenerationSse(
 // 呼び出し側はこの reject を受けて AbortController を abort し、上流の生成を止める。
 // 手順:
 //   1. 破棄済みなら即 reject（閉じたソケットへの書き込みを避ける）。
-//   2. res.write() の戻り値 writable が false ならカーネル側バッファが満杯＝バックプレッシャー。
+//   2. res.write() の戻り値 writable が false ならストリームの内部バッファが highWaterMark を超えた＝バックプレッシャー。
 //   3. `compression` 系ミドルウェアが付ける flush() があれば呼び、圧縮器内部でバッファされた
 //      SSE を即座にクライアントへ押し出す（防御的な処理。このデーモン自身の ./gzip-response.ts は
 //      res.send だけを包み flush を付けないので、通常 flush は undefined）。

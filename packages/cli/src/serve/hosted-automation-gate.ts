@@ -75,7 +75,7 @@ export type HostedAutomationGateRunner = (
 const STARTED_CALLS_LIMIT = 1024;
 
 // 【補足】Map は挿入順を保持するので、delete → set で「最新」に移動し、上限を超えたら先頭（最古）を消す。
-// 簡易的な LRU（最近使ったものを残す）キャッシュ。値は Runtime 上の実行呼び出し ID。
+// 登録（書き込み）順で古いものから捨てる上限付きの記憶（読み取りでは順序は変わらない）。値は Runtime 上の実行呼び出し ID。
 function rememberStart(
   started: Map<string, string>,
   callId: string,

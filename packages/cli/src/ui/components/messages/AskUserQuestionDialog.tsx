@@ -424,10 +424,12 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
   // Submit tab (for multiple questions)
   // Submit タブ（複数質問の場合）
   // 【補足】タブ行・回答一覧・「Submit answers / Cancel」の 2 択・操作ヘルプを表示する。
+  // JSX 内の英語コメントの訳: Tabs＝タブを並べる、Show selected answers＝選択した回答の一覧を表示、
+  // Submit/Cancel options＝送信 / キャンセルの選択肢。
   if (isSubmitTab) {
     return (
       <Box flexDirection="column" padding={1}>
-        {/* Tabs （タブを並べる） */}
+        {/* Tabs */}
         <Box marginBottom={1} flexDirection="row" gap={1}>
           {confirmationDetails.questions.map((q, idx) => {
             const isAnswered = getAnswerForQuestion(idx) !== undefined;
@@ -448,7 +450,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
           </Box>
         </Box>
 
-        {/* Show selected answers （選択した回答の一覧を表示） */}
+        {/* Show selected answers */}
         <Box flexDirection="column" marginBottom={1}>
           <Text bold>{t('Your answers:')}</Text>
           {confirmationDetails.questions.map((q, idx) => {
@@ -472,7 +474,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
           <Text>{t('Ready to submit your answers?')}</Text>
         </Box>
 
-        {/* Submit/Cancel options （送信 / キャンセルの選択肢） */}
+        {/* Submit/Cancel options */}
         <Box flexDirection="column">
           <Box>
             <Text
@@ -510,9 +512,12 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
   // 【補足】(複数質問ならタブ行) → 質問文 → 選択肢一覧（説明文は番号の後ろに揃えて字下げ）→
   // 自由入力の行 → 操作ヘルプ、の順に描画する。`currentQuestion!` の `!` は非 null アサーション
   // （Submit タブでなければ必ず存在するとコンパイラに伝える）。
+  // JSX 内の英語コメントの訳: Tabs for multiple questions＝複数質問のときのタブ、Question＝質問文、
+  // Options＝選択肢の一覧、Type something option/input＝自由入力の選択肢 / 入力欄、
+  // Help text＝操作ヘルプ（複数質問か・複数選択かで文言を切り替える）。
   return (
     <Box flexDirection="column" padding={1}>
-      {/* Tabs for multiple questions （複数質問のときのタブ） */}
+      {/* Tabs for multiple questions */}
       {hasMultipleQuestions && (
         <Box marginBottom={1} flexDirection="row" gap={1}>
           {confirmationDetails.questions.map((q, idx) => {
@@ -541,7 +546,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
         </Box>
       )}
 
-      {/* Question （質問文を表示する） */}
+      {/* Question */}
       <Box flexDirection="column" marginBottom={1}>
         {!hasMultipleQuestions && (
           <Box marginBottom={1}>
@@ -553,7 +558,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
         <Text>{currentQuestion!.question}</Text>
       </Box>
 
-      {/* Options （選択肢を並べる） */}
+      {/* Options */}
       <Box flexDirection="column" marginBottom={1}>
         {currentQuestion!.options.map((opt, index) => {
           const isSelected = selectedIndex === index;
@@ -594,7 +599,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
           );
         })}
 
-        {/* Type something option/input （自由入力の選択肢 / 入力欄） */}
+        {/* Type something option/input */}
         <Box flexDirection="column">
           {isCustomInputSelected ? (
             // Inline TextInput replaces the option text
@@ -678,7 +683,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
         </Box>
       </Box>
 
-      {/* Help text （操作ヘルプ。複数質問か・複数選択かで文言を切り替える） */}
+      {/* Help text */}
       <Box flexDirection="column" marginTop={1}>
         <Box>
           <Text dimColor>

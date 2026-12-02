@@ -44,7 +44,20 @@ import type {
 import { BoundedOutputRing } from './pty-host.js';
 import { createAgentViewPtyHostServer } from './pty-host-process.js';
 
+// 【補足】このファイルの役割: ./supervisor-process.ts の createAgentViewSupervisorHandler()
+// （Agent View supervisor のハンドラー本体）と getAgentViewSupervisorSocketPath() の単体テスト。
+// - 実プロセスは起動しない。launchPtyHost を差し替え、下部の fakePtyHost()（PTY ホストの偽物）を返すことで、
+//   dispatch / adopt / attachStream / send / answer / stop / kill / respawn / remove / shutdown などの
+//   状態遷移を、一時ディレクトリ上の本物のストア（./supervisor-store.ts の JSON ファイル）で検証する。
+// - ワーカーからの通知は handler.workerEvent()、ワーカーへの指示の取得は handler.workerControl() を
+//   テストから直接呼んで再現する（本来は ./worker-sideband.ts 経由のサイドバンド通信）。
+// - 「デーモン再起動」は同じ globalDir で新しいハンドラーを作り直すことで再現する（状態はディスクから復元される）。
+// - 競合状態（race）の検証では vi.spyOn でストア関数を差し替え、Promise のゲートで処理の途中に割り込む。
+// - 多くのテストが「fail-closed（不確かなら危険な操作をしない）」を確認している。例: 本人確認できない PID には
+//   シグナルを送らない、古いトークンのワーカー要求は拒否する。
 describe('Agent View supervisor process helpers', () => {
+  // 【補足】Unix 系では、ストア配下の daemon/supervisor.sock という固定パスになること
+  // （クライアントとサーバーが同じ計算で同じソケットを見つけられる必要があるため）。
   it('computes a stable Unix socket path under the Agent View store', () => {
     const globalDir = path.join(os.tmpdir(), 'qwen-agent-view-paths');
 
@@ -56,6 +69,8 @@ describe('Agent View supervisor process helpers', () => {
     ).toBe(path.join(globalDir, 'daemon', 'supervisor.sock'));
   });
 
+  // 【補足】Unix ドメインソケットのパスには長さ制限（Linux で約 108 バイト）がある。ストアのパスが長すぎる場合は
+  // ランタイムディレクトリ配下の短いパス（100 バイト未満）に切り替わることを検証する。
   it('falls back to a short runtime socket path when the store path is long', () => {
     const runtimeDir = os.tmpdir();
     const socketPath = getAgentViewSupervisorSocketPath({
@@ -73,6 +88,8 @@ describe('Agent View supervisor process helpers', () => {
     expect(Buffer.byteLength(socketPath)).toBeLessThan(100);
   });
 
+  // 【補足】フォールバック先は /tmp 直下ではなく、ユーザーごとの専用ディレクトリ（qwen-agent-view-<uid>）になること。
+  // 共有の /tmp で他ユーザーとソケットが衝突したり乗っ取られたりするのを防ぐ。uid が取れない環境（Windows）ではハッシュ名。
   it('uses a private runtime fallback directory by default', () => {
     const runtimeDir = '/tmp';
     const socketPath = getAgentViewSupervisorSocketPath({
@@ -93,6 +110,7 @@ describe('Agent View supervisor process helpers', () => {
     expect(Buffer.byteLength(socketPath)).toBeLessThan(100);
   });
 
+  // 【補足】ランタイムディレクトリ自体も長い場合は、さらに短い形式（qav-<uid>/<12 桁ハッシュ>.sock）に切り替わること。
   it('uses the compact runtime tier when the fallback path is too long', () => {
     const runtimeDir = path.join('/tmp', 'r'.repeat(50));
     const socketPath = getAgentViewSupervisorSocketPath({
@@ -115,6 +133,7 @@ describe('Agent View supervisor process helpers', () => {
     expect(Buffer.byteLength(socketPath)).toBeLessThan(100);
   });
 
+  // 【補足】Windows ではファイルパスではなく名前付きパイプ（\\.\pipe\...）を使うこと。
   it('computes a Windows named pipe path', () => {
     expect(
       getAgentViewSupervisorSocketPath({
@@ -124,6 +143,8 @@ describe('Agent View supervisor process helpers', () => {
     ).toMatch(/^\\\\\.\\pipe\\qwen-agent-view-[a-f0-9]{12}$/);
   });
 
+  // 【補足】launchPtyHost などを指定しない最小構成でも、必須の status / list / shutdown が動くこと。
+  // status はプロトコル版と pid を返し、セッションが無ければ list は空、shutdown は onShutdown を 1 回呼ぶ。
   it('creates a minimal default handler for status/list/shutdown', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -149,6 +170,11 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】dispatch（新しい管理セッションの起動）の基本経路。次をまとめて検証する:
+  // 1. セッション状態（managed / starting）・アクティビティ（要約 = プロンプト）・起動情報（argv）・
+  //    ロスター（一覧）・ワーカー PID がストアに書かれること
+  // 2. list / peek が同じ情報を返し、peek は ID の先頭 8 文字（大文字でも可）の前方一致でも引けること
+  // 3. プロンプトは '--prompt-interactive=<text>' の連結形式で worker の argv に渡ること
   it('dispatches a managed session into the Agent View store', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -259,6 +285,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】シンボリックリンク経由のパスで起動したセッションが、リンク側のディレクトリで list(cwd) しても
+  // 見つかること（パスを実体に正規化してから比較していることの確認）。Windows ではジャンクションを使う。
   it('lists sessions scoped through a symlinked project path', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -296,6 +324,12 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】waitForWorkerReady: true のとき、dispatch はワーカーの 'ready' 通知を待ってから完了すること。
+  // 偽ホスト起動直後に setImmediate で 'ready' を送り、完了後のセッションが idle / alive になることを確認する。
+  // また、このモードではプロンプトを argv に含めず、ready 後に workerControl の 'prompt' 制御として渡すことも検証する。
+  // 【補足】expect(launchedArgv).not.toContain('write tests') は要素の完全一致で判定するため、
+  // '--prompt-interactive=write tests' という要素があっても通ってしまう弱い検証。実装側
+  // （dispatch() の promptInArgv: !shouldWaitForWorkerReady(...)）で argv に入らないことは確認済み。
   it('waits for worker ready before completing dispatch when enabled', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -367,6 +401,7 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】ready 待ちの間にホストが終了したら、タイムアウト（15 秒）を待たずに即座に失敗すること。
   it('fails the ready wait as soon as the launched host exits', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -390,6 +425,13 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】競合状態のテスト。古いワーカー（旧トークン）の 'ready' 処理が遅れて届いても、
+  // respawn で起動した新しいワーカーの ready 待ちを解決してはいけないことを検証する。手順:
+  // 1. 旧トークンの 'ready' を送り、その中のセッション状態読み込みを spy のゲートで止める
+  // 2. その間に respawn を開始し、新しいホストが起動するまで待つ
+  // 3. ゲートを開けて古い ready を完了させても、respawn はまだ解決しないこと
+  // 4. 新トークンの 'ready' を送ると respawn が解決すること
+  // `let x!: T` の `!` は「後で必ず代入する」と型チェッカーに伝える明確な代入アサーション（definite assignment）。
   it('does not let a stale ready event resolve a replacement waiter', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -472,6 +514,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】ready がタイムアウト（ここでは 1ms）した場合、dispatch は失敗し、セッションは
+  // failed / exited（lastError.code = 'pty_launch_failed'）として記録され、起動したホストは停止されること。
   it('marks dispatch failed when the worker never reports ready', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -514,6 +558,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】同じディレクトリで既存セッションが idle でも、新しいセッションを dispatch できること
+  // （同一ディレクトリでの複数セッション共存を許可する仕様の確認）。
   it('dispatches another shared-directory session when the previous session is idle', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -541,6 +587,7 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】既存セッションが作業中（working）でも、同じディレクトリに別セッションを dispatch できること。
   it('dispatches another shared-directory session while a previous session is working', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -568,6 +615,7 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】既存セッションがユーザー所有の git worktree を使っていても、新しい dispatch が拒否されないこと。
   it('dispatches another session even when an existing session uses a user-owned worktree', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -612,6 +660,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】adopt（ユーザーが前面で使っていた通常の qwen セッションを Agent View の管理下へ移す）の基本経路。
+  // --resume=<id> と承認モードを付けたワーカーが起動され、サンドボックス設定は環境変数 QWEN_SANDBOX* に展開されること、
+  // セッション状態・起動情報・アクティビティ・ロスター・ワーカー PID が正しく記録されることを検証する。
   it('adopts an existing idle session through a resumed native worker', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -696,6 +747,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】競合状態のテスト。adopt の確定処理（ワーカー情報の書き込み）の直後にワーカーの 'ready' が割り込んでも、
+  // adopt の後続処理がその ready 状態（idle / alive）を starting で上書きしないことを検証する。
+  // writeAgentViewWorker を spy で包み、書き込み直後に ready イベントを注入して割り込みを再現している。
   it('preserves ready state when it races the adoption commit', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -752,6 +806,8 @@ describe('Agent View supervisor process helpers', () => {
     }
   });
 
+  // 【補足】既に管理下にあるセッションを adopt しても、新しいワーカーを起動せず
+  // { adopted: false, alreadyManaged: true } を返す（冪等）こと。セッション数も増えない。
   it('treats adoption of an already managed session as idempotent', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -784,6 +840,10 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】'adopting'（取り込み途中）のレコードが残っていて、記録された PID が生きているが本人確認できない場合、
+  // 古いレコード（60 秒前）でも新しいレコードでも、上書きや PID へのシグナル送信をせず alreadyManaged として扱うこと。
+  // PID は再利用されうるため、無関係なプロセスを kill しないよう安全側（fail-closed）に倒す。
+  // process.kill は spy で差し替え、生存確認（signal 0）以外のシグナルが送られていないことを確認する。
   it('fails closed on adopting records with live unverified pids', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -881,6 +941,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】adopt でワーカー起動に失敗したら、セッションを unmanaged / exited（lastError = adoption_failed）に
+  // 戻し、ロスターと list からも消える（取り込み前の状態に巻き戻す）こと。
   it('rolls back adoption when the resumed worker cannot be launched', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -921,6 +983,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】'adopting' のレコードが残った状態で再 adopt し、それも起動失敗した場合に、
+  // 'adopting' のまま残らず終端状態（unmanaged / exited）になることを検証する。
   it('fails a stale adopting re-adoption into a terminal state', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -981,6 +1045,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】再開したワーカーが ready で報告した作業ディレクトリ（cwd）が期待と違う場合、
+  // 取り違えたセッションを管理下に置かないよう adopt を失敗させ、巻き戻してホストを停止すること。
   it('rolls back adoption when the resumed worker reports a different cwd', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1035,6 +1101,11 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】ワーカーからのサイドバンドイベント（workerEvent）がストアに反映されることを検証する:
+  // - 'ready': idle / alive・要約・capabilities・心拍時刻（lastHeartbeatAt）を記録
+  // - 'state': needs_input と待ち対象（waitingFor: 'approval'）を記録
+  // - 再度の 'ready': 古い lastError・waitingFor・inputKind・lastResult を消す一方、
+  //   キュー済みプロンプト数（queuedPromptCount）は消さずに残す（未配信のプロンプトを失わないため）
   it('applies worker sideband events to session state', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1162,6 +1233,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】サイドバンドの認証: トークン無し・不一致の workerEvent / workerControl は拒否され、
+  // セッション状態も変わらないこと（別プロセスが偽の状態を注入するのを防ぐ）。
   it('rejects worker sideband calls with missing or invalid tokens', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1206,6 +1279,15 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】未接続（detached）で稼働中のセッションへの追加入力（send）の流れを検証する長いテスト:
+  // 1. send は PTY へ直接書き込まず（host.input は空のまま）、workerControl の 'prompt' 制御として
+  //    sequence・promptId 付きでキューに積まれ、アクティビティにキュー件数とプレビューが記録される
+  // 2. ワーカーがそのプロンプトで作業中（working）の間の次の send は「前の応答待ち」で拒否される
+  // 3. completed になると次の send が受理され sequence が 2 になる
+  // 4. promptId 付きの needs_input 通知でキューが消化される。promptId の無い古い形式のキュー記録は
+  //    peek で見せない（配信できない記録を残さない）
+  // 5. answer（入力待ちへの回答）が受理され、capabilities は保持される
+  // 第 3 引数の 20_000 はこのテスト個別のタイムアウト（ミリ秒）。
   it('queues follow-up text for detached live sessions', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1352,6 +1434,10 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   }, 20_000);
 
+  // 【補足】同じセッションへ同時に 2 つの send を投げても、受理されるのは片方だけで、もう片方は
+  // 「前の応答待ち」で拒否されること（セッション単位で直列化されていることの確認）。
+  // kill で停止させた状態から始め、send による再起動を伴う経路でも二重キューにならないことを見ている。
+  // Promise.allSettled は成功・失敗の両方を待って結果を配列で返す（1 つ失敗しても reject しない）。
   it('serializes concurrent follow-up prompts for the same session', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1396,6 +1482,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】入力待ち（needs_input）のセッションへ同時に 2 つの answer を送っても、受理は 1 件だけで、
+  // ワーカーへの 'answer' 制御も 1 件だけ積まれること（承認に 2 回答えてしまうのを防ぐ）。
   it('serializes concurrent answers for the same session', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1452,6 +1540,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】kill するとワーカーへの未配信の制御（send で積んだプロンプト）が破棄されること。
+  // 次のワーカーが古い指示を実行してしまうのを防ぐ。
   it('clears pending worker controls when a session is killed', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1481,6 +1571,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】send の永続化順序のテスト。アクティビティファイルの位置にディレクトリを置いて書き込みを
+  // EISDIR で失敗させ、send が失敗したときに制御メッセージだけが残る（ディスクに記録の無いプロンプトが
+  // 配信される）ことがないかを確認する。ストア復旧後の再試行では 1 回だけ届くこと。
   it('does not queue a control when the queued-prompt marker write fails', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1537,6 +1630,12 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】キュー済みプロンプトの永続化（durable）を検証する:
+  // 1. send したプロンプト全文はアクティビティファイルに保存されるが、list / peek の API 応答には含めない
+  //    （700 文字超の長文でも同様。外部に全文を漏らさない）
+  // 2. デーモン（ハンドラー）を作り直しても、同じ promptId で再配信される
+  // 3. promptId 無しの idle 通知では受け取り確認にならず、再配信が続く
+  // 4. promptId 付きの working 通知で配信済み（queuedPromptDeliveredAt）になり、completed でキューが空になる
   it('delivers a durable queued prompt after the daemon restarts', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1669,6 +1768,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】プロンプトの受け取り確認（acknowledgement）がデーモン再起動をまたいで保持されること、
+  // および読み込みが一時的に失敗しても（spy で 2 回目の readAgentViewActivity だけ undefined を返す）
+  // 配信済みのプロンプトが再配信されないことを検証する。二重実行の防止が目的。
   it('persists prompt acknowledgements across restarts and transient reads', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1781,6 +1883,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】作業中にホストが予期せず終了（exit code 1）した場合、セッションは failed / exited になるが、
+  // 受理済みプロンプトはキューに残り、respawn 後の新しいワーカー（新トークン）に同じ promptId で再配信されること。
   it('preserves a queued prompt across an unplanned host exit and respawn', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1859,6 +1963,11 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】respawn はワーカートークンを新しく発行し直す（ローテーション）。その途中（旧ホストの停止待ち）に
+  // 旧トークンで届いた workerControl は、認証処理が始まっていても最終的に拒否されること、
+  // そして未処理のプロンプトは新トークンのワーカーへ同じ promptId で渡ることを検証する。
+  // 旧ホストの shutdown をゲートで止め、その間に旧トークンの要求を割り込ませて競合を再現している。
+  // `hosts[0]!` の `!` は非 null アサーション（null/undefined でないと型チェッカーに断言する。実行時チェックは無い）。
   it('rejects an old worker control request after respawn rotates its token', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -1951,6 +2060,12 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】answer（入力待ちへの回答）の挙動を検証する:
+  // 1. 入力待ちでないセッションへの answer は拒否される
+  // 2. needs_input のときは PTY へ直接書かず 'answer' 制御としてワーカーへ渡る
+  // 3. 実際の接続が無いのに attachState: 'attached' が残っている（古いマーカー）場合も、回答は受理される
+  //    （デーモン再起動などで残った印を、生きた接続が無いことから回復する）
+  // 4. 同じ質問への 2 回目の回答は「前の応答待ち」で拒否される
   it('answers needs-input sessions and recovers stale attach markers', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2047,6 +2162,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】競合状態のテスト。answer の処理中（アクティビティ読み込みを spy で止めている間）に、
+  // ワーカー側の質問が approval-a から approval-b に変わった場合、古い質問への回答を新しい質問に
+  // 誤って適用せず「同じ入力をもう待っていない」で拒否し、制御も積まないこと。
   it('does not answer a different question that appears during reconnect', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2125,6 +2243,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】接続（attachStream）の手続き途中（attachState の書き込みをゲートで止めている間）に stop された場合、
+  // その間の respawn や send がセッションを勝手に再起動しないこと（「接続中」として拒否され、ホストは 1 つのまま）。
+  // FakeAttachSocket はクライアント接続の代用品で、`as unknown as Socket` で net.Socket として渡している。
   it('does not revive a stopped session during an attach handshake', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2186,6 +2307,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】接続準備（attachState の書き込み）が失敗した場合、attachStream はエラーで reject するが、
+  // ソケットは閉じない（writableEnded が false）。エラー応答の送信やソケットの後始末は
+  // 呼び出し側（./supervisor-server.ts）の責務であることの確認。
   it('leaves the stream open when attach setup fails', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2226,6 +2350,8 @@ describe('Agent View supervisor process helpers', () => {
     }
   });
 
+  // 【補足】ユーザーが端末を接続（attach）して直接操作している間は、send / answer を
+  // 「他で接続中」として拒否すること（端末入力とキュー経由の入力が混ざるのを防ぐ）。
   it('rejects send and answer while a live attach is open', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2268,6 +2394,12 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】attach の基本経路と排他（リース）を検証する:
+  // 1. 接続成功の応答行（id / ok / sessionId）が返り、attachState が 'attached' になる
+  // 2. ワーカーへ画面再描画（'redraw'）の制御が 1 回だけ積まれる
+  // 3. ソケット入力は PTY へ、PTY 出力はソケットへ双方向に中継される
+  // 4. 2 本目の attach は 'already_attached' で拒否される（同時に 1 つだけ。リース = 期限付きの専有権）
+  // 5. 切断すると attachState が 'detached' に戻る
   it('attaches a stream to a running PTY host with a single lease', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2349,6 +2481,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】停止中（kill 済み）のセッションへ同時に 2 本の attach が来た場合、セットアップロックで直列化され、
+  // 一方だけが成功し、他方は 'already_attached' になることを検証する（launchCount はディスパッチ分を含めて 2）。
   it('serializes concurrent attach recovery for the same inactive session', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2421,6 +2555,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】偽タイマー（vi.useFakeTimers）で時間をリースの TTL 以上進めても、接続中はハートビートで
+  // リースが延長され続け、別の attach は拒否されること。切断後は再接続できることも確認する。
+  // advanceTimersByTimeAsync はタイマーを進めつつ、その間の Promise の処理も進める。
   it('keeps an active attach lease alive with heartbeats', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2485,6 +2622,8 @@ describe('Agent View supervisor process helpers', () => {
     }
   });
 
+  // 【補足】デーモン再起動後（新しいハンドラーはメモリ上にホストを持たない）、停止済み（exited）の管理セッションへ
+  // attach すると、新しいホストを 1 つ起動して接続できること。ワーカー PID も新しいもので記録し直される。
   it('respawns an inactive managed session on attach when no live PTY host is loaded', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2550,6 +2689,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】attach に伴う再起動でワーカーが ready を報告しない（タイムアウト 1ms）場合、attach は
+  // ok: false のエラー応答を返し、セッションは failed / exited になること。
   it('returns an attach error when respawned worker does not become ready', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2596,6 +2737,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】セッションが starting（稼働中扱い）で、記録されたホストの接続先（hostEndpoint）に誰も待ち受けていない場合、
+  // attach は新しいホストを起動せず（launchPtyHost は呼ばれない）、'is still starting' で素早く失敗すること。
+  // 古いホストがまだ生きている可能性があるので、二重起動しないよう安全側に倒す。状態も変更しない。
   it('fails attach quickly for an active session with a stale persisted PTY host', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2658,6 +2802,9 @@ describe('Agent View supervisor process helpers', () => {
     }
   });
 
+  // 【補足】failed / stopped のセッションへの attach では、新しいワーカーを --resume=<id> で起動して
+  // 会話を再開すること。新規セッション用の --session-id や初回プロンプト（--prompt-interactive）は付けない。
+  // `as const` は配列要素をリテラル型（'failed' | 'stopped'）として扱わせる TypeScript の指定。
   it('respawns failed or stopped sessions on attach', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2731,6 +2878,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】stopped なのに attachState: 'attached' が残っている（接続中にデーモンが落ちた名残）場合でも、
+  // その古い印を「接続中」とみなして拒否せず、消してから再起動・接続できること。
   it('clears a stale persisted attach before respawning a stopped session on attach', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2788,6 +2937,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】stop 直後（stopped だがホストはまだ alive）に attach した場合、停止要求済みの古いホストへ
+  // 中継するのではなく、古いホストを停止して新しいホストを起動し、入力は新しいホストにだけ届くこと。
   it('respawns a stopped session on attach instead of bridging to the old host', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2844,6 +2995,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】デーモン再起動後でも、記録された hostEndpoint で本物の PTY ホストサーバー
+  // （createAgentViewPtyHostServer）が待ち受けていれば、再起動せずにそのホストへ再接続して中継すること。
+  // ワーカーはデーモンとは独立したプロセスとして生き続けられる設計（デーモン再起動で作業が失われない）。
   it('reconnects a persisted PTY host before respawning on attach', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2912,6 +3066,9 @@ describe('Agent View supervisor process helpers', () => {
     }
   });
 
+  // 【補足】再起動後のデーモンでも、記録されたホストへ再接続して logs（出力バッファ）を取得でき、
+  // stop はホストを kill せず、ワーカーへの 'stop' 制御として積まれる（正常終了を依頼する）こと。
+  // その制御は永続化されており、さらに別のハンドラーを作っても workerControl で取得できる。
   it('reconnects a persisted PTY host for logs and stop', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -2995,6 +3152,8 @@ describe('Agent View supervisor process helpers', () => {
     }
   });
 
+  // 【補足】ワーカー側（端末内のユーザー操作）からの 'detach' サイドバンドイベントで、
+  // 現在の attach ストリームが終了し attachState が 'detached' に戻り、再接続も可能になること。
   it('detaches the active attach stream from a worker sideband event', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3053,6 +3212,7 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】resize 要求が PTY ホストの端末サイズ変更に伝わること、および不正なサイズ（0 列）は拒否されること。
   it('resizes the running PTY host through supervisor IPC', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3095,6 +3255,10 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】正常停止の途中で supervisor が落ち、stopped なのに processState: 'alive' のまま残ったレコードを
+  // 再起動後に respawn するケース。respawn の途中で状態の修復（refresh）が updatedAt を書き換えても、
+  // それを「ユーザーが新たに停止した」と誤認して新しいホストを kill せず、1 回目の試行で成功すること。
+  // spy で「新ホスト起動後の最初の状態読み込み時点」のワーカー記録を捕まえ、新しい workerPid が既に記録済みであることも確認する。
   it('respawns a refreshed stopped session on the first attempt', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3184,6 +3348,10 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】再起動後のデーモンが、メモリ上に持たないホストの PID をディスクの記録から読んだ場合、
+  // その PID が生きているように見えても（process.kill を spy で常に成功させている）本人確認できないので、
+  // stop / respawn は拒否し、生存確認（signal 0）以外のシグナルを一切送らないこと。
+  // PID が再利用されて無関係なプロセスを kill する事故を防ぐ fail-closed 設計。状態も書き換えない。
   it('fails closed instead of signaling unauthenticated stored pids', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3227,6 +3395,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】ワーカー記録ファイル（worker.json）が壊れて読めない場合、生死を判断できないので
+  // stop を「一時的に読めない」で拒否し、状態を勝手に終了扱いにしないこと。
   it('fails closed when worker liveness data is unreadable', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3259,6 +3429,10 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】記録上は working / alive だが、記録された PID がもう存在しない（偽の PID 999_999_xxx。
+  // process.kill はモックしていないので生存確認に失敗する）場合、list 時の修復（heal）で
+  // failed / exited の終端状態にし、ワーカー記録から古い hostPid / workerPid を消すこと
+  // （後で再利用された PID を誤って操作しないため）。
   it('clears stale worker pids with the terminal heal', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3301,6 +3475,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】プロンプトを積んだ後に stop し、次の send がセッションを復帰（revive）させるケース。
+  // 復帰後も最初のプロンプトはキューに残り、2 つ目の send は拒否され、
+  // 新しいワーカーには古い 'stop' 制御を含まず最初のプロンプトだけが届くこと。
   it('preserves a queued prompt across a stop and a send-triggered revive', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3368,6 +3545,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】競合状態のテスト。respawn が旧ホストの退役（shutdown）をゲートで止めている間に list が走り、
+  // その修復処理が旧ホスト向けの 'stop' 制御を再びキューに積み直してしまわないこと。
+  // 積み直すと新しいワーカーが起動直後に停止してしまう。最終的に新ワーカーの制御キューは空であること。
   it('does not requeue a predecessor stop during respawn healing', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3438,6 +3618,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】本人確認できない記録上のワーカーに対する stop は拒否され、'stop' 制御もキューに積まれないこと
+  // （後から同じトークンで接続してきたワーカーが停止してしまうのを防ぐ）。シグナルも送らない。
   it('does not queue a stop control for an unauthenticated stored worker', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3478,6 +3660,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】kill（SIGKILL 送信後、ホスト終了待ち）の最中に respawn が来ても、kill が完了する
+  // （ホストが終了する）までは新しいホストを起動しないこと。終了後に respawn が進み、ホストは 2 つになる。
   it('serializes kill with a concurrent respawn', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3522,6 +3706,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】kill してもホストが終了しない場合、終了待ちが無期限にならず、約 10 秒で
+  // 'Timed out waiting' のエラーになること。偽タイマーで 10_001ms 進めて確認する。
   it('bounds the wait when a killed host never exits', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3566,6 +3752,14 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】管理操作をまとめて検証する長いテスト:
+  // 1. 起動中（starting）は respawn を拒否し、respawn({ all: true }) ではスキップ理由を返す
+  // 2. logs は PTY ホストの出力バッファを返す
+  // 3. stop は kill せず 'stop' 制御を積み（正常終了の依頼）、状態は stopped / alive
+  // 4. kill 後の respawn は、記録に残る古い実行ファイルパス（/old/qwen）ではなく現在の CLI のパスで
+  //    --resume=<id> 付きで起動し直し、起動記録も更新する（CLI の更新後も新しい版で再開するため）
+  // 5. rename は前後の空白を除去し、空白のみなら表示名を消す。pin で固定/解除できる
+  // 6. remove でロスターから消え、ownership が unmanaged になり、以後の操作は「管理対象外」で拒否される
   it('manages logs, stop, respawn, and remove for a dispatched session', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3755,6 +3949,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】稼働中のホストが予期せず非ゼロ終了コードで終了したら、セッションを failed / exited にすること。
+  // ホストの終了監視（exited Promise）は非同期なので、waitForSessionState でポーリングして待つ。
   it('maps an unplanned non-zero exit of a live session to failed', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3792,6 +3988,7 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】稼働中のホストが終了コード 0 で終了したら、正常完了として completed / exited にすること。
   it('maps a clean exit of a live session to completed', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3829,6 +4026,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】ホストへの接続が切れた（'unreachable'）だけでは、ホストが死んだとは断定できない。
+  // peek の live は false になるが、セッション状態は idle / alive のまま終端状態にせず、
+  // ホストの PID にシグナルも送らないこと（再接続で復帰できる余地を残す）。
   it('does not turn an unreachable remote host into a terminal verdict', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3875,6 +4075,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】キュー済みプロンプトの記録時刻と同じミリ秒のワーカーイベント（needs_input）が来ても、
+  // それは送信受理より前に発生した可能性があるので、キューを消化済みとみなさないこと（取りこぼし防止）。
   it('keeps a queued prompt marker that is newer than the worker event', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3930,6 +4132,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】休止処理中（processState: 'hibernating'）にホストが非ゼロ終了した場合は、
+  // 正常な休止完了（hibernated）ではなく failed / exited として記録すること。
   it('labels a host crash while hibernating as failed', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -3974,6 +4178,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】respawn 後に旧ホストの終了通知が遅れて届いても、新しいセッション状態（starting）や
+  // 新しいワーカー PID の記録を上書きしないこと。一定時間ポーリングして一度も上書きされないことを確認する。
   it('ignores stale host exits after a session respawns', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4038,6 +4244,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】管理対象外（unmanaged）になった終了済みセッションの記録（墓標 = tombstone）は、
+  // 保持期限を過ぎたものだけ list 時に削除されること。now を注入して現在時刻を固定し、
+  // 20 日前の記録は消え、1 日前の記録は残ることを確認する。
   it('garbage collects only expired unmanaged tombstones', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4075,6 +4284,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】remove はホストを（kill ではなく）正常停止し、ロスターから外して ownership を unmanaged にするが、
+  // セッション記録の worktree 情報は書き換えないこと（worktree の後始末は Agent View の remove の責務外）。
   it('removes Agent View ownership without touching legacy worktree metadata', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4136,6 +4347,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】remove の途中（ownership: 'removing'）でデーモンが落ちた場合、再起動後の list で
+  // 残りの処理を完了させ、ロスターから消して unmanaged / exited にすること。
   it('finishes an interrupted remove after a daemon restart', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4174,6 +4387,7 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】存在しないセッション ID への管理操作は「見つからない」エラーで拒否されること。
   it('rejects unknown session management requests', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4190,6 +4404,7 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】空白だけのプロンプトでの dispatch は拒否されること（入力検証）。
   it('rejects a dispatch with a blank prompt', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4207,6 +4422,7 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】空白だけ・空文字の send / answer は拒否されること（入力検証）。
   it('rejects send and answer with blank text', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4232,6 +4448,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】ID の前方一致で複数のセッションに該当する場合は、どちらかを推測せず
+  // 「曖昧なのでもっと長い ID を使う」ように拒否すること（誤ったセッションへの送信を防ぐ）。
   it('rejects an ambiguous session id prefix', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4265,6 +4483,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】subscribe したクライアント（Agent View の一覧画面など）に、dispatch やワーカーの状態通知の
+  // たびに 'changed' イベントの行が送られること。購読応答 1 回 + 変更通知が累計 2 回以上届くまで待つ。
   it('notifies subscribers when session state changes', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4301,6 +4521,13 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】休止（hibernation: アイドルなワーカーを停止して資源を解放し、後で --resume で復帰させる）の対象条件を検証する。
+  // now を 00:00:10 に固定し idleMs: 1000 にしているので、最終活動（00:00:00）から十分時間が経った扱いになる。
+  // - 心拍（heartbeat）は lastHeartbeatAt だけを更新し、最終活動時刻（lastActivityAt）は延長しない
+  // - idle → 休止される（ホストは kill ではなく shutdown で正常停止され、状態は idle / hibernated）
+  // - working と（ブロッキングな）needs_input は休止しない。応答待ちでも inputKind: 'soft'（任意の追加入力待ち）なら休止する
+  // - 端末接続中（attached）と固定（pinned）のセッションは休止しない
+  // - completed は休止する
   it('hibernates only idle or completed detached unpinned live sessions', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4419,6 +4646,10 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】競合状態のテスト。休止の巡回（sweep）がスナップショットを読んだ後、そのセッションに休止の印を付ける前に
+  // send が届いた場合、そのセッション（first）は休止されず alive のまま残り、プロンプトもワーカーに届くこと。
+  // 巡回は updatedAt の新しい順に処理するので、second の shutdown をゲートで止めると、first の処理前で巡回が止まる。
+  // その隙に first へ send し、ゲート解放後の結果で second だけが休止されたことを確認する。
   it('restores alive when a prompt lands inside the hibernation mark window', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4521,6 +4752,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】supervisor の自動終了条件: 全管理セッションが休止済みで、かつ購読者（subscribe 中のクライアント）が
+  // いなくなったら、tickIdleHibernation が shutdownRequested: true を返し onShutdown を呼ぶこと。
+  // 購読者がいる間は休止だけ行い、終了しない。autoExitGraceMs: 0 で猶予期間なし。
   it('auto-exits after every managed worker is hibernated and subscribers leave', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4566,6 +4800,10 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】自動終了しない 3 つのケースをまとめて検証する:
+  // 1. 管理セッションが 1 つも無い（空）: 起動直後に即終了しないため
+  // 2. まだ稼働中（休止していない）のワーカーがある
+  // 3. autoExit: false で無効化されている（休止は行うが終了はしない）
   it('does not auto-exit when disabled, empty, or a worker is still alive', async () => {
     const emptyDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4644,6 +4882,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(disabledDir, { recursive: true, force: true });
   });
 
+  // 【補足】既定の自動終了猶予期間（10 分）を検証する。購読者が去った直後や 10 分 - 1ms の時点では終了せず、
+  // ちょうど 10 分経過した時点で shutdownRequested: true になること。now を関数で注入して時刻を動かしている。
   it('waits through the default supervisor auto-exit grace period', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4699,6 +4939,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】最後の管理セッションが remove された（＝管理対象が空になった）場合は、自動終了すること。
+  // 起動直後の「空」とは区別され、管理対象が居なくなった後は supervisor を残す理由が無い。
   it('auto-exits after the last managed session is removed', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4731,6 +4973,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】自動終了の猶予期間（ここでは 60 秒）の途中でセッションが再び稼働（alive）した場合、
+  // 猶予期間のカウントはリセットされ、再び全休止になってから改めて 60 秒待つこと。
+  // ワーカー記録の hostPid をテストプロセス自身の PID にして「生きているホスト」と判定させている。
   it('restarts the auto-exit grace period after a session becomes alive again', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4806,6 +5051,8 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】adopt の途中（ownership: 'adopting'）のセッションがある間は、他が全部休止済みでも自動終了しないこと
+  // （取り込み中のセッションを supervisor ごと失わないため）。
   it('does not auto-exit while an adoption is in flight', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4855,6 +5102,9 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】古い 'adopting' レコードの PID（テストプロセス自身なので生存判定される）が本人確認できない場合、
+  // メンテナンス処理はレコード・ワーカー PID・ロスターを消したり終端状態にしたりせず、そのまま残すこと。
+  // また、そのセッションがあるため自動終了もしない（fail-closed）。
   it('keeps a stale adoption with live unverified pids fail-closed', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -4934,6 +5184,12 @@ describe('Agent View supervisor process helpers', () => {
     await fs.rm(globalDir, { recursive: true, force: true });
   });
 
+  // 【補足】ディスク上の状態が古い（'adopting' / starting や hibernating のまま）でも、記録された hostEndpoint の
+  // PTY ホストに再接続できれば、状態を managed / alive に修復すること。手順:
+  // 1. adopt 再実行は新しいホストを起動せず alreadyManaged を返し、list で managed / alive に直る
+  // 2. hibernating のまま残った状態も、再接続できれば alive に修復される。条件付き書き込み
+  //    （patchAgentViewSessionStateIf）が一時的に失敗しても、次の list で修復が再試行される
+  // 3. 修復後は send が受理される
   it('repairs stale lifecycle state when its persisted host reconnects', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -5043,6 +5299,11 @@ describe('Agent View supervisor process helpers', () => {
     }
   });
 
+  // 【補足】shutdown の 2 つのモードを検証する:
+  // - 既定: 管理中のワーカーをすべて正常停止し（workersStopped: 1）、セッションは stopped / exited
+  // - keepWorkers: true: ワーカーを止めずに supervisor だけ終了する（ワーカーは独立して動き続け、
+  //   次に起動した supervisor が hostEndpoint 経由で再接続できる）
+  // どちらも onShutdown が呼ばれる。
   it('stops workers on shutdown unless workers are kept', async () => {
     const globalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-agent-view-store-'),
@@ -5091,6 +5352,9 @@ describe('Agent View supervisor process helpers', () => {
   });
 });
 
+// 【補足】テスト用の偽 PTY ホスト。本物のハンドル型（AgentViewPtyHostHandle）に、テストから状態を観察・操作するための
+// フィールド（受け取った入力・リサイズ履歴・停止回数・kill シグナル）とメソッド（出力の発火・終了の発火）を足したもの。
+// `A & B` は交差型（intersection type）で、両方のメンバーを持つ型（Java のインターフェース多重実装に近い）。
 type FakePtyHost = AgentViewPtyHostHandle & {
   killedWith?: string;
   shutdowns: number;
@@ -5101,6 +5365,9 @@ type FakePtyHost = AgentViewPtyHostHandle & {
   resolveUnreachable(): void;
 };
 
+// 【補足】偽 PTY ホストを作る。exited は Promise で、resolveExit / resolveUnreachable / shutdown /
+// SIGKILL の kill で解決される（＝ホスト終了をテストから任意のタイミングで起こせる）。
+// PID は実在しないであろう大きな値（999_999_001 など。`_` は数値の桁区切り）を既定にしている。
 function fakePtyHost(
   workerPid = 999_999_002,
   hostPid = 999_999_001,
@@ -5158,6 +5425,7 @@ function fakePtyHost(
   return host;
 }
 
+// 【補足】セッション状態ファイルの一部のフィールドだけを書き換える（テストで任意の状態を作るため）。
 async function patchSessionStateForTest(
   sessionId: string,
   globalDir: string,
@@ -5170,6 +5438,7 @@ async function patchSessionStateForTest(
   await writeAgentViewSessionState({ ...state, ...patch }, { globalDir });
 }
 
+// 【補足】セッションを「alive・detached の指定状態」にし、アクティビティも最小内容で上書きする。
 async function writeSessionStateForTest(
   sessionId: string,
   globalDir: string,
@@ -5201,6 +5470,7 @@ async function writeSessionStateForTest(
   );
 }
 
+// 【補足】起動記録（launch.json）の環境変数からワーカートークンを取り出す。workerEvent / workerControl の認証に使う。
 async function readWorkerTokenForTest(
   sessionId: string,
   globalDir: string,
@@ -5213,6 +5483,7 @@ async function readWorkerTokenForTest(
   return token;
 }
 
+// 【補足】管理中（managed / idle / alive）の最小のセッション状態オブジェクトを作る。overrides で一部を上書きできる。
 function managedSessionStateForTest(
   sessionId: string,
   globalDir: string,
@@ -5235,6 +5506,8 @@ function managedSessionStateForTest(
   };
 }
 
+// 【補足】PTY ホストサーバー用の短いソケットパスを作る（Unix ドメインソケットのパス長制限を避けるため tmpdir 直下）。
+// Windows では名前付きパイプ名を返す。dir は後片付けで消すディレクトリ。
 function shortHostSocketPath(): { path: string; dir?: string } {
   const unique = `qah-${process.pid}-${Date.now()}`;
   if (process.platform === 'win32') {
@@ -5248,6 +5521,11 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// 【補足】クライアント接続（net.Socket）の代用品。Duplex（読み書き両方向のストリーム）を継承し、
+// - pushInput: クライアントからの入力（supervisor 側から見た読み込み）を流し込む
+// - _write: supervisor が書いた出力を貯め、output() / outputLine() で参照できる
+// - closeInput: 入力終了と 'close' を発火し、クライアント切断を再現する
+// - waitForOutput: 出力に指定文字列が現れるまで待つ
 class FakeAttachSocket extends Duplex {
   private readonly outputChunks: Buffer[] = [];
   private outputWaiters: Array<() => void> = [];
@@ -5293,6 +5571,8 @@ class FakeAttachSocket extends Duplex {
   }
 }
 
+// 【補足】条件が真になるまで最大 500 回（約 5 秒）待つ。subscribe を渡すと、出力到着などの通知で
+// 10ms を待たずに早めに再判定する。
 async function waitFor(
   predicate: () => boolean,
   subscribe?: (notify: () => void) => void,
@@ -5307,6 +5587,8 @@ async function waitFor(
   throw new Error('Timed out waiting for condition.');
 }
 
+// 【補足】ストアのセッション状態が条件を満たすまで最大 50 回（約 0.5 秒）ポーリングする。
+// ホスト終了の監視など、非同期に状態が書き換わる処理の完了待ちに使う。
 async function waitForSessionState(
   sessionId: string,
   globalDir: string,

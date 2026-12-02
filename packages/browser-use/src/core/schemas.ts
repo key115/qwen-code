@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SDK からランタイムへ送られる各コマンド（'tab.goto',
+// 'locator.click' など）の引数を検証する zod スキーマを定義する。
+// commandSchemas はコマンド名 → スキーマの対応表で、src/playwright/playwright-runtime.ts の
+// dispatch がコマンド実行前に parse し、失敗すると errors.ts の invalidArguments() で
+// INVALID_ARGUMENT に変換する。モデルが書いたコードからの入力を信用せず、型・長さ・範囲・
+// 余分なキー（.strict()）をすべて検査するのが目的。
+// 【補足】zod は実行時にデータを検証するライブラリ。Java の Bean Validation に近いが、
+// スキーマから TypeScript の型も導出できる点が異なる。
 import { z } from 'zod';
 
 import {
@@ -16,6 +24,8 @@ import {
   MAX_SCREENSHOT_PIXELS,
 } from './screenshot-budget.js';
 
+// 【補足】以下は複数コマンドで共有する部品スキーマ。timeoutMs は最大 120 秒、
+// matcher は文字列または { regex, flags }（primitives.ts の LocatorMatcher に対応）。
 const id = z.string().min(1).max(200);
 const timeoutMs = z.number().int().positive().max(120_000);
 const waitUntil = z.enum(['commit', 'domcontentloaded', 'load', 'networkidle']);
@@ -30,22 +40,37 @@ const matcher = z.union([
         // Playwright compiles one RegExp per locator matcher and reuses it
         // across the element walk; g and y carry lastIndex between elements
         // and silently skip matches.
+        // Playwright はロケーターのマッチャーごとに RegExp を 1 つだけコンパイルし、要素を
+        // 走査する間ずっと使い回す。g / y フラグは要素間で lastIndex を持ち越してしまい、
+        // 一致を黙って取りこぼすため禁止する。
         .regex(/^[dimsuv]*$/, 'Locator matcher flags must not include g or y')
         .optional(),
     })
     .strict(),
 ]);
 
+// 【補足】LocatorStep 1 手順分のスキーマを生成する。filter の has/hasNot や and/or は
+// 入れ子の手順配列を持つ再帰構造なので、depth を 1 ずつ増やして自分自身を呼ぶ。
+// depth が 32 を超えたら z.never()（どんな値も不合格）を返し、入れ子の深さを 32 段に制限する
+// （悪意ある深い入れ子によるスタック溢れや検証コストの増大を防ぐ）。
 function locatorStepSchema(depth: number): z.ZodType<LocatorStep> {
   if (depth > 32) return z.never();
   // Build the depth chain eagerly. A z.lazy() edge here leaves the shared
   // nested-steps branch unresolved after the first parse, and Zod 4's
   // recursive-schema memoizer then re-walks that shared subgraph on every
   // later parse, multiplying by the four branches that embed it.
+  //
+  // 日本語
+  // 深さごとのスキーマの連鎖を先に（eager に）組み立てる。ここで z.lazy() の辺を使うと、
+  // 共有している入れ子手順の分岐が最初の parse 後も未解決のまま残り、Zod 4 の再帰スキーマ用
+  // メモ化機構がその共有部分グラフを以後の parse のたびに再走査してしまう。しかもそれを
+  // 埋め込む 4 つの分岐（has / hasNot / and / or）の数だけ倍増する。
   const nestedSteps = z
     .array(locatorStepSchema(depth + 1))
     .min(1)
     .max(32);
+  // 【補足】discriminatedUnion は kind プロパティの値で分岐先のスキーマを選ぶユニオン。
+  // 各オブジェクトの .strict() は未知のキーがあれば不合格にする。
   const step = z.discriminatedUnion('kind', [
     z
       .object({
@@ -125,6 +150,8 @@ function locatorStepSchema(depth: number): z.ZodType<LocatorStep> {
       })
       .strict(),
   ]);
+  // 【補足】superRefine は型チェック後に追加の独自検証を行うフック。
+  // ここでは「exact: true と正規表現マッチャーの組み合わせ」を拒否する。
   return step.superRefine((value, ctx) => {
     if (
       (value.kind === 'getByRole' ||
@@ -136,6 +163,8 @@ function locatorStepSchema(depth: number): z.ZodType<LocatorStep> {
       const text = value.kind === 'getByRole' ? value.name : value.text;
       // Playwright silently drops exact for a regex matcher, so the gate
       // must reject the pair instead of certifying an unanchored match.
+      // Playwright は正規表現マッチャーに対する exact を黙って無視するため、アンカーなしの
+      // 一致を「完全一致」と保証してしまわないよう、この組み合わせ自体を拒否する。
       if (typeof text === 'object') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -146,6 +175,7 @@ function locatorStepSchema(depth: number): z.ZodType<LocatorStep> {
   });
 }
 
+// 【補足】ロケーター手順の配列（1〜32 手順）。locator.* コマンドの steps 引数で使う。
 export const locatorStepsSchema = z.array(locatorStepSchema(1)).min(1).max(32);
 
 const browserArgs = z.object({ browserId: id }).strict();
@@ -165,6 +195,7 @@ const historyQuery = z
     (value) => value.trim() !== '',
     'History query terms must not be empty',
   );
+// 【補足】履歴の from / to は文字列（Date.parse 可能な形式）か Date オブジェクトを受け付ける。
 const historyTimestamp = z
   .union([z.string().max(200), z.date()])
   .refine((value) => {
@@ -181,6 +212,8 @@ const historyOptions = z
   })
   .strict();
 const tabArgs = z.object({ tabId: id }).strict();
+// 【補足】locator.* コマンド共通のフィールド。各スキーマでスプレッド構文 `...locatorFields`
+// により展開して再利用する（Java の継承ではなくオブジェクトの合成で共通化している）。
 const locatorFields = {
   tabId: id,
   steps: locatorStepsSchema,
@@ -199,6 +232,8 @@ const locatorActionOptions = {
   timeoutMs: timeoutMs.optional(),
 };
 
+// 【補足】clip（撮影範囲）は 1 辺と総ピクセル数の上限（screenshot-budget.ts）を引数検証の
+// 段階でも確認し、撮影前に早期に弾く。
 const screenshotClip = z
   .object({
     x: z.number().finite().nonnegative(),
@@ -237,6 +272,8 @@ const coordinate = z.number().finite().nonnegative().max(100_000);
 const coordinatePoint = z.object({ x: coordinate, y: coordinate }).strict();
 const keyNames = z.array(z.string().min(1).max(100)).min(1).max(32);
 const optionalKeyNames = z.array(z.string().min(1).max(100)).max(8).optional();
+// 【補足】dom_cua の node_id は DOM スナップショットの参照 ID（"e12" / "f1e3" 形式）に限る。
+// evaluate で送るスクリプトは最大 512,000 文字。
 const domNodeId = z.string().regex(SNAPSHOT_REF_PATTERN);
 const evaluateScript = z.string().min(1).max(512_000);
 const pageEvaluateArgs = z
@@ -254,6 +291,12 @@ const locatorEvaluateArgs = z
   })
   .strict();
 
+// 【補足】コマンド名 → 引数スキーマの対応表。キーの接頭辞でグループ分けされる:
+// browsers.* / browser.*（ブラウザ・ユーザータブ）、tabs.*（タブ管理）、tab.*（ナビゲーション・
+// スクリーンショット・ダイアログ）、cua.*（座標ベース操作）、dom_cua.*（スナップショットの
+// ノード ID ベース操作）、playwright.*（待機・評価）、locator.*（セマンティックロケーター操作）。
+// 末尾の `as const satisfies Record<...>` は「リテラル型を保ったまま、全値が zod スキーマで
+// あることだけをコンパイル時に確認する」TS 4.9 以降の構文。
 export const commandSchemas = {
   'browsers.list': z.object({}).strict(),
   'browsers.get': z.object({ id }).strict(),
@@ -505,6 +548,9 @@ export const commandSchemas = {
       // pressSequentially pays a CDP round trip per character, so past this
       // length the per-character budget cannot fit inside the 120s ceiling
       // and typing would abort mid-string; fill has no per-character cost.
+      // pressSequentially は 1 文字ごとに CDP の往復が発生するため、この長さを超えると
+      // 1 文字あたりの時間予算が 120 秒の上限に収まらず、入力が文字列の途中で中断されてしまう。
+      // fill には 1 文字ごとのコストがない。
       value: z.string().max(60_000),
       timeoutMs: timeoutMs.optional(),
     })
@@ -554,4 +600,6 @@ export const commandSchemas = {
     .strict(),
 } as const satisfies Record<string, z.ZodTypeAny>;
 
+// 【補足】サポートするコマンド名の文字列リテラルのユニオン型（'browsers.list' | 'tab.goto' | ...）。
+// `keyof typeof X` は値 X の型からキー集合を取り出す TS 特有の型演算。
 export type SupportedCommand = keyof typeof commandSchemas;

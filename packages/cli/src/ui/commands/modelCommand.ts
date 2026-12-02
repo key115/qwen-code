@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド `/model` の定義（モデル切り替えの中心）。
+// 1 つのコマンドで次の複数の「モデル枠」を扱う:
+//   - メインモデル（引数なし → 選択ダイアログ、`<model-id>` → 即時切り替え）
+//   - --fast（プロンプト候補・投機実行用の軽量モデル）、--voice（音声文字起こし）、
+//     --vision（テキスト専用モデル向けに画像を文字起こしする vision bridge 用、--timeout 併用可）、
+//     --compaction（チャット圧縮用）、--image（画像生成用）
+//   - `<model-id> <prompt>`: 別モデルで 1 回だけプロンプトを実行する（submit_prompt + modelOverride）
+// 保存先スコープは --project（workspace 設定）/ --global（user 設定）で指定でき、
+// 未指定なら getPersistScopeForModelSelection()（packages/cli/src/config/modelProvidersScope.ts）が決める。
+// 主な呼び出し元: packages/cli/src/ui/hooks/slashCommandProcessor.ts（isPickerOnlyModelInvocation も参照）、
+// packages/cli/src/ui/opentui/commands-dispatch.ts。メインモデルの切り替え本体は
+// packages/cli/src/ui/models/primary-model-switch.ts の switchPrimaryModel()。
 import type {
   SlashCommand,
   CommandContext,
@@ -48,6 +60,8 @@ import {
   isSelectableVoiceModel,
 } from '../voice/voice-model.js';
 
+// 【補足】以下 5 つは「指定されたモデルが使えない」ときにエラーメッセージ末尾へ付ける設定方法の案内文。
+// モデル枠（メイン / fast / vision / compaction / image）ごとに案内が少し異なる。
 const MAIN_MODEL_CONFIGURATION_HINT =
   'Configure models in settings.modelProviders and ensure the required environment variables are set. In interactive mode, run /auth to configure or switch providers, or run /model without arguments to choose from configured models.';
 
@@ -63,6 +77,10 @@ const COMPACTION_MODEL_CONFIGURATION_HINT =
 const IMAGE_MODEL_CONFIGURATION_HINT =
   'Configure a model with supportsImageGeneration: true (or legacy imageOnly: true), baseUrl, and envKey in settings.modelProviders. Run /model --image <model-id> to select it.';
 
+// 【補足】「フラグだけで、モデル ID もプロンプトも無い」呼び出し（例: `/model --fast --project`）を判定する正規表現。
+// その場合はダイアログ（ピッカー）を開くだけなので、slashCommandProcessor.ts の
+// shouldHideSlashCommandInvocation() が isPickerOnlyModelInvocation() を使い、入力したコマンド行を履歴に残さない。
+// `as const` により配列要素がリテラル型の読み取り専用タプルになる。
 const MODEL_PICKER_FLAGS = [
   'fast',
   'voice',
@@ -81,6 +99,9 @@ export function isPickerOnlyModelInvocation(args: string): boolean {
   return MODEL_PICKER_ONLY_PATTERN.test(args);
 }
 
+// 【補足】`--timeout` とその値（任意）に一致する正規表現。
+// `(?=\s|$)` は先読み（--timeoutX を除外）、`(?!--)` は「次のトークンが別フラグなら値として取らない」否定先読み。
+// 値はキャプチャグループ 1（match[1]）に入る。値が無い場合は undefined。
 const VISION_TIMEOUT_FLAG_PATTERN =
   /(?:^|\s)--timeout(?=\s|$)(?:\s+(?!--)(\S+))?/;
 
@@ -92,6 +113,13 @@ function isVisionArgs(args: string): boolean {
  * Splits `--timeout <value>` out of a `/model --vision` invocation, in any
  * position. Other invocations are returned untouched so an inline
  * `<model-id> <prompt>` keeps a literal `--timeout` in its prompt.
+ *
+ * 日本語
+ * `/model --vision` の呼び出しから、位置を問わず `--timeout <value>` を切り出す。
+ * それ以外の呼び出しはそのまま返すので、インラインの `<model-id> <prompt>` では
+ * プロンプト中の `--timeout` が文字どおり残る。
+ * 【補足】--timeout を除いた残りが `--vision ...` の形である場合だけ切り出しを確定する。
+ * --vision 以外で --timeout が残った場合は、後段の action で「--vision 専用」とエラーにする。
  */
 function extractVisionTimeoutFlag(args: string): {
   args: string;
@@ -106,6 +134,9 @@ function extractVisionTimeoutFlag(args: string): {
     : { args, timeoutFlag: null };
 }
 
+// 【補足】タイムアウト値を解析してミリ秒にする。書式は「数値」（秒）、「数値s」（秒）、「数値ms」（ミリ秒）。
+// 0 以下や 2_147_483_647（setTimeout が扱える 32bit 符号付き整数の最大値）を超える値は無効（undefined）。
+// `2_147_483_647` の `_` は数値リテラルの区切り文字（Java と同じ）。
 function parseVisionTimeoutMs(value: string | undefined): number | undefined {
   const match = value ? /^(\d+)(s|ms)?$/.exec(value) : null;
   if (!match) return undefined;
@@ -120,6 +151,11 @@ function formatVisionTimeout(timeoutMs: number): string {
 /**
  * Parse --project / --global scope flags from the argument string.
  * Returns the resolved scope override and the remaining args with flags stripped.
+ *
+ * 日本語
+ * 引数文字列から --project / --global のスコープフラグを解析する。
+ * 決定したスコープの上書き値と、フラグを取り除いた残りの引数を返す。
+ * 【補足】両方指定された場合は --project が優先されるが、action 側で hasProject && hasGlobal をエラーにしている。
  */
 function parseScopeFlags(args: string): {
   scopeOverride: SettingScope | undefined;
@@ -143,6 +179,7 @@ function parseScopeFlags(args: string): {
   return { scopeOverride, remaining, hasProject, hasGlobal };
 }
 
+// 【補足】明示フラグがあればそれを、無ければ「有効な modelProviders を持つスコープ」等から保存先を決める。
 function resolveScope(
   settings: LoadedSettings,
   scopeOverride: SettingScope | undefined,
@@ -150,6 +187,9 @@ function resolveScope(
   return scopeOverride ?? getPersistScopeForModelSelection(settings);
 }
 
+// 【補足】ダイアログを開く戻り値（OpenDialogActionReturn）にスプレッド構文 `...` で混ぜ込むための部分オブジェクト。
+// スコープ指定があれば { persistScope: ... }、無ければ空オブジェクト {}（プロパティを付けない）を返す。
+// 戻り値型の `{}` は「何でもよい型」として lint に警告されるため、上の eslint-disable で明示的に許可している。
 function persistScopeSpread(
   scopeOverride: SettingScope | undefined,
   // eslint-disable-next-line @typescript-eslint/no-empty-object-type
@@ -168,6 +208,15 @@ function persistScopeSpread(
  * entry (#12760). Keep the pinned setting when it names the same model; an
  * argument carrying its own `\0` endpoint, or naming a different model, is
  * persisted as given.
+ *
+ * 日本語
+ * `/model --fast <id>` は、保存済みの `authType:id\0<baseUrl>` ピン（固定指定）のうち
+ * セレクター部分（前半）を表示し、入力としても受け付ける。その表示値を再入力したときに、
+ * 有効なエンドポイントのピンを黙って捨てて、同じ ID を持つ最初のレジストリ項目に結び付け直してはならない（#12760）。
+ * 同じモデルを指している場合はピン付きの設定をそのまま保持する。
+ * 引数自身が `\0` 付きのエンドポイントを含む場合や、別のモデルを指している場合は、与えられたとおりに保存する。
+ * 【補足】`\0`（NUL 文字）はセレクターと baseUrl の区切り。同じモデル ID が複数のエンドポイント
+ * （例: 別の OpenAI 互換サーバー）に存在しうるため、baseUrl まで含めて一意に特定するための仕組み。
  */
 function preservedAuxModelSetting(
   persisted: unknown,
@@ -193,6 +242,7 @@ function preservedAuxModelSetting(
     }
   } catch {
     // An unparseable pin is not preserved.
+    // 解析できないピンは保持しない。
   }
   return modelName;
 }
@@ -206,6 +256,13 @@ function persistSetting(
   settings.setValue(resolveScope(settings, scopeOverride), path, value);
 }
 
+// 【補足】メインモデルを切り替え、必要なら設定に保存する。戻り値は切り替え後のモデル ID。
+// - parsed.authType がある（`gpt-4(USE_OPENAI)` のように認証種別付きで指定）: その認証種別で切り替え、
+//   security.auth.selectedType と model.name を保存する。
+//   Qwen OAuth へ切り替える場合（または現在未認証の場合）は、キャッシュ済み認証情報が必須
+//   （requireCachedCredentials）。コマンド中にブラウザでの OAuth ログインを始めないため【推測】。
+// - authType が無い: 現在の認証種別のままモデル ID だけを切り替える。
+// persistSelection=false の場合は切り替えのみで保存しない（実行ポリシーで保存禁止のセッション向け）。
 async function switchMainModel(
   config: Config,
   settings: LoadedSettings,
@@ -239,6 +296,12 @@ async function switchMainModel(
       // resolve to a different provider than this switch just chose. Use an
       // empty-string tombstone so the clear overrides a lower-scope value (an
       // undefined write is dropped from JSON and would not override on merge).
+      //
+      // 日本語
+      // `/model <id>` は ID だけで選択するので、以前のモデルピッカーでの選択が残した baseUrl の区別子をクリアする。
+      // さもないと次回起動時に、今回の切り替えで選んだものとは別のプロバイダーに解決されてしまう。
+      // 空文字列を「削除済みの印（tombstone）」として書き込み、より低いスコープの値も上書きされるようにする
+      // （undefined を書くと JSON から落とされ、マージ時に上書きにならない）。
       persistSetting(settings, 'model.baseUrl', '', scopeOverride);
     }
     return parsed.modelId;
@@ -252,6 +315,9 @@ async function switchMainModel(
   return parsed.modelId;
 }
 
+// 【補足】「指定モデルが現在の認証種別では使えない」旨のエラーメッセージを組み立てる。
+// 利用可能なモデル ID の一覧（重複除去）と、モデル枠ごとの設定案内を付ける。
+// kind はリテラル型のユニオン（列挙型の代わり）で、許可された文字列以外はコンパイルエラーになる。
 function formatUnavailableModelMessage(
   kind:
     | 'Model'
@@ -291,6 +357,8 @@ function formatUnavailableModelMessage(
 
 // Auxiliary model selectors share the same "not configured for any auth type"
 // message shape, differing only in the label and configuration hint.
+// 補助モデル（fast / vision / compaction / image）のセレクターは、「どの認証種別にも設定されていない」という
+// 同じ形のメッセージを共有し、違うのはラベルと設定案内だけである。
 function formatUnavailableAuxModelMessage(
   label: 'Fast model' | 'Vision model' | 'Compaction model' | 'Image model',
   modelName: string,
@@ -360,6 +428,8 @@ function formatUnavailableImageModelMessage(
   );
 }
 
+// 【補足】vision モデル ID が複数のエンドポイント（baseUrl）に一致して一意に決められないときのメッセージ。
+// ダイアログで正確なエンドポイントを選ぶよう案内し、スクリプト向けには `authType:id` 形式の指定方法も示す。
 function formatAmbiguousVisionModelMessage(
   modelName: string,
   matchingModels: AvailableModel[],
@@ -403,6 +473,11 @@ function formatAmbiguousVisionModelMessage(
 // still honored, but the bridge will send images to it, so flag it. Reuses the
 // same translated key the model dialog emits (ModelDialog.tsx) so both paths
 // stay i18n-consistent.
+//
+// 日本語
+// 画像を受け付けると分かっていないモデルをユーザーがピン留めしたときに表示する。
+// ピン留め自体は尊重するが、bridge はそのモデルに画像を送るので警告しておく。
+// モデルダイアログ（ModelDialog.tsx）が出すのと同じ翻訳キーを再利用し、両方の経路で i18n の一貫性を保つ。
 function formatNonVisionModelWarning(modelName: string): string {
   return t(
     "⚠ '{{model}}' is not a known image-capable model; the vision bridge may fail on images.",
@@ -435,6 +510,10 @@ function formatUnavailableVoiceModelMessage(
 }
 
 // Get an array of the available model IDs as strings, filtered by mode
+// 利用可能なモデル ID を文字列配列で取得する（モードに応じてフィルタする）。
+// 【補足】モデル定義には「その枠専用」のフラグ（fastOnly / voiceOnly / imageOnly / visionOnly）があり、
+// 専用モデルは他の枠の候補から除外する。image モードだけは認証種別を問わず全設定モデル
+// （getAllConfiguredModels）から画像生成対応のものを探す。入力補完（completion）から使われる。
 function getAvailableModelIds(
   context: CommandContext,
   mode: 'main' | 'fast' | 'voice' | 'vision' | 'compaction' | 'image' = 'main',
@@ -455,11 +534,14 @@ function getAvailableModelIds(
     if (mode === 'fast') return !m.voiceOnly && !m.imageOnly && !m.visionOnly;
     if (mode === 'voice') return !m.fastOnly && !m.imageOnly && !m.visionOnly;
     // 'main' and 'compaction' exclude all selector-only models.
+    // 'main' と 'compaction' は、特定の枠専用のモデルをすべて除外する。
     return !m.fastOnly && !m.voiceOnly && !m.imageOnly && !m.visionOnly;
   });
   return availableModels.map((model) => model.id);
 }
 
+// 【補足】`/model` コマンド本体。completionPriority: 100 は、補完候補の一致度が同程度のときに
+// 他のコマンド（例: /mcp, /memory）より上位に出すための優先度。
 export const modelCommand: SlashCommand = {
   name: 'model',
   completionPriority: 100,
@@ -472,6 +554,9 @@ export const modelCommand: SlashCommand = {
     '[--fast|--voice|--vision [--timeout <seconds>]|--compaction|--image] [--project|--global] [<model-id>] | <model-id> <prompt>',
   kind: CommandKind.BUILT_IN,
   supportedModes: ['interactive', 'non_interactive', 'acp'] as const,
+  // 【補足】入力補完。まずフラグ名（--fast 等）の前方一致を候補にし、一致するフラグが無ければ
+  // 入力中のフラグからモデル枠（mode）を判定して、その枠で選べるモデル ID を前方一致で返す。
+  // 戻り値 null は「補完候補なし」。
   completion: async (context, partialArg) => {
     if (partialArg) {
       const flagCompletions = [
@@ -533,6 +618,7 @@ export const modelCommand: SlashCommand = {
           | 'compaction'
           | 'image' = 'main';
         // Strip all known flags to isolate the model prefix for completion
+        // 既知のフラグをすべて取り除き、補完対象となるモデル名の入力途中部分だけを取り出す。
         const modelPrefix = trimmed
           .replace(/(?:^|\s)--fast(?:\s|$)/, ' ')
           .replace(/(?:^|\s)--voice(?:\s|$)/, ' ')
@@ -576,6 +662,13 @@ export const modelCommand: SlashCommand = {
     }
 
     // Parse --project / --global scope flags first, then process the rest
+    // まず --project / --global のスコープフラグを解析し、その後で残りを処理する。
+    // 【補足】action の処理は大きく次の順で分岐する:
+    //   1. スコープフラグ・実行ポリシー・信頼状態のチェック
+    //   2. --voice / --fast / --vision / --compaction / --image の各補助モデル枠の処理
+    //   3. 引数なし → メインモデル選択ダイアログ（非対話なら現在のモデルを表示）
+    //   4. `<model-id>` → メインモデルの即時切り替え、`<model-id> <prompt>` → 1 回限りの別モデル実行
+    // invocation.args（ユーザーが入力した生の引数）を優先し、無ければ actionArgs を使う。
     const rawArgs = context.invocation?.args?.trim() || actionArgs.trim();
     const {
       scopeOverride,
@@ -585,6 +678,7 @@ export const modelCommand: SlashCommand = {
     } = parseScopeFlags(rawArgs);
     const { args, timeoutFlag } = extractVisionTimeoutFlag(scopedArgs);
     // Reject mutually exclusive scope flags
+    // 同時に指定できないスコープフラグの組み合わせを拒否する。
     if (hasProject && hasGlobal) {
       return {
         type: 'message',
@@ -594,6 +688,11 @@ export const modelCommand: SlashCommand = {
         ),
       };
     }
+    // 【補足】実行ポリシーによる制限:
+    // - workspace 設定への書き込みが禁止されているのに --project が指定された
+    // - モデル選択の保存が禁止されている（persistModelSelection=false）のに、保存を伴う指定
+    //   （--project / --global / 補助モデル枠の変更。補助モデルは設定に保存するしか効かない）がされた
+    // いずれもこのセッションでは使えない旨を返す。
     const auxiliarySelection =
       /(?:^|\s)--(?:fast|voice|vision|compaction|image)(?:\s|$)/.test(rawArgs);
     if (
@@ -610,6 +709,8 @@ export const modelCommand: SlashCommand = {
     }
     // Reject --project when workspace is untrusted — workspace settings are
     // ignored on merge, so the save would silently not take effect.
+    // ワークスペースが信頼されていない場合は --project を拒否する。workspace 設定はマージ時に無視されるため、
+    // 保存しても黙って反映されないからである。
     if (
       scopeOverride === SettingScope.Workspace &&
       settings &&
@@ -629,6 +730,8 @@ export const modelCommand: SlashCommand = {
           : '';
     // Selector flags never take an inline prompt, so a leftover --timeout is a
     // misplaced flag rather than prompt text.
+    // セレクター用フラグはインラインのプロンプトを取らないので、残った --timeout はプロンプト本文ではなく
+    // 置き場所を間違えたフラグとみなす。
     if (args.startsWith('--') && VISION_TIMEOUT_FLAG_PATTERN.test(args)) {
       return {
         type: 'message',
@@ -636,6 +739,9 @@ export const modelCommand: SlashCommand = {
         content: t('--timeout can only be used with --vision.'),
       };
     }
+    // 【補足】--voice: 音声文字起こし用モデルの設定。モデル未指定なら、対話モードは選択ダイアログ、
+    // それ以外は現在値の表示。指定時は全設定モデルから ID 完全一致で 1 件に絞れること、
+    // かつ音声入力に対応したモデルであること（isSelectableVoiceModel）を確認して voiceModel に保存する。
     const isVoiceModelCommand =
       args === '--voice' || args.startsWith('--voice ');
     if (isVoiceModelCommand) {
@@ -693,6 +799,7 @@ export const modelCommand: SlashCommand = {
           ),
         };
       }
+      // 【補足】`matches[0]!` の `!` は非 null アサーション（直前のチェックで 1 件あることが保証済み）。
       if (!isSelectableVoiceModel(matches[0]!)) {
         return {
           type: 'message',
@@ -709,16 +816,24 @@ export const modelCommand: SlashCommand = {
       };
     }
 
+    // 【補足】--fast: プロンプト候補や投機実行（speculative execution）に使う軽量モデルの設定。
+    // settings の fastModel に保存する。メインモデルとは別のプロバイダーのモデルも指定できる。
     const isFastModelCommand = args === '--fast' || args.startsWith('--fast ');
     if (isFastModelCommand) {
       const modelName = args.replace('--fast', '').trim();
       if (!modelName) {
         // Open model dialog in fast-model mode (interactive) or return current fast model (non-interactive)
+        // fast モデル用モードでモデルダイアログを開く（対話モード）か、現在の fast モデルを返す（非対話モード）。
         if (context.executionMode !== 'interactive') {
           // The picker persists `authType:id\0<baseUrl>`; report the selector.
           // A hand-edited settings.json can hold a non-string value (the
           // workspace-models routes test that shape) — report "not set"
           // instead of throwing on `.split`.
+          //
+          // 日本語
+          // ピッカーは `authType:id\0<baseUrl>` の形で保存するので、セレクター部分（\0 の前）を表示する。
+          // 手で編集した settings.json には文字列以外の値が入っていることがある
+          // （workspace-models のルートのテストがその形を扱っている）。その場合は `.split` で例外を投げず「not set」と表示する。
           const rawFastModel = context.services.settings?.merged?.fastModel;
           const fastModel =
             (typeof rawFastModel === 'string'
@@ -737,6 +852,7 @@ export const modelCommand: SlashCommand = {
         };
       }
       // Set fast model
+      // fast モデルを設定する。
       if (!settings) {
         return {
           type: 'message',
@@ -755,6 +871,8 @@ export const modelCommand: SlashCommand = {
         };
       }
 
+      // 【補足】ACP（IDE 連携）から来る形式（`qwen-route:v1:` で始まるルート ID や `id(authType)`）なら
+      // resolveAcpFastModelSelector() で `authType:id` 形式のセレクターに変換する。通常入力はそのまま使う。
       const fastModelSelector =
         modelName.startsWith(ACP_ROUTE_ID_PREFIX) ||
         parseAcpModelOption(modelName).authType
@@ -763,6 +881,8 @@ export const modelCommand: SlashCommand = {
               config.getAllConfiguredModels(),
             )
           : modelName;
+      // 【補足】即時実行関数（IIFE）で try/catch を式として使い、解析失敗時は undefined にする。
+      // resolveModelId は `authType:modelId` または `modelId` を { authType?, modelId } に分解する。
       const selector = (() => {
         try {
           return fastModelSelector
@@ -808,6 +928,7 @@ export const modelCommand: SlashCommand = {
       persistSetting(settings, 'fastModel', fastModelToPersist, scopeOverride);
       // Sync the runtime Config so forked agents pick up the change immediately
       // without requiring a restart.
+      // 実行中の Config も同期し、フォークされたエージェントが再起動なしで変更をすぐ反映できるようにする。
       config.setFastModel(fastModelToPersist);
       return {
         type: 'message',
@@ -816,6 +937,11 @@ export const modelCommand: SlashCommand = {
       };
     }
 
+    // 【補足】--vision: テキスト専用のメインモデルに画像が渡されたとき、画像を文字起こしする
+    // 「vision bridge」用のモデルとタイムアウトの設定。パターンは:
+    //   - `--vision --timeout 60` → タイムアウトだけ保存
+    //   - `--vision`（モデルなし）→ 対話ならダイアログ、非対話なら現在値表示
+    //   - `--vision <id> [--timeout N]` → モデルを `authType:id[\0baseUrl]` の一意な形にして保存
     if (isVisionArgs(args)) {
       const modelName = args.replace('--vision', '').trim();
       const timeoutMs = timeoutFlag
@@ -831,6 +957,9 @@ export const modelCommand: SlashCommand = {
           ),
         };
       }
+      // 【補足】タイムアウト（と必要ならモデル）を 1 回の書き込みでまとめて保存し、実行中の Config にも反映する。
+      // 保存したスコープより優先度の高い設定（例: システム設定）が別の値を持つ場合は、
+      // 実際に有効な値（merged）が異なる旨を表示する。
       const persistTimeout = (
         settings: LoadedSettings,
         timeoutMs: number,
@@ -876,6 +1005,7 @@ export const modelCommand: SlashCommand = {
       if (!modelName) {
         // Open the model picker in vision mode (interactive) or print the
         // current vision model (non-interactive).
+        // vision モードでモデルピッカーを開く（対話モード）か、現在の vision モデルを表示する（非対話モード）。
         if (context.executionMode !== 'interactive') {
           const visionModel =
             context.services.settings?.merged?.visionModel?.trim();
@@ -971,6 +1101,8 @@ export const modelCommand: SlashCommand = {
       // Pinning the primary itself is a no-op at runtime (the bridge guard skips
       // it and falls back to auto-select), so reject it at set time instead of
       // persisting a dead pin and reporting success.
+      // メインモデル自身をピン留めしても実行時には何も起きない（bridge のガードがそれをスキップして自動選択に戻る）。
+      // そのため、効かないピンを保存して成功と報告するのではなく、設定する時点で拒否する。
       if (config.isCurrentPrimaryModel(matched)) {
         return {
           type: 'message',
@@ -995,9 +1127,12 @@ export const modelCommand: SlashCommand = {
         timeoutLine = persistTimeout(settings, timeoutMs, visionModel);
       }
       // Sync runtime Config so the vision bridge picks it up without a restart.
+      // 実行中の Config を同期し、vision bridge が再起動なしで新しい設定を使うようにする。
       config.setVisionModel(visionModel);
       // The pin is honored even if the model isn't image-capable (the user may
       // know better than our metadata), but warn — the bridge sends images to it.
+      // モデルが画像対応でなくてもピン留めは尊重する（こちらのメタデータよりユーザーの方が詳しい場合がある）。
+      // ただし bridge はそのモデルに画像を送るので警告は出す。
       const visionWarning = isImageCapable(matched)
         ? ''
         : `\n${formatNonVisionModelWarning(modelName)}`;
@@ -1013,6 +1148,8 @@ export const modelCommand: SlashCommand = {
       };
     }
 
+    // 【補足】--compaction: チャット圧縮（コンテキストウィンドウが溢れそうなときの自動要約）に使うモデルの設定。
+    // `clear` で上書き設定を消すと、メインモデルで圧縮するようになる。
     const isCompactionModelCommand =
       args === '--compaction' || args.startsWith('--compaction ');
     if (isCompactionModelCommand) {
@@ -1038,6 +1175,11 @@ export const modelCommand: SlashCommand = {
           // The picker persists `authType:id\0<baseUrl>`; report the selector.
           // A hand-edited settings.json can hold a non-string value — report
           // "not set" instead of throwing on `.trim`.
+          //
+          // 日本語
+          // ピッカーは `authType:id\0<baseUrl>` の形で保存するので、セレクター部分を表示する。
+          // 手で編集した settings.json には文字列以外の値が入っていることがあるため、
+          // `.trim` で例外を投げずに「not set」と表示する。
           const rawCompactionModel =
             context.services.settings?.merged?.compactionModel;
           const compactionModel =
@@ -1119,6 +1261,7 @@ export const modelCommand: SlashCommand = {
         scopeOverride,
       );
       // Sync runtime Config so the compression service picks it up immediately.
+      // 実行中の Config を同期し、圧縮サービスがすぐに新しいモデルを使うようにする。
       config.setCompactionModel(compactionModelToPersist);
       return {
         type: 'message',
@@ -1127,6 +1270,10 @@ export const modelCommand: SlashCommand = {
       };
     }
 
+    // 【補足】--image: 画像生成に使うモデルの設定。画像生成対応（supportsImageGeneration / 旧 imageOnly）の
+    // モデルから一意に 1 件を選び、`authType:id[\0baseUrl]` 形式で保存する。
+    // 保存前に resolveImageGenerationModel() で HTTPS の baseUrl と認証情報の環境変数が揃っているか検証する
+    // （API キーを平文 HTTP で送らないためのセキュリティ上の要件と思われる【推測】）。
     const isImageModelCommand =
       args === '--image' || args.startsWith('--image ');
     if (isImageModelCommand) {
@@ -1245,6 +1392,11 @@ export const modelCommand: SlashCommand = {
     // `/model <id>` switches the session model; `/model <id> <prompt>` runs the
     // prompt on <id> for this turn only (inline one-shot override) without
     // changing or persisting the session model.
+    //
+    // 日本語
+    // `/model <id>` はセッションのモデルを切り替える。`/model <id> <prompt>` は、このターンだけ <id> でプロンプトを
+    // 実行し（インラインの 1 回限りの上書き）、セッションのモデルは変更も保存もしない。
+    // 【補足】最初の空白で「モデル名」と「インラインプロンプト」に分割する。
     const trimmedArgs = args.trim();
     const firstSpace = trimmedArgs.search(/\s/);
     const modelName =
@@ -1253,6 +1405,8 @@ export const modelCommand: SlashCommand = {
       firstSpace === -1 ? '' : trimmedArgs.slice(firstSpace + 1).trim();
     const parsed = parseAcpModelOption(modelName);
     const contentGeneratorConfig = config.getContentGeneratorConfig();
+    // 【補足】現在の認証種別の決定順: 1) 実行中のコンテンツジェネレーター設定 2) 設定で Qwen サブスクリプションが
+    // 選ばれていればそれ 3) 引数の `(authType)` 接尾辞。どれも無く引数も無い対話モードならダイアログを開く。
     const authType =
       contentGeneratorConfig?.authType ??
       (settings.merged.security?.auth?.selectedType ===
@@ -1266,12 +1420,15 @@ export const modelCommand: SlashCommand = {
         ...persistScopeSpread(scopeOverride),
       };
     }
+    // 【補足】管理者ポリシーで認証種別が強制されている場合、それ以外の認証種別への切り替えを拒否する。
     const requestedAuthType = parsed.authType ?? authType;
     const policyError =
       modelName && modelAuthPolicyError(settings, requestedAuthType);
     if (policyError) {
       return { type: 'message', messageType: 'error', content: policyError };
     }
+    // 【補足】Qwen サブスクリプションの場合、利用可能なモデル一覧はプロバイダーから取得する必要があるので、
+    // 検証の前に最新化する（ESC で中断可能）。取得に失敗してキャッシュを使った場合は警告を出す。
     if (modelName && requestedAuthType === AuthType.QWEN_SUBSCRIPTION) {
       context.ui.addItem(
         { type: MessageType.INFO, text: t('Loading models from provider…') },
@@ -1340,6 +1497,11 @@ export const modelCommand: SlashCommand = {
         // pipeline that doesn't thread a per-turn override, so the inline form
         // would silently run on the default model. Reject it there rather than
         // mislead; the two-step `/model <id>` flow still works in ACP.
+        //
+        // 日本語
+        // ACP ホストは、ターンごとの上書きを受け渡さない別のパイプラインを通してセッションのモデルでプロンプトを送る。
+        // そのためインライン形式は黙ってデフォルトのモデルで実行されてしまう。誤解を招くよりも、ここで拒否する。
+        // 2 段階の `/model <id>` の流れは ACP でも引き続き使える。
         if (context.executionMode === 'acp') {
           return {
             type: 'message',
@@ -1354,6 +1516,10 @@ export const modelCommand: SlashCommand = {
         // prompt path doesn't persist the model. Reject the combination to avoid
         // surprising the user with a "(this project)" confirmation that never
         // took effect.
+        //
+        // 日本語
+        // スコープフラグは parseScopeFlags で黙って取り除かれるが、インラインプロンプトの経路ではモデルを保存しない。
+        // 実際には反映されない「(this project)」という確認表示でユーザーを驚かせないよう、この組み合わせは拒否する。
         if (scopeOverride) {
           const scopeFlag = hasProject
             ? '--project'
@@ -1380,6 +1546,15 @@ export const modelCommand: SlashCommand = {
         // generator via the shared check that consumers also enforce. Mismatches
         // are pointed at the two-step `/model <id>` flow, which does switch
         // providers.
+        //
+        // 日本語
+        // ターンごとの上書きは、使用中のプロバイダーのエンドポイントと認証情報を再利用し、モデル ID だけを差し替える。
+        // 別プロバイダー向けに baseUrl や envKey を組み立て直すことはできない。そのため対象は、単に同じ認証種別ではなく
+        // 「同じプロバイダー」に解決されなければならない。さもないと、別の（例: OpenAI 互換の）プロバイダーに属する
+        // 同一 ID のモデルが、使用中のエンドポイント／アカウントに送られてしまう。
+        // まず明示的に異なる認証種別（`(authType)` 接尾辞）を即座に拒否し、次に、利用側も適用している共通チェックで
+        // プロバイダーの同一性（baseUrl + envKey）が使用中のコンテンツジェネレーターと一致することを要求する。
+        // 一致しない場合は、プロバイダーも切り替える 2 段階の `/model <id>` の流れを案内する。
         const sameAuthType = targetAuthType === authType;
         if (
           !sameAuthType ||
@@ -1394,6 +1569,8 @@ export const modelCommand: SlashCommand = {
             ),
           };
         }
+        // 【補足】modelOverride 付きの submit_prompt を返すと、slashCommandProcessor.ts 側がこのターンだけ
+        // 指定モデルで送信する。プロンプトは @file 展開されずにそのまま送られる（description に記載のとおり）。
         return {
           type: 'submit_prompt',
           content: inlinePrompt,
@@ -1416,6 +1593,8 @@ export const modelCommand: SlashCommand = {
         scopeOverride,
         context.executionPolicy?.persistModelSelection !== false,
       );
+      // 【補足】ACP（デーモン経由のセッション）では、切り替えたモデルをセッション情報として記録し、
+      // セッション再開時にも同じモデルが復元されるようにする【推測】。
       if (context.executionMode === 'acp') {
         await recordDaemonSessionModelFromConfig(config);
       }
@@ -1427,8 +1606,11 @@ export const modelCommand: SlashCommand = {
     }
 
     // Non-interactive/ACP: set model if an arg was provided, otherwise show current model
+    // 非対話／ACP: 引数があればモデルを設定し、無ければ現在のモデルを表示する。
+    // 【補足】引数ありの場合は上の if (modelName) で処理済みなので、ここに来るのは引数なしの場合だけ。
     if (context.executionMode !== 'interactive') {
       // /model with no args — show current model
+      // 引数なしの /model — 現在のモデルを表示する。
       const currentModel = config.getModel() ?? 'unknown';
       return {
         type: 'message',

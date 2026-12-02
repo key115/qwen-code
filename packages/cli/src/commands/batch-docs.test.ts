@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/cli/src/commands/batch-docs.ts（Batch ワークフローの
+// 「文書変換」部分）の単体テスト。batch-workflow.ts が submit 時に使う
+// freezeRequest / assembleRequests と、collect 時に使う parseOutputJsonl / classifyResult /
+// deliverResult、およびトークン概算 estimateTokens を検証する。
+// 重点は 3 つ: (1) リアルタイム（通常チャット）と同じ生成パラメーターを Batch でも再現すること、
+// (2) プロジェクトルート外（../・絶対パス・シンボリックリンク）を読まない／書かないこと、
+// (3) 結果は検証してから既存ファイルを上書きせずに配信すること。
+// 実ファイルシステム上の一時ディレクトリ（root）を使って動作させる。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,6 +29,8 @@ import {
 } from './batch-docs.js';
 import { validatePlan, type TaskItem } from './batch-task.js';
 
+// 【補足】テスト共通の計画（plan）。validatePlan()（batch-task.ts、zod スキーマで検証）を通した
+// 正規の BatchPlan で、中国語の docs/zh/intro.md を英訳して docs/en/intro.md に出す 1 項目を持つ。
 const plan = validatePlan(
   {
     version: 1,
@@ -37,6 +47,8 @@ const plan = validatePlan(
   'plan.json',
 );
 
+// 【補足】TaskItem（タスク台帳の 1 項目）を作るヘルパー。Partial<TaskItem> は全プロパティを
+// 省略可能にした型で、必要なフィールドだけをスプレッド構文で上書きできる。
 const item = (overrides: Partial<TaskItem> = {}): TaskItem => ({
   id: 'intro',
   source: 'docs/zh/intro.md',
@@ -47,6 +59,8 @@ const item = (overrides: Partial<TaskItem> = {}): TaskItem => ({
 
 let root: string;
 
+// 【補足】各テストごとに一時ディレクトリをプロジェクトルートとして作り、元文書
+// docs/zh/intro.md を置く。afterEach で丸ごと削除する。
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-docs-'));
   fs.mkdirSync(path.join(root, 'docs', 'zh'), { recursive: true });
@@ -61,6 +75,9 @@ afterEach(() => {
 });
 
 describe('assembleRequests', () => {
+  // 【補足】1 項目から 1 つの Chat Completions リクエスト行が作られること。custom_id は
+  // 「項目 ID#試行回数」、messages は system と「指示＋<document> で囲んだ元文書」の user、
+  // 送信時の元文書ハッシュ（sourceSha256）と入力トークン概算が記録されることを確認する。
   it('builds a self-contained request per item with the source embedded', () => {
     const [request] = assembleRequests(plan, [item()], 1, root, 'qwen-plus');
     expect(request.customId).toBe('intro#1');
@@ -82,6 +99,7 @@ describe('assembleRequests', () => {
     expect(request.inputTokens).toBeGreaterThan(0);
   });
 
+  // 【補足】`../` でプロジェクト外を指す元文書パスは、読み込む前に AssemblyError で拒否すること。
   it('refuses a source path that escapes the project root', () => {
     expect(() =>
       assembleRequests(
@@ -94,6 +112,7 @@ describe('assembleRequests', () => {
     ).toThrow(AssemblyError);
   });
 
+  // 【補足】絶対パスの元文書も同様に拒否すること。
   it('refuses an absolute source path', () => {
     expect(() =>
       assembleRequests(
@@ -106,6 +125,8 @@ describe('assembleRequests', () => {
     ).toThrow(AssemblyError);
   });
 
+  // 【補足】元文書が読めないときのエラーにパスが含まれること（正規表現の `.` は OS ごとの
+  // パス区切り文字 / と \ のどちらにも一致させるため）。
   it('names the missing source when it cannot be read', () => {
     expect(() =>
       assembleRequests(
@@ -118,6 +139,8 @@ describe('assembleRequests', () => {
     ).toThrow(/docs.zh.gone\.md/);
   });
 
+  // 【補足】プロジェクト内にあるがプロジェクト外を指すシンボリックリンクは、実パスで確認して
+  // 拒否すること（秘密ファイルをアップロードしてしまうのを防ぐセキュリティ検証）。
   it('refuses a source that symlinks out of the project', () => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-outside-'));
     try {
@@ -140,6 +163,9 @@ describe('assembleRequests', () => {
     }
   });
 
+  // 【補足】freezeRequest で固定したパラメーター（temperature・max_tokens・enable_thinking）が
+  // 本文に入り、計画（plan）が明示した maxOutputTokens / enableThinking だけが上書きされること。
+  // bodyOf は計画と固定済みリクエストから本文を取り出すローカルヘルパー。
   it('sends the frozen realtime parameters and lets the plan override only what it sets', () => {
     const request = freezeRequest({
       samplingParams: { temperature: 0.3, max_tokens: 2048 },
@@ -164,6 +190,9 @@ describe('assembleRequests', () => {
       'enable_thinking',
     );
   });
+  // 【補足】段階指定（tiered）系モデルで、固定時は思考無効（reasoning_effort: 'none'）でも、
+  // 計画が enableThinking: true なら本文から無効化指定が外れること。
+  // また、本文の組み立てで固定済み request.params 自体は書き換わらない（コピーして使う）ことも確認する。
   it('enables tiered thinking when the frozen model settings disabled it', () => {
     const request = freezeRequest({ reasoning: false }, 'qwen3.8-max');
     const body = assembleRequests(
@@ -180,7 +209,11 @@ describe('assembleRequests', () => {
   });
 });
 
+// 【補足】freezeRequest(): リアルタイムの生成設定から Batch 用パラメーターを固定する処理の検証。
+// リアルタイム経路と同じ優先順位・同じ通信形式（wire shape）を再現できるかが焦点。
 describe('freezeRequest', () => {
+  // 【補足】思考無効の表現がモデル系列ごとに異なること（qwen3.8-max は reasoning_effort: 'none'、
+  // qwen-plus は enable_thinking: false、gpt 系は何も送らず notes に「再現しない」と残す）。
   it('disables thinking in the wire shape realtime uses for the model', () => {
     // Tiered Qwen reads reasoning_effort; other Qwen models the switch.
     // 段階的な設定を持つ Qwen モデルは reasoning_effort を、他の Qwen モデルは有効・無効の切り替えを参照する。
@@ -197,6 +230,8 @@ describe('freezeRequest', () => {
     expect(gpt.notes.join()).toMatch(/not reproduced for gpt-5.4/);
   });
 
+  // 【補足】固定パラメーターが max_completion_tokens を使っていれば、計画の出力上限もそのキーに
+  // 書き、max_tokens は併記しないこと（両方あると拒否するエンドポイントがあるため）。
   it('writes the output limit under the budget key the frozen params use', () => {
     const [request] = assembleRequests(
       { ...plan, maxOutputTokens: 4096 },
@@ -211,6 +246,8 @@ describe('freezeRequest', () => {
     expect(body).not.toHaveProperty('max_tokens');
   });
 
+  // 【補足】samplingParams と extra_body をそのまま統合し（extra_body が後勝ち）、
+  // null の値（top_k: null）は送らないこと。
   it('sends samplingParams and extra_body verbatim, as realtime does', () => {
     const { params } = freezeRequest({
       samplingParams: {
@@ -229,6 +266,8 @@ describe('freezeRequest', () => {
     });
   });
 
+  // 【補足】思考必須モデル（thinkingMandatory）では、extra_body に思考無効の指定があっても
+  // 取り除き、notes に「無効にできない」と記録すること。
   it('removes a disabling effort from thinking-mandatory models', () => {
     const request = freezeRequest(
       {
@@ -241,6 +280,7 @@ describe('freezeRequest', () => {
     expect(request.notes.join()).toMatch(/cannot be disabled/);
   });
 
+  // 【補足】enable_thinking の決まり方がリアルタイムと同じ優先順位になること。
   it('resolves the thinking switch with the realtime precedence', () => {
     // extra_body is merged last on the realtime wire, so it wins.
     // リアルタイム経路では extra_body を最後に統合するので、その値が優先される。
@@ -262,6 +302,8 @@ describe('freezeRequest', () => {
     ).toBe(false);
   });
 
+  // 【補足】reasoning: false は extra_body.enable_thinking: true より優先されること
+  // （qwen-plus は enable_thinking: false、tiered 系は reasoning_effort: 'none' になる）。
   it('lets a disabled reasoning beat a preset that enables thinking', () => {
     // The ModelStudio presets carry `extra_body.enable_thinking: true`, and
     // realtime applies `reasoning: false` only after merging extra_body — so
@@ -281,6 +323,8 @@ describe('freezeRequest', () => {
     expect(tiered).not.toHaveProperty('enable_thinking');
   });
 
+  // 【補足】思考必須モデルでは reasoning: false でも無効化パラメーターを送らず、
+  // thinkingMandatory フラグを結果に引き継ぎ、notes に理由を残すこと。
   it('never disables thinking on a thinking-mandatory model', () => {
     const frozen = freezeRequest({
       reasoning: false,
@@ -291,6 +335,8 @@ describe('freezeRequest', () => {
     expect(frozen.notes.join()).toMatch(/cannot be disabled/);
   });
 
+  // 【補足】reasoning.effort（思考の強度）を Batch で再現できないときは、推測で値を入れず notes に残し、
+  // 表示（describeThinking）は「provider default」になること。
   it('reports a reasoning effort it cannot reproduce instead of guessing', () => {
     const frozen = freezeRequest({ reasoning: { effort: 'high' } });
     expect(frozen.params).not.toHaveProperty('enable_thinking');
@@ -299,6 +345,8 @@ describe('freezeRequest', () => {
   });
 });
 
+// 【補足】parseOutputJsonl(): プロバイダーが返す結果ファイル（JSONL: 1 行 1 JSON）の解析。
+// 空行は無視し、壊れた行はハンドラーがなければ行番号付きで例外、あれば報告してスキップする。
 describe('parseOutputJsonl', () => {
   it('parses lines and skips blanks', () => {
     const lines = parseOutputJsonl(
@@ -321,6 +369,9 @@ describe('parseOutputJsonl', () => {
   });
 });
 
+// 【補足】classifyResult(): 結果 1 行を「配信してよい（ok）」か「失敗（failed）」かに分類する。
+// HTTP 200 でも、出力切れ・ツール呼び出し・空の本文は成果物として使えないので failed にする。
+// okBody は正常な Chat Completions 応答本文を作るヘルパー。
 describe('classifyResult', () => {
   const okBody = (content: string, finish = 'stop') => ({
     choices: [
@@ -328,6 +379,7 @@ describe('classifyResult', () => {
     ],
   });
 
+  // 【補足】finish_reason: 'stop' で本文がある正常応答は ok。
   it('accepts a complete completion', () => {
     const verdict = classifyResult({
       custom_id: 'a#1',
@@ -349,6 +401,7 @@ describe('classifyResult', () => {
     expect(verdict).toEqual({ kind: 'ok', content: doc });
   });
 
+  // 【補足】リクエスト単位のステータスが 200 以外（429 など）なら failed。
   it('rejects a non-200 request status', () => {
     const verdict = classifyResult({
       custom_id: 'a#1',
@@ -357,6 +410,7 @@ describe('classifyResult', () => {
     expect(verdict.kind).toBe('failed');
   });
 
+  // 【補足】行に error フィールドがある（プロバイダー側エラー）なら failed。
   it('rejects provider-level errors', () => {
     const verdict = classifyResult({
       custom_id: 'a#1',
@@ -365,6 +419,8 @@ describe('classifyResult', () => {
     expect(verdict.kind).toBe('failed');
   });
 
+  // 【補足】出力上限で途中切れ（finish_reason=length）なら failed で truncated: true。
+  // if で verdict.kind を絞り込むのは、ユニオン型の型ガード（failed のときだけ reason を参照できる）。
   it('rejects truncated output (finish_reason=length)', () => {
     const verdict = classifyResult({
       custom_id: 'a#1',
@@ -377,6 +433,7 @@ describe('classifyResult', () => {
     }
   });
 
+  // 【補足】モデルがツール呼び出しを返したら failed（このワークフローはツールを実行しない）。
   it('rejects tool calls — this workflow executes none of them', () => {
     const verdict = classifyResult({
       custom_id: 'a#1',
@@ -396,6 +453,7 @@ describe('classifyResult', () => {
     if (verdict.kind === 'failed') expect(verdict.reason).toMatch(/tool calls/);
   });
 
+  // 【補足】tool_calls が空配列なら呼び出しなしとみなして ok。
   it('accepts an empty tool_calls array', () => {
     const verdict = classifyResult({
       custom_id: 'a#1',
@@ -414,6 +472,7 @@ describe('classifyResult', () => {
     expect(verdict).toEqual({ kind: 'ok', content: '# Intro' });
   });
 
+  // 【補足】本文が空白だけなら failed。
   it('rejects empty content', () => {
     const verdict = classifyResult({
       custom_id: 'a#1',
@@ -422,6 +481,8 @@ describe('classifyResult', () => {
     expect(verdict.kind).toBe('failed');
   });
 
+  // 【補足】コードフェンス ``` の数が奇数でも ok。途中切れの判定は finish_reason だけで行い、
+  // 本文の形から推測しないことを確認する。
   it('accepts content with an odd number of ``` (truncation is finish_reason)', () => {
     const verdict = classifyResult({
       custom_id: 'a#1',
@@ -434,10 +495,14 @@ describe('classifyResult', () => {
   });
 });
 
+// 【補足】deliverResult(): 検証済みの結果を出力先ファイルに書き込む処理。
+// 「上書きしない」が契約で、問題があれば held（保留）として理由を返す。
+// 元文書が送信時から変わっていないか（sha256 比較）、出力先がプロジェクト内かも確認する。
 describe('deliverResult', () => {
   const content = '# Intro\n\nHello, world.\n';
   const sourceHash = sha256('# 介绍\n\n你好，世界。\n');
 
+  // 【補足】出力先が無ければ作成して delivered。一時ファイル等のゴミが残らないことも確認する。
   it('writes a new target and reports delivery', () => {
     const outcome = deliverResult(item(), content, root, sourceHash);
     expect(outcome.kind).toBe('delivered');
@@ -447,6 +512,8 @@ describe('deliverResult', () => {
     expect(fs.readdirSync(path.join(root, 'docs', 'en'))).toEqual(['intro.md']);
   });
 
+  // 【補足】存在確認の後、書き込みまでの間に出力先が作られた競合（TOCTOU）でも上書きしないこと。
+  // existsSync をスパイで「存在しない」と嘘をつかせ、排他的書き込み（'wx' フラグ）で弾かれることを確認する。
   it('holds instead of overwriting a target that appears while delivering', () => {
     const target = path.join(root, 'docs', 'en', 'intro.md');
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -466,12 +533,15 @@ describe('deliverResult', () => {
     }
   });
 
+  // 【補足】同じ内容が既にあれば delivered（collect を再実行しても同じ結果＝冪等）。
   it('is idempotent: an identical existing target still counts as delivered', () => {
     deliverResult(item(), content, root, sourceHash);
     const outcome = deliverResult(item(), content, root, sourceHash);
     expect(outcome.kind).toBe('delivered');
   });
 
+  // 【補足】書き込みの途中で失敗（ENOSPC）した場合、自分が作った不完全なファイルを削除してから
+  // 例外を投げること。writeFileSync をスパイして、出力先にだけ途中まで書いて失敗させる。
   it('removes its own partial write when the write fails after creating the file', () => {
     const target = path.join(root, 'docs', 'en', 'intro.md');
     const writeFileSync = fs.writeFileSync.bind(fs);
@@ -501,6 +571,7 @@ describe('deliverResult', () => {
     }
   });
 
+  // 【補足】出力先に別内容（利用者の編集など）があれば held とし、既存ファイルを変えないこと。
   it('holds when the target exists with different content', () => {
     fs.mkdirSync(path.join(root, 'docs', 'en'), { recursive: true });
     fs.writeFileSync(path.join(root, 'docs', 'en', 'intro.md'), 'user edits');
@@ -513,12 +584,14 @@ describe('deliverResult', () => {
     ).toBe('user edits');
   });
 
+  // 【補足】送信後に元文書が変わっていれば（ハッシュ不一致）held。古い入力の変換結果を書かない。
   it('holds when the source changed after submission', () => {
     const outcome = deliverResult(item(), content, root, sha256('different'));
     expect(outcome.kind).toBe('held');
     if (outcome.kind === 'held') expect(outcome.reason).toMatch(/changed/);
   });
 
+  // 【補足】元文書が削除されていれば held。
   it('holds when the source vanished', () => {
     fs.rmSync(path.join(root, 'docs', 'zh', 'intro.md'));
     const outcome = deliverResult(item(), content, root, sourceHash);
@@ -527,6 +600,7 @@ describe('deliverResult', () => {
       expect(outcome.reason).toMatch(/no longer readable/);
   });
 
+  // 【補足】出力先が `../` でプロジェクト外を指す場合は held。
   it('refuses a target that escapes the project root', () => {
     const outcome = deliverResult(
       item({ target: '../outside.md' }),
@@ -537,6 +611,7 @@ describe('deliverResult', () => {
     expect(outcome.kind).toBe('held');
   });
 
+  // 【補足】出力先ディレクトリがプロジェクト外へのシンボリックリンクなら held とし、外部に書かないこと。
   it('refuses a target whose directory symlinks out of the project', () => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-outside-'));
     try {
@@ -555,6 +630,10 @@ describe('deliverResult', () => {
     }
   });
 
+  // 【補足】output → .qwen のように、通常のパスに見えて実体が隠しディレクトリ（設定置き場）を
+  // 指すリンク経由の出力は、子ディレクトリを作る前に held にすること
+  // （batch-task.ts の targetProblem() が隠しパスへの書き込みを禁止している）。
+  // 'junction' は Windows 用のリンク種別指定で、他 OS では無視される。
   it('holds a visible symlink into a hidden directory before creating children', () => {
     fs.mkdirSync(path.join(root, '.qwen'));
     fs.symlinkSync(
@@ -597,6 +676,8 @@ describe('deliverResult', () => {
   });
 });
 
+// 【補足】estimateTokens(): 予算見積もり用の概算トークン数。最低 1 を返し、入力が増えれば増える。
+// ラテン文字は約 4 文字/トークン、CJK（中日韓）文字はより密な約 1.5 文字/トークンで数える。
 describe('estimateTokens', () => {
   it('grows with input and never returns zero', () => {
     expect(estimateTokens('')).toBe(1);

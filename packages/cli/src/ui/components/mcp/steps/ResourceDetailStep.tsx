@@ -47,9 +47,13 @@ export const ResourceDetailStep: React.FC<ResourceDetailStepProps> = ({
   const friendlyName = resource.title || resource.name;
   const showName = friendlyName && friendlyName !== resource.uri;
 
+  // 【補足】JSX 内コメントの訳:
+  // - 资源元信息: リソースのメタ情報
+  // - 资源描述: リソースの説明
+  // - 如何引用：告诉用户在对话里输入 @server:uri 即可注入内容: 参照方法: 会話で @server:uri と入力すればリソースの内容を注入できることをユーザーに伝える
   return (
     <Box flexDirection="column" gap={1}>
-      {/* 资源元信息 （リソースのメタ情報） */}
+      {/* 资源元信息 */}
       <Box flexDirection="column">
         <Box>
           <Box width={LABEL_WIDTH}>
@@ -96,7 +100,7 @@ export const ResourceDetailStep: React.FC<ResourceDetailStepProps> = ({
         )}
       </Box>
 
-      {/* 资源描述 （リソースの説明） */}
+      {/* 资源描述 */}
       {resource.description && (
         <Box flexDirection="column">
           <Text color={theme.text.primary} bold>
@@ -106,7 +110,7 @@ export const ResourceDetailStep: React.FC<ResourceDetailStepProps> = ({
         </Box>
       )}
 
-      {/* 如何引用：告诉用户在对话里输入 @server:uri 即可注入内容 （参照方法: 会話で @server:uri と入力すればリソースの内容を注入できることをユーザーに伝える） */}
+      {/* 如何引用：告诉用户在对话里输入 @server:uri 即可注入内容 */}
       <Box flexDirection="column">
         <Text color={theme.text.primary} bold>
           {t('Reference in chat')}:

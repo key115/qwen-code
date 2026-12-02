@@ -7,6 +7,15 @@
 import { themeManager } from './themes/theme-manager.js';
 import type { ColorsTheme } from './themes/theme.js';
 
+// 【補足】このファイルの役割: 現在アクティブなテーマの「基本配色（ColorsTheme）」を
+// どこからでも `Colors.AccentRed` のように参照できるようにする窓口オブジェクト。
+// ui/components/TodoDisplay.tsx、PermissionsDialog.tsx など多数の UI 部品が import している。
+// 用途別の色（テキスト・枠線など）は ui/semantic-colors.ts 側が担当する。
+
+// 【補足】各プロパティは getter（`get X() {...}`）で定義されている。
+// 値をコピーして保持するのではなく、参照されるたびに themeManager.getActiveTheme() を呼ぶので、
+// /theme でテーマを切り替えた直後でも常に最新の色が返る（Java でいう毎回 getter を呼ぶのと同じ）。
+// 型注釈 `: ColorsTheme` により、ColorsTheme のキーを 1 つでも書き漏らすとコンパイルエラーになる。
 export const Colors: ColorsTheme = {
   get type() {
     return themeManager.getActiveTheme().colors.type;

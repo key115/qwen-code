@@ -10,6 +10,20 @@
 // 日本語
 // Qwen Code CLI のドイツ語訳
 
+// 【補足】このファイルの役割: CLI の UI 文言のドイツ語辞書（TranslationDict）。
+// キーは英語の原文、値はドイツ語訳。`{{name}}` はプレースホルダーで、
+// packages/cli/src/i18n/index.ts の t(key, params) が実引数に置き換える。
+// 読み込みは同ファイルの loadTranslationsAsync() が担い、~/.qwen/locales/de.js（ユーザー上書き）→
+// ビルド済み dist/locales/de.js → ソース横の ./locales/de.js の順に動的 import() で探す。
+// 言語コード 'de' は packages/cli/src/i18n/languages.ts で定義されている。
+// キーが無い場合は t() が英語のキーをそのまま返す（英語フォールバック）。
+// 英語へのフォールバックを禁止するキーは packages/cli/src/i18n/mustTranslateKeys.ts に列挙され、
+// mustTranslateKeys.test.ts が英語以外の全ロケール（このファイルを含む）で訳の有無を検査する。
+// 【補足】`export default { ... }` は ESM のデフォルトエクスポート。Java の static な Map 定数に近いが、
+// キーは識別子として有効なら引用符を省略できる（例: `user:`）。
+// 【補足】キーは英語の UI 文言そのもの。呼び出し側の英語文言を変えたらここのキーも合わせて変えないと、
+// 一致するキーが見つからず t() が英語を表示してしまう（エラーにはならない）。
+
 export default {
   user: 'Benutzer',
   assistant: 'Assistent',
@@ -1215,7 +1229,8 @@ export default {
   // Needs translation
   //
   // 日本語
-  // 要翻訳
+  // 翻訳が必要（値がまだ英語のまま）
+  // 【補足】値が英語のままなので、ドイツ語表示でも英語の文言が出る（未翻訳エントリ）。
   ' (not in model registry)': ' (not in model registry)',
 
   // ============================================================================
@@ -1848,6 +1863,7 @@ export default {
   //
   // 日本語
   // 読み込み中の表示
+  // 【補足】同じ見出しが直前にもあり、このセクションにはエントリが無い（見出しだけが残っている）。
 
   // ============================================================================
   // Extension Settings Input
@@ -2458,6 +2474,8 @@ export default {
   //
   // 日本語
   // reload-plugins コマンド
+  // 【補足】単数形・複数形を別キーで持つ。packages/cli/src/ui/commands/reload-plugins-command.ts の
+  // summaryCountTerm() が件数に応じてどちらのキーを t() に渡すか選ぶ。値は英語のまま（未翻訳）。
   '{{count}} extension': '{{count}} extension',
   '{{count}} extensions': '{{count}} extensions',
   '{{count}} command': '{{count}} command',

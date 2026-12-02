@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// 【補足】このファイルの役割: マッチャー対応のフックイベント（例: PreToolUse / PostToolUse など、ツール名で
-// 対象を絞れるイベント）の詳細画面。マッチャー（'*' や 'Bash' などの絞り込み条件）ごとのグループ一覧を表示する。
+// 【補足】このファイルの役割: マッチャー対応のフックイベント（例: PreToolUse / PostToolUse など、ツール名や
+// エージェント種別などで対象を絞れるイベント）の詳細画面。マッチャー（'*' や 'Bash' などの絞り込み条件）ごとのグループ一覧を表示する。
 // - 呼び出し元: HookDetailStep.tsx（supportsMatchers() が true のとき）。
 // - 各行は「番号. [設定元ラベル] マッチャー」と、右側にそのグループのフック件数を表示する。
 //   Enter で HookMatcherDetailStep.tsx（グループ内のフック一覧）へ進む（キー処理は HooksManagementDialog.tsx）。

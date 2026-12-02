@@ -21,6 +21,17 @@ import { createServer } from 'node:net';
 import lockfile from 'proper-lockfile';
 import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
 
+// 【補足】このファイルの役割: マネージドローカルサーブのデータディレクトリ（既定 ~/.qwen/managed-local）を開き、
+// 排他ロックを取り、永続状態 state.json（ポート番号・各種トークン/鍵）を読み込むか初回生成する。
+// 呼び出し元: packages/cli/src/serve/managed-local-serve.ts の runManagedLocalServe()（openManagedLocalState()）。
+// state.json はデータベース等と一緒に保管すべきもので、片方だけ失うと復旧できないため厳格に検査する。
+
+// 【補足】永続状態の各項目:
+// - installationId: インストールごとの UUID（テナント ID `local-<id>` に使う）。
+// - publicToken: WebShell（フロントドア）にアクセスするためのトークン。
+// - signingKey: Java サーバーへの署名付きリクエスト用の鍵。harnessToken / brokerToken: 内部サービス間の認証トークン。
+// - writerBindingKey / runtimeCredentialKey: セッションストア・ランタイム資格情報用の鍵。
+// - capabilityDigest: Harness の能力ダイジェスト（起動確認で照合する）。javaPort / harnessPort: 内部サービスのポート。
 export interface ManagedLocalState {
   schemaVersion: 1;
   installationId: string;
@@ -43,6 +54,9 @@ const HEX_SECRETS = [
   'writerBindingKey',
 ] as const;
 
+// 【補足】state.json の内容を検証する。UUID v4 形式、64 桁 hex の秘密値、base64 の 32 バイト鍵、
+// `sha256:` 付きダイジェスト、1〜65535 の互いに異なる 2 つのポート。
+// 旧バージョンにあった brokerPort は分割代入で取り除いてから返す（`_` 始まりは未使用変数の慣例）。
 export function validateManagedLocalState(value: unknown): ManagedLocalState {
   if (!value || typeof value !== 'object')
     throw new Error('Invalid local state');
@@ -77,6 +91,8 @@ export function validateManagedLocalState(value: unknown): ManagedLocalState {
   return current;
 }
 
+// 【補足】ポート 0 で一時的に listen して OS に空きポートを割り当てさせ、その番号を得てすぐ閉じる。
+// 閉じた後に他のプロセスが同じポートを取る可能性は残る（一般的な手法の限界）。
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = createServer();
@@ -93,6 +109,15 @@ async function freePort(): Promise<number> {
   });
 }
 
+// 【補足】処理の流れ:
+// 1. ディレクトリを 0700 で作成し、シンボリックリンクでないことを確認して実パスに解決。
+// 2. 実パスから / までの祖先に .git があれば拒否（プロジェクト内に秘密やデータを置かない）。
+// 3. 既に中身があるのに state.json が無い場合は拒否（状態を失ったデータを誤って再初期化しない）。
+// 4. proper-lockfile で .launcher.lock を取得（retries: 0 なので、他のランチャーが使用中なら即エラー）。
+// 5. state.json があれば「通常ファイル・リンクでない・16 KiB 以下・グループ/他者の権限なし」を確認して検証。
+//    無ければ空きポート 2 つと乱数の秘密値で新規作成し、一時ファイル（'wx'）→ rename で原子的に書き込む。
+// 6. 子ディレクトリ（database, runtime, worker-home, harness, workspaces, legacy, logs）を private で用意。
+// 戻り値の release() はロック解放関数で、呼び出し側が終了時に呼ぶ。途中で失敗したらここで解放する。
 export async function openManagedLocalState(
   directory = path.join(Storage.getGlobalQwenDir(), 'managed-local'),
 ): Promise<{
@@ -112,6 +137,7 @@ export async function openManagedLocalState(
       inGit = true;
     } catch {
       /* absent */
+      // （.git が存在しない）
     }
     if (inGit)
       throw new Error(

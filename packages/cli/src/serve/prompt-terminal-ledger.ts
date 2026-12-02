@@ -417,7 +417,8 @@ export async function reconcileDanglingPromptTerminals(
       // writes postdating the terminal could be attributed to the target.
       // `prompt_deadline_exceeded` 終端は、そのターンの書き込みを遮断しない。期限切れの経路は FIFO を解放する一方、
       // 固まったエージェントはストリーミングを続けることが明示的に許されている（DAEMON-003）。そのため、
-      // 終端より後の古い書き込みが対象に帰属されてしまう可能性がある（よってこの場合は照合を諦める）。
+      // 終端より後の古い書き込みが対象に帰属されてしまう可能性がある。
+      // 【補足】よってこの終端が 1 件でもあれば照合を諦めて return する。
       if (record.code === 'prompt_deadline_exceeded') return;
       lastOtherTerminalAt = Math.max(lastOtherTerminalAt, record.at);
     }
@@ -664,7 +665,7 @@ function isCompressionResetRecord(record: ChatRecord): boolean {
  * 答えは関係なくなる。逆に除去を「始めた」り条件を緩めたりした場合は、射影からユーザーエントリが消える一方で
  * この写しは false を返すので、完了ガードが拒否し、そのコマンドの promptId は `unknown` のままになる。
  * それは「欠けた」終端であり、このモジュールに許された失敗である。誤った終端には決してならない。
- * 【補足】判定条件: result フェーズでモデルに送られておらず、出力項目がすべて assistant 型であり、
+ * 【補足】判定条件: result フェーズでモデルに送られておらず、出力項目が 1 件以上かつすべて assistant 型であり、
  * 直前のレコードが subtype なしの user メッセージで、テキスト 1 パートのみ・その内容がコマンド文字列（rawCommand）と一致すること。
  */
 function isLocalSlashCommandResult(

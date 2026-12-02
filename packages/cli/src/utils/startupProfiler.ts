@@ -41,6 +41,14 @@
  * `outer-` を付け、子プロセスのレポートと区別する。
  * 無効時は環境変数を 1 回確認するだけ。
  */
+// 【補足】このファイルの役割（上の説明の補足）: 起動時間の計測結果をモジュールスコープの変数（シングルトン状態）に溜め、
+// finalizeStartupProfile() で JSON レポートとして書き出す。
+// 主な呼び出し元: packages/cli/src/cli.ts（initStartupProfiler）、packages/cli/src/llm.tsx（チェックポイント・イベント）、
+// packages/cli/src/ui/AppContainer.tsx / packages/cli/src/nonInteractive/session.ts /
+// packages/cli/src/serve/run-qwen-serve.ts（finalizeStartupProfile）、packages/cli/src/startup/startup-prefetch.ts（イベント）。
+// 【注意: 実装との差異】上の英語説明は「index.ts / llm.tsx に組み込み済み」とあるが、initStartupProfiler() を
+// 呼んでいるのは packages/cli/src/cli.ts（packages/cli/index.ts から動的 import される）である。
+// performance.now() は高精度の単調増加タイマー（ms、小数あり）で、Java の System.nanoTime() に相当する。
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -49,6 +57,8 @@ import { performance } from 'node:perf_hooks';
 import type { StartupEventAttrs } from '@qwen-code/qwen-code-core';
 import { isServeFastPathArgv } from './serve-fast-path-argv.js';
 
+// 【補足】Checkpoint は profileCheckpoint() で記録する内部データ（絶対時刻）。StartupPhase は
+// レポート用に「開始時刻・所要時間（T0 基準の ms）」へ変換したもの。StartupEvent は回数制限のない個別イベント。
 interface Checkpoint {
   name: string;
   timestamp: number;
@@ -82,28 +92,29 @@ export interface StartupEvent {
 export type DerivedPhases = Partial<{
   /** Time from process start to T0 (covers V8 module-eval). （プロセス起動から T0 までの時間。V8 のモジュール評価を含む。） */
   module_load: number;
-  /** T0 → after_load_settings. */
+  /** T0 → after_load_settings. （T0 から設定読み込み完了まで。） */
   settings_time: number;
-  /** after_load_settings → after_load_cli_config. */
+  /** after_load_settings → after_load_cli_config. （設定読み込み完了から CLI 設定の構築完了まで。） */
   config_time: number;
-  /** after_load_cli_config → after_initialize_app. */
+  /** after_load_cli_config → after_initialize_app. （CLI 設定の構築完了からアプリ初期化完了まで。） */
   init_time: number;
-  /** T0 → before_render. */
+  /** T0 → before_render. （T0 から UI 描画開始直前まで。） */
   pre_render: number;
-  /** T0 → first_paint. */
+  /** T0 → first_paint. （T0 から最初の画面描画まで。） */
   to_first_paint: number;
   /** T0 → input_enabled. (Real TTI.) （T0 から input_enabled まで。実際に操作できるようになるまでの時間（TTI）。） */
   to_input_enabled: number;
   /** Duration of `config.initialize()` (interactive only). （`config.initialize()` の所要時間。対話モードのみ。） */
   config_initialize_dur: number;
-  /** T0 → mcp_first_tool_registered. */
+  /** T0 → mcp_first_tool_registered. （T0 から最初の MCP ツール登録まで。） */
   mcp_first_tool: number;
-  /** T0 → mcp_all_servers_settled. */
+  /** T0 → mcp_all_servers_settled. （T0 からすべての MCP サーバーの接続処理が決着するまで。） */
   mcp_all_settled: number;
   /** mcp_first_tool_registered → gemini_tools_updated lag. （mcp_first_tool_registered から gemini_tools_updated までの遅延。） */
   gemini_tools_lag: number;
 }>;
 
+// 【補足】~/.qwen/startup-perf/*.json に書き出されるレポートの形。夜間 CI などでしきい値チェックに使う想定。
 export interface StartupReport {
   timestamp: string;
   sessionId: string;
@@ -124,6 +135,10 @@ export interface StartupReport {
   arch: string;
 }
 
+// 【補足】以下はプロファイラーの状態を保持するモジュールスコープ変数（プロセス内で 1 つだけ存在する。
+// Java の static フィールド相当）。resetStartupProfiler() ですべて初期値に戻す。
+// - enabled: 計測が有効か / finalized: レポート確定済みか（以降の記録を止める）
+// - t0: 計測開始時刻（performance.now()）/ processUptimeAtT0Ms: プロセス起動から T0 までの経過時間
 let enabled = false;
 let captureHeap = false;
 let outerProcess = false;
@@ -149,6 +164,7 @@ const MAX_EVENTS = 1024;
 
 const HEAP_BYTES_TO_MB = 1 / (1024 * 1024);
 
+// 【補足】ヒープ使用量を MB（小数第 2 位で丸め）で返す。ヒープ取得が無効なら undefined。
 function snapshotHeapMb(): number | undefined {
   if (!captureHeap) return undefined;
   try {
@@ -160,6 +176,11 @@ function snapshotHeapMb(): number | undefined {
   }
 }
 
+// 【補足】計測を開始する。有効になる条件:
+// 1. QWEN_CODE_PROFILE_STARTUP=1 であること
+// 2. かつ「サンドボックスの子プロセス内（SANDBOX 環境変数あり）」「QWEN_CODE_PROFILE_STARTUP_OUTER=1」
+//    「`qwen serve` の起動」のいずれか
+// 外側プロセスでの計測（outerProcess）は、サンドボックス外かつ serve でない場合。
 export function initStartupProfiler(): void {
   // Reset any prior state so the function is idempotent.
   //
@@ -205,6 +226,7 @@ export function initStartupProfiler(): void {
   events = [];
 }
 
+// 【補足】起動の段階境界を記録する。有効かつ未確定のときだけ記録し、無効時はすぐ戻る（ゼロオーバーヘッドに近い）。
 export function profileCheckpoint(name: string): void {
   if (!enabled || finalized) return;
   checkpoints.push({
@@ -259,6 +281,7 @@ export function setInteractiveMode(value: boolean): void {
   interactiveMode = value;
 }
 
+// 【補足】指定名の最初のチェックポイント / イベントの T0 からの経過 ms を探す小さなヘルパー（findEventMs も同様）。
 function findCheckpointMs(name: string): number | undefined {
   for (const cp of checkpoints) {
     if (cp.name === name) {
@@ -275,6 +298,8 @@ function findEventMs(name: string): number | undefined {
   return undefined;
 }
 
+// 【補足】記録済みのチェックポイント・イベントから DerivedPhases（各指標）を計算する。
+// 片方の境界が欠けている指標はプロパティ自体を作らない（Partial 型なので省略可能）。
 function computeDerivedPhases(): DerivedPhases {
   const out: DerivedPhases = {};
   out.module_load = processUptimeAtT0Ms;
@@ -343,6 +368,9 @@ function computeDerivedPhases(): DerivedPhases {
   return out;
 }
 
+// 【補足】現時点までの記録からレポートオブジェクトを作る（書き出しはしない）。何も記録が無ければ null。
+// totalMs は最後のチェックポイントまで（チェックポイントが無ければ現在時刻まで）の時間。
+// `checkpoints[...]!` の `!` は非 null アサーション。events は `[...events]` でコピーして外部からの変更を防ぐ。
 export function getStartupReport(): StartupReport | null {
   if (!enabled || (checkpoints.length === 0 && events.length === 0)) {
     return null;
@@ -389,6 +417,8 @@ export function getStartupReport(): StartupReport | null {
   };
 }
 
+// 【補足】計測を確定し、レポートを ~/.qwen/startup-perf/<outer-><時刻>-<sessionId>.json に同期書き込みする。
+// 2 回目以降の呼び出しは無視される（finalized フラグ）。書き込みに失敗しても CLI は止めず、stderr に警告を出すだけ。
 export function finalizeStartupProfile(sessionId?: string): void {
   if (!enabled || finalized) return;
   finalized = true;
@@ -414,6 +444,7 @@ export function finalizeStartupProfile(sessionId?: string): void {
   }
 }
 
+// 【補足】すべての状態を初期化する。initStartupProfiler() の冒頭とテストから呼ばれる。
 export function resetStartupProfiler(): void {
   enabled = false;
   captureHeap = false;
@@ -434,6 +465,9 @@ export function resetStartupProfiler(): void {
  * 日本語
  * テスト専用。現在、計測が有効かを返す。CLI はパッケージをまたぐイベントの受け手を
  * 登録する必要があるかどうかの早期判定に使う。
+ *
+ * 【注意: 実装との差異】「Test-only（テスト専用）」とあるが、実際には本番コードの
+ * packages/cli/src/llm.tsx でも呼ばれ、無効時に core からのイベント受け手の登録を省くために使われている。
  */
 export function isStartupProfilerEnabled(): boolean {
   return enabled;

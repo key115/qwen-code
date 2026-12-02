@@ -36,9 +36,29 @@ import type { ShellPublisherDescriptor } from './managed-shell-publisher.js';
 // Harness restart continues the same capture instead of reporting
 // producer_lost. Everything that must become durable is a numbered delivery
 // entry; the worker drops an entry only after a consumer acknowledges it.
+//
+// 日本語
+// #17453 のフェーズ 3b、スライス 1: バックグラウンド出力のキャプチャはワーカーが所有する。ストリームの
+// 実行中ずっと SHA-256 の計算状態がこのプロセス内にあるので、Harness が再起動しても producer_lost を
+// 報告せず同じキャプチャを継続できる。永続化すべきものはすべて番号付きの配信エントリー（delivery entry）と
+// なり、ワーカーはコンシューマーが確認応答（ack）した後にのみエントリーを破棄する。
+//
+// 【補足】このファイルの役割（まとめ）: managed-runtime ワーカー上のバックグラウンド Shell / Monitor の
+// 出力を、順序番号（deliverySeq）付きのアウトボックス（outbox）に積み、配信先へ確実に届ける仕組み。
+// - WorkerDeliveryResourceStore: 出力の断片やマニフェストなどのリソースをメモリに保持するストア
+// - BackgroundDeliveryRun: 1 実行分のアウトボックスと配信状態。'attached'（常駐 Harness へ push）と
+//   'held'（push できず保持中。Broker がロングポーリングで pull）の 2 モードを持つ
+// - WorkerBackgroundCaptureSink: core の LocalShellStreamCapture を包み、マニフェストの改訂ごとに
+//   output エントリー、終了時に terminal エントリーを積む
+// - WorkerMonitorPolicy: Monitor（出力行を監視して通知する機能）の行分割・デバウンス・アイドル
+//   タイムアウト・最大イベント数を実装し、observation エントリーを積む
+// 生成は managed-shell-publisher.ts、利用は managed-runtime-tool-executor.ts。配信先の受け口は
+// hosted-shell-publisher.ts（operation: 'deliver'）、Broker の pull は managed-shell-publisher.ts の pullForStage 呼び出し。
 
+// 【補足】各定数: 部分行のフラッシュ待ち 250ms、実行ごとのアウトボックス上限 8MiB、push 再試行の
+// 指数バックオフ（1 秒から最大 30 秒）、Monitor のデバウンス下限 1 秒。
 const PARTIAL_FLUSH_MS = 250;
-/** Per-run outbox budget, sized above the largest single flush batch. */
+/** Per-run outbox budget, sized above the largest single flush batch. （実行ごとのアウトボックス容量。1 回のフラッシュで積まれる最大量より大きくしてある） */
 const RUN_OUTBOX_BYTES = 8 * 1024 * 1024;
 const PUSH_RETRY_BASE_MS = 1000;
 const PUSH_RETRY_MAX_MS = 30_000;
@@ -48,6 +68,7 @@ function sha256(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+// 【補足】バッファ済みリソース 1 件。index は挿入順の通し番号（since/release の基準）。
 interface BufferedResource {
   readonly index: number;
   readonly ref: ManagedSessionDurableRef;
@@ -60,6 +81,14 @@ interface BufferedResource {
  * and tracks insertion order so each manifest revision can carry exactly the
  * resources it introduced. Republishing under the same ID and digest is a
  * no-op; a different digest under the same ID is a conflict.
+ *
+ * 日本語
+ * ワーカーのローカルなリソースストア: Store に問い合わせずに完全な ManagedSessionDurableRef をすべて
+ * 計算し、バイト列をバッファし、挿入順を追跡して、各マニフェスト改訂がそれによって新たに導入された
+ * リソースだけを正確に運べるようにする。同じ ID・同じダイジェストでの再公開は何もしない。同じ ID で
+ * ダイジェストが異なれば競合（例外）とする。
+ * 【補足】ref（参照）は resourceId・kind・バイト長・SHA-256 ダイジェストを持ち、受信側はこれで内容の
+ * 完全性を検証できる。publish/read は async だが実際はメモリ操作のみ（インターフェース互換のため）。
  */
 export class WorkerDeliveryResourceStore {
   private readonly byId = new Map<string, BufferedResource>();
@@ -107,7 +136,8 @@ export class WorkerDeliveryResourceStore {
     return Buffer.from(entry.bytes);
   }
 
-  /** The resources published strictly after the marker, in insertion order. */
+  /** The resources published strictly after the marker, in insertion order. （マーカーより厳密に後に公開されたリソースを、挿入順に返す） */
+  // 【補足】配信エントリーに同梱するため、バイト列は base64 文字列にして返す（JSON で運べるように）。
   since(marker: number): ManagedDeliveryResource[] {
     return this.ordered
       .filter((entry) => entry.index > marker)
@@ -117,6 +147,7 @@ export class WorkerDeliveryResourceStore {
       }));
   }
 
+  // 【補足】これまでに公開した最後のリソースの index（未公開なら -1）。
   get watermark(): number {
     return this.nextIndex - 1;
   }
@@ -124,6 +155,9 @@ export class WorkerDeliveryResourceStore {
   /** Drops everything at or before the marker, whose bytes an enqueued
    * entry already carries, except the newest manifest: the capture reads
    * its final revision back after delivering it. */
+  // マーカー以前のもの（そのバイト列は既にキューに積まれたエントリーが運んでいる）をすべて破棄する。
+  // ただし最新のマニフェストは残す: キャプチャは配信後に最終改訂を読み戻すため。
+  // 【補足】メモリ使用量を抑えるための解放処理。findLast は配列を後ろから探す ES2023 のメソッド。
   release(marker: number): void {
     const manifest = this.ordered.findLast(
       (entry) =>
@@ -141,14 +175,20 @@ export class WorkerDeliveryResourceStore {
   }
 }
 
+// 【補足】エントリーを JSON 化したときのバイト数（アウトボックス容量やリクエスト上限の計算に使う）。
 function entryBytes(entry: ManagedDeliveryEntry): number {
   return Buffer.byteLength(JSON.stringify(entry));
 }
 
+// 【補足】配信モード。attached: 常駐 Harness の publisher に push 中。held: push 先が無い／失敗したので
+// エントリーを保持し、Broker の pull（pullForStage）か再接続を待つ。
 export type DeliveryMode = 'attached' | 'held';
 
+// 【補足】pull の結果状態。superseded は、より新しい pull に置き換えられたことを表す。
 export type ObservationPullStatus = 'held' | 'attached' | 'superseded';
 
+// 【補足】Broker の pull に返すバッチ。ackedThrough: 確認済みの最終 deliverySeq、closed: 実行が終わり
+// アウトボックスも空になったか、entries: 返すエントリー。
 export interface ObservationPullBatch {
   readonly status: ObservationPullStatus;
   readonly ackedThrough: number;
@@ -161,6 +201,19 @@ export interface ObservationPullBatch {
  * pushes to the resident Harness while attached; a failed push switches to
  * held, keeps the entries until a consumer acknowledges them, and retries
  * the installed publisher with backoff.
+ *
+ * 日本語
+ * 1 つのバックグラウンド実行の、順序付きアウトボックスとその配信状態。ワーカーは attached の間は
+ * 常駐 Harness へ push する。push に失敗すると held に切り替え、コンシューマーが確認応答するまで
+ * エントリーを保持し、設定済みの publisher へバックオフ付きで再試行する。
+ * 【補足】主な状態:
+ * - outbox / outboxBytes: 未確認のエントリーとその合計バイト数、nextSeq: 次に割り当てる deliverySeq
+ * - appliedThrough: コンシューマーが適用済みと応答した最大 deliverySeq
+ * - descriptor / writerGeneration: 現在の push 先（URL とトークン）と、その書き手の世代番号
+ * - pushing / retryTimer / retryAttempt: 進行中の push と再試行の状態
+ * - stopping / tailDropped: 強制停止中か、末尾を破棄し始めたか
+ * - terminalEmitted / terminalReceipt / receiptWaiters: 終了エントリーとその受領応答
+ * - roomWaiters: アウトボックスの空きを待つ書き込み、stageWaiter: Broker のロングポーリング待機（最大 1 つ）
  */
 export class BackgroundDeliveryRun {
   private readonly outbox: ManagedDeliveryEntry[] = [];
@@ -190,7 +243,7 @@ export class BackgroundDeliveryRun {
       }
     | undefined;
   private closed = false;
-  /** Called once a consumer acknowledged the terminal entry. */
+  /** Called once a consumer acknowledged the terminal entry. （コンシューマーが終了エントリーを確認応答した時点で 1 回呼ばれる） */
   onDrained?: () => void;
 
   constructor(
@@ -215,7 +268,9 @@ export class BackgroundDeliveryRun {
     return this.closed || this.terminalEmitted;
   }
 
-  /** A newer (or same) writer generation replaces the publisher; older refused. */
+  /** A newer (or same) writer generation replaces the publisher; older refused. （より新しい（または同じ）書き手世代は publisher を置き換える。古い世代は拒否する） */
+  // 【補足】Harness が（再）接続したときに呼ばれ、attached に切り替えて保持中のエントリーの push を始める。
+  // 待機中の Broker の pull には 'attached' を返して終わらせる（以後は Harness が配信を担う）。
   attach(
     descriptor: ShellPublisherDescriptor,
     writerGeneration: number,
@@ -230,6 +285,7 @@ export class BackgroundDeliveryRun {
     return true;
   }
 
+  // 【補足】publisher を外して held に戻す。世代番号が古い detach は無視する（新しい接続を外さないため）。
   detach(writerGeneration?: number): boolean {
     if (
       writerGeneration !== undefined &&
@@ -251,6 +307,10 @@ export class BackgroundDeliveryRun {
    * blocked on its own output pipes. The reserved terminal slot stays
    * open; whether the unqueued tail is dropped is decided per entry by
    * `waitForRoom`, only while the outbox is actually full. */
+  // 強制停止（§4.4）: バイト容量待ちで止まっている書き込みキューを解放し、停止に伴う finish と finalize が、
+  // 自分の出力パイプで詰まっているプロセスを決して待たないようにする。予約された終了エントリーの枠は
+  // 開いたまま。キューに入っていない末尾を破棄するかどうかは、アウトボックスが実際に満杯の間だけ
+  // `waitForRoom` がエントリーごとに判断する。
   requestStop(): void {
     this.stopping = true;
     for (const waiter of this.roomWaiters.splice(0)) waiter();
@@ -264,6 +324,13 @@ export class BackgroundDeliveryRun {
    * drop latches `tailDropped`, so the tail is one contiguous suffix — a
    * later entry can never resume past a dropped one and break the
    * sequence contiguity the consumer enforces. */
+  // アウトボックスに `size` バイト分の空きができた時点で解決する。キャプチャの書き込みキューがこれを待つので、
+  // アウトボックスが満杯になるとプロセス自身のパイプの背圧（backpressure）でプロセスが一時停止する —
+  // 上限があり目に見える形であって、黙って失われることは決してない。エントリーを破棄すべき場合
+  // （実行が閉じている、または強制停止中でアウトボックスが満杯なのでキュー外の末尾を捨てる）は false を返す。
+  // 最初の破棄で `tailDropped` がラッチされるので、末尾は連続した 1 つの後半部分となる — 後のエントリーが
+  // 破棄されたエントリーを飛び越えて再開し、コンシューマーが強制する順序番号の連続性を壊すことはない。
+  // 【補足】アウトボックスが空なら、容量超過でも 1 件は必ず受け入れる（大きな 1 件で永久に詰まらないため）。
   private async waitForRoom(size: number): Promise<boolean> {
     while (
       !this.closed &&
@@ -284,6 +351,7 @@ export class BackgroundDeliveryRun {
     return false;
   }
 
+  // 【補足】アウトボックスに積み、モードに応じて held なら待機中の pull を起こし、attached なら push する。
   private enqueue(entry: ManagedDeliveryEntry): void {
     if (this.closed) return;
     const size = entryBytes(entry);
@@ -302,6 +370,9 @@ export class BackgroundDeliveryRun {
 
   /** Returns whether the entry was enqueued; a dropped entry consumes no
    * deliverySeq, so the next enqueued entry stays contiguous. */
+  // エントリーを積めたかを返す。破棄されたエントリーは deliverySeq を消費しないので、次に積まれる
+  // エントリーの番号は連続したままになる。
+  // 【補足】output エントリー: マニフェスト（出力の目次）の改訂と、その改訂で新たに増えたリソースを運ぶ。
   async enqueueOutput(
     manifestRef: ManagedSessionDurableRef,
     manifestRevision: number,
@@ -317,6 +388,8 @@ export class BackgroundDeliveryRun {
     };
     // Size with the sequence the entry would draw now; the budget is a
     // soft bound, so a digit gained while parked never matters.
+    // 今割り当てられるはずの番号でサイズを見積もる。容量は緩い上限なので、待機中に番号の桁が
+    // 1 つ増えても問題にならない。
     if (
       !(await this.waitForRoom(
         entryBytes({ ...body, deliverySeq: this.nextSeq }),
@@ -328,6 +401,8 @@ export class BackgroundDeliveryRun {
     return true;
   }
 
+  // 【補足】observation エントリー（Monitor の観測）: 観測番号、出力行、通知（モデルへの入力として
+  // 差し込む内容の参照など）、関連リソースを運ぶ。WorkerMonitorPolicy.flush() から呼ばれる。
   async enqueueObservation(
     sequence: number,
     lines: readonly string[],
@@ -359,7 +434,9 @@ export class BackgroundDeliveryRun {
     return true;
   }
 
-  /** The reserved terminal slot: a forced stop always gets through. */
+  /** The reserved terminal slot: a forced stop always gets through. （予約された終了エントリーの枠: 強制停止でも必ず通る） */
+  // 【補足】terminal エントリー: 結果エンベロープ、終了の証拠（終了コード/シグナル）、停止要求の有無、
+  // 実行状態、最終マニフェスト参照、残りのリソースを運ぶ。容量待ちをせず、1 回だけ積まれる。
   enqueueTerminal(
     envelope: ToolResultEnvelope,
     evidence: { exitCode: number | null; exitSignal: string | null } | null,
@@ -373,6 +450,8 @@ export class BackgroundDeliveryRun {
     this.terminalEmitted = true;
     // On a forced stop with a full outbox, drop the unqueued tail: the exit
     // proof must never wait on a process blocked on its own output pipes.
+    // アウトボックスが満杯の状態で強制停止した場合は、キュー外の末尾を捨てる: 終了の証明が、
+    // 自分の出力パイプで詰まっているプロセスを待つことがあってはならない。
     this.enqueue({
       deliverySeq: this.nextDeliverySeq(),
       executionCallId: this.executionCallId,
@@ -391,6 +470,11 @@ export class BackgroundDeliveryRun {
   /** Pushes to the installed publisher; held with one installed is a push
    * that failed, so the retry timer drives this too. A newer attach during
    * a push takes over once that push returns. */
+  // 設定済みの publisher へ push する。publisher が設定済みで held なのは push に失敗した状態なので、
+  // 再試行タイマーもこれを駆動する。push 中に新しい attach があれば、その push が戻った後に引き継ぐ。
+  // 【補足】処理の流れ: 1) リクエスト上限に収まるだけエントリーをまとめる 2) deliverRpc で送信
+  // 3) 応答の appliedThrough まで確認済みとしてアウトボックスから取り除く 4) 応答に receipt（終了エントリーの
+  // 受領）があれば待機者に通知 5) アウトボックスが空になるか publisher が変わるまで繰り返す。
   private async pushPending(): Promise<void> {
     if (this.pushing || !this.descriptor || this.outbox.length === 0) return;
     const descriptor = this.descriptor;
@@ -399,6 +483,7 @@ export class BackgroundDeliveryRun {
         while (this.outbox.length > 0 && this.descriptor === descriptor) {
           // Size the batch as it is sent: the request wrapper plus a comma
           // between entries.
+          // 送信時と同じ形でバッチのサイズを測る: リクエストの外枠＋エントリー間のカンマ。
           const request = {
             operation: 'deliver',
             executionCallId: this.executionCallId,
@@ -441,6 +526,11 @@ export class BackgroundDeliveryRun {
         // entries for the next consumer and retry this publisher, unless a
         // newer attach already owns delivery. Any waiter on the terminal
         // receipt is released as blocked rather than hanging.
+        //
+        // 日本語
+        // push の失敗はキャプチャの失敗ではない: held に切り替え、次のコンシューマーのためにエントリーを
+        // 保持し、この publisher へ再試行する（ただし既に新しい attach が配信を引き継いでいれば何もしない）。
+        // 終了エントリーの受領を待つ者は、止まったままにせず blocked として解放する。
         if (this.descriptor === descriptor) {
           this.mode = 'held';
           this.wakeStageWaiterIfReady();
@@ -462,6 +552,8 @@ export class BackgroundDeliveryRun {
     return this.pushing;
   }
 
+  // 【補足】指数バックオフで再試行を予約する（1 秒, 2 秒, 4 秒, … 最大 30 秒）。タイマーは unref し、
+  // 再試行待ちだけでプロセスが終了できなくなることを避ける。
   private scheduleRetry(): void {
     if (this.retryTimer || this.closed) return;
     const delay = Math.min(
@@ -478,6 +570,9 @@ export class BackgroundDeliveryRun {
 
   /** A consumer's acknowledgement: the Harness's applied watermark or the
    * Broker's staging one. */
+  // コンシューマーの確認応答: Harness の適用済み番号、または Broker のステージング済み番号。
+  // 【補足】ackedThrough 以下のエントリーをアウトボックスの先頭から取り除き、空きを待つ書き込みを起こし、
+  // 終了エントリーまで確認済みになったら onDrained を呼ぶ。
   private advanceAckedPrefix(ackedThrough: number): void {
     if (ackedThrough <= this.appliedThrough) return;
     this.appliedThrough = ackedThrough;
@@ -494,6 +589,8 @@ export class BackgroundDeliveryRun {
     if (this.terminalEmitted && this.outbox.length === 0) this.onDrained?.();
   }
 
+  // 【補足】afterSeq より後のエントリーを、件数上限とリクエストのバイト上限に収まる範囲で選ぶ
+  // （ただし最低 1 件は返す）。
   private selectStageBatch(
     afterSeq: number,
     maxEntries: number,
@@ -522,6 +619,7 @@ export class BackgroundDeliveryRun {
     return batch;
   }
 
+  // 【補足】待機中の Broker の pull を、指定の状態とエントリーで終わらせる（タイマーも解除）。
   private finishStageWaiter(
     status: ObservationPullStatus,
     entries: readonly ManagedDeliveryEntry[],
@@ -538,6 +636,7 @@ export class BackgroundDeliveryRun {
     });
   }
 
+  // 【補足】返せるエントリーができた／実行が終わった／attached になった場合に、待機中の pull を起こす。
   private wakeStageWaiterIfReady(): void {
     const waiter = this.stageWaiter;
     if (!waiter) return;
@@ -554,6 +653,12 @@ export class BackgroundDeliveryRun {
   /**
    * Lease-fenced Broker staging pull. Keeps only the newest waiting long poll
    * per run so a fresh pull immediately supersedes an older waiting pull.
+   *
+   * 日本語
+   * リースで保護された、Broker によるステージング用の pull。実行ごとに最新の待機中ロングポーリングだけを
+   * 保持するので、新しい pull は古い待機中の pull を直ちに置き換える。
+   * 【補足】ロングポーリング: 返すエントリーが無ければ waitMs の間待ち、その間に新しいエントリーが来るか
+   * 実行が終われば即座に応答する。managed-shell-publisher.ts から呼ばれる。
    */
   pullForStage(params: {
     readonly afterSeq: number;
@@ -565,6 +670,9 @@ export class BackgroundDeliveryRun {
     // A Harness holding a publisher applies the outbox itself and may not
     // have drained what the Broker staged meanwhile, so only a run no
     // Harness holds lets a staging acknowledgement trim it.
+    // publisher を持つ Harness はアウトボックスを自分で適用しており、その間に Broker がステージングしたものを
+    // まだ取り込んでいないかもしれない。そのため、ステージングの確認応答でアウトボックスを削れるのは、
+    // どの Harness も保持していない実行に限る。
     if (params.ackThrough !== undefined && !this.descriptor) {
       this.advanceAckedPrefix(params.ackThrough);
     }
@@ -610,13 +718,19 @@ export class BackgroundDeliveryRun {
     });
   }
 
-  /** Resolves with the terminal receipt once the terminal entry is applied. */
+  /** Resolves with the terminal receipt once the terminal entry is applied. （終了エントリーが適用された時点で、その受領応答で解決する） */
   async terminalAcknowledgement(): Promise<ToolResultAcknowledgement> {
     if (this.terminalReceipt) return this.terminalReceipt;
     if (this.mode === 'held' || !this.descriptor) {
       // No live consumer: the entry stays in the outbox; report blocked with
       // the manifest the worker already sealed, exactly as a lost publisher
       // does today, without failing the capture.
+      // 生きているコンシューマーがいない: エントリーはアウトボックスに残る。現状 publisher を失った場合と
+      // まったく同じく、キャプチャを失敗させずに、ワーカーが既に確定（seal）したマニフェストと共に
+      // blocked を報告する。
+      // 【補足】ここでは manifest: null を返すが、呼び出し元の managed-shell-publisher.ts の accept() が
+      // `receipt.manifest ?? envelope.capture?.manifest` で確定済みマニフェストを補うので、最終的な応答には
+      // マニフェストが入る。
       return {
         executionCallId: this.executionCallId,
         manifest: null,
@@ -630,6 +744,8 @@ export class BackgroundDeliveryRun {
     });
   }
 
+  // 【補足】実行を閉じる。以後のエントリーは積まれず、再試行を止め、あらゆる待機者（pull・空き待ち・
+  // 受領待ち）を解放する（受領待ちには blocked を返す）。
   close(): void {
     this.closed = true;
     this.mode = 'held';
@@ -649,6 +765,10 @@ export class BackgroundDeliveryRun {
   }
 }
 
+// 【補足】publisher（Harness 側の受け口 hosted-shell-publisher.ts）へ配信リクエストを POST する。
+// Bearer トークン認証、リダイレクト禁止、30 秒タイムアウト。応答が 2xx でない、または
+// `Cache-Control: no-store` が付いていなければ拒否として扱う（【推測】想定外の中継・キャッシュを経由した
+// 応答を受け入れないため）。
 async function deliverRpc(
   descriptor: ShellPublisherDescriptor,
   request: Record<string, unknown>,
@@ -675,6 +795,7 @@ async function deliverRpc(
   return (await response.json()) as Record<string, unknown>;
 }
 
+// 【補足】シグナル番号（例: 15）を名前（例: 'SIGTERM'）に変換する。不明なら null。
 function signalName(value: number | null): string | null {
   if (value === null) return null;
   return (
@@ -689,6 +810,14 @@ function signalName(value: number | null): string | null {
  * over a local segment store and resource buffer, turns each manifest
  * revision into an output delivery entry, and the finalize into a terminal
  * entry. Push failure never fails the capture.
+ *
+ * 日本語
+ * ワーカーが所有するバックグラウンド出力のキャプチャ先（sink）。ローカルのセグメントストアとリソース
+ * バッファの上で LocalShellStreamCapture を動かし、マニフェストの各改訂を output 配信エントリーに、
+ * 確定処理（finalize）を terminal エントリーに変換する。push の失敗でキャプチャが失敗することはない。
+ * 【補足】出力の流れ: write()（プロセスの stdout/stderr チャンク）→ LocalShellStreamCapture がセグメントに
+ * 分割して保存 → 改訂ごとに onRevision() → BackgroundDeliveryRun.enqueueOutput()。
+ * 一定時間（PARTIAL_FLUSH_MS）書き込みが無ければ、改行で終わっていない部分も flushPartial で吐き出す。
  */
 export class WorkerBackgroundCaptureSink implements ManagedShellCaptureSink {
   readonly resources: WorkerDeliveryResourceStore;
@@ -738,6 +867,12 @@ export class WorkerBackgroundCaptureSink implements ManagedShellCaptureSink {
       // declares the gap (§4.4). The marker stays put so the terminal
       // entry carries the dropped revision's resources — the manifest it
       // settles must never name bytes the applier did not receive.
+      //
+      // 日本語
+      // 改訂が破棄されたということは、停止時にアウトボックスが満杯だったということ: キャプチャを凍結して
+      // バッファ中の末尾を捨て、最終改訂がその欠落を宣言するようにする（§4.4）。マーカーは動かさず、
+      // 終了エントリーが破棄された改訂のリソースも運ぶようにする — 確定するマニフェストが、適用側が
+      // 受け取っていないバイト列を指すことがあってはならない。
       this.capture.cancelCapture();
     }
   }
@@ -763,6 +898,8 @@ export class WorkerBackgroundCaptureSink implements ManagedShellCaptureSink {
     this.capture.failCapture();
   }
 
+  // 【補足】以下 2 つは ManagedShellCaptureSink インターフェースの実装。ワーカー所有のキャプチャは
+  // publisher を失ってもキャプチャ自体は失われない（エントリーが保持される）ので常に false を返す。
   isLostCaptureResult(_envelope: ToolResultEnvelope): boolean {
     return false;
   }
@@ -798,6 +935,10 @@ export class WorkerBackgroundCaptureSink implements ManagedShellCaptureSink {
     return this.capture.finish(stream, complete);
   }
 
+  // 【補足】キャプチャを確定し、終了エントリーを積む。1) フラッシュタイマー解除 2) キャプチャを確定して
+  // エンベロープを得る 3) Monitor があれば末尾の観測を先に積む 4) プロセスの終了情報から証拠を作る
+  // 5) 未送信のリソース（最終マニフェスト以外の古いマニフェストは除外）を添えて enqueueTerminal。
+  // `ToolResultEnvelope['executionStatus']` はインデックスアクセス型で、そのプロパティの型を取り出す。
   async finalize(
     executionStatus: ToolResultEnvelope['executionStatus'],
     responseParts: readonly unknown[],
@@ -814,6 +955,8 @@ export class WorkerBackgroundCaptureSink implements ManagedShellCaptureSink {
     const envelope = await this.capture.finalize(status, responseParts, error);
     // Flush the monitor's tail window before the terminal entry, so the last
     // observation lands ahead of the settle exactly as the resident loop does.
+    // 終了エントリーより先に Monitor の末尾ウィンドウを吐き出し、常駐ループと同じく最後の観測が
+    // 確定より前に届くようにする。
     let monitorStopReason: ManagedMonitorStopReason | undefined;
     if (this.monitorPolicy) {
       monitorStopReason = await this.monitorPolicy.flushTail();
@@ -829,6 +972,8 @@ export class WorkerBackgroundCaptureSink implements ManagedShellCaptureSink {
     const manifestRef = envelope.capture?.manifest ?? null;
     // Of the revisions a forced stop dropped, only the settled manifest is
     // ever read; their other manifests would only crowd the request limit.
+    // 強制停止で破棄された改訂のうち、読まれるのは確定したマニフェストだけ。それ以外のマニフェストは
+    // リクエスト上限を圧迫するだけなので除く。
     const resources = manifestRef
       ? this.resources
           .since(this.lastResourceMarker)
@@ -871,6 +1016,14 @@ export class WorkerBackgroundCaptureSink implements ManagedShellCaptureSink {
  * observation is made, so the notification identity is fixed then, not at
  * commit. A quota or idle stop terminates the unit and emits the terminal
  * entry with its stop reason.
+ *
+ * 日本語
+ * ワーカー内の Monitor ポリシー: 行分割、デバウンスのウィンドウ、アイドルタイムアウト、maxEvents。
+ * 観測番号は確定（commit）時ではなく観測した時点で割り当てるので、通知の識別子もその時点で決まる。
+ * 上限（quota）やアイドルによる停止はユニットを終了させ、停止理由付きの終了エントリーを出す。
+ * 【補足】動作: stdout のチャンクを行に分割して溜め、デバウンス間隔（最低 1 秒）ごとに溜まった行を
+ * 1 つの観測（通知）としてまとめて積む。観測数が maxEvents に達するか、idleTimeoutMs の間観測が無ければ
+ * terminate() でプロセスを止める。managed-runtime-tool-executor.ts が生成して sink に取り付ける。
  */
 export class WorkerMonitorPolicy {
   private readonly decoder = new StringDecoder('utf8');
@@ -883,6 +1036,7 @@ export class WorkerMonitorPolicy {
   private stopReason: ManagedMonitorStopReason = 'exited';
   /** Its own store, so an observation carries only its notification and
    * never the capture's output. */
+  // 専用のストアを持つので、観測は自分の通知だけを運び、キャプチャの出力を運ぶことはない。
   private readonly resources = new WorkerDeliveryResourceStore();
   private lastResourceMarker = -1;
 
@@ -905,6 +1059,9 @@ export class WorkerMonitorPolicy {
     this.armIdle();
   }
 
+  // 【補足】stdout チャンクを UTF-8 として逐次デコードし（StringDecoder はマルチバイト文字の途中で
+  // 切れたチャンクも正しく扱う）、改行ごとに行として溜める。改行の無い残りが 4096 文字を超えたら
+  // 切り詰めて 1 行として扱う（巨大な 1 行でメモリを食い潰さないため）。
   onChunk(chunk: Buffer): void {
     if (this.ended) return;
     this.remainder += this.decoder.write(chunk);
@@ -945,6 +1102,9 @@ export class WorkerMonitorPolicy {
     if (typeof this.idle.unref === 'function') this.idle.unref();
   }
 
+  // 【補足】溜まった行を 1 つの観測として積む。観測番号を進め、通知本文（monitorNotificationText）と
+  // 受け入れ情報（admission）をリソースとして公開し、enqueueObservation する。積めたらリソースを解放する。
+  // inputId は `<monitorId>:notify:<番号>` で、再送されても同じ識別子になる（冪等性のため）。
   private async flush(): Promise<void> {
     if (this.ended || this.buffered.length === 0) return;
     const lines = this.buffered;
@@ -1000,6 +1160,12 @@ export class WorkerMonitorPolicy {
    * ended observing, then report the policy stop reason. As in the resident
    * loop, the physical end supersedes the quota. It never terminates the
    * unit: it runs on that unit's completion path, which terminate awaits.
+   *
+   * 日本語
+   * 終了時の末尾ウィンドウ: 上限やアイドルによる停止で既に観測が終わっていなければそれを確定し、
+   * ポリシー上の停止理由を報告する。常駐ループと同様、物理的な終了は上限より優先される。この処理は
+   * ユニットを決して終了させない: これはそのユニットの完了経路上で実行され、terminate がその完了を待つため
+   * （ここで terminate すると互いに待ち合って止まる）。
    */
   async flushTail(): Promise<ManagedMonitorStopReason> {
     this.remainder += this.decoder.end();
@@ -1013,6 +1179,7 @@ export class WorkerMonitorPolicy {
     return this.stopReason;
   }
 
+  // 【補足】デバウンスとアイドルのタイマーを両方解除する。
   disarm(): void {
     if (this.window) clearTimeout(this.window);
     if (this.idle) clearTimeout(this.idle);

@@ -11,6 +11,13 @@ import {
   parseDingtalkWebhookConfig,
 } from './DingtalkWebhookChannel.js';
 
+// 【補足】このファイルの役割: DingTalk の「カスタムロボット Webhook」を使う送信専用チャネル
+// （channelType: 'dingtalk-webhook'）のプラグイン定義。メッセージ受信や会話は行わず、
+// 設定されたグループへ通知を送るだけ（outboundOnly: true）。
+// - 登録: packages/cli/src/commands/channel/channel-registry.ts が index.ts 経由で動的 import する
+// - 実体: ./DingtalkWebhookChannel.ts の DingtalkWebhookChannel（createChannel() で生成）
+// - management: CLI / Web UI の設定フォームの項目定義と、保存前の設定検証関数
+// webhookUrl / signingSecret は秘密情報（kind: 'secret'）で、`$ENV_NAME` 形式で環境変数を参照できる。
 export const webhookPlugin: ChannelPlugin = {
   channelType: 'dingtalk-webhook',
   displayName: 'DingTalk Webhook',
@@ -38,6 +45,9 @@ export const webhookPlugin: ChannelPlugin = {
         envResolvable: true,
       },
     ],
+    // 【補足】設定の妥当性検証。問題なければ undefined、問題があればエラーメッセージ文字列を返す。
+    // webhookUrl が `$VAR_NAME` のような環境変数参照の場合、保存時点では実際の URL が分からないため、
+    // 形式上正しいダミー URL に差し替えて残りの項目（署名シークレット等）だけを検証する。
     validateConfig: (config) => {
       try {
         const webhookUrl = config['webhookUrl'];

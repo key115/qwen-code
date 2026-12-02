@@ -166,7 +166,8 @@ function createUpdateController(deps: UpdateRouteDeps) {
     canInstall: false,
   });
   // 【補足】disable: ステージ済みの更新を破棄して unavailable にする（設定で無効化された場合など）。
-  // fail: エラー状態にしてメッセージを保持する。checkedAt を更新するので ERROR_CACHE_MS の間は再チェックしない。
+  // fail: エラー状態にしてメッセージを保持する。checkedAt を更新するので ERROR_CACHE_MS の間は
+  // （refresh=true 指定時を除き）再チェックしない。
   const disable = async (): Promise<DaemonUpdateStatus> => {
     const candidate = prepared;
     prepared = undefined;
@@ -520,7 +521,7 @@ export function registerDaemonUpdateRoutes(
 ): void {
   const update = (processUpdate ??= createUpdateController(deps));
   app.locals['cleanupDaemonUpdate'] = update.cleanup;
-  // 【補足】app.locals に cleanup を登録しておき、アプリ破棄時に server 側から呼べるようにする。
+  // 【補足】上の行で app.locals に cleanup を登録しておき、アプリ破棄時に server 側から呼べるようにする。
   // canReconnect: 再起動後にクライアントが再接続できる要求かを判定する。条件は
   //   1. プライマリリスナー（ローカル制御用など別リスナーではない）経由であること
   //   2. トークン不要の構成であるか、Authorization: Bearer <runtimeToken> が正しいこと
